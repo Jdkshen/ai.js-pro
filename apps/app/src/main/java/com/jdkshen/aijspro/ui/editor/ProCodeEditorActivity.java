@@ -55,6 +55,7 @@ import com.stardust.autojs.core.console.ConsoleImpl;
 import com.stardust.autojs.core.console.ConsoleView;
 import com.stardust.autojs.core.ui.inflater.DynamicLayoutInflater;
 import com.stardust.autojs.core.ui.inflater.ResourceParser;
+import com.stardust.autojs.engine.ScriptEngine;
 import com.stardust.autojs.execution.ScriptExecution;
 import com.stardust.autojs.rhino.debug.DebugCallback;
 import com.stardust.autojs.rhino.debug.Debugger;
@@ -103,6 +104,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Pro-style multi-file script workspace used by the Miuix application shell.
@@ -187,6 +189,8 @@ public final class ProCodeEditorActivity extends ComponentActivity
 
     private Debugger mDebugger;
     private ScriptExecution mExecution;
+    private AtomicBoolean mLocalStopRequested;
+    private String mHostExecutionToken;
     private boolean mExecutionFinishedReceiverRegistered;
     private ActionMode mEditorActionMode;
     private AceCodeEditor mEditorActionModeOwner;
@@ -195,6 +199,8 @@ public final class ProCodeEditorActivity extends ComponentActivity
         @Override
         public void onReceive(Context context, Intent intent) {
             if (!Scripts.ACTION_ON_EXECUTION_FINISHED.equals(intent.getAction())) return;
+            if (mExecution == null || mExecution.getId() !=
+                    intent.getIntExtra(Scripts.EXTRA_EXECUTION_ID, ScriptExecution.NO_ID)) return;
             int line = intent.getIntExtra(Scripts.EXTRA_EXCEPTION_LINE_NUMBER, -1);
             int column = intent.getIntExtra(Scripts.EXTRA_EXCEPTION_COLUMN_NUMBER, 0);
             String message = intent.getStringExtra(Scripts.EXTRA_EXCEPTION_MESSAGE);
@@ -403,7 +409,7 @@ public final class ProCodeEditorActivity extends ComponentActivity
 
         // Invisible shield over the editor while the log console is open: it consumes
         // all touches so the code above cannot be edited/scrolled, but stays transparent
-        // like Auto.js Pro (the editor strip above remains clearly visible).
+        // like AI.js Pro (the editor strip above remains clearly visible).
         mEditorShield = new View(this);
         mEditorShield.setBackgroundColor(Color.TRANSPARENT);
         mEditorShield.setClickable(true);
@@ -413,7 +419,7 @@ public final class ProCodeEditorActivity extends ComponentActivity
 
         mLogPanel = buildLogPanel();
         mLogPanel.setVisibility(View.GONE);
-        // Auto.js Pro shows the log console in a large bottom panel (~45% of the screen).
+        // AI.js Pro shows the log console in a large bottom panel (~45% of the screen).
         int logPanelHeight = (int) (getResources().getDisplayMetrics().heightPixels * 0.45f);
         mMainLayout.addView(mLogPanel, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, logPanelHeight));
@@ -960,7 +966,7 @@ public final class ProCodeEditorActivity extends ComponentActivity
         view.setMinWidth(dp(40));
         view.setOnClickListener(v -> onShortcut(label));
         if ("TAB".equals(label)) {
-            // 对齐 Auto.js Pro：长按 TAB 格式化代码（首次弹说明，可"不再提示"）。
+            // 对齐 AI.js Pro：长按 TAB 格式化代码（首次弹说明，可"不再提示"）。
             view.setOnLongClickListener(v -> {
                 onTabLongPress();
                 return true;
@@ -1915,8 +1921,7 @@ public final class ProCodeEditorActivity extends ComponentActivity
             mDebugger.setWeakDebugCallback(new WeakReference<>(this));
             applyBreakpointListener(mActiveTab);
             mActiveTab.editor.setRedoUndoEnabled(false);
-            mExecution = Scripts.INSTANCE.runWithBroadcastSender(mActiveTab.file);
-            if (mExecution == null) {
+            if (!startLocalExecution(mActiveTab.file)) {
                 toast("调试器启动失败");
                 return;
             }
@@ -1956,9 +1961,27 @@ public final class ProCodeEditorActivity extends ComponentActivity
     }
 
     private void stopCurrentExecution() {
-        if (mExecution != null && mExecution.getEngine() != null) mExecution.getEngine().forceStop();
-        else toast("当前没有由编辑器启动的脚本");
+        boolean stopped;
+        if (mHostExecutionToken != null) {
+            stopped = HostScripts.stopNotificationTask(mHostExecutionToken);
+            mHostExecutionToken = null;
+        } else {
+            stopped = stopLocalExecution();
+        }
+        if (!stopped) toast("当前没有由编辑器启动的脚本");
         finishDebugSession(false);
+    }
+
+    private boolean stopLocalExecution() {
+        if (mExecution == null) return false;
+        mLocalStopRequested.set(true);
+        if (AutoJs.getInstance().getScriptEngineService().stopExecution(mExecution)) return true;
+        ScriptEngine engine = mExecution.getEngine();
+        // 在引擎初始化完成前按停止，由该次执行的启动监听器退出。
+        if (engine == null) return true;
+        if (engine.isDestroyed()) return false;
+        engine.forceStop();
+        return true;
     }
 
     private void finishDebugSession(boolean detachOnly) {
@@ -1970,7 +1993,10 @@ public final class ProCodeEditorActivity extends ComponentActivity
         }
         mDebugInterrupted = false;
         if (mDebugBar != null) mDebugBar.setVisibility(View.GONE);
-        if (!detachOnly) mExecution = null;
+        if (!detachOnly) {
+            mExecution = null;
+            mLocalStopRequested = null;
+        }
     }
 
     private void setDebugState(String value) {
@@ -2302,7 +2328,7 @@ public final class ProCodeEditorActivity extends ComponentActivity
             else flushUnifiedLogOnShow(mUnifiedLogFollowOnOpen);
         }
         // While the log console is open, block all interaction with the editor above
-        // (like Auto.js Pro): a translucent shield consumes touches over the editor area.
+        // (like AI.js Pro): a translucent shield consumes touches over the editor area.
         if (mEditorShield.getParent() == null && mEditorContainer != null) {
             mEditorContainer.addView(mEditorShield, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -2355,24 +2381,14 @@ public final class ProCodeEditorActivity extends ComponentActivity
         saveActiveThen(false, this::runSavedCurrent);
     }
 
-    /**
-     * 与列表「运行」走同一条路由：优先交给 {@link HostScripts#runScript}（flutterPoc 构建下
-     * 转 PocRuntime 统一路由：native 项目 → :native、auto → 主进程、UI 模式 → 主进程
-     * ScriptExecuteActivity、其余 → :script 宿主进程）。
-     *
-     * @return true 表示已被宿主链路接管（含 PocRuntime 内部回退）；false 表示调用方应回退旧路径
-     */
-    private boolean runThroughHost(File file) {
-        if (file == null || !file.isFile()) {
-            return false;
-        }
-        try {
-            return HostScripts.runScript(this, file.getPath());
-        } catch (Throwable error) {
-            // 门面自身异常绝不能阻断编辑器的旧路径。
-            Log.w("ProCodeEditor", "宿主链路执行失败，回退旧运行路径", error);
-            return false;
-        }
+    private boolean startLocalExecution(File file) {
+        AtomicBoolean stopRequested = new AtomicBoolean();
+        ScriptExecution execution = Scripts.INSTANCE.runWithBroadcastSender(file, stopRequested);
+        if (execution == null) return false;
+        mExecution = execution;
+        mLocalStopRequested = stopRequested;
+        mHostExecutionToken = null;
+        return true;
     }
 
     private void runSavedCurrent() {
@@ -2380,21 +2396,17 @@ public final class ProCodeEditorActivity extends ComponentActivity
         if (tab == null) {
             return;
         }
-        // 先走列表同款路由（task-46）；宿主/统一路由接管后不再持有编辑器的旧主进程执行对象。
-        if (runThroughHost(tab.file)) {
-            mExecution = null;
-            // 若有调试会话/调试条还开着，清掉旧状态，避免状态文案继续显示“调试运行中”误导。
-            if (mDebugBar != null && mDebugBar.getVisibility() == View.VISIBLE) {
-                finishDebugSession(false);
-            }
+        String token = tab.file.isFile() ? HostScripts.runScriptWithToken(this, tab.file.getPath()) : null;
+        if (token != null) {
+            finishDebugSession(false);
+            mHostExecutionToken = token;
             toast("已交由脚本宿主进程运行");
             showLogPanel();
             return;
         }
         // 非 flutterPoc 构建 / 宿主不可用：保持原来的 Pro 主进程路径。
         try {
-            mExecution = Scripts.INSTANCE.runWithBroadcastSender(tab.file);
-            if (mExecution != null) {
+            if (startLocalExecution(tab.file)) {
                 toast("脚本已启动");
                 showLogPanel();
             }
@@ -2648,7 +2660,7 @@ public final class ProCodeEditorActivity extends ComponentActivity
 
     /**
      * 长按 TAB：首次弹一次说明（可勾选“不再提示”），随后格式化代码。
-     * 与 Auto.js Pro 的 "Long press TAB to format code" 行为对齐。
+     * 与 AI.js Pro 的 "Long press TAB to format code" 行为对齐。
      */
     private void onTabLongPress() {
         AceCodeEditor editor = activeEditor();
@@ -2880,6 +2892,7 @@ public final class ProCodeEditorActivity extends ComponentActivity
     }
 
     private void applyWindowSystemUi(AppThemePalette palette) {
+        getWindow().setBackgroundDrawable(new ColorDrawable(palette.editorBackground));
         getWindow().setStatusBarColor(palette.statusBar);
         getWindow().setNavigationBarColor(palette.navigationBar);
         // 从「不隐藏系统栏」的干净状态起步：残留的 FULLSCREEN/IMMERSIVE 会让状态栏

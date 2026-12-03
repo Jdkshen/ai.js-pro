@@ -6,7 +6,7 @@ import 'package:flutter/rendering.dart';
 import 'app_theme.dart';
 import 'glass.dart';
 
-/// AI.js Pro's GlassTabLayout interaction: relative drag, continuous page,
+/// FusionIDE's GlassTabLayout interaction: relative drag, continuous page,
 /// then nearest-page snapping. The lens paints vector icons, never screenshots.
 ///
 /// The lens material itself is a snapshot of the bar's own pixels, which the
@@ -423,7 +423,7 @@ class _LensPainter extends CustomPainter {
         Paint()
           ..style = PaintingStyle.stroke
           ..strokeWidth = 1
-          ..color = Colors.white.withOpacity(dark ? .20 : .8));
+          ..color = Colors.white.withValues(alpha: dark ? .20 : .8));
   }
 
   @override

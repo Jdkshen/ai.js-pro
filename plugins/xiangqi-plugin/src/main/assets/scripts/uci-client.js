@@ -15,6 +15,8 @@
  */
 
 const childProcess = require("child_process");
+const timeControl = require("./time-control.js");
+const strategyPolicy = require("./strategy.js");
 const parseUci = require("./uci-parser.js").parseUci;
 
 const FEN_RE = /^(?:[rnbakcpRNBAKCP1-9]+\/){9}[rnbakcpRNBAKCP1-9]+ [wb] - - [0-9]+ [1-9][0-9]*$/;
@@ -45,6 +47,23 @@ function positiveInt(value, fallback, min, max) {
 
 function hasLineBreak(text) {
     return /[\r\n]/.test(String(text == null ? "" : text));
+}
+
+/**
+ * 文件组件形态要借系统动态链接器启动：`/system/bin/linker64 <lib 路径>`。
+ * 这里把 binaryArgs 归一化成「0..8 个单行字符串」；非法返回 null，由 start() 点名报错。
+ */
+function normalizeBinaryArgs(value) {
+    if (value == null) { return []; }
+    if (!Array.isArray(value) || value.length > 8) { return null; }
+    var out = [];
+    for (var i = 0; i < value.length; i += 1) {
+        var item = value[i];
+        if (typeof item !== "string" || item.length === 0 || item.length > 1024) { return null; }
+        if (/[\r\n]/.test(item) || /[\x00-\x1f\x7f]/.test(item)) { return null; }
+        out.push(item);
+    }
+    return out;
 }
 
 function hasControlChar(text) {
@@ -149,14 +168,17 @@ function copyEngineFields(source, target) {
 
 function normalizeOptions(raw) {
     const options = raw && typeof raw === "object" ? raw : {};
+    const strategy = strategyPolicy.normalize(options);
     const maxRaw = positiveInt(options.maxRawBytes != null ? options.maxRawBytes : options.maxLogBytes,
         DEFAULT_MAX_RAW, 4096, 16 * 1024 * 1024);
     return {
         binary: typeof options.binary === "string" ? options.binary : "",
+        binaryArgs: normalizeBinaryArgs(options.binaryArgs),
         evalFile: options.evalFile == null ? null : String(options.evalFile),
         threads: positiveInt(options.threads, 2, 1, 1024),
         hashMb: positiveInt(options.hashMb != null ? options.hashMb : options.hash, 64, 1, 65536),
-        contempt: positiveInt(options.contempt, 0, -1000, 1000),
+        strategy: strategy,
+        contempt: strategy.ok ? strategy.contempt : 0,
         spawn: typeof options.spawn === "function" ? options.spawn : childProcess.spawn,
         startTimeout: positiveInt(options.startTimeout != null ? options.startTimeout : options.handshakeTimeout,
             DEFAULT_START_TIMEOUT, 1, 120000),
@@ -181,6 +203,8 @@ class UciEngine {
         this._multiPv = 1;
         this._phase = "idle";
         this._lineWaiters = new Set();
+        this._thermalQuery = null;
+        this._thermalProc = null;
         this._opChain = Promise.resolve();
         this._lastResult = null;
         this._lastSearchStartedAt = null;
@@ -227,6 +251,7 @@ class UciEngine {
 
     async _doStart() {
         const o = this._opts;
+        if (!o.strategy.ok) return o.strategy;
         if (!o.binary) { return { ok: false, error: "缺少引擎二进制路径（options.binary）" }; }
         if (hasLineBreak(o.binary) || hasControlChar(o.binary)) {
             return { ok: false, error: "无效 binary：禁止换行或控制字符" };
@@ -236,10 +261,13 @@ class UciEngine {
                 return { ok: false, error: "无效 evalFile：禁止换行或控制字符" };
             }
         }
+        if (o.binaryArgs === null) {
+            return { ok: false, error: "无效 binaryArgs：必须是 0..8 个单行字符串（文件组件传 [.so 路径]）" };
+        }
 
         let child;
         try {
-            child = o.spawn(o.binary, [], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+            child = o.spawn(o.binary, o.binaryArgs, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
         } catch (e) {
             return { ok: false, error: "无法启动引擎进程：" + String((e && e.message) || e) };
         }
@@ -280,11 +308,14 @@ class UciEngine {
                 return this._startFail(proc, "UCI 握手期间引擎进程已退出");
             }
 
+            if (o.strategy.styleCode !== 0 && !proc.optionLines.some(line => /^option name Play Style type combo /.test(line)))
+                return this._startFail(proc, "当前 UCI 二进制不支持棋风选项，请更新插件");
             const commands = [];
             if (o.evalFile) { commands.push("setoption name EvalFile value " + o.evalFile); }
             commands.push("setoption name Threads value " + o.threads);
             commands.push("setoption name Hash value " + o.hashMb);
             commands.push("setoption name Contempt value " + o.contempt);
+            commands.push("setoption name Play Style value " + (o.strategy.styleCode === 1 ? "Aggressive" : o.strategy.styleCode === 2 ? "Conservative" : "Balanced"));
             commands.push("setoption name Ponder value true");
             for (let i = 0; i < commands.length; i++) {
                 if (!this._writeLine(proc, commands[i])) {
@@ -316,6 +347,7 @@ class UciEngine {
                 threads: o.threads,
                 hashMb: o.hashMb,
                 contempt: o.contempt,
+                strategy: strategyPolicy.metadata(o.strategy, "", false),
                 ponder: true,
                 multiPv: this._multiPv,
                 engine: proc.engineName,
@@ -606,6 +638,38 @@ class UciEngine {
         return { ok: true };
     }
 
+    /** Read-only query: allowed while searching/pondering; concurrent callers
+     * share one transaction so a response cannot satisfy multiple requests. */
+    thermal(timeoutMs) {
+        if (!this._isReady()) return Promise.resolve(this._notReady());
+        const proc = this._proc;
+        if (this._thermalQuery && this._thermalProc === proc) return this._thermalQuery;
+        const self = this;
+        const timeout = positiveInt(timeoutMs, 3000, 1, 60000);
+        const query = (async function () {
+            const result = await self._request(proc, "thermal", function (line) {
+                return line.indexOf("info string thermal ") === 0;
+            }, timeout, "thermal 查询");
+            if (!result || result.ok !== true) return result;
+            const text = result.line.slice("info string thermal ".length);
+            try {
+                const state = JSON.parse(text);
+                if (!state || typeof state !== "object" || Array.isArray(state)) throw new Error("invalid thermal object");
+                return { ok: true, thermal: state, raw: result.line };
+            } catch (error) {
+                return { ok: false, error: "thermal 输出无法解析", raw: result.line };
+            }
+        })().finally(function () {
+            if (self._thermalQuery === query) {
+                self._thermalQuery = null;
+                self._thermalProc = null;
+            }
+        });
+        this._thermalProc = proc;
+        this._thermalQuery = query;
+        return query;
+    }
+
     async analyze(fen, opts) {
         let options;
         if (opts != null && typeof opts === "object") {
@@ -620,6 +684,10 @@ class UciEngine {
             options = {};
         }
 
+        if (options.style != null || options.drawPolicy != null || options.contempt != null)
+            return { ok: false, error: "请在 start/createUci 时设置棋风与和棋偏好" };
+        const limits = timeControl.normalize(options);
+        if (!limits.ok) return limits;
         const position = resolvePosition(fen, options);
         if (!position.ok) { return position; }
         if (!this._isReady()) { return this._notReady(); }
@@ -642,6 +710,11 @@ class UciEngine {
             timeout = Math.max(8000, movetime + 5000);
         }
 
+        if (limits.clock) {
+            if (options.timeout == null && options.timeoutMs == null && this._opts.analyzeTimeout != null)
+                limits.timeoutMs = Math.min(600000, this._opts.analyzeTimeout);
+            timeout = limits.timeoutMs;
+        }
         const self = this;
         return this._withOpLock(async function () {
             if (!self._isReady()) { return self._notReady(); }
@@ -667,6 +740,10 @@ class UciEngine {
             }
             if (!self._isReady()) { return self._notReady(); }
 
+            if (limits.clock && !self._writeLine(self._proc,
+                "setoption name Move Overhead value " + limits.overheadMs)) {
+                return { ok: false, error: "设置 Move Overhead 失败" };
+            }
             const proc = self._proc;
             const search = self._createSearch("analyze", proc, {
                 movetime: movetime,
@@ -679,19 +756,28 @@ class UciEngine {
             self._lastSearchStartedAt = search.startedAt;
 
             const positionOk = self._writeLine(proc, position.command);
-            const goOk = positionOk && self._writeLine(proc, "go movetime " + movetime);
+            const goOk = positionOk && self._writeLine(proc, limits.clock ? timeControl.command(limits) : "go movetime " + movetime);
             if (!positionOk || !goOk) {
                 self._finishSearch(search, { error: "发送前台搜索命令失败" });
                 self._killProc(proc, "analyze-write-failed");
                 return await search.promise;
             }
             if (!search.done) { self._armSearchTimeout(search, timeout, "analyze"); }
-            return await search.promise;
+            const result = await search.promise;
+            result.strategy = strategyPolicy.metadata(self._opts.strategy, position.command, true);
+            if (limits.clock) result.timeControl = timeControl.metadata(limits);
+            return result;
         });
+    }
+
+    analyzePosition(command, options) {
+        return this.analyze(null, Object.assign({}, options || {}, { positionCommand: command }));
     }
 
     async beginPonder(fen, opts) {
         const options = opts && typeof opts === "object" ? opts : {};
+        if (options.clock !== undefined || options.moveOverheadMs != null)
+            return { ok: false, error: "clock mode is supported by analyze; ponder timing uses finishPonder" };
         const position = resolvePosition(fen, options);
         if (!position.ok) { return position; }
         if (!this._isReady()) { return this._notReady(); }
@@ -862,11 +948,13 @@ class UciEngine {
                 raw: raw
             };
         }
+        if (parsed && parsed.gameOver) return Object.assign({ id: search.id }, parsed);
         if (!parsed || parsed.ok !== true) {
             return {
                 ok: false,
                 id: search.id,
                 error: (parsed && parsed.error) || "引擎未返回可解析的 bestmove",
+                thermalPaused: !!(parsed && parsed.thermalPaused),
                 raw: raw
             };
         }
@@ -927,6 +1015,7 @@ class UciEngine {
             if (search.additionalMs != null) { result.additionalMs = search.additionalMs; }
             if (search.bestmoveAt) { result.elapsedMs = Math.max(0, search.bestmoveAt - search.startedAt); }
         }
+        result.strategy = strategyPolicy.metadata(this._opts.strategy, search.meta.positionCommand, true);
         this._lastResult = result;
         this._lastSearchStartedAt = search.startedAt;
         try { search.resolve(result); } catch (e) { /* 结果对象已构造，忽略防御 */ }

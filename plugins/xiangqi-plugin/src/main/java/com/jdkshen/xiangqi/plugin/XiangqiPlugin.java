@@ -45,11 +45,14 @@ public final class XiangqiPlugin {
 
     /** `analyzePosition` 的命令校验：棋盘段 + 走棋方 + 1..512 步 ICCS 着法。 */
     private static final Pattern POSITION = Pattern.compile(
-            "^position fen (?:[rnbakcpRNBAKCP1-9]+/){9}[rnbakcpRNBAKCP1-9]+ [wb] - - [0-9]+ [1-9][0-9]*"
-                    + "(?: moves(?: [a-i][0-9][a-i][0-9]){1,512})?$");
+            "^position (?:startpos|fen (?:[rnbakcpRNBAKCP1-9]+/){9}[rnbakcpRNBAKCP1-9]+ [wb] - - [0-9]+ [1-9][0-9]*"
+                    + ")(?: moves(?: [a-i][0-9][a-i][0-9]){1,512})?$");
 
     private final Context mHostContext;
     private final Context mPluginContext;
+    /** 文件形态组件根目录；null = 以已安装 APK 形态运行。 */
+    private final File mComponentDir;
+    private final File mComponentAssets;
     private final Object mRuntime;
     private final Object mScope;
     /** 最近一次权重解析失败的原因（成功时是空串）。 */
@@ -60,13 +63,16 @@ public final class XiangqiPlugin {
         mPluginContext = pluginContext;
         mRuntime = runtime;
         mScope = scope;
+        // 测试与宿主自检会以 null Context 构造：文件组件解析必须容忍空参。
+        mComponentDir = pluginContext == null ? null : FileComponentPaths.componentDir(pluginContext);
+        mComponentAssets = pluginContext == null ? null : FileComponentPaths.assetsDir(pluginContext, mComponentDir);
     }
 
     // ---------------------------------------------------------------- 插件对象成员
 
-    /** 宿主侧 `plugin.getVersion()`（部分宿主只认插件实例上的版本号）。 */
-    public String getVersion() {
-        return versionName();
+    /** Auto.js 插件协议版本；不是 APK 发布版本，正式版本见 capabilities.versionName。 */
+    public int getVersion() {
+        return 1;
     }
 
     /** 宿主侧 `plugin.getAssetsScriptDir()`：脚本目录在 APK 里的相对路径。 */
@@ -86,11 +92,18 @@ public final class XiangqiPlugin {
         result.put("versionCode", versionCode());
         result.put("assetsScriptDir", ASSETS_SCRIPT_DIR);
         result.put("scriptDir", scriptDir());
+        result.put("componentKind", mComponentDir == null ? "installed-apk" : "file-form");
+        result.put("componentDir", mComponentDir == null ? "" : mComponentDir.getAbsolutePath());
+        result.put("projectBundled", false);
+        result.put("boardAvailable", false);
+        result.put("rulesAvailable", false);
         result.put("engineAvailable", NativeEngine.isAvailable());
         result.put("engineLoadError", NativeEngine.loadError());
+        result.put("nativeEngine", new JSONObject(engineNativeInfo()));
         result.put("nnue", resolveNnue(null));
         result.put("nnueError", mNnueError);
         result.put("uci", new JSONObject(uciInfo()));
+        result.put("thermal", thermalCapabilities());
         // 宿主把 runtime/scope 传进来没有：官方 SDK 的插件靠它做更深桥接，这里只作为兼容性事实记录。
         result.put("hostRuntime", mRuntime == null ? "" : mRuntime.getClass().getName());
         result.put("hostScope", mScope == null ? "" : mScope.getClass().getName());
@@ -101,6 +114,12 @@ public final class XiangqiPlugin {
 
     /** `$pikafish.start` 语义：启动（或复用）UCI 会话，必要时在两个搜索之间重设选项。 */
     public String engineStart(String evalFile, int threads, int hashMb, int contempt) throws JSONException {
+        return engineStartStrategy(evalFile, threads, hashMb, contempt, 0);
+    }
+
+    public String engineStartStrategy(String evalFile, int threads, int hashMb, int contempt, int style) throws JSONException {
+        if (style < 0 || style > 2) return new JSONObject().put("ok", false).put("error", "invalid style").toString();
+        ensureBatteryBridge();
         JSONObject result = new JSONObject();
         if (!NativeEngine.isAvailable()) {
             result.put("ok", false);
@@ -115,14 +134,16 @@ public final class XiangqiPlugin {
             return result.toString();
         }
         int clamped = Math.max(-200, Math.min(200, contempt));
-        boolean ok = NativeEngine.nativeStart(nnue, threads, hashMb, clamped);
+        boolean ok = NativeEngine.nativeStartStrategy(nnue, threads, hashMb, clamped, style);
         result.put("ok", ok);
         result.put("running", NativeEngine.nativeIsRunning());
         result.put("evalFile", nnue);
         result.put("threads", NativeEngine.nativeConfiguredThreads());
         result.put("hashMb", hashMb);
         result.put("contempt", clamped);
+        result.put("style", style == 1 ? "aggressive" : style == 2 ? "conservative" : "balanced");
         result.put("options", options());
+        result.put("nativeEngine", new JSONObject(engineNativeInfo()));
         if (!ok) {
             result.put("error", "原生引擎启动失败（uciok/readyok 阶段超时；权重可读吗：" + nnue + "）");
         }
@@ -136,6 +157,7 @@ public final class XiangqiPlugin {
      */
     public String engineAnalyze(String input, int movetimeMs, int timeoutMs, int multiPv, int depth,
                                 boolean withHistory) {
+        ensureBatteryBridge();
         if (!NativeEngine.isAvailable()) {
             return "error: 插件的原生引擎不可用（" + NativeEngine.loadError() + "）";
         }
@@ -145,7 +167,7 @@ public final class XiangqiPlugin {
         }
         if (withHistory ? !isValidPositionCommand(value) : !isValidFen(value)) {
             return "error: " + (withHistory
-                    ? "无效的 position 命令（应为 position fen <FEN> moves <着法...>）"
+                    ? "无效的 position 命令（应为 position startpos 或 position fen <FEN>，可追加 moves）"
                     : "无效 FEN：缺 走棋方/回合 字段（应带「 w - - 0 1」）");
         }
         int pv = Math.max(1, Math.min(8, multiPv));
@@ -154,6 +176,37 @@ public final class XiangqiPlugin {
                 ? NativeEngine.nativeAnalyzePosition(value, movetimeMs, timeoutMs, pv, searchDepth)
                 : NativeEngine.nativeAnalyze(value, movetimeMs, timeoutMs, pv, searchDepth);
         return raw == null ? "" : raw;
+    }
+
+    /** Remaining game clocks, in milliseconds. Fixed-movetime entry is unchanged. */
+    public String engineAnalyzeClock(String input, boolean withHistory, long wtime, long btime,
+            long winc, long binc, int movesToGo, int overheadMs, long timeoutMs, int multiPv) {
+        ensureBatteryBridge();
+        if (!NativeEngine.isAvailable()) return "error: " + NativeEngine.loadError();
+        if (!isValidClock(wtime, btime, winc, binc, movesToGo, overheadMs, timeoutMs, multiPv))
+            return "error: invalid-clock-limits";
+        String value = input == null ? "" : input.trim();
+        if (value.length() > 4096 || (withHistory ? !isValidPositionCommand(value) : !isValidFen(value)))
+            return "error: invalid-position-input";
+        return NativeEngine.nativeAnalyzeClock(value, withHistory, wtime, btime, winc, binc,
+                movesToGo, overheadMs, timeoutMs, multiPv);
+    }
+
+    static boolean isValidClock(long wtime, long btime, long winc, long binc, int moves,
+                                int overhead, long timeout, int multiPv) {
+        return wtime >= 1 && wtime <= 86400000 && btime >= 1 && btime <= 86400000
+                && winc >= 0 && winc <= 3600000 && binc >= 0 && binc <= 3600000
+                && moves >= 0 && moves <= 1000 && overhead >= 0 && overhead <= 5000
+                && timeout >= 0 && timeout <= 600000 && multiPv >= 1 && multiPv <= 8;
+    }
+
+    public String engineNativeInfo() throws JSONException {
+        return new JSONObject().put("available", NativeEngine.isAvailable())
+                .put("variant", NativeEngine.variant()).put("library", NativeEngine.library())
+                .put("dotprodSupported", NativeEngine.dotprodSupported())
+                .put("clockSupported", NativeEngine.isAvailable())
+                .put("restartHostRequired", NativeEngine.restartRequired())
+                .put("error", NativeEngine.loadError()).put("warning", NativeEngine.loadWarning()).toString();
     }
 
     /** 启动时抓到的 UCI 选项行（自检用）。 */
@@ -201,6 +254,7 @@ public final class XiangqiPlugin {
 
     /** Node may spawn this installed PIE without a dependency on host JNI APIs. */
     public String uciInfo() throws JSONException {
+        ensureBatteryBridge();
         JSONObject result = new JSONObject();
         String directory = mPluginContext.getApplicationInfo().nativeLibraryDir;
         File compatible = directory == null ? null : new File(directory, "libxiangqi_uci.so");
@@ -208,23 +262,91 @@ public final class XiangqiPlugin {
         boolean dotprod = false;
         try { dotprod = NativeEngine.isAvailable() && NativeEngine.nativeSupportsDotprod(); }
         catch (Throwable ignored) { /* An older loaded JNI library safely uses baseline. */ }
-        boolean useOptimized = dotprod && optimized != null && optimized.isFile() && optimized.canExecute();
+        boolean useOptimized = dotprod && optimized != null && optimized.isFile()
+                && (mComponentDir == null ? optimized.canExecute() : optimized.canRead());
         File binary = useOptimized ? optimized : compatible;
         String nnue = resolveNnue(null);
-        boolean executable = binary != null && binary.isFile() && binary.canExecute();
+        boolean fileComponent = mComponentDir != null;
+        File launcher = fileComponent ? new File("/system/bin/linker64") : binary;
+        // 组件目录里的 .so 不可 execve（noexec + 属主），必须借系统动态链接器显式装载。
+        boolean executable = binary != null && binary.isFile()
+                && (fileComponent ? binary.canRead() && launcher.canExecute() : binary.canExecute());
         result.put("ok", executable && !nnue.isEmpty());
         result.put("apiVersion", 1);
         result.put("protocol", "uci");
         result.put("ponder", true);
+        result.put("thermal", thermalCapabilities());
         result.put("variant", useOptimized ? "armv8-dotprod" : "armv8-neon");
         result.put("dotprodSupported", dotprod);
         result.put("compatibleBinary", compatible == null ? "" : compatible.getAbsolutePath());
-        result.put("binary", binary == null ? "" : binary.getAbsolutePath());
+        result.put("binary", launcher == null ? "" : launcher.getAbsolutePath());
+        result.put("engineBinary", binary == null ? "" : binary.getAbsolutePath());
+        result.put("launcher", fileComponent ? "android-linker64" : "direct");
+        JSONArray binaryArgs = new JSONArray();
+        if (fileComponent && binary != null) binaryArgs.put(binary.getAbsolutePath());
+        result.put("binaryArgs", binaryArgs);
+        result.put("executionVerified", false);
         result.put("evalFile", nnue);
         if (!executable) {
             result.put("error", "插件预算引擎没有安装为可执行文件（需 arm64-v8a）：" + binary);
         } else if (nnue.isEmpty()) {
             result.put("error", "找不到预算引擎权重：" + nnueError());
+        }
+        return result.toString();
+    }
+
+    private JSONObject thermalCapabilities() throws JSONException {
+        boolean nativeLoaded = false;
+        try { nativeLoaded = NativeEngine.isAvailable() && NativeEngine.nativeThermalRevision() == 4; }
+        catch (Throwable ignored) { /* A host may still hold the old JNI library after APK replacement. */ }
+        return new JSONObject().put("enabled", true).put("implementation", "native")
+                .put("nativeLoaded", nativeLoaded)
+                .put("restartHostRequired", NativeEngine.restartRequired() || (NativeEngine.isAvailable() && !nativeLoaded))
+                .put("queryCommand", "thermal").put("pollMs", 5000)
+                .put("normalPonderMs", 10000).put("warmPonderMs", 3000)
+                .put("hotForegroundMs", 4000).put("recoveryMs", 60000)
+                .put("systemStatusApi", "Android NDK API 30+")
+                .put("batterySensor", "android-broadcast+optional-sysfs")
+                .put("batteryBridge", ensureBatteryBridge());
+    }
+
+    private JSONObject ensureBatteryBridge() {
+        try {
+            if (!NativeEngine.isAvailable() || NativeEngine.nativeThermalRevision() != 4)
+                return new JSONObject().put("ready", false).put("error", "restart host to load updated JNI");
+            return BatteryThermalBridge.ensure(mHostContext).info();
+        } catch (Throwable failure) {
+            JSONObject info = new JSONObject();
+            try { info.put("ready", false).put("error", failure.toString()); } catch (JSONException ignored) { }
+            return info;
+        }
+    }
+
+    /** Battery/capability metadata without waiting for a separate JNI session. */
+    public String thermalSampleInfo() throws JSONException {
+        return thermalCapabilities().toString();
+    }
+
+    /** Capabilities plus live state of the current JNI session, or native:null before start. */
+    public String thermalInfo() throws JSONException {
+        JSONObject result = thermalCapabilities();
+        String live = "";
+        try {
+            if (NativeEngine.isAvailable()) {
+                live = NativeEngine.nativeThermalStatus();
+            }
+        } catch (Throwable ignored) {
+            live = "";
+        }
+        if (live != null && !live.trim().isEmpty()) {
+            try {
+                result.put("native", new JSONObject(live));
+            } catch (JSONException failure) {
+                result.put("native", JSONObject.NULL);
+                result.put("nativeError", failure.toString());
+            }
+        } else {
+            result.put("native", JSONObject.NULL);
         }
         return result.toString();
     }
@@ -243,6 +365,12 @@ public final class XiangqiPlugin {
                 return file.getAbsolutePath();
             }
             mNnueError = "指定的 evalFile 不是可用的权重文件：" + evalFile;
+            return "";
+        }
+        if (mComponentAssets != null) {
+            File bundled = new File(mComponentAssets, NNUE_NAME);
+            if (isUsableNnue(bundled)) return bundled.getAbsolutePath();
+            mNnueError = "象棋组件包没有完整 NNUE 权重：" + bundled;
             return "";
         }
         for (File candidate : defaultNnueCandidates()) {
@@ -384,6 +512,13 @@ public final class XiangqiPlugin {
      * 插件 SDK 实例直接传进来），插件入口这时就靠它定位自己的脚本目录。
      */
     public String scriptDir() {
+        if (mComponentAssets != null) {
+            File scripts = new File(mComponentAssets, ASSETS_SCRIPT_DIR);
+            if (!new File(scripts, "index.js").isFile()) {
+                throw new IllegalStateException("象棋组件缺少脚本入口：" + scripts);
+            }
+            return scripts.getAbsolutePath();
+        }
         try {
             File dir = new File(new File(mHostContext.getCacheDir(), "plugin-scripts"),
                     mPluginContext.getPackageName());
@@ -412,6 +547,17 @@ public final class XiangqiPlugin {
             return;
         }
         mVersionLoaded = true;
+        if (mComponentDir != null) {
+            try {
+                JSONObject manifest = new JSONObject(FileComponentPaths.manifestJson(mPluginContext));
+                mVersionName = manifest.getString("version");
+                mVersionCode = manifest.optInt("versionCode", 0);
+                return;
+            } catch (JSONException error) {
+                mVersionLoaded = false;
+                throw new IllegalStateException("象棋组件版本清单无效", error);
+            }
+        }
         try {
             PackageManager manager = mPluginContext.getPackageManager();
             PackageInfo info = manager.getPackageInfo(mPluginContext.getPackageName(), 0);

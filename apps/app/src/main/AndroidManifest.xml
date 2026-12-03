@@ -9,6 +9,8 @@
 
 
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
     <uses-permission android:name="com.android.launcher.permission.INSTALL_SHORTCUT"/>
@@ -53,7 +55,7 @@
         android:name=".App"
         android:extractNativeLibs="true"
         android:allowBackup="false"
-        android:icon="@drawable/ai_js_pro_logo"
+        android:icon="@drawable/ai_js_pro_launcher"
         android:label="@string/app_name"
         android:largeHeap="true"
         android:requestLegacyExternalStorage="true"
@@ -78,6 +80,19 @@
                 <action android:name="android.intent.action.MAIN"/>
             </intent-filter>
         </activity>
+        <!-- 虚拟屏画中画（路线 A）：SurfaceView 的 Surface 交给 :vd 建 VirtualDisplay，零拷贝直通。
+             supportsPictureInPicture 必需，否则 enterPictureInPictureMode() 会抛 SecurityException。 -->
+        <!-- exported=true：调试阶段要能从 shell / am start / MCP 拉起（exported=false 时 shell 会被拒：
+             Permission Denial: starting Intent ... not exported from uid 10450，见交接文档 §4.5.4）。 -->
+        <activity
+            android:name=".vd.VdPipActivity"
+            android:exported="true"
+            android:supportsPictureInPicture="true"
+            android:resizeableActivity="true"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|uiMode|density"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask" />
         <activity
             android:name=".ui.main.MainActivity"
             android:configChanges="uiMode"
@@ -96,6 +111,7 @@
              用 singleTop 而不是 singleTask：不改变现有任务/返回栈语义。 -->
         <activity
             android:name=".ui.editor.ProCodeEditorActivity"
+            android:theme="@style/EditorTheme.Pro"
             android:configChanges="keyboardHidden|orientation|screenSize|uiMode"
             android:label="代码编辑器"
             android:launchMode="singleTop"
@@ -195,6 +211,8 @@
         <receiver android:name=".autojs.key.VolumeKeyRelayReceiver" android:exported="false"/>
         <provider android:name=".mcp.McpAutomationProvider" android:authorities="${applicationId}.mcp.automation"
             android:process=":script" android:exported="false"/>
+        <provider android:name=".mcp.McpToolkitProvider" android:authorities="${applicationId}.toolkit"
+            android:process=":tools" android:exported="false"/>
         <activity android:name=".ui.doc.DocumentationActivity"
             android:launchMode="singleTop"
             android:configChanges="uiMode|orientation|screenSize"/>
@@ -231,6 +249,11 @@
             android:exported="false"
             android:stopWithTask="true"/>
         <service android:name=".external.ScriptExecutionIntentService"/>
+        <service
+            android:name=".privilege.InternalAdbPairingService"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="connectedDevice" />
 
         <activity android:name=".external.tasker.TaskPrefEditActivity"/>
 
@@ -329,7 +352,7 @@
         <activity
             android:name=".external.open.EditIntentActivity"
             android:exported="true"
-            android:icon="@drawable/ai_js_pro_logo"
+            android:icon="@drawable/ai_js_pro_launcher"
             android:label="@string/text_external_open_file">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW"/>
@@ -373,7 +396,7 @@
         <activity
             android:name=".external.open.RunIntentActivity"
             android:exported="true"
-            android:icon="@drawable/ai_js_pro_logo"
+            android:icon="@drawable/ai_js_pro_launcher"
             android:label="@string/text_run_script"
             android:taskAffinity="${applicationId}.external.open.RunIntentActivity"
             android:theme="@android:style/Theme.Translucent.NoTitleBar">
@@ -406,7 +429,7 @@
         <activity
             android:name=".external.open.ImportIntentActivity"
             android:exported="true"
-            android:icon="@drawable/ai_js_pro_logo"
+            android:icon="@drawable/ai_js_pro_launcher"
             android:label="@string/text_external_import_file"
             android:theme="@style/AppTheme.Transparent">
             <intent-filter>
@@ -531,9 +554,9 @@
             android:exported="false"
             android:theme="@style/Theme.Material3.DayNight.NoActionBar" />
         <!-- task-141：Node dialogs 主进程弹窗（透明） -->
-        <activity android:name="com.jdkshen.aijspro.engine.NodeUiLocalActivity$Slot1" android:process=":node24_1" android:exported="false" android:theme="@style/Theme.Material3.DayNight.NoActionBar" />
-        <activity android:name="com.jdkshen.aijspro.engine.NodeUiLocalActivity$Slot2" android:process=":node24_2" android:exported="false" android:theme="@style/Theme.Material3.DayNight.NoActionBar" />
-        <activity android:name="com.jdkshen.aijspro.engine.NodeUiLocalActivity$Slot3" android:process=":node24_3" android:exported="false" android:theme="@style/Theme.Material3.DayNight.NoActionBar" />
+        <activity android:name="com.jdkshen.aijspro.engine.NodeUiLocalActivity$Slot1" android:process=":node24_1" android:exported="false" android:theme="@style/ScriptTheme.Translucent" />
+        <activity android:name="com.jdkshen.aijspro.engine.NodeUiLocalActivity$Slot2" android:process=":node24_2" android:exported="false" android:theme="@style/ScriptTheme.Translucent" />
+        <activity android:name="com.jdkshen.aijspro.engine.NodeUiLocalActivity$Slot3" android:process=":node24_3" android:exported="false" android:theme="@style/ScriptTheme.Translucent" />
         <activity
             android:name="com.jdkshen.aijspro.engine.NodeUiDialogActivity"
             android:process=":nodeui"
@@ -559,4 +582,11 @@
             android:process=":inspector" android:exported="false" />
     </application>
 
+
+    <!-- 插件包可见性：显式声明我们自己的插件（冗余但更稳，避免将来去掉过宽的 QUERY_ALL_PACKAGES 后失效） -->
+    <queries>
+        <package android:name="org.autojs.autojspro.plugin.ocr" />
+        <package android:name="com.jdkshen.xiangqi.plugin" />
+        <package android:name="com.jdkshen.apkbuilder.plugin" />
+    </queries>
 </manifest>

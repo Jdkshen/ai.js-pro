@@ -54,7 +54,7 @@ function cellsOf(chars, options) {
     const scores = opts.scores || {};
     const out = new Array(chars.length);
     for (let i = 0; i < chars.length; i++) {
-        const ch = chars[i];
+        let ch = chars[i];
         if (ch === "?") {
             out[i] = { state: STATE_UNKNOWN, piece: null, score: null };
         } else if (!ch || ch === ".") {
@@ -74,7 +74,7 @@ function hardCount(validation) {
     const list = (validation && validation.violations) || [];
     let n = 0;
     for (let i = 0; i < list.length; i++) {
-        const kind = list[i].kind;
+        let kind = list[i].kind;
         if (kind === "palace" || kind === "river" || kind === "pawn-back") {
             n += 1;
         }
@@ -97,7 +97,7 @@ function countErrors(validation) {
 function boardOfChars(chars) {
     const board = new Array(chars.length);
     for (let i = 0; i < chars.length; i++) {
-        const ch = chars[i];
+        let ch = chars[i];
         board[i] = (!ch || ch === "." || ch === "?") ? null : ch;
     }
     return board;
@@ -121,10 +121,10 @@ function validateChars(chars) {
 function resolveCell(chars, index, candidates, base) {
     const kept = [];
     for (let i = 0; i < candidates.length; i++) {
-        const ch = candidates[i];
-        const probe = chars.slice();
+        let ch = candidates[i];
+        let probe = chars.slice();
         probe[index] = ch;
-        const after = validateChars(probe);
+        let after = validateChars(probe);
         if (after.hard > 0) {
             continue;                      // 违反硬棋规（九宫/过河/兵种位置）
         }
@@ -181,11 +181,11 @@ function resolve(chars, options) {
     const notes = opts.notes || [];
     const base = validateChars(work);
     for (let n = 0; n < notes.length && filled.length < opts.maxFill; n++) {
-        const note = notes[n];
+        let note = notes[n];
         if (!note || note.kind !== "unknown") {
             continue;
         }
-        const index = note.idx;
+        let index = note.idx;
         if (work[index] !== "?") {
             continue;
         }
@@ -199,7 +199,7 @@ function resolve(chars, options) {
         if (!candidates) {
             continue;
         }
-        const got = resolveCell(work, index, candidates, base);
+        let got = resolveCell(work, index, candidates, base);
         if (got && got.char) {
             work[index] = got.char;
             filled.push({

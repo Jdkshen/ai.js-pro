@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "shizuku": {
+    "repository": "https://github.com/RikkaApps/Shizuku.git",
+    "commit": "b844bc491f1790c72328e1a8e5b2349f8978f0ea",
+    "license": "Apache-2.0",
+    "adapted": [
+      "manager/src/main/jni/adb_pairing.cpp",
+      "manager/src/main/java/moe/shizuku/manager/adb/AdbPairingClient.kt",
+      "manager/src/main/java/moe/shizuku/manager/adb/AdbClient.kt",
+      "manager/src/main/java/moe/shizuku/manager/adb/AdbKey.kt"
+    ]
+  },
+  "boringssl": {
+    "maven": "io.github.vvb2060.ndk:boringssl:20250114",
+    "url": "https://repo.maven.apache.org/maven2/io/github/vvb2060/ndk/boringssl/20250114/boringssl-20250114.aar",
+    "sha256": "366c9af78cee572ffcfad6e8c17650646b9f79492e8177d35226a2a5569f3fbc",
+    "packagingRepository": "https://github.com/vvb2060/BoringSSL_Android.git",
+    "packagingCommit": "20b87e2e25a793531c9cd651c629c62976b42e2b",
+    "sourceRepository": "https://github.com/google/boringssl.git",
+    "sourceCommit": "571a7432a19592c620fa316abde47770dad4f82b",
+    "licenseSha256": "756a61a8300d105ae68e7f2993e27d41a765c946f3400422e2403b01e7ded527"
+  },
+  "build": {"ndk": "26.3.11579264", "java": 17, "classTarget": 8, "d8BuildTools": "34.0.0", "api": 30, "abi": "arm64-v8a", "elfPageAlignment": 16384}
+}

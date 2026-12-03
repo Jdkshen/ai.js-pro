@@ -1,5 +1,9 @@
 "rhino";
-convert("./sample-text.txt", "utf-8", "./converted-gbk-lines.txt", "gbk");
+var source = "./sample-text.txt";
+var target = "./converted-gbk-lines.txt";
+if (!files.exists(source)) files.write(source, "你好，AI.js Pro\n逐行编码示例\n", "utf-8");
+convert(source, "utf-8", target, "gbk");
+log("GBK 文件已保存到 " + files.path(target));
 
 /**
  * fromFile: 源文件路径
@@ -8,17 +12,16 @@ convert("./sample-text.txt", "utf-8", "./converted-gbk-lines.txt", "gbk");
  * toEncoding: 输出文件编码
  */
 function convert(fromFile, fromEncoding, toFile, toEncoding) {
-    fromFile = open(fromFile, "r", fromEncoding);
-    toFile = open(toFile, "w", toEncoding);
+    var input = open(fromFile, "r", fromEncoding);
+    var output = null;
     try {
-        while (true) {
-            var line = fromFile.readline();
-            if (line === null)
-                break;
-            toFile.writeline(line);
+        output = open(toFile, "w", toEncoding);
+        var line;
+        while ((line = input.readline()) != null) {
+            output.writeline(line);
         }
     } finally {
-        fromFile.close();
-        toFile.close();
+        input.close();
+        if (output) output.close();
     }
 }

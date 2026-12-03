@@ -6,14 +6,16 @@
               android:background="?selectableItemBackground"
               android:clickable="true"
               android:orientation="horizontal"
-              android:padding="4dp">
+              android:minHeight="56dp"
+              android:gravity="center_vertical"
+              android:paddingVertical="8dp"
+              android:paddingHorizontal="4dp">
 
     <CheckBox
         android:id="@+id/node_property_check"
-        android:layout_width="32dp"
-        android:layout_height="32dp"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
         android:layout_gravity="center_vertical"
-        android:buttonTint="#198b64"
         android:contentDescription="选择定位属性" />
 
     <TextView
@@ -21,14 +23,17 @@
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:layout_weight="1"
-        android:textColor="#de000000"
-        android:textSize="13sp"/>
+        android:paddingEnd="12dp"
+        android:fontFamily="monospace"
+        android:textColor="?android:attr/textColorPrimary"
+        android:textSize="12sp"/>
 
     <TextView
         android:id="@+id/value"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:layout_weight="1"
-        android:textColor="#8a000000"
-        android:textSize="13sp"/>
+        android:layout_weight="1.5"
+        android:breakStrategy="simple"
+        android:textColor="?android:attr/textColorSecondary"
+        android:textSize="14sp"/>
 </LinearLayout>

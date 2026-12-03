@@ -6,6 +6,9 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.util.Log;
 
+import com.reandroid.arsc.chunk.PackageBlock;
+import com.reandroid.arsc.chunk.TableBlock;
+import com.reandroid.arsc.value.LibraryInfo;
 import com.jdkshen.aijspro.autojs.build.sign.AutoSigningIdentity;
 import com.stardust.autojs.apkbuilder.ApkPackager;
 import com.stardust.autojs.apkbuilder.ManifestEditor;
@@ -27,8 +30,8 @@ import com.stardust.autojs.script.JavaScriptSource;
 import com.stardust.app.GlobalAppContext;
 import com.stardust.pio.PFiles;
 import com.stardust.pio.UncheckedIOException;
-import com.stardust.util.AdvancedEncryptionStandard;
-import com.stardust.util.MD5;
+import com.stardust.autojs.core.ui.inflater.CompiledProjectResources;
+import com.stardust.autojs.engine.encryption.ScriptPayloadV2;
 
 import com.jdkshen.aijspro.R;
 
@@ -42,11 +45,13 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -112,13 +117,19 @@ public class ApkBuilder {
     private ManifestEditor mManifestEditor;
     private ProgressCallback mProgressCallback;
     private AppConfig mAppConfig;
+    private final Set<String> mFileComponentIds = new LinkedHashSet<>();
+    private JSONObject mFileComponents = new JSONObject();
     private String mArscPackageName;
+    private String mTemplateResourcesDigest;
+    private ProjectResSidecarPolicy.HostTableRename mResourceTableRename;
     // Derived in syncProjectJsonAndDeriveKeys() from assets/project/project.json:
-    // key = MD5(packageName + versionName + mainScriptFile),
-    // vector = MD5(buildId + name).substring(0, 16)
+    // task-123：脚本密钥**只**由新方案派生 ——
+    // key = ScriptKeyDerivation.deriveKey(packageName, scriptSalt, 证书指纹)
+    // vector = ScriptKeyDerivation.deriveVector(scriptSalt, 证书指纹)
+    //（旧的 MD5 方案已从打包端删除：运行端不再支持，降级产物必然解不开）
     // The inrt runtime derives the same values from the same project.json.
-    private String mKey;
-    private String mInitVector;
+    // task-127：v2 = AES-256-GCM + 真 32 字节密钥（不再有 String key / 固定 IV 这两个概念）。
+    private byte[] mKeyV2;
     private String mMainScriptFile = "main.js";
     private String mScriptFile;
     // 脚本保护等级（project.json 的 encryptLevel）：0 明文、1 AES、≥2 编译后加密。
@@ -184,17 +195,33 @@ public class ApkBuilder {
         if (context == null || workspace == null) {
             throw new IOException("补全模板 lib 失败：缺少 Context 或工作区");
         }
-        File abiDir = new File(workspace, HOST_LIB_PREFIX);
-        File[] existing = abiDir.isDirectory()
-                ? abiDir.listFiles((dir, name) -> name != null && name.endsWith(".so")) : null;
-        if (existing != null && existing.length > 0) {
-            Log.i("C-PKG", "template libs already present count=" + existing.length
-                    + " (旧全量模板，跳过从宿主补齐)");
-            return 0;
-        }
         File hostApk = hostApkFile(context);
         List<String> wanted = loadExcludedLibNames(context, workspace);
         boolean fallbackAll = wanted.isEmpty();
+        // task-74：模板是否已带「清单里所有 ABI」的 lib —— 只带 arm64 的模板**仍要**补 v7a。
+        // 单一事实来源 = excluded-zip-files.json（这里不写第二份 ABI 清单，也不写死 lib/arm64-v8a）。
+        java.util.Set<String> presentAbis = TemplateLibCompletion.abisWithLibs(workspace);
+        if (!fallbackAll) {
+            java.util.Set<String> wantedAbis = TemplateLibCompletion.abisOf(wanted);
+            List<String> missingAbis = new ArrayList<>(wantedAbis);
+            missingAbis.removeAll(presentAbis);
+            if (missingAbis.isEmpty()) {
+                Log.i("C-PKG", TemplateLibCompletion.describeSkip(wanted, presentAbis));
+                return 0;
+            }
+            wanted = TemplateLibCompletion.entriesForMissingAbis(wanted, presentAbis);
+            Log.i("C-PKG", "template libs completion: wantedAbis=" + wantedAbis + " presentAbis=" + presentAbis
+                    + " missingAbis=" + missingAbis + " entriesToCopy=" + wanted.size());
+        } else {
+            File abiDir = new File(workspace, HOST_LIB_PREFIX);
+            File[] existing = abiDir.isDirectory()
+                    ? abiDir.listFiles((dir, name) -> name != null && name.endsWith(".so")) : null;
+            if (existing != null && existing.length > 0) {
+                Log.i("C-PKG", "template libs already present count=" + existing.length
+                        + " (模板自带 arm64 且无清单，跳过从宿主补齐)");
+                return 0;
+            }
+        }
         int added = 0;
         int general = 0;
         int opencv = 0;
@@ -207,11 +234,12 @@ public class ApkBuilder {
         }
         try {
             if (fallbackAll) {
-                wanted = listHostArm64Libs(zip);
+                wanted = listHostRuntimeLibs(zip);
                 if (wanted.isEmpty()) {
-                    throw new IOException("补全模板 lib 失败：宿主 APK 里没有 lib/arm64-v8a/*.so：" + hostApk);
+                    throw new IOException("补全模板 lib 失败：宿主 APK 里没有可用的 lib/<abi>/*.so：" + hostApk);
                 }
-                Log.i("C-PKG", "excluded-zip-files.json 不可用，兜底扫描宿主 APK libs=" + wanted.size());
+                Log.i("C-PKG", "excluded-zip-files.json 不可用，兜底扫描宿主 APK libs=" + wanted.size()
+                        + " abis=" + TemplateLibCompletion.abisOf(wanted));
             }
             for (String entryName : wanted) {
                 ZipEntry entry = zip.getEntry(entryName);
@@ -245,8 +273,17 @@ public class ApkBuilder {
             zip.close();
         }
         if (added <= 0) {
-            throw new IOException("补全模板 lib 失败：清单中的 so 在宿主 APK 中均不存在（"
-                    + hostApk + "）");
+            // dev-1451 回归修复（Lead 真机抓到）：清单里若只剩**别的 ABI** 的条目（例如宿主是 arm64-only
+            // 而清单同时声明了 v7a），这里会 added=0 —— 那是「该 ABI 的库拿不到」，**不是**补全失败，
+            // 不能把用户的打包整死（v7a 是否缺由 AbiPolicy 的显式 warning 负责）。只有**无清单**
+            // 的兜底扫描（fallbackAll）拿不到任何宿主 lib 时才是真失败。
+            if (fallbackAll) {
+                throw new IOException("补全模板 lib 失败：宿主 APK 里没有可用的 lib/<abi>/*.so（"
+                        + hostApk + "）");
+            }
+            Log.w("C-PKG", "template libs completion: 0 entries copied（清单条目在宿主 APK 中不存在，"
+                    + "例如 ABI 不匹配）hostApk=" + hostApk.getPath());
+            return 0;
         }
         Log.i("C-PKG", "template slim=true hostApk=" + hostApk.getPath()
                 + " added=" + added + " (general=" + general + " opencv=" + opencv + " v8=" + v8
@@ -357,7 +394,11 @@ public class ApkBuilder {
             return;
         }
         if (name.startsWith("lib/")) {
-            if (name.startsWith(HOST_LIB_PREFIX) && name.endsWith(".so")) {
+            // task-74 补漏（Lead 真机抓到）：这里原来只收 lib/arm64-v8a/ 的条目，导致清单里的 v7a 条目
+            // 在**加载阶段**就被丢掉（真机日志：`清单 15 条`，而 assets 里其实有 21 条），于是
+            // ensureTemplateLibs 永远走「都已存在」分支、v7a 补齐永不触发。改成「lib/<任意 abi>/*.so」
+            // 一律收，ABI 只由路径推导（不写第二份清单）。
+            if (name.endsWith(".so") && TemplateLibCompletion.abiOf(name) != null) {
                 out.add(name);
             }
             return;
@@ -371,14 +412,21 @@ public class ApkBuilder {
         out.add(HOST_LIB_PREFIX + name);
     }
 
-    private static List<String> listHostArm64Libs(ZipFile zip) {
+    /** 无清单时的兜底：扫描宿主 APK **所有 ABI** 的 lib/<abi>/*.so，再按运行时白名单过滤（task-74：不再只扫 arm64）。 */
+    private static List<String> listHostRuntimeLibs(ZipFile zip) {
         List<String> result = new ArrayList<>();
         Enumeration<? extends ZipEntry> entries = zip.entries();
         while (entries.hasMoreElements()) {
             ZipEntry entry = entries.nextElement();
             String name = entry.getName();
-            if (!entry.isDirectory() && name.startsWith(HOST_LIB_PREFIX) && name.endsWith(".so")
-                    && isRuntimeLibrary(name.substring(HOST_LIB_PREFIX.length()))) {
+            if (entry.isDirectory() || !name.endsWith(".so")) {
+                continue;
+            }
+            String abi = TemplateLibCompletion.abiOf(name);
+            if (abi == null) {
+                continue;
+            }
+            if (isRuntimeLibrary(name.substring(name.lastIndexOf('/') + 1))) {
                 result.add(name);
             }
         }
@@ -404,6 +452,7 @@ public class ApkBuilder {
         notifyPrepare();
         new File(mWorkspacePath).mkdirs();
         mApkPackager.unzip();
+        mTemplateResourcesDigest = ProjectResSidecarPolicy.sha256(new File(mWorkspacePath, "resources.arsc"));
         // A template supplies the runtime, never a second project's files or configuration.
         // Older templates contain main.js, project.json and auto.js.png here.
         File project = new File(mWorkspacePath, "assets/project");
@@ -474,13 +523,45 @@ public class ApkBuilder {
         if (mArscPackageName != null) {
             buildArsc();
         }
+        // （task-131 批次 A 的 prune 调用已下移到工程内容进工作区之后，见 copyProjectToWorkspace 之后的同一带）
         copyProjectToWorkspace();
         copySplashIcon();
         removeDisabledFeatures();
+        stageSjbcAssets();
+        pruneDisabledPackagingAssets();
+        // task-131 批次 A：必须放在**工程内容已进工作区之后**（真机 dev-1478 证据：放在 buildArsc 之后时
+        // sidecars=0，因为 copyProjectToWorkspace() 还没跑）。判定对象 = 工作区 assets/**/build/project-res.json，
+        // 与 sidecar 记录的构建期宿主摘要比对（宿主摘要用 W1 的算法取宿主 APK）。
+        // 只在**确定不匹配**时删（判不出来一律原样保留，默认行为不变）。
+        pruneStaleProjectResPacks();
+        stageFileComponents();
+        enforcePackagingPolicy();
+        FileComponentPackaging.verifyProducedAbis(new File(mWorkspacePath), mFileComponents);
         // 等级 × 引擎的实际载荷形态记一条：等级 2 对 Node 不是字节码，日志里必须能看出来。
         Log.i("C-PKG", "script protection level=" + mEncryptLevel
                 + " storage=" + mScriptStorage + " payload=" + mPayloadKind);
+        // task-106（复查点 2）：getPackagingWarnings() 目前全仓**没有消费者**（只有 logcat 能看到），
+        // 所以把 warning 也放进结构化报告，凡读 getPackagingReport() 的调用方都能拿到。
+        report(PackagingReportFields.PACKAGING_WARNINGS, new org.json.JSONArray(mPackagingWarnings));
         return this;
+    }
+
+    private void stageFileComponents() throws Exception {
+        mFileComponentIds.clear();
+        if (mAppConfig == null || mAppConfig.sourcePath == null) return;
+        JSONObject result = FileComponentPackaging.stage(
+                com.stardust.autojs.components.ComponentRegistry.root(GlobalAppContext.get()),
+                new File(mAppConfig.sourcePath), new File(mWorkspacePath));
+        mFileComponents = result;
+        JSONArray items = result.optJSONArray("components");
+        if (items != null) for (int i = 0; i < items.length(); i++) {
+            mFileComponentIds.add(items.getJSONObject(i).getString("id"));
+        }
+        if (!result.optBoolean("inferenceComplete", true)) {
+            mPackagingWarnings.add("组件静态引用检查达到预算；大型工程或动态组件名请在 project.json 声明 components 数组。");
+        }
+        report("fileComponents", result);
+        Log.i("C-PKG", "file components=" + mFileComponentIds + " source=verified-private-directories; installed APKs are not consulted");
     }
 
     /**
@@ -496,6 +577,308 @@ public class ApkBuilder {
         if (mAppConfig != null && !mAppConfig.includeImageModule) {
             deleteLibrariesRecursively(new File(mWorkspacePath, "lib"),
                     ApkBuilder::isImageModuleLibrary);
+        }
+    }
+
+    /**
+     * task-101：按工程开关，把**模板/宿主继承进来**的那部分资源从工作区剪掉（默认不动任何东西）：
+     * <ul>
+     *   <li>{@code optimization.removeOcr=true} ⇒ 删 {@code assets/mlkit-google-ocr-models/**} 与
+     *       {@code assets/modules/__ocr__.js}（OCR 的 .so 由 {@link NativeLibPolicy} 同开关丢弃）；</li>
+     *   <li>{@code features.nodejs=disabled} ⇒ 删 {@code assets/node24/**} 与
+     *       {@code assets/source-engine-upgrade/**}（含与 lib/ 重复的 libc++_shared.so）。</li>
+     * </ul>
+     * 只在开关明确打开时动手；否则一条日志都不加（保证默认产物逐条不变）。
+     */
+    private void pruneDisabledPackagingAssets() throws IOException {
+        File projectFile = new File(mAppConfig.sourcePath, "project.json");
+        if (!projectFile.isFile()) {
+            return;
+        }
+        JSONObject project;
+        try {
+            project = new JSONObject(new String(PFiles.readBytes(projectFile.getPath()), "UTF-8"));
+        } catch (Throwable error) {
+            Log.w("C-PKG", "读取 project.json 失败，跳过资源剪裁：" + error.getMessage());
+            return;
+        }
+        JSONObject optimization = project.optJSONObject("optimization");
+        boolean removeOcr = optimization != null && optimization.optBoolean("removeOcr", false);
+        boolean nodejsDisabled = isNodeJsDisabled(project);
+        // task-104 ③：四个字段**两态都写**（关时写 0/空串）——报告消费方不必区分「没有」与「0」。
+        int[] ocrRemoved = new int[2];
+        String ocrPrefix = "";
+        if (removeOcr) {
+            // task-104 ②：不写死 assets/mlkit-google-ocr-models/**，扫 assets 里实际存在的 OCR 资产；
+            // 命中前缀回显到日志与报告，模板改名不会再静默变成 files=0。
+            // task-106 隐患 A：名字匹配只是候选，**必须**是宿主/模板确实提供的 asset 条目才删。
+            // 拿不到清单（空集）⇒ OcrAssetDiscovery.find 返回空 ⇒ 一个都不删（fail-safe）。
+            List<String> providedAssets = hostAssetEntryNames();
+            File assetsDir = new File(mWorkspacePath, "assets");
+            List<File> candidates = OcrAssetDiscovery.candidates(assetsDir);
+            // task-129：只删**模型目录**；__ocr__.js 不删，改成桩（直删会让守卫不可达）。
+            List<File> ocrTargets = OcrAssetDiscovery.find(assetsDir, providedAssets);
+            for (File target : ocrTargets) {
+                deletePathRecursively(target, ocrRemoved);
+            }
+            ocrPrefix = OcrAssetDiscovery.describe(ocrTargets);
+            int stubBytes = 0;
+            File rhinoModule = OcrAssetDiscovery.findRhinoModule(assetsDir, providedAssets);
+            if (rhinoModule != null) {
+                // task-131 修正（K40 dev-1482 集成缺口）：**保留真实 __ocr__.js**。
+                // W1 的模块版本已同时包含两条路：「插件优先 ⇒ $plugins.load(OCR 插件)」与
+                // 「无插件/能力缺失 ⇒ 点名错误」。之前我们用 796B 桩替换它 ⇒ 桩直接 throw，
+                // 插件分发永远走不到（装了插件也拿不到 OCR）。
+                // 我们只剪模型与原生库（体积大头），模块本身原样保留。
+                Log.i("C-PKG", "ocr removed: 保留真实 __ocr__.js（插件优先 + 点名错误两条路都在）；只剪模型与原生库");
+            } else {
+                // 真实模块不存在时才回退桩：否则脚本会拿到 Module "__ocr__" not found.，我们的文案不可达。
+                File stubTarget = new File(assetsDir, OcrAssetDiscovery.RHINO_OCR_MODULE);
+                byte[] stub = OcrModuleStub.content(
+                        com.stardust.autojs.runtime.api.OcrAvailability.NOT_PACKAGED_MESSAGE)
+                        .getBytes("UTF-8");
+                writeBytes(stubTarget, stub);
+                stubBytes = stub.length;
+                Log.w("C-PKG", "ocr removed: 真实 __ocr__.js 不存在 ⇒ 写了 " + stubBytes + "B 桩（点名错误可达）");
+            }
+            List<File> skippedByName = new ArrayList<>(candidates);
+            skippedByName.removeAll(ocrTargets);
+            if (!skippedByName.isEmpty()) {
+                // 名字像 OCR 资产、但模板/宿主并不提供 ⇒ 视为用户内容，保留（task-106 的反例场景）
+                Log.i("C-PKG", "ocr prune: 按名字命中但模板未提供，保留不删 "
+                        + OcrAssetDiscovery.describe(skippedByName));
+            }
+            if (providedAssets.isEmpty()) {
+                Log.w("C-PKG", "ocr prune: 拿不到宿主/模板的 assets 清单 ⇒ 保守不删任何东西");
+            }
+            // QuickJS 侧（task-104 ①）：qjs-plugins.js / __plugins__.js 是**共享插件门面**，不能剪；
+            // 它们只在运行期用 $ocr 全局（拿不到时自身有 guard + 引擎点名错误）⇒ 打包侧只剪 Rhino 的 __ocr__.js。
+            Log.i("C-PKG", "ocr removed (removeOcr=true) files=" + ocrRemoved[0] + " bytes=" + ocrRemoved[1]
+                    + " prefix=" + (ocrPrefix.isEmpty() ? "(none)" : ocrPrefix)
+                    + " rhinoModule=" + (stubBytes > 0 ? "stubbed(__ocr__.js " + stubBytes + "B, real absent)" : "kept(real module)")
+                    + " quickjs=kept(qjs-plugins.js 是共享插件门面，运行期 $ocr 缺失走点名错误)");
+            if (ocrTargets.isEmpty() && stubBytes == 0) {
+                Log.w("C-PKG", "ocr removed: 工作区里没找到任何 OCR 资产（模板可能改名）——前缀发现为空");
+            }
+            mPackagingWarnings.add("optimization.removeOcr=true：产物不含内建 OCR（$ocr 会点名报错）");
+        }
+        int[] node24Skipped = new int[2];
+        if (nodejsDisabled) {
+            deletePathRecursively(new File(mWorkspacePath, "assets/node24"), node24Skipped);
+            deletePathRecursively(new File(mWorkspacePath, "assets/source-engine-upgrade"), node24Skipped);
+            Log.i("C-PKG", "node24 assets skipped (nodejs=disabled) entries=" + node24Skipped[0]
+                    + " bytes=" + node24Skipped[1]);
+        }
+        report(PackagingReportFields.OCR_REMOVED_FILES, ocrRemoved[0]);
+        report(PackagingReportFields.OCR_REMOVED_BYTES, ocrRemoved[1]);
+        report(PackagingReportFields.OCR_REMOVED_PREFIX, ocrPrefix);
+        report(PackagingReportFields.NODE24_SKIPPED_ENTRIES, node24Skipped[0]);
+        report(PackagingReportFields.NODE24_SKIPPED_BYTES, node24Skipped[1]);
+    }
+
+    /**
+     * task-106：宿主 APK 里 assets/ 下的条目名（形如 assets/xxx/yyy）。
+     *
+     * <p>用途：把「OCR 资产」的删除限定为**模板/宿主确实提供**的条目，避免按名字误删用户内容。
+     * 拿不到宿主 APK 时返回空集合 ⇒ 调用方保守地不删。</p>
+     */
+    private List<String> hostAssetEntryNames() {
+        List<String> names = new ArrayList<>();
+        try {
+            File hostApk = hostApkFile(GlobalAppContext.get());
+            try (ZipFile zip = new ZipFile(hostApk)) {
+                java.util.Enumeration<? extends java.util.zip.ZipEntry> entries = zip.entries();
+                while (entries.hasMoreElements()) {
+                    java.util.zip.ZipEntry entry = entries.nextElement();
+                    String name = entry.getName();
+                    if (!entry.isDirectory() && name.startsWith("assets/")) {
+                        names.add(name);
+                    }
+                }
+            }
+        } catch (Throwable error) {
+            Log.w("C-PKG", "读取宿主 assets 清单失败（OCR 剪裁将保守跳过）：" + error.getMessage());
+            return new ArrayList<>();
+        }
+        return names;
+    }
+
+    /**
+     * task-131 批次 A：丢掉与**产物运行时（自身 APK）**资源表不匹配的样例工程资源包（project-res.apk + json）。
+     *
+     * <p>判据走 {@link ProjectResSidecarPolicy}（纯逻辑、有单测）：摘要相等 ⇒ 原样保留；
+     * 摘要确定不同 ⇒ 删这一对 + 打一条**打包提示**（复用 W1 的 staleResourcePackMessage，
+     * 不抄第二份文案）+ C-PKG 日志；判不出来（缺 sidecar/缺摘要/读不到 arsc）⇒ 什么都不做。</p>
+     *
+     * <p>必须在 {@code buildArsc()} **之后**调用：那一步会改写产物宿主的 resources.arsc，
+     * 放早了会拿旧摘要去比，误删好包。</p>
+     */
+    private void pruneStaleProjectResPacks() {
+        // 判据对象 = **运行期宿主**，也就是本产物自身：buildArsc() 之后工作区 resources.arsc
+        // 就是最终 APK 里那份（含包名/字符串池改写后的字节）。运行期 CompiledProjectResources
+        // 比较的正是「sidecar 摘要 vs 运行中 APK 自身 arsc」——此前这里拿**已安装宿主 App**
+        // （dev-1632）的摘要，导致「按宿主编译」的 sidecar 被判 KEEP，装完才在运行期崩。
+        // 已安装宿主摘要只留作诊断日志（版本排查用），不再参与判定。
+        File hostArsc = new File(mWorkspacePath, "resources.arsc");
+        String installedHostDigest = null;
+        try {
+            installedHostDigest = CompiledProjectResources.hostResourcesSha256OrNull(
+                    hostApkFile(GlobalAppContext.get()).getPath());
+        } catch (Throwable error) {
+            Log.w("C-PKG", "project-res: 取已安装宿主摘要失败（仅诊断）：" + error.getMessage());
+        }
+        String runtimeDigest = ProjectResSidecarPolicy.sha256(hostArsc);
+        List<File> sidecars = new ArrayList<>();
+        collectNamedFiles(new File(mWorkspacePath, "assets"), ProjectResSidecarPolicy.SIDECAR_NAME, sidecars, 0);
+        Log.i("C-PKG", "project-res check: sidecars=" + sidecars.size()
+                + " runtimeDigest=" + (runtimeDigest == null ? "(null)" : runtimeDigest.substring(0, 12))
+                + " installedHostDigest=" + (installedHostDigest == null ? "(null)" : installedHostDigest.substring(0, 12))
+                + " firstSidecar=" + (sidecars.isEmpty() ? "(none)" : sidecars.get(0).getPath()));
+        for (File sidecar : sidecars) {
+            File apk = ProjectResSidecarPolicy.apkFor(sidecar);
+            String sidecarText = null;
+            try {
+                sidecarText = new String(PFiles.readBytes(sidecar.getPath()), StandardCharsets.UTF_8);
+            } catch (Throwable error) {
+                Log.w("C-PKG", "project-res: 读 sidecar 失败：" + error.getMessage());
+            }
+            ProjectResSidecarPolicy.Decision decision =
+                    ProjectResSidecarPolicy.decide(ProjectResSidecarPolicy.extractHostDigest(sidecarText), runtimeDigest);
+            // 每个 sidecar 都留一条决策日志（KEEP 也打）：下次真机若有问题，一眼看出是"没扫到"还是"判等"
+            Log.i("C-PKG", "project-res decision: " + decision.getReason() + " sidecar=" + sidecar.getPath());
+            if (decision.getAction() != ProjectResSidecarPolicy.Action.DROP) {
+                continue;
+            }
+            String rebased = ProjectResSidecarPolicy.rebasedSidecar(
+                    sidecarText, mTemplateResourcesDigest, runtimeDigest, mResourceTableRename);
+            if (rebased != null && canRebaseProjectArchive(apk, mResourceTableRename.getOriginalPackage())) {
+                try {
+                    writeBytes(sidecar, rebased.getBytes(StandardCharsets.UTF_8));
+                    Log.i("C-PKG", "project-res sidecar rebased after package rename: " + sidecar.getPath());
+                    continue;
+                } catch (IOException error) {
+                    Log.w("C-PKG", "project-res sidecar rewrite failed: " + sidecar.getPath(), error);
+                }
+            }
+            String warning = CompiledProjectResources.staleResourcePackMessage(
+                    decision.getExpectedDigest(), decision.getActualDigest(), apk);
+            Log.w("C-PKG", "stale project-res dropped: " + decision.getReason() + " apk=" + apk);
+            // task-131：丢了文件之后运行期**无文件可判** ⇒ 写一个极小标记把可执行文案带进产物
+            //（LogActivity 才有东西可显示）。只在 DROP 写：KEEP 一律不写 ⇒ 默认行为不变。
+            writeStaleResMarker(sidecar, decision, warning);
+            //noinspection ResultOfMethodCallIgnored
+            apk.delete();
+            //noinspection ResultOfMethodCallIgnored
+            sidecar.delete();
+            mPackagingWarnings.add(warning);
+        }
+    }
+
+    /** Static host references keep 0x7f. A dynamic package-name dependency would need relinking. */
+    private static boolean canRebaseProjectArchive(File apk, String originalHostPackage) {
+        if (!apk.isFile()) return false;
+        try (ZipFile zip = new ZipFile(apk)) {
+            ZipEntry resources = zip.getEntry("resources.arsc");
+            if (resources == null || resources.getSize() < 12 || resources.getSize() > 32L * 1024 * 1024) {
+                return false;
+            }
+            try (InputStream input = zip.getInputStream(resources)) {
+                Iterator<PackageBlock> packages = TableBlock.load(input).getPackages();
+                if (!packages.hasNext()) return false;
+                PackageBlock project = packages.next();
+                if (project.getId() != 0x7e || packages.hasNext()) return false;
+                Iterator<LibraryInfo> libraries = project.getLibraryInfo();
+                while (libraries.hasNext()) {
+                    LibraryInfo library = libraries.next();
+                    if (library.getId() == 0x7f || originalHostPackage.equals(library.getName())) return false;
+                }
+                return true;
+            }
+        } catch (Exception error) {
+            Log.w("C-PKG", "project-res 无法验证链接依赖：" + apk.getPath(), error);
+            return false;
+        }
+    }
+
+    /**
+     * task-131：丢掉 stale 资源包时留下**极小标记**（只给运行期读），让用户看到我们的可执行文案
+     * 而不是白屏。命名与同类样例一致：与被丢的那个 sidecar 同目录，固定叫 project-res.stale.json。
+     *
+     * <p>内容：**只有两个摘要** expected（sidecar 记录的原宿主摘要）/ actual（本次产物宿主摘要）。
+     * **不写 message**：打包期拼出来的文案里带着打包机的工作区路径（dev-1480 实测
+     * /data/user/0/com.jdkshen.aijspro/cache/glass-build/...），用户在自己设备上看到会困惑 ⇒
+     * 文案由**运行期**用运行时真实路径重新拼（仍然是 W1 的 staleResourcePackMessage 同一份函数）。
+     * 只在 DROP 分支调用。</p>
+     */
+    private void writeStaleResMarker(File sidecar, ProjectResSidecarPolicy.Decision decision, String message) {
+        try {
+            org.json.JSONObject marker = new org.json.JSONObject();
+            marker.put("expected", decision.getExpectedDigest() == null ? "" : decision.getExpectedDigest());
+            marker.put("actual", decision.getActualDigest() == null ? "" : decision.getActualDigest());
+            // message 不写进标记（见上面的原因）；包装期文案仍进 mPackagingWarnings + C-PKG 日志。
+            byte[] bytes = marker.toString().getBytes("UTF-8");
+            File target = new File(sidecar.getParentFile(), STALE_RES_MARKER);
+            writeBytes(target, bytes);
+            Log.w("C-PKG", "project-res stale marker: " + target.getPath() + " bytes=" + bytes.length);
+        } catch (Throwable error) {
+            // 标记写不出来不该让打包失败：打包提示与 C-PKG 日志已经记录过这件事。
+            Log.w("C-PKG", "写 project-res stale 标记失败（不影响打包）：" + error.getMessage());
+        }
+    }
+
+    /** 丢包后留给运行期的标记文件名（与 project-res.apk/json 同目录、同类样例一致）。 */
+    private static final String STALE_RES_MARKER = "project-res.stale.json";
+
+    /** 递归找指定文件名的文件（只用于工作区 assets/ 下的样例资源包，深度有界）。 */
+    private static void collectNamedFiles(File dir, String name, List<File> out, int depth) {
+        if (dir == null || !dir.isDirectory() || depth > 12) {
+            return;
+        }
+        File[] children = dir.listFiles();
+        if (children == null) {
+            return;
+        }
+        for (File child : children) {
+            if (child.isDirectory()) {
+                collectNamedFiles(child, name, out, depth + 1);
+            } else if (child.getName().equals(name)) {
+                out.add(child);
+            }
+        }
+    }
+
+    /** project.json 的 {@code features.nodejs} 是否是 {@code disabled}（task-101）。 */
+    private static boolean isNodeJsDisabled(JSONObject project) {
+        if (project == null) {
+            return false;
+        }
+        JSONObject features = project.optJSONObject("features");
+        if (features == null) {
+            return false;
+        }
+        return "disabled".equalsIgnoreCase(String.valueOf(features.opt("nodejs")));
+    }
+
+    /** 递归删除并把 [文件数, 字节数] 累加到 out（只用于日志/报告，不抛）。 */
+    private static void deletePathRecursively(File path, int[] out) {
+        if (path == null || !path.exists()) {
+            return;
+        }
+        if (path.isDirectory()) {
+            File[] children = path.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    deletePathRecursively(child, out);
+                }
+            }
+            //noinspection ResultOfMethodCallIgnored
+            path.delete();
+            return;
+        }
+        long length = path.length();
+        if (path.delete()) {
+            out[0]++;
+            out[1] += (int) Math.min(Integer.MAX_VALUE, length);
         }
     }
 
@@ -527,6 +910,286 @@ public class ApkBuilder {
         }
     }
 
+    /**
+     * task-63：打包不变量（全部集中在 build() 的同一个点，便于审计与单测纯逻辑）。
+     *
+     * 1) 产物 lib/ 只保留「模板必需 / 工程策略（removeOpenCv、pikafish）/ 内建 OCR」能解释的 .so，
+     *    其余按泄漏删除并记日志（判据见 NativeLibPolicy，device4 实测 libpikafish.so 就是这么漏进去的）；
+     * 2) project.json 声明的 abis 必须被尊重（AbiPolicy 两档）：声明的 ABI 里**至少有一个能产出** → 产出可用的 + 显式 warning 并回显（abisDeclared/abisProduced/abisMissing）；**一个都产不出**才报错。**不许静默少出**，但也不因为模板缺 v7a 把用户的工程挡死（v7a 属模板能力缺口）。
+     * 3) 模板自带的 assets/autojs.keystore 是第三方打包器的旧签名身份，绝不能随产物分发 → 删除并记日志。
+     */
+    private final List<String> mPackagingWarnings = new ArrayList<>();
+    private final JSONObject mPackagingReport = new JSONObject();
+
+    /** task-63：打包过程中用户可执行的 warning（ABI 缺口、未覆盖插件…），调用方可直接展示。 */
+    public List<String> getPackagingWarnings() {
+        return new ArrayList<>(mPackagingWarnings);
+    }
+
+    /** task-63：结构化打包报告（abisDeclared/abisProduced/abisMissing/plugins/pluginCoverage/droppedNativeLibs/…）。 */
+    public JSONObject getPackagingReport() {
+        // task-111：每次读取都用**实时** warnings 同步一次 —— 报告可能在 warnings 还没加完时就被读过，
+        // 或者调用方拿到的是不同时刻的快照；这样读到的永远是最新列表（消费方不必关心读取时机）。
+        try {
+            mPackagingReport.put(PackagingReportFields.PACKAGING_WARNINGS,
+                    new org.json.JSONArray(mPackagingWarnings));
+        } catch (Throwable ignored) {
+            // 只用于可观测，同步失败不影响打包
+        }
+        return mPackagingReport;
+    }
+
+    private void report(String key, Object value) {
+        try {
+            mPackagingReport.put(key, value);
+        } catch (Throwable ignored) {
+            // 只用于可观测，失败不影响打包
+        }
+    }
+
+    private String mSjbcCertSha;
+    /** task-85 ②：上一次打过的 ABI 缺失结论签名（进程级；同一条只 W 一次）。 */
+    private static volatile String sLastAbisWarningSignature;
+
+    /** task-80 ②：由调用方（知道真正用的是哪把签名证书）传入的证书 SHA-256（冒号/大小写随意，会归一）。 */
+    public ApkBuilder setSjbcCertSha(String certSha) {
+        mSjbcCertSha = certSha;
+        return this;
+    }
+
+    /**
+     * task-80 ①：把工程的 .sjbc + manifest.json 原样收进产物 assets/sjbc/，并把 manifest 的 certSha
+     * 对齐本次签名证书（换证书 → warning「必须重编脚本」）。**不含 .sjbc 时什么都不做**（行为不变）。
+     *
+     * <p>注意：这里**不**把 .sjbc 当脚本加密产物再套壳 —— 只做「原样拷贝 + manifest 字段对齐」。
+     */
+    private void stageSjbcAssets() throws IOException {
+        if (mAppConfig == null || mAppConfig.sourcePath == null) {
+            return;
+        }
+        File projectDir = new File(mAppConfig.sourcePath);
+        if (!projectDir.isDirectory()) {
+            return;
+        }
+        File sourceDir = SjbcPackaging.findSourceDir(projectDir);
+        SjbcPackaging.Stage stage = SjbcPackaging.collect(sourceDir);
+        if (stage.getEntries().isEmpty()) {
+            return;
+        }
+        String certSha = SjbcPackaging.normalizeCertSha(mSjbcCertSha);
+        if (certSha == null && mAppConfig != null
+                && mAppConfig.getSigner() instanceof com.jdkshen.aijspro.autojs.build.sign.KeyStoreApkSigner) {
+            // 真正会用哪把证书签名，就从那个 Signer 取（单一事实来源，避免与自定义 keystore 不一致）。
+            certSha = SjbcPackaging.certSha256(((com.jdkshen.aijspro.autojs.build.sign.KeyStoreApkSigner)
+                    mAppConfig.getSigner()).getSigningKey().getCertificate());
+        }
+        if (certSha == null) {
+            // 没显式给就用本机自动签名身份（与 AutoSigningIdentity.signer 实际使用的一致）；
+            // 若调用方用的是自定义 keystore，必须显式 setSjbcCertSha。
+            certSha = SjbcPackaging.normalizeCertSha(
+                    com.jdkshen.aijspro.autojs.build.sign.AutoSigningIdentity.INSTANCE.certificateFingerprint());
+        }
+        File targetDir = new File(mWorkspacePath, SjbcPackaging.TARGET_DIR);
+        if (!targetDir.isDirectory() && !targetDir.mkdirs()) {
+            throw new IOException("无法创建 SJBC 目标目录：" + targetDir);
+        }
+        List<String> sjbcNames = new ArrayList<>();
+        String manifestText = null;
+        for (SjbcPackaging.Entry entry : stage.getEntries()) {
+            File out = new File(targetDir, entry.getRelativePath());
+            File parent = out.getParentFile();
+            if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+                throw new IOException("无法创建 SJBC 子目录：" + parent);
+            }
+            byte[] bytes = PFiles.readBytes(entry.getSource().getPath());
+            try (FileOutputStream output = new FileOutputStream(out)) {
+                output.write(bytes);
+            }
+            if (entry.getRelativePath().endsWith(".sjbc")) {
+                sjbcNames.add(entry.getRelativePath());
+            } else if (entry.getRelativePath().equals("manifest.json")) {
+                manifestText = new String(bytes, "UTF-8");
+            }
+        }
+        try {
+            SjbcPackaging.PatchResult patch = SjbcPackaging.patchManifest(
+                    manifestText, certSha, mAppConfig.getPackageName(), sjbcNames);
+            try (FileOutputStream output = new FileOutputStream(new File(targetDir, "manifest.json"))) {
+                output.write(patch.getJson().getBytes("UTF-8"));
+            }
+            if (patch.getWarning() != null) {
+                Log.w("C-PKG", patch.getWarning());
+                mPackagingWarnings.add(patch.getWarning());
+            }
+        } catch (Throwable error) {
+            Log.w("C-PKG", "sjbc: manifest 对齐失败（保留原文件）：" + error.getMessage());
+        }
+        Log.i("C-PKG", SjbcPackaging.describe(stage, certSha, mAppConfig.getPackageName()));
+    }
+
+    private void enforcePackagingPolicy() throws IOException {
+        File projectRoot = new File(mWorkspacePath, "assets/project");
+        JSONObject project = null;
+        File projectJson = new File(projectRoot, "project.json");
+        if (projectJson.isFile()) {
+            try {
+                project = new JSONObject(new String(PFiles.readBytes(projectJson.getPath()), "UTF-8"));
+            } catch (Throwable error) {
+                Log.w("C-PKG", "读取 project.json 失败，按默认策略处理：" + error.getMessage());
+            }
+        }
+        boolean removeOpenCv = false;
+        boolean removeOcr = false;
+        List<String> plugins = new ArrayList<>();
+        List<String> declaredAbis = new ArrayList<>();
+        if (project != null) {
+            JSONObject optimization = project.optJSONObject("optimization");
+            removeOpenCv = optimization != null && optimization.optBoolean("removeOpenCv", false);
+            // task-101：与 removeOpenCv 同形；未设置 = false（默认产物逐条不变）。
+            removeOcr = optimization != null && optimization.optBoolean("removeOcr", false);
+            JSONObject pluginConfig = project.optJSONObject("plugins");
+            if (pluginConfig != null) {
+                java.util.Iterator<String> keys = pluginConfig.keys();
+                while (keys.hasNext()) plugins.add(keys.next());
+            }
+            org.json.JSONArray abis = project.optJSONArray("abis");
+            if (abis != null) {
+                for (int index = 0; index < abis.length(); index++) declaredAbis.add(String.valueOf(abis.opt(index)));
+            }
+        }
+        boolean usesPuzzleEngine = projectReferencesPuzzleEngine(projectRoot);
+        NativeLibPolicy.ProjectNeeds needs = new NativeLibPolicy.ProjectNeeds(removeOpenCv, plugins, usesPuzzleEngine, removeOcr);
+
+        File libRoot = new File(mWorkspacePath, "lib");
+        List<String> availableAbis = new ArrayList<>();
+        org.json.JSONArray droppedEntries = new org.json.JSONArray();
+        int dropped = 0;
+        File[] abiDirs = libRoot.isDirectory() ? libRoot.listFiles() : null;
+        if (abiDirs != null) {
+            for (File abiDir : abiDirs) {
+                if (abiDir == null || !abiDir.isDirectory()) continue;
+                File[] libs = abiDir.listFiles();
+                boolean hasAny = false;
+                if (libs != null) {
+                    for (File lib : libs) {
+                        if (lib == null || !lib.isFile()) continue;
+                        String entry = "lib/" + abiDir.getName() + "/" + lib.getName();
+                        NativeLibPolicy.Verdict verdict = NativeLibPolicy.classify(entry, needs);
+                        if (verdict.getDecision() == NativeLibPolicy.Decision.DROP) {
+                            //noinspection ResultOfMethodCallIgnored
+                            lib.delete();
+                            dropped++;
+                            droppedEntries.put(entry + " :: " + verdict.getReason());
+                            Log.i("C-PKG", "native lib dropped " + entry + " reason=" + verdict.getReason());
+                        } else {
+                            hasAny = true;
+                        }
+                    }
+                }
+                if (hasAny) availableAbis.add(abiDir.getName());
+            }
+        }
+        if (dropped > 0) {
+            Log.i("C-PKG", "packaging policy dropped native libs=" + dropped
+                    + " (removeOpenCv=" + removeOpenCv + " removeOcr=" + removeOcr + " plugins=" + plugins + ")");
+        }
+        report("droppedNativeLibs", droppedEntries);
+        try {
+            // task-63 ③（Lead 定夺两档）：至少一个可产出 → 产出 + 显式 warning；一个都产不出 → 硬报错。
+            AbiPolicy.Resolution resolution = AbiPolicy.resolve(declaredAbis, availableAbis);
+            Log.i("C-PKG", resolution.logLine() + " note=" + resolution.getNote());
+            report("abisDeclared", resolution.getDeclared());
+            report("abisProduced", resolution.getProduced());
+            report("abisMissing", resolution.getMissing());
+            if (resolution.getWarning() != null) {
+                // task-85 ②：同一条 ABI 结论在同一进程里只 W 一次，重复时降为 INFO（事实仍写进报告，不静默）。
+                String signature = AbiPolicy.signature(resolution);
+                String level = AbiPolicy.warningLevel(sLastAbisWarningSignature, resolution);
+                if ("WARN".equals(level)) {
+                    Log.w("C-PKG", "abis warning: " + resolution.getWarning());
+                    mPackagingWarnings.add("abis: " + resolution.getWarning());
+                    sLastAbisWarningSignature = signature;
+                } else {
+                    Log.i("C-PKG", "abis missing=[" + resolution.getMissing() + "] produced=[" + resolution.getProduced()
+                            + "]（同一结论已提示过，降为 INFO；事实仍在报告里）");
+                }
+            }
+        } catch (IllegalArgumentException error) {
+            throw new IOException(error.getMessage(), error);
+        }
+        // task-63 ④（Lead 定夺）：插件只做显式回显 + 不静默，不按 Pro 形态带插件 APK。
+        Log.i("C-PKG", NativeLibPolicy.pluginSummaryLine(plugins));
+        report("plugins", plugins);
+        org.json.JSONArray pluginCoverage = new org.json.JSONArray();
+        for (NativeLibPolicy.PluginCoverage coverage : NativeLibPolicy.pluginCoverage(plugins, removeOcr)) {
+            JSONObject row = new JSONObject();
+            String fileId = com.stardust.autojs.components.ComponentPluginAliases.idForPackage(coverage.getPlugin());
+            if (fileId != null && mFileComponentIds.contains(fileId)) {
+                try {
+                    row.put("plugin", coverage.getPlugin());
+                    row.put("coveredBy", "file-component:" + fileId);
+                    row.put("note", "组件 ZIP 随产物分发并安装到产物自身私有目录，不依赖已安装组件 APK");
+                } catch (org.json.JSONException ignored) { }
+                pluginCoverage.put(row);
+                continue;
+            }
+            try {
+                row.put("plugin", coverage.getPlugin());
+                row.put("coveredBy", coverage.getCoveredBy() == null ? JSONObject.NULL : coverage.getCoveredBy());
+                row.put("note", coverage.getNote());
+            } catch (Throwable ignored) {
+                // report 只是可观测，不因它失败而中断打包
+            }
+            pluginCoverage.put(row);
+            if (coverage.getCoveredBy() == null) {
+                Log.w("C-PKG", "plugin not covered: " + coverage.getPlugin() + " - " + coverage.getNote());
+                mPackagingWarnings.add("plugin " + coverage.getPlugin() + ": " + coverage.getNote());
+            } else {
+                Log.i("C-PKG", "plugin " + coverage.getPlugin() + " coveredBy=" + coverage.getCoveredBy());
+            }
+        }
+        report("pluginCoverage", pluginCoverage);
+        File keystore = new File(mWorkspacePath, "assets/autojs.keystore");
+        if (keystore.isFile()) {
+            long size = keystore.length();
+            //noinspection ResultOfMethodCallIgnored
+            keystore.delete();
+            Log.i("C-PKG", "removed bundled signing identity assets/autojs.keystore (" + size
+                    + " B)：第三方打包器旧默认密钥，绝不能随产物分发");
+            report("keystoreRemoved", size);
+        }
+    }
+
+    /** 工程（被复制进包的文本）里是否提到象棋引擎：命中才需要 libpikafish.so。 */
+    private static boolean projectReferencesPuzzleEngine(File projectRoot) {
+        if (!projectRoot.isDirectory()) return false;
+        java.util.ArrayDeque<File> stack = new java.util.ArrayDeque<>();
+        stack.add(projectRoot);
+        int visited = 0;
+        while (!stack.isEmpty() && visited < 512) {
+            File current = stack.removeLast();
+            File[] children = current.listFiles();
+            if (children == null) continue;
+            for (File child : children) {
+                visited++;
+                if (visited > 512) break;
+                if (child.isDirectory()) {
+                    stack.add(child);
+                } else if (child.length() <= 512 * 1024) {
+                    String name = child.getName().toLowerCase(Locale.ROOT);
+                    if (name.endsWith(".apk") || name.endsWith(".zip") || name.endsWith(".so")) continue;
+                    try {
+                        String text = new String(PFiles.readBytes(child.getPath()), "UTF-8").toLowerCase(Locale.ROOT);
+                        if (text.contains("pikafish") || text.contains("xiangqi")) return true;
+                    } catch (Throwable ignored) {
+                        // 二进制/读不了的文件跳过
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     private void copyProjectToWorkspace() throws Exception {
         if (mAppConfig == null || mAppConfig.sourcePath == null) {
             if (mScriptFile != null) {
@@ -537,8 +1200,16 @@ public class ApkBuilder {
         }
         File source = new File(mAppConfig.sourcePath);
         if (source.isDirectory()) {
-            copyDir(source.getPath(), mWorkspacePath + "/assets/project",
-                    excludedOutputDir(source));
+            // task-63 ②：默认排除「打包产物目录」（工程根 build/ + 产物目录若在工程内 + 显式 ignoredDirs），
+            // 判据与理由见 PackageOutputExclusions（device4 实测：产物在工程外时旧逻辑什么都没排 → +59MB 套娃）。
+            java.util.Set<String> excluded = PackageOutputExclusions.projectExclusions(
+                    source, mOutApkFile, mAppConfig.ignoredDirs == null ? null : mAppConfig.ignoredDirs.stream()
+                            .map(String::valueOf).collect(java.util.stream.Collectors.toList()));
+            if (!excluded.isEmpty()) {
+                Log.i("C-PKG", "project copy excludes=" + PackageOutputExclusions.describe(excluded, source));
+                report("excludedProjectPaths", new org.json.JSONArray(excluded));
+            }
+            copyDir(source.getPath(), mWorkspacePath + "/assets/project", excluded);
             syncProjectJsonAndDeriveKeys();
             writeEntryScript(new File(mWorkspacePath, "assets/project/" + mMainScriptFile));
             // 除入口外的所有脚本收进加密容器：解包 APK 不该能读到工程源码。
@@ -585,7 +1256,12 @@ public class ApkBuilder {
                 mEncryptLevel, nodeEntry, isQuickJsEngine());
         JSONObject project = projectFile.isFile()
                 ? new JSONObject(new String(PFiles.readBytes(projectFile.getPath()), "UTF-8")) : null;
-        if (Node24PackagingAssets.requiresRuntime(nodeEntry, project)) {
+        if (isNodeJsDisabled(project)) {
+            // task-101：features.nodejs=disabled ⇒ 运行资产已在 pruneDisabledPackagingAssets() 里剪掉，
+            // 这里必须「跳过并说明」，既不去宿主补一份、也不把缺失当失败（否则工程直接打不出包）。
+            Log.i("C-PKG", "node24 runtime copy skipped (nodejs=disabled): assets/node24/** 与 "
+                    + "assets/source-engine-upgrade/** 不随包；node24 相关校验一并跳过");
+        } else if (Node24PackagingAssets.requiresRuntime(nodeEntry, project)) {
             File hostApk = hostApkFile(GlobalAppContext.get());
             File workspace = new File(mWorkspacePath);
             // 先记下模板自带的 Node 运行时哈希，再让宿主的运行资产覆盖它——否则漂移就看不出来了。
@@ -639,6 +1315,10 @@ public class ApkBuilder {
         } else {
             payload = sourceBytes;
             flags = modeFlags;
+        }
+        if (ScriptProtection.usesNativeStorage(mScriptStorage) && mEncryptLevel > 0) {
+            // task-127：原生加载器只懂 v1/CBC，v2 是 GCM ⇒ 明确失败，绝不静默降级成 v1。
+            throw new IOException(ScriptPayloadV2.NATIVE_UNSUPPORTED_MESSAGE);
         }
         byte[] encrypted = encryptedPayload(payload, flags);
         if (ScriptProtection.usesNativeStorage(mScriptStorage)) {
@@ -810,21 +1490,22 @@ public class ApkBuilder {
         writeBytes(target, encryptedPayload(plain, flags));
     }
 
-    /** 生成「文件头 + 密文」的完整加密载荷字节（写文件与嵌进原生库共用同一份）。 */
+    /**
+     * 生成完整 v2 加密载荷（写文件与嵌进原生库共用同一份）。
+     *
+     * <p>task-127：头与 IV 都由 {@link ScriptPayloadV2#encrypt} 内部写（IV 每文件随机）；
+     * flags 按 v1 的字节布局传：header[6]=载荷类型（高字节）、header[7]=执行模式（低字节）。</p>
+     */
     private byte[] encryptedPayload(byte[] plain, short flags) throws IOException {
-        if (mKey == null || mInitVector == null) {
+        if (mKeyV2 == null) {
             throw new IllegalStateException("Script encryption key is not initialized");
         }
         try {
-            ByteArrayOutputStream out = new ByteArrayOutputStream(plain.length + 32);
-            EncryptedScriptFileHeader.INSTANCE.writeHeader(out, flags);
-            out.write(new AdvancedEncryptionStandard(
-                    mKey.getBytes("UTF-8"), mInitVector).encrypt(plain));
-            return out.toByteArray();
-        } catch (IOException e) {
-            throw e;
+            int modeLow = flags & 0xFF;
+            int payloadTypeHigh = (flags >> 8) & 0xFF;
+            return ScriptPayloadV2.encrypt(plain, mKeyV2, payloadTypeHigh, modeLow);
         } catch (Exception e) {
-            throw new IOException("Failed to encrypt script", e);
+            throw new IOException("Failed to encrypt script (v2/AES-GCM)", e);
         }
     }
 
@@ -1028,6 +1709,7 @@ public class ApkBuilder {
     }
 
     private void buildArsc() {
+        mResourceTableRename = null;
         try {
             File arsc = new File(mWorkspacePath, "resources.arsc");
             if (mArscPackageName == null || mArscPackageName.isEmpty() || !arsc.isFile()) {
@@ -1035,44 +1717,37 @@ public class ApkBuilder {
                 return;
             }
             byte[] data = readAll(arsc);
-            int offset = 12; // ResTable_header: type(2) headerSize(2) size(4) packageCount(4)
-            boolean rewritten = false;
-            while (offset + 12 <= data.length) {
-                int type = readU16(data, offset);
-                int headerSize = readU16(data, offset + 2);
-                long chunkSize = readU32(data, offset + 4);
-                if (chunkSize <= 0 || offset + chunkSize > data.length) break;
-                if (type == 0x0200) { // RES_TABLE_PACKAGE_TYPE
-                    // package header: ... id(4) name[128 UTF-16LE](256)
-                    int nameOffset = offset + 12;
-                    byte[] name = mArscPackageName.getBytes("UTF-16LE");
-                    int max = Math.min(name.length, 254);
-                    for (int i = 0; i < 256; i++) {
-                        data[nameOffset + i] = i < max ? name[i] : 0;
-                    }
-                    rewritten = true;
-                    break;
-                }
-                offset += (int) chunkSize;
-            }
-            if (!rewritten) {
+            ProjectResSidecarPolicy.HostTableRename rename =
+                    ProjectResSidecarPolicy.renameHostTable(data, mArscPackageName);
+            if (rename == null && !rewriteFirstResourcePackage(data, mArscPackageName)) {
                 Log.w("C-PKG", "arsc package chunk not found; suppress package rewrite");
                 return;
             }
             writeAll(arsc, data);
+            mResourceTableRename = rename;
             Log.i("C-PKG", "arsc package=" + mArscPackageName + " rewritten bytes=" + data.length);
         } catch (Throwable error) {
             Log.w("C-PKG", "arsc rewrite failed", error);
         }
     }
 
-    private static int readU16(byte[] data, int offset) {
-        return (data[offset] & 0xff) | ((data[offset + 1] & 0xff) << 8);
-    }
-
-    private static long readU32(byte[] data, int offset) {
-        return (data[offset] & 0xffL) | ((data[offset + 1] & 0xffL) << 8)
-                | ((data[offset + 2] & 0xffL) << 16) | ((data[offset + 3] & 0xffL) << 24);
+    // Custom templates retain their original rename behavior. They do not get a rebase proof.
+    private static boolean rewriteFirstResourcePackage(byte[] data, String packageName) {
+        java.nio.ByteBuffer table = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (int offset = 12; offset <= data.length - 12; ) {
+            long size = Integer.toUnsignedLong(table.getInt(offset + 4));
+            if (size < 8 || size > data.length - offset) return false;
+            if (Short.toUnsignedInt(table.getShort(offset)) == 0x0200) {
+                if (size < 268) return false;
+                int nameOffset = offset + 12;
+                byte[] encoded = packageName.getBytes(StandardCharsets.UTF_16LE);
+                java.util.Arrays.fill(data, nameOffset, nameOffset + 256, (byte) 0);
+                System.arraycopy(encoded, 0, data, nameOffset, Math.min(encoded.length, 254));
+                return true;
+            }
+            offset += (int) size;
+        }
+        return false;
     }
 
     private static byte[] readAll(File file) throws Exception {
@@ -1115,7 +1790,7 @@ public class ApkBuilder {
         copyDir(src, dst, null);
     }
 
-    private void copyDir(String src, String dst, File excluded) throws IOException {
+    private void copyDir(String src, String dst, java.util.Set<String> excluded) throws IOException {
         File srcDir = new File(src);
         File[] children = srcDir.listFiles();
         if (children == null) {
@@ -1130,9 +1805,9 @@ public class ApkBuilder {
         // 排除项必须按规范路径比较：从 /sdcard/... 这类符号链接路径打开工程时，
         // child 的规范路径是 /storage/emulated/0/...，直接比字符串会漏排除，
         // 结果把上一次的产物 APK 又打进新包（曾经产出过一个翻倍的包）。
-        File excludedCanonical = excluded == null ? null : excluded.getCanonicalFile();
         for (File child : children) {
-            if (excludedCanonical != null && child.getCanonicalFile().equals(excludedCanonical)) {
+            if (excluded != null && !excluded.isEmpty()
+                    && excluded.contains(child.getCanonicalFile().getPath())) {
                 continue;
             }
             if (child.isDirectory()) {
@@ -1161,15 +1836,13 @@ public class ApkBuilder {
     }
 
     private byte[] encryptBytes(File file) throws IOException {
-        if (mKey == null || mInitVector == null) {
+        if (mKeyV2 == null) {
             throw new IllegalStateException("Script encryption key is not initialized");
         }
         try {
             byte[] plain = PFiles.readBytes(file.getPath());
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            EncryptedScriptFileHeader.INSTANCE.writeHeader(out, (short) 0);
-            out.write(new AdvancedEncryptionStandard(mKey.getBytes("UTF-8"), mInitVector).encrypt(plain));
-            return out.toByteArray();
+            // task-127：v2（AES-256-GCM，IV 随机）；这里 flags 全 0（执行模式 0 / 载荷类型 0）。
+            return ScriptPayloadV2.encrypt(plain, mKeyV2, 0, 0);
         } catch (IOException e) {
             throw e;
         } catch (Exception e) {
@@ -1179,10 +1852,10 @@ public class ApkBuilder {
 
     /**
      * Syncs {@code assets/project/project.json} with the packaged app identity and derives
-     * the script encryption key/vector exactly like the inrt runtime launcher does:
-     * {@code key = MD5(packageName + versionName + mainScriptFile)} and
-     * {@code vector = MD5(buildId + name).substring(0, 16)}. The runtime reads the same
-     * project.json (written here) and derives the same values, so both ends must stay in sync.
+     * the script encryption key exactly like the runtime does for v2:
+     * {@code key = ScriptPayloadV2.deriveKeyV2(packageName, scriptSalt, 证书指纹)}（真 32 字节）。
+     * The runtime reads the same project.json (written here) and derives the same key, so both
+     * ends must stay in sync. task-127：旧的 MD5 方案已删除（运行端不再支持）。
      */
     private void syncProjectJsonAndDeriveKeys() throws IOException {
         File jsonFile = new File(mWorkspacePath, "assets/project/project.json");
@@ -1217,6 +1890,7 @@ public class ApkBuilder {
                     launchConfig = new JSONObject();
                 }
                 launchConfig.put("hideLogs", config.hideLogs);
+                launchConfig.put("logBridge", config.logBridge);
                 launchConfig.put("showSplash", config.showSplash);
                 if (config.requestPermissions != null && !config.requestPermissions.isEmpty()) {
                     JSONArray requestPermissions = new JSONArray();
@@ -1282,25 +1956,32 @@ public class ApkBuilder {
             newBuild.put("build_id", buildInfo.getBuildId());
             json.put("build", newBuild);
 
-            mKey = MD5.md5(json.getString("packageName") + json.getString("versionName") + mMainScriptFile);
-            mInitVector = MD5.md5(buildInfo.getBuildId() + json.getString("name")).substring(0, 16);
-
-            // 密钥硬化（新方案）：随机盐 + 签名证书指纹参与派生，替换上面的旧算法。
-            // 拿不到签名指纹时（例如身份还没准备好）保持旧算法，产物仍然可用。
+            // task-123：**只用新方案**派生脚本密钥（salt + 签名证书指纹）。
+            // 旧的 MD5 方案已从打包端删除：运行端不再支持它，任何「降级产物」都必然解不开
+            // ⇒ 宁可在这里明确失败，也不产出打不开的 APK（见下面的 else-if）。
             // 注意：这两个字段必须在写文件之前塞进 json，否则运行端读到的 project.json
-            // 里没有盐/指纹，就会回退旧算法，而包装时用的是新密钥 → 解密失败。
+            // 里没有盐/指纹，就会（在新方案下）直接点名报错。
             String fingerprint = resolveSigningCertificateFingerprint();
+            boolean needsScriptKey = mEncryptLevel > 0;
             if (ScriptKeyDerivation.hasCertificateFingerprint(fingerprint)) {
                 String salt = json.optString("scriptSalt", null);
                 if (salt == null || salt.isEmpty()) {
                     salt = ScriptKeyDerivation.randomSaltHex();
                 }
-                mKey = ScriptKeyDerivation.deriveKey(json.optString("packageName"), salt, fingerprint);
-                mInitVector = ScriptKeyDerivation.deriveVector(salt, fingerprint);
+                // task-127：真 32 字节密钥由引擎侧唯一实现派生（打包端不再自己拼 SHA-256）。
+                mKeyV2 = ScriptPayloadV2.deriveKeyV2(json.optString("packageName"), salt, fingerprint);
+                // 必然写进产物：运行端就是靠这两个字段派生同一把密钥。
                 json.put("scriptSalt", salt);
                 json.put("signatureFingerprint", fingerprint);
+            } else if (needsScriptKey) {
+                // 明确失败而不是降级：降级产物在运行端必然解不开（旧方案已不支持），
+                // 静默产出等于给用户一个能装不能跑的 APK。
+                throw new IOException("打包需要脚本加密密钥，但拿不到签名证书指纹："
+                        + "新方案（scriptSalt + 证书指纹派生）是唯一路径，运行端已不支持旧的 MD5 方案，"
+                        + "因此不会静默降级。请确认签名身份可用（重新生成/选择密钥库）后重试。");
             } else {
-                // 没有签名指纹就不写这两个字段：运行端看到字段缺失会走旧算法。
+                // 未产生受保护载荷（encryptLevel=0）：不派生、也不写 salt/指纹（既有语义不变）。
+                mKeyV2 = null;
                 json.remove("scriptSalt");
                 json.remove("signatureFingerprint");
             }
@@ -1374,6 +2055,8 @@ public class ApkBuilder {
         private List<String> permissionsToRemove;
         private List<String> requestPermissions;
         private boolean hideLogs = false;
+        /** 打包版是否开放 log-only 调试桥（project.json 的 launchConfig.logBridge，默认关）。 */
+        private boolean logBridge = false;
         private boolean showSplash = true;
         private String splashText;
         private String splashIconPath;
@@ -1424,6 +2107,7 @@ public class ApkBuilder {
             LaunchConfig launchConfig = projectConfig.getLaunchConfig();
             if (launchConfig != null) {
                 config.hideLogs = launchConfig.shouldHideLogs();
+                config.logBridge = launchConfig.shouldLogBridge();
                 config.showSplash = launchConfig.shouldShowSplash();
                 config.splashText = launchConfig.getSplashText();
                 config.requestPermissions = launchConfig.getRequestPermissions();
@@ -1494,6 +2178,15 @@ public class ApkBuilder {
         /** Skip the log screen and run the script right after launch. */
         public AppConfig setHideLogs(boolean hideLogs) {
             this.hideLogs = hideLogs;
+            return this;
+        }
+
+        /**
+         * 打包版是否提供 log-only 调试桥（VSCode 连 9317 看脚本日志）。默认 false；
+         * 打开后打包版只发日志、不接受任何命令。
+         */
+        public AppConfig setLogBridge(boolean logBridge) {
+            this.logBridge = logBridge;
             return this;
         }
 

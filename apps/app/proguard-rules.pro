@@ -266,5 +266,54 @@
 -keep class androidx.documentfile.** { *; }
 
 # Main-source running notifications use the optional Flutter runtime by reflection.
+-keep class com.jdkshen.aijspro.mcp.ToolkitNative { *; }
 -keep class com.jdkshen.aijspro.flutterpoc.PocRuntime { *; }
 -keep class com.jdkshen.aijspro.flutterpoc.scriptproc.PocScriptHost { public static *; }
+
+# Optional component CLI runs in a fresh app_process using this stable class name.
+-keep class com.jdkshen.aijspro.mcp.ToolkitComponentMain { public static void main(java.lang.String[]); }
+-keep class com.jdkshen.aijspro.mcp.ToolkitCliMain { public static void main(java.lang.String[]); }
+
+# apksig 的 PKCS#7/ASN.1 模型靠运行时注解（@Asn1Class/@Asn1Field/@Asn1Tagging）驱动
+# Asn1BerParser/Asn1DerEncoder 的反射。真机上出现过
+# "ContentInfo is not annotated with Asn1Class"：一旦注解在裁剪后不可见，验签/重签后端就会
+# 抛异常——这属于**后端异常**，不是目标 APK 的签名结论（见 docs/plans/2026-11-04 复盘 §4.2）。
+# 注解属性在文件顶部已随 *Annotation* 一起保留；这里额外显式保留注解类型与被注解的模型类，
+# 避免 R8 因为「注解类型只被注解属性引用」而把它们当作不可达代码删除。
+-keepattributes RuntimeVisibleAnnotations,RuntimeInvisibleAnnotations,AnnotationDefault
+-keep,allowobfuscation class com.android.apksig.internal.asn1.** { *; }
+-keep @interface com.android.apksig.internal.asn1.Asn1Class
+-keep @interface com.android.apksig.internal.asn1.Asn1Field
+-keep @interface com.android.apksig.internal.asn1.Asn1Tagging
+-keep,allowobfuscation @com.android.apksig.internal.asn1.Asn1Class class * { *; }
+
+# ---------------------------------------------------------------------------
+# OkHttp / Okio：脚本（Rhino / QuickJS / Node24）会通过反射调用它们的公开成员。
+# R8 看不到这些调用，会把只被 JS 触及的方法裁掉——真实现象：
+#   示例「HTTP网络请求/文件上传.js」报 TypeError: Cannot find function addFormDataPart
+#   in object okhttp3.MultipartBody$Builder（实测 R8 包里该类只剩 13 个方法，没有 addFormDataPart）。
+# 所以这里按公开成员整体保留（okhttp/okio 体积很小，代价可忽略）。
+-keep class okhttp3.** { public *; }
+-keep class okio.** { public *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**
+
+# ---------------------------------------------------------------------------
+# apksig 的**签名**侧入口。R8 只看到 ToolkitApkVerifier 用反射做验签诊断，
+# 于是把 com.android.apksig.ApkSigner$Builder 整个类、ApkSigner.sign() 都裁掉了——
+# 实测 dev-1360 的 classes.dex 里 ApkSigner 只剩 findCdRecord/getAndroidManifestFromApk。
+# 结果：想用 apksig 生成 V3 签名时「类在、方法没了」。这里保留签名入口（内部实现仍可被 R8 压缩/改名）。
+-keep class com.android.apksig.ApkSigner { public *; }
+-keep class com.android.apksig.ApkSigner$Builder { public *; }
+-keep class com.android.apksig.ApkSigner$SignerConfig { *; }
+# apk_build(sign=true) 用 SignerConfig.Builder 构造签名者；嵌套 Builder 不是 SignerConfig 本身，
+# 单独 keep，避免 R8 只保留外层而裁掉构造入口。
+-keep class com.android.apksig.ApkSigner$SignerConfig$Builder { public *; }
+-keep class com.android.apksig.ApkSignerEngine { *; }
+-keep class com.android.apksig.ApkSignerEngine$Builder { *; }
+-keep class com.android.apksig.DefaultApkSignerEngine { *; }
+-dontwarn com.android.apksig.**
+
+# JavaScript reflection and the fixed JNI entry point must retain their names.
+-keep class com.stardust.autojs.core.image.NativeColorSearch { *; }
+-keep class com.stardust.autojs.core.image.ImageColorScan { public static *; }

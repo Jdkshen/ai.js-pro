@@ -50,7 +50,7 @@ function layoutOf(cells, options) {
         let line = "";
         let empty = 0;
         for (let col = 0; col < COLS; col++) {
-            const ch = cells[index(col, row)];
+            let ch = cells[index(col, row)];
             if (!ch) {
                 empty++;
                 continue;
@@ -107,10 +107,10 @@ function parseFen(fen) {
         errors.push("FEN 必须有 " + ROWS + " 行，实际 " + rows.length + " 行");
     }
     for (let row = 0; row < rows.length && row < ROWS; row++) {
-        const line = rows[row];
+        let line = rows[row];
         let col = 0;
         for (let i = 0; i < line.length; i++) {
-            const ch = line.charAt(i);
+            let ch = line.charAt(i);
             if (ch >= "0" && ch <= "9") {
                 if (ch === "0") {
                     errors.push("第 " + (row + 1) + " 行出现非法数字 0");
@@ -164,16 +164,16 @@ function validateBoard(board) {
     const counts = {};
     let total = 0;
     for (let i = 0; i < CELLS; i++) {
-        const ch = board[i];
+        let ch = board[i];
         if (!ch) {
             continue;
         }
         total++;
         counts[ch] = (counts[ch] || 0) + 1;
-        const red = isRed(ch);
-        const col = colOf(i);
-        const row = rowOf(i);
-        const upper = ch.toUpperCase();
+        let red = isRed(ch);
+        let col = colOf(i);
+        let row = rowOf(i);
+        let upper = ch.toUpperCase();
         if (upper === "K" && !inPalace(col, row, red)) {
             errors.push((red ? "红帅" : "黑将") + "不在九宫内（第 " + (row + 1) + " 行第 " + (col + 1) + " 列）");
             violations.push({ index: i, char: ch, kind: "palace", message: "将帅不在九宫" });
@@ -184,7 +184,7 @@ function validateBoard(board) {
         }
         if (upper === "B") {
             // 过河 = 到了对方半边（红方行 < 5，黑方行 > 4）—— 这是硬错误。
-            const ownSideRows = red ? [5, 6, 7, 8, 9] : [0, 1, 2, 3, 4];
+            let ownSideRows = red ? [5, 6, 7, 8, 9] : [0, 1, 2, 3, 4];
             if (ownSideRows.indexOf(row) < 0) {
                 errors.push((red ? "红相" : "黑象") + "过河（第 " + (row + 1) + " 行第 " + (col + 1) + " 列）");
                 violations.push({ index: i, char: ch, kind: "river", message: "相象过河" });
@@ -193,15 +193,15 @@ function validateBoard(board) {
             // ⚠️ 2026-09-21 真机事故：旧集合写成 {7,8,9} —— 漏了河沿的 5，还把非象位行 8 放行。
             //    引擎走标准着法「飞相 e2→c4」后，河沿那枚相每帧被判「过河」⇒ inspect 永远不过
             //    ⇒ 算棋全失败 ⇒ 无限 RECOVERING（K40 卡死 14 分钟）。行 5 是**合法象位**，别删。
-            const ownElephant = red ? (row === 5 || row === 7 || row === 9) : (row === 0 || row === 2 || row === 4);
+            let ownElephant = red ? (row === 5 || row === 7 || row === 9) : (row === 0 || row === 2 || row === 4);
             if (!ownElephant) {
                 warnings.push((red ? "红相" : "黑象") + "落在非象位行（第 " + (row + 1) + " 行）");
             }
         }
         if (upper === "P") {
-            const crossed = red ? row <= 4 : row >= 5;
-            const startRow = red ? 6 : 3;
-            const behind = red ? row > startRow : row < startRow;
+            let crossed = red ? row <= 4 : row >= 5;
+            let startRow = red ? 6 : 3;
+            let behind = red ? row > startRow : row < startRow;
             if (behind) {
                 errors.push((red ? "红兵" : "黑卒") + "退到起始线之后（第 " + (row + 1) + " 行）");
                 violations.push({ index: i, char: ch, kind: "pawn-back", message: "兵卒退到起始线之后" });
@@ -216,16 +216,16 @@ function validateBoard(board) {
         errors.push("棋子总数 " + total + " 超过标准上限 32");
     }
     for (let t = 0; t < RED_CHARS.length; t++) {
-        const red = RED_CHARS.charAt(t);
-        const black = BLACK_CHARS.charAt(t);
-        const max = MAX_PER_TYPE[red];
-        if ((counts[red] || 0) > max) {
-            errors.push("红" + red + " 有 " + counts[red] + " 个，超过上限 " + max);
-            pushCountViolations(violations, board, red, "红" + red + "数量超上限");
+        let redType = RED_CHARS.charAt(t);
+        let blackType = BLACK_CHARS.charAt(t);
+        let max = MAX_PER_TYPE[redType];
+        if ((counts[redType] || 0) > max) {
+            errors.push("红" + redType + " 有 " + counts[redType] + " 个，超过上限 " + max);
+            pushCountViolations(violations, board, redType, "红" + redType + "数量超上限");
         }
-        if ((counts[black] || 0) > max) {
-            errors.push("黑" + black + " 有 " + counts[black] + " 个，超过上限 " + max);
-            pushCountViolations(violations, board, black, "黑" + black + "数量超上限");
+        if ((counts[blackType] || 0) > max) {
+            errors.push("黑" + blackType + " 有 " + counts[blackType] + " 个，超过上限 " + max);
+            pushCountViolations(violations, board, blackType, "黑" + blackType + "数量超上限");
         }
     }
     if ((counts.K || 0) !== 1 || (counts.k || 0) !== 1) {

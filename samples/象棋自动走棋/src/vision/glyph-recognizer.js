@@ -206,12 +206,12 @@ function loadTemplates(host, dir) {
     const out = [];
     try {
         for (let i = 0; i < TPL_NAMES.length; i++) {
-            const name = TPL_NAMES[i];
-            const path = dir + "/tpl_" + name + ".png";
-            const color = host.read(path);
+            let name = TPL_NAMES[i];
+            let path = dir + "/tpl_" + name + ".png";
+            let color = host.read(path);
             if (!color) throw new Error("模板读不到：" + path);
             try {
-                const gray = host.grayscale(color);
+                let gray = host.grayscale(color);
                 if (!gray) throw new Error("模板灰度转换失败：" + path);
                 out.push({ name: name, image: gray });
             } finally {
@@ -312,12 +312,12 @@ function bestMatch(host, grayFrame, x, cy, templates, options, size) {
     let best = null;
     try {
         for (let i = 0; i < templates.length; i++) {
-            const res = clipped
+            let res = clipped
                 ? host.matchTemplate(clipped, templates[i].image, { threshold: conf, max: 1 })
                 : host.matchTemplate(grayFrame, templates[i].image, {
                     region: [rx, ry, rw, rh], threshold: conf, max: 1
                 });
-            const m = (res && res.matches && res.matches.length) ? res.matches[0] : null;
+            let m = (res && res.matches && res.matches.length) ? res.matches[0] : null;
             if (m && (!best || m.similarity > best.sim)) {
                 best = {
                     name: templates[i].name, sim: m.similarity,
@@ -367,12 +367,12 @@ function bestMatchRanked(host, grayFrame, x, cy, templates, options, size) {
     const scored = [];
     try {
         for (let i = 0; i < templates.length; i++) {
-            const res = clipped
+            let res = clipped
                 ? host.matchTemplate(clipped, templates[i].image, { threshold: 0, max: 1 })
                 : host.matchTemplate(grayFrame, templates[i].image, {
                     region: [rx, ry, rw, rh], threshold: 0, max: 1
                 });
-            const hit = (res && res.matches && res.matches.length) ? res.matches[0] : null;
+            let hit = (res && res.matches && res.matches.length) ? res.matches[0] : null;
             if (!hit) {
                 continue;
             }
@@ -433,8 +433,8 @@ function rescueMatch(host, grayFrame, x, cy, col, row, templates, opts, size) {
     const sy = pick(opts, "RESCUE_SEARCH_Y");
     let best = null;
     for (let s = 0; s < scales.length; s++) {
-        const half = Math.max(16, Math.round(baseTW * scales[s]));
-        const list = [];
+        let half = Math.max(16, Math.round(baseTW * scales[s]));
+        let list = [];
         for (let i = 0; i < templates.length; i++) {
             if (!advisorAllowed(templates[i].name, col, row)) {
                 continue;   // 士/仕 只能站九宫：盘边误读不算第三枚仕
@@ -444,7 +444,7 @@ function rescueMatch(host, grayFrame, x, cy, col, row, templates, opts, size) {
         if (!list.length) {
             continue;
         }
-        const ranked = bestMatchRanked(host, grayFrame, x, cy, list, { TW: half, SEARCH_X: sx, SEARCH_Y: sy }, size);
+        let ranked = bestMatchRanked(host, grayFrame, x, cy, list, { TW: half, SEARCH_X: sx, SEARCH_Y: sy }, size);
         if (!ranked) {
             continue;
         }
@@ -474,10 +474,10 @@ function matchPyramid(host, grayFrame, halfFrame, x, cy, templates, coarse, opts
     const coarseConf = pick(opts, "COARSE_CONF");
     const cands = [];
     for (let i = 0; i < coarse.length; i++) {
-        const res = host.matchTemplate(halfFrame, coarse[i].image, {
+        let res = host.matchTemplate(halfFrame, coarse[i].image, {
             region: region, threshold: coarseConf, max: 1
         });
-        const hit = (res && res.matches && res.matches.length) ? res.matches[0] : null;
+        let hit = (res && res.matches && res.matches.length) ? res.matches[0] : null;
         if (hit) {
             cands.push({
                 index: i, sim: hit.similarity,
@@ -495,7 +495,7 @@ function matchPyramid(host, grayFrame, halfFrame, x, cy, templates, coarse, opts
     const safe = pick(opts, "SAFE_CONF");
     let best = null;
     for (let k = 0; k < top; k++) {
-        const ref = bestMatch(host, grayFrame, cands[k].cx, cands[k].cy, [templates[cands[k].index]], {
+        let ref = bestMatch(host, grayFrame, cands[k].cx, cands[k].cy, [templates[cands[k].index]], {
             TW: TW, SEARCH_X: r, SEARCH_Y: r, CONF: 0
         }, size);
         if (ref && (!best || ref.sim > best.sim)) {
@@ -547,7 +547,7 @@ function windowSharpness(host, grayFrame, cx, cy, radius, step) {
     let count = 0;
     for (let j = 1; j < n - 1; j++) {
         for (let i = 1; i < n - 1; i++) {
-            const l = 4 * vals[j * n + i] - vals[j * n + i - 1] - vals[j * n + i + 1] -
+            let l = 4 * vals[j * n + i] - vals[j * n + i - 1] - vals[j * n + i + 1] -
                 vals[(j - 1) * n + i] - vals[(j + 1) * n + i];
             sum += l;
             sumSq += l * l;
@@ -577,10 +577,10 @@ function sideOf(host, colorFrame, cx, cy, options) {
             } catch (ignore) {
                 continue;
             }
-            const r = host.red(pixel);
-            const g = host.green(pixel);
-            const b = host.blue(pixel);
-            const gray = (r * 299 + g * 587 + b * 114) / 1000;
+            let r = host.red(pixel);
+            let g = host.green(pixel);
+            let b = host.blue(pixel);
+            let gray = (r * 299 + g * 587 + b * 114) / 1000;
             if (gray < 150) {
                 n += 1;
                 sumR += r;
@@ -656,13 +656,13 @@ function recognize(host, image, grid, options) {
         /** 行自适应窗心修正（上一行/本行实测 dy 的中位数；初值 0 = 直接用网格） */
         let rowDy = 0;
         for (let r = 0; r < 10 && !error; r++) {
-            const dySamples = [];
+            let dySamples = [];
             for (let c = 0; c < 9 && !error; c++) {
-                const idx = r * 9 + c;
+                let idx = r * 9 + c;
                 chars[idx] = ".";
-                const x = Math.round(grid.originX + c * grid.stepX);
-                const y = Math.round(grid.originY + r * grid.stepY);
-                const cy = y + ANCHOR_DY;
+                let x = Math.round(grid.originX + c * grid.stepX);
+                let y = Math.round(grid.originY + r * grid.stepY);
+                let cy = y + ANCHOR_DY;
                 if (x - TW < 0 || y - TW < 0 || x + TW >= size.width || y + TW >= size.height) {
                     continue;
                 }
@@ -670,7 +670,7 @@ function recognize(host, image, grid, options) {
                 //   找色指纹证明这格与上一帧是同一画面时，直接用上一帧结论，跳过三道门 + 模板匹配
                 //   （匹配是逐格的大头，K40 实测复核段 ~300-400ms/32 子）。载荷只含「空格 或 sim≥0.85
                 //   的认准格」——低分/未知格绝不会出现在这里（reuse-gate.buildAdopt 卡的口子）。
-                const kept = opts.adopt ? opts.adopt[idx] : null;
+                let kept = opts.adopt ? opts.adopt[idx] : null;
                 if (kept && kept.char && kept.char !== "?") {
                     chars[idx] = kept.char;
                     adoptedCount += 1;
@@ -692,7 +692,7 @@ function recognize(host, image, grid, options) {
                     }
                     continue;
                 }
-                const gateStarted = host.nowMono();
+                let gateStarted = host.nowMono();
                 // ① 暗占比门（有子？）
                 let win = null, bin = null, faceBin = null;
                 let dark, inner, bright;
@@ -721,7 +721,7 @@ function recognize(host, image, grid, options) {
                 }
                 inked += 1;
                 // ④ 模板匹配：金字塔（若给了粗模板）→ 不放心再「窄窗+宽窗」全搜（行自适应窗心）
-                const matchStarted = host.nowMono();
+                let matchStarted = host.nowMono();
                 let m = null;
                 try {
                     if (halfFrame) {
@@ -731,7 +731,7 @@ function recognize(host, image, grid, options) {
                         if (halfFrame) {
                             matchStats.retries += 1;   // 金字塔不放心 ⇒ 回退全搜
                         }
-                        const fine = matchNarrowWide(host, grayFrame, x, cy, rowDy, templates, tightOpts, opts, size, matchStats);
+                        let fine = matchNarrowWide(host, grayFrame, x, cy, rowDy, templates, tightOpts, opts, size, matchStats);
                         if (fine && (!m || fine.sim > m.sim)) {
                             m = fine;
                         }
@@ -744,15 +744,15 @@ function recognize(host, image, grid, options) {
                 // ★ 2026-09-25：复核从「只在没匹配上时试 1.10/1.18 两档」升级成 rescueMatch（多档缩放 +
                 //   头名/次名分差门），触发面也扩到「分不高 / 读成非法字形」—— 真机「某几格一直读不出」
                 //   就是动画里放大的字形被原尺寸模板挡在门限下（分 0.54），而旧复核的条件刚好漏掉它。
-                const knownChar = opts.referenceBoard && opts.referenceBoard[idx];
-                const knownGlyph = GLYPH_FOR_CHAR[knownChar];
-                const before = m ? { name: m.name, sim: m.sim } : null;
-                const needRescue = !m || m.sim < SAFE_CONF || !advisorAllowed(m.name, c, r);
-                const rescueBudgetOk = matchStats.rescues < pick(opts, "RESCUE_MAX_CELLS") &&
+                let knownChar = opts.referenceBoard && opts.referenceBoard[idx];
+                let knownGlyph = GLYPH_FOR_CHAR[knownChar];
+                let before = m ? { name: m.name, sim: m.sim } : null;
+                let needRescue = !m || m.sim < SAFE_CONF || !advisorAllowed(m.name, c, r);
+                let rescueBudgetOk = matchStats.rescues < pick(opts, "RESCUE_MAX_CELLS") &&
                     matchStats.rescueMs < pick(opts, "RESCUE_BUDGET_MS");
                 if (needRescue && rescueBudgetOk) {
                     matchStats.rescues += 1;
-                    const rescueStarted = host.nowMono();
+                    let rescueStarted = host.nowMono();
                     let fixed = null;
                     try {
                         fixed = rescueMatch(host, grayFrame, x, cy, c, r, templates, opts, size);
@@ -764,7 +764,7 @@ function recognize(host, image, grid, options) {
                     if (fixed && fixed.accepted && fixed.best) {
                         // 旧逻辑的保护（吃子落点可能原本是另一种棋）：这个交点的可信旧字形已知时，
                         // 抢救结果必须明显胜过当前读数才允许覆盖
-                        const beatsOld = !before || !knownGlyph || fixed.best.name === knownGlyph ||
+                        let beatsOld = !before || !knownGlyph || fixed.best.name === knownGlyph ||
                             fixed.best.sim >= before.sim + 0.05;
                         if (beatsOld) {
                             m = { name: fixed.best.name, sim: fixed.best.sim, cx: fixed.best.cx, cy: fixed.best.cy };
@@ -788,11 +788,11 @@ function recognize(host, image, grid, options) {
                 } else if (m && knownGlyph && m.name !== knownGlyph && rescueBudgetOk) {
                     // 同一交点的可信旧棋子被点起后可能放大。只对这一格、这一种旧字形
                     // 增加尺寸候选（不把 90 格全部扩大扫描）。
-                    const expected = templates.filter(function (tpl) { return tpl.name === knownGlyph; });
+                    let expected = templates.filter(function (tpl) { return tpl.name === knownGlyph; });
                     if (expected.length) {
                         matchStats.rescues += 1;
                         try {
-                            const selected = rescueMatch(host, grayFrame, x, cy, c, r, expected, opts, size);
+                            let selected = rescueMatch(host, grayFrame, x, cy, c, r, expected, opts, size);
                             // 吃子落点可能原本是另一种棋：旧字形必须明显胜过当前读数才可覆盖。
                             if (selected && selected.accepted && selected.best &&
                                 selected.best.sim >= m.sim + 0.03) {
@@ -827,7 +827,7 @@ function recognize(host, image, grid, options) {
                 dySamples.sort(function (a, b) { return a - b; });
                 rowDy = dySamples[Math.floor(dySamples.length / 2)];
                 // ⑤ 阵营
-                const sideStarted = host.nowMono();
+                let sideStarted = host.nowMono();
                 if (SIDED[m.name]) {
                     let side = sideOf(host, image, m.cx, m.cy, opts);
                     if (side === "?") {
@@ -873,7 +873,7 @@ function recognize(host, image, grid, options) {
             const movingStep = pick(opts, "MOVING_STEP");
             const refVals = [];
             for (let i = 0; i < sharpRefs.length; i++) {
-                const value = windowSharpness(host, grayFrame, sharpRefs[i][0], sharpRefs[i][1], TW, movingStep);
+                let value = windowSharpness(host, grayFrame, sharpRefs[i][0], sharpRefs[i][1], TW, movingStep);
                 if (value != null) {
                     refVals.push(value);
                 }
@@ -883,9 +883,9 @@ function recognize(host, image, grid, options) {
                 const base = refVals[Math.floor(refVals.length / 2)];
                 const gate = base * pick(opts, "MOVING_RATIO");
                 for (let i = 0; i < blurCandidates.length; i++) {
-                    const cand = blurCandidates[i];
-                    const value = windowSharpness(host, grayFrame, cand.cx, cand.cy, TW, movingStep);
-                    if (value != null && value < gate) {
+                    let cand = blurCandidates[i];
+                    let candidateSharpness = windowSharpness(host, grayFrame, cand.cx, cand.cy, TW, movingStep);
+                    if (candidateSharpness != null && candidateSharpness < gate) {
                         chars[cand.idx] = ".";
                         if (cand.unknown) {
                             unknown -= 1;
@@ -893,7 +893,7 @@ function recognize(host, image, grid, options) {
                         movingDropped += 1;
                         matchStats.notes.push({
                             kind: "moving", idx: cand.idx, col: cand.col, row: cand.row,
-                            sharp: Math.round(value), base: Math.round(base)
+                            sharp: Math.round(candidateSharpness), base: Math.round(base)
                         });
                     }
                 }
@@ -921,7 +921,7 @@ function charsToFen(chars) {
         let text = "";
         let empty = 0;
         for (let c = 0; c < 9; c++) {
-            const ch = chars[r * 9 + c];
+            let ch = chars[r * 9 + c];
             if (ch && ch !== ".") {
                 if (empty > 0) {
                     text += empty;

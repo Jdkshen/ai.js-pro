@@ -352,11 +352,12 @@ String? computerConnectionDetail(Map<String, dynamic>? state) {
   if (state == null) return null;
   final parts = <String>[];
   final protocol = computerProtocolTypeOf(state);
-  if (protocol != null) parts.add('协议 $protocol');
+  // task-152：带上 label（原来「协议 X · 发现 Y」是裸小字、没有说明 ✗）
+  if (protocol != null) parts.add('协议类型 $protocol');
   final discovery = computerDiscoveryMethodsOf(state);
-  if (discovery.isNotEmpty) parts.add('发现 ${discovery.join(' / ')}');
+  if (discovery.isNotEmpty) parts.add('发现方式 ${discovery.join(' / ')}');
   final version = computerPluginVersionText(state);
-  if (version != null) parts.add('插件 $version');
+  if (version != null) parts.add('插件版本 $version');
   return parts.isEmpty ? null : parts.join(' · ');
 }
 
@@ -364,8 +365,8 @@ String? computerConnectionDetail(Map<String, dynamic>? state) {
 class ComputerPluginSheet extends StatefulWidget {
   final bool activeConnectOnly;
 
-  /// “去安装/打开插件页”入口。抽屉/设备页打开时由外层提供（跳到本机插件页）；
-  /// 传 null 时对话框自己压入本机插件页，保证“打开插件页”始终可用。
+  /// “去安装/打开组件页”入口。抽屉/设备页打开时由外层提供（跳到本机组件页）；
+  /// 传 null 时对话框自己压入本机组件页，保证“打开组件页”始终可用。
   final VoidCallback? openPluginPage;
 
   const ComputerPluginSheet(
@@ -678,7 +679,6 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
       final result = await LocalBridge.call(
           'computerPluginSet', {'mode': 1, 'enabled': false});
       if (result is! Map) throw StateError('断开结果暂时不可用，请刷新重试');
-      final value = Map<String, dynamic>.from(result);
       if (mounted)
         setState(() {
           awaitingConnection = false;
@@ -712,7 +712,7 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
               content: const SingleChildScrollView(
                   child: Text(
                       '1. 在电脑 VS Code 中安装并启用 AI.js Pro 扩展（jdkshen.aijspro-vscode）。\n\n'
-                      '2. 电脑连手机：开启本页“服务器模式”，在 VS Code 运行“AI.js Pro: 连接设备”，输入手机地址，默认端口 9317。\n\n'
+                      '2. 电脑连手机：开启本页“服务器模式”，在 VS Code 运行“AI.js Pro: 连接到新设备(Connect)”，输入手机地址，默认端口 9317。\n\n'
                       '3. 手机连电脑：保持 VS Code 扩展运行，在本页“主动连接电脑”填写电脑 IP，默认端口 8327。两种连接方式任选一种。\n\n'
                       '4. USB 连接：电脑执行 adb forward tcp:19317 tcp:9317，再在扩展中连接 127.0.0.1:19317。多设备时在 adb 后加 -s 设备编号。\n\n'
                       '连接后可运行文件、推送工程、查看日志、截图与分析控件。手机和电脑通过局域网连接时，请确认防火墙放行所用端口。')),
@@ -724,7 +724,7 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
             ));
   }
 
-  /// “打开插件页”：优先用外层给的入口；插件页自己打开时退回本机插件页。
+  /// “打开组件页”：优先用外层给的入口；组件页自己打开时退回本机组件页。
   void openPluginPageEntry() {
     final open = widget.openPluginPage;
     final navigator = Navigator.of(context);
@@ -735,7 +735,7 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
     }
     navigator.push(MaterialPageRoute<void>(
         builder: (_) => Scaffold(
-            appBar: AppBar(title: const Text('本机插件')),
+            appBar: AppBar(title: const Text('本机组件')),
             body: const CatalogPage(plugin: true, revision: 0))));
   }
 
@@ -799,7 +799,7 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
     return '在电脑的 VS Code 中启用 AI.js Pro 扩展后，用下方地址连接本机。';
   }
 
-  /// “安装/连接教程 + 打开插件页”入口：只在还没连上电脑时出现。
+  /// “安装/连接教程 + 打开组件页”入口：只在还没连上电脑时出现。
   bool get showInstallEntry =>
       error == null &&
       state != null &&
@@ -808,7 +808,7 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
   Widget pluginBlock() {
     final muted = TextStyle(
         fontSize: 12,
-        color: Theme.of(context).colorScheme.onSurface.withOpacity(.6));
+        color: Theme.of(context).colorScheme.onSurface.withValues(alpha: .6));
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Row(children: [
         Icon(
@@ -818,7 +818,7 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
             size: 18,
             color: connected
                 ? Theme.of(context).colorScheme.primary
-                : Theme.of(context).colorScheme.onSurface.withOpacity(.6)),
+                : Theme.of(context).colorScheme.onSurface.withValues(alpha: .6)),
         const SizedBox(width: 8),
         Expanded(
             child: Text(pluginStatus,
@@ -863,7 +863,7 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
             size: 18,
             color: success
                 ? Theme.of(context).colorScheme.primary
-                : Theme.of(context).colorScheme.onSurface.withOpacity(.6)),
+                : Theme.of(context).colorScheme.onSurface.withValues(alpha: .6)),
         const SizedBox(width: 8),
         Expanded(
             child: Text(text,
@@ -884,7 +884,7 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
                         color: Theme.of(context)
                             .colorScheme
                             .onSurface
-                            .withOpacity(.55)))),
+                            .withValues(alpha: .55)))),
             Expanded(
                 child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -900,7 +900,7 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
                             color: Theme.of(context)
                                 .colorScheme
                                 .onSurface
-                                .withOpacity(.55))),
+                                .withValues(alpha: .55))),
                 ])),
           ]));
 
@@ -932,7 +932,7 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
         <String>[];
     final muted = TextStyle(
         fontSize: 13,
-        color: Theme.of(context).colorScheme.onSurface.withOpacity(.65));
+        color: Theme.of(context).colorScheme.onSurface.withValues(alpha: .65));
     final serverStatus = error != null
         ? '服务器状态暂时不可用，请刷新重试'
         : state == null

@@ -1,26 +1,32 @@
 part of 'main.dart';
 
-/// 后端 MCP 当前契约（McpSettings / McpService / McpToolCatalog）：
-/// 默认 8765，被占用时 8765..8795 顺延，实际始终 bind 0.0.0.0；
-/// tools/list 公开 34 个标准名 + 7 个兼容名 = 41 个工具。
-/// 这些值桥暂未单独上报，界面集中在这里，后端契约变化时同步；
-/// 如果后续桥增加 toolCount/protocolVersion/bindHost，这里应改为读桥字段。
 const int _mcpDefaultPort = 8765;
 const int _mcpMaxPort = 8795;
-const int _mcpPublicToolCount = 41;
 const String _mcpProtocolLabel = 'MCP 2025-06-18（兼容 2024-11-05 / 2025-03-26）';
 
-/// 宿主 mcpState 返回的 `localUrl`/`lanUrl` 已自带 `/mcp` 后缀（PocIntegration.mcpState），
-/// Flutter 侧直接显示、不再追加；空值与旧宿主的 `<本机局域网IP>` 占位符视为未获取。
+enum _McpConnectionProfile {
+  core('轻量连接', '/mcp/core'),
+  full('完整连接', '/mcp');
+
+  const _McpConnectionProfile(this.label, this.path);
+  final String label;
+  final String path;
+
+  String address(String value) {
+    if (value.isEmpty) return '';
+    return Uri.parse(value).replace(path: path).toString();
+  }
+}
+
+/// 空值与旧宿主的 `<本机局域网IP>` 占位符视为未获取。
 String _usableMcpUrl(dynamic value) {
   final text = value?.toString().trim() ?? '';
-  if (text.isEmpty ||
-      text == 'null' ||
-      text.startsWith('<') ||
-      text.contains('<本机')) {
-    return '';
-  }
-  return text;
+  if (text.contains('<')) return '';
+  final uri = Uri.tryParse(text);
+  return uri != null && (uri.scheme == 'http' || uri.scheme == 'https') &&
+          uri.host.isNotEmpty
+      ? text
+      : '';
 }
 
 int _mcpPortOf(Map<String, dynamic> value) {
@@ -39,7 +45,7 @@ String _mcpLanUrlOf(Map<String, dynamic> value, int port) {
   if (direct.isNotEmpty) return direct;
   final ip = value['lanIp']?.toString().trim() ?? '';
   if (ip.isEmpty || ip == 'null' || ip.startsWith('<')) return '';
-  return 'http://$ip:$port/mcp';
+  return _usableMcpUrl('http://$ip:$port/mcp');
 }
 
 class DevicePage extends StatefulWidget {
@@ -67,6 +73,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
   String? error;
   String? operationError;
   String? deviceError;
+  _McpConnectionProfile mcpProfile = _McpConnectionProfile.core;
 
   /// 电脑连接（AI.js Pro VS Code 扩展）：设备页直接给入口和摘要，
   /// 不必先进抽屉“开发者调试”。字段来自 computerPluginState 桥。
@@ -206,7 +213,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
       if (reply is! Map ||
           reply['running'] is! bool ||
           reply['authorized'] is! bool) {
-        throw StateError('Shizuku 状态格式异常');
+        throw StateError('权限后端状态格式异常');
       }
       if (!mounted) return;
       setState(() {
@@ -227,7 +234,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
     });
     try {
       final reply = await LocalBridge.call('shizukuEnableAccessibility');
-      if (reply is! Map) throw StateError('Shizuku 启动结果格式异常');
+      if (reply is! Map) throw StateError('权限后端启动结果格式异常');
       if (mounted) setState(() => shizuku = Map<String, dynamic>.from(reply));
     } catch (error) {
       if (mounted) setState(() => shizukuError = error.toString());
@@ -257,32 +264,47 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
 
   Widget shizukuControls() {
     final pending = requestingShizuku || shizuku?['busy'] == true;
+    final internal = shizuku?['provider'] == 'internal-adb' ||
+        shizuku?['internalSelected'] == true;
+    final backendLabel = internal ? '内置 ADB' : '外部 Shizuku';
     final supported = shizuku?['supported'] == true;
-    final installed = shizuku?['installed'] == true;
-    final running = shizuku?['running'] == true;
+    final externalInstalled =
+        (shizuku?['externalInstalled'] ?? shizuku?['installed']) == true;
+    final uid = shizuku?['backendUid'];
+    final verifiedShell = uid == 2000 || uid == '2000';
+    final running = shizuku?['running'] == true && (!internal || verifiedShell);
+    final authorized = shizuku?['authorized'] == true;
     final hint = shizuku?['hint']?.toString() ?? '';
+    final lastError = shizuku?['lastError']?.toString() ?? '';
     final status = shizuku == null
-        ? '正在读取 Shizuku 状态'
+        ? '正在读取权限后端状态'
         : !supported
-            ? 'Shizuku 启动需要 Android 7.0 及以上'
-            : !installed
-                ? '未安装 Shizuku'
-                : !running
-                    ? 'Shizuku 未运行，请先在 Shizuku 中启动服务'
-                    : shizuku?['authorized'] == true
-                        ? 'Shizuku 运行中 · 已授权'
-                        : 'Shizuku 运行中 · 首次使用需授权';
+            ? internal
+                ? '内置 ADB 无线配对需要 Android 11 及以上'
+                : '外部 Shizuku 需要 Android 6.0 及以上'
+            : internal
+                ? running && authorized
+                    ? '内置 ADB 运行中 · UID 2000'
+                    : '内置 ADB 未激活，请在组件页配对并启动'
+                : running
+                    ? authorized
+                        ? '外部 Shizuku 运行中 · 已授权${uid == null ? '' : ' · UID $uid'}'
+                        : '外部 Shizuku 运行中 · 首次使用需授权'
+                    : externalInstalled
+                        ? '外部 Shizuku 未运行，请在外部应用中启动服务'
+                        : '外部服务未连接 · 未检测到 Shizuku 应用';
     return Padding(
         padding: const EdgeInsets.only(bottom: 12),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(status, style: const TextStyle(fontSize: 12)),
+          Text('$status${shizukuError == null ? '' : ' · 状态未确认'}',
+              style: const TextStyle(fontSize: 12)),
           Wrap(spacing: 8, children: [
             TextButton.icon(
                 key: const ValueKey('shizuku-accessibility'),
                 onPressed: !pending &&
                         supported &&
-                        installed &&
                         running &&
+                        (!internal || authorized) &&
                         shizukuError == null
                     ? enableAccessibilityWithShizuku
                     : null,
@@ -292,14 +314,25 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                         height: 18,
                         child: CircularProgressIndicator(strokeWidth: 2))
                     : const Icon(Icons.bolt, size: 18),
-                label: Text(pending ? '正在通过 Shizuku 启动…' : 'Shizuku 启动无障碍')),
+                label: Text(pending ? '正在启用无障碍…' : '$backendLabel 启动无障碍')),
             TextButton(
-                onPressed: installed && !pending ? openShizuku : null,
-                child: const Text('打开 Shizuku')),
+                onPressed: externalInstalled && !pending ? openShizuku : null,
+                child: const Text('打开外部 Shizuku')),
+            TextButton.icon(
+                onPressed: () async {
+                  await Navigator.of(context).push(MaterialPageRoute<void>(
+                      builder: (_) => const PrivilegePage()));
+                  if (mounted) await refreshShizuku();
+                },
+                icon: const Icon(Icons.security, size: 18),
+                label: const Text('内置 ADB 组件')),
           ]),
           if (hint.isNotEmpty)
             Text(hint,
                 key: const ValueKey('shizuku-result'),
+                style: const TextStyle(fontSize: 12, height: 1.5)),
+          if (lastError.isNotEmpty && lastError != hint)
+            Text(lastError,
                 style: const TextStyle(fontSize: 12, height: 1.5)),
           if (shizukuError != null)
             Row(children: [
@@ -377,7 +410,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
     }
   }
 
-  /// 设备页入口：弹“设备连接信息”（与抽屉、插件页同一个 ComputerPluginSheet），
+  /// 设备页入口：弹“设备连接信息”（与抽屉、组件页同一个 ComputerPluginSheet），
   /// 关闭后立即回读状态，避免摘要停在旧值。
   Future<void> openComputerConnection() async {
     await showDialog<void>(
@@ -386,7 +419,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
               openPluginPage: () {
                 Navigator.of(context).push(MaterialPageRoute<void>(
                     builder: (_) => Scaffold(
-                        appBar: AppBar(title: const Text('本机插件')),
+                        appBar: AppBar(title: const Text('本机组件')),
                         body: const CatalogPage(plugin: true, revision: 0))));
               },
             ));
@@ -497,7 +530,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
       BuildContext context, String title, String hint, String address) {
     final muted = TextStyle(
         fontSize: 12,
-        color: Theme.of(context).colorScheme.onSurface.withOpacity(.6));
+        color: Theme.of(context).colorScheme.onSurface.withValues(alpha: .6));
     final available = address.isNotEmpty && !address.startsWith('<');
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Text(title,
@@ -524,16 +557,11 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
 
   /// 标准 AI 客户端接入指引。原来只给一个开关和地址，用户还得自己查客户端
   /// 该怎么填；这里提供真实地址、端点路径和配置示例。
-  Widget _clientSection(BuildContext context) {
-    // 与上面的地址块同源：mcpState 现在就会回 port/localUrl/lanUrl。
+  Widget _clientSection(BuildContext context, String localUrl, String lan) {
     final running = error == null && mcpRunning;
     final available = error == null && mcpSwitchOn;
     final stale = mcpStale;
     final port = mcpPort;
-    // 宿主 URL 已带 /mcp：直接显示，不再追加；空/占位符时退到本机地址（只补一个 /mcp）。
-    final lan = _mcpLanUrlOf(state, port);
-    final local = _usableMcpUrl(state['localUrl']);
-    final localUrl = local.isNotEmpty ? local : 'http://127.0.0.1:$port/mcp';
     final primary = lan.isNotEmpty ? lan : localUrl;
     final primaryLabel = lan.isNotEmpty ? '局域网' : '本机';
     String configFor(String url) => const JsonEncoder.withIndent('  ').convert({
@@ -545,7 +573,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
     final localConfig = configFor(localUrl);
     final muted = TextStyle(
         fontSize: 12,
-        color: Theme.of(context).colorScheme.onSurface.withOpacity(.6));
+        color: Theme.of(context).colorScheme.onSurface.withValues(alpha: .6));
     return GlassSurface(
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Row(children: [
@@ -567,14 +595,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                       : '服务已停止；开启后地址才会生效。',
           style: const TextStyle(fontSize: 13)),
       const SizedBox(height: 4),
-      Text('$_mcpProtocolLabel · 端点 POST /mcp（JSON-RPC 2.0）· 无需访问令牌。',
-          style: muted),
-      const SizedBox(height: 4),
-      Text(
-          '${(state['toolCount'] as num?)?.toInt() ?? _mcpPublicToolCount} 个公开工具，覆盖脚本、工作区、任务、'
-          '设备信息和三引擎。常用：run_script（wait=true 返回真实输出与错误）、wait_execution、'
-          'get_mcp_log、check_syntax、get_ui_layout、capture_screen；'
-          '后两者需要无障碍服务运行中，不可用时会直接说明原因。',
+      Text('$_mcpProtocolLabel · ${mcpProfile.label} POST ${mcpProfile.path}',
           style: muted),
       const SizedBox(height: 12),
       SelectableText(available ? primary : '开启服务后显示实际地址（默认端口 8765）',
@@ -614,7 +635,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
           padding: const EdgeInsets.all(10),
           decoration: BoxDecoration(
               color:
-                  Theme.of(context).colorScheme.surfaceVariant.withOpacity(.4),
+                  Theme.of(context).colorScheme.surfaceContainerHighest.withValues(alpha: .4),
               borderRadius: BorderRadius.circular(8)),
           child: SelectableText(config,
               style: const TextStyle(
@@ -645,11 +666,10 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
     // 心跳过期但进程仍在时，地址通常仍可用；UI 保留地址但明确标注未确认。
     final endpointsAvailable = running || (stale && mcpLiveRunning);
     final heartbeat = mcpHeartbeatText;
-    // 宿主返回的 localUrl/lanUrl 已带 /mcp：直接显示不追加；空/占位符视为未获取。
-    final lanUrl = _mcpLanUrlOf(state, port);
+    final lanUrl = mcpProfile.address(_mcpLanUrlOf(state, port));
     final hostLocalUrl = _usableMcpUrl(state['localUrl']);
-    final localUrl =
-        hostLocalUrl.isNotEmpty ? hostLocalUrl : 'http://127.0.0.1:$port/mcp';
+    final localUrl = mcpProfile.address(
+        hostLocalUrl.isNotEmpty ? hostLocalUrl : 'http://127.0.0.1:$port/mcp');
     // USB 转发提示里的端口跟本机地址保持一致，避免两处对不上。
     final parsedForwardPort = Uri.tryParse(localUrl)?.port ?? 0;
     final forwardPort = parsedForwardPort > 0 ? parsedForwardPort : port;
@@ -710,7 +730,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                         color: Theme.of(context)
                             .colorScheme
                             .onSurface
-                            .withOpacity(.6))),
+                            .withValues(alpha: .6))),
                 Padding(
                     padding: const EdgeInsets.only(top: 8, bottom: 10),
                     child: Row(
@@ -721,7 +741,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                               color: Theme.of(context)
                                   .colorScheme
                                   .onSurface
-                                  .withOpacity(.6)),
+                                  .withValues(alpha: .6)),
                           const SizedBox(width: 6),
                           Expanded(
                               child: Text('无需访问令牌。电脑使用局域网地址，USB 连接可使用本机地址。',
@@ -731,9 +751,26 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                                       color: Theme.of(context)
                                           .colorScheme
                                           .onSurface
-                                          .withOpacity(.6))))
+                                          .withValues(alpha: .6))))
                         ])),
-                // 两个地址分别说明用途：局域网给同一 WiFi 下的电脑，本机配合 USB 转发。
+                Wrap(
+                    spacing: 8,
+                    children: _McpConnectionProfile.values
+                        .map((profile) => ChoiceChip(
+                            key: ValueKey('mcp-profile-${profile.name}'),
+                            label: Text(profile.label),
+                            selected: mcpProfile == profile,
+                            onSelected: (_) => setState(() => mcpProfile = profile)))
+                        .toList()),
+                Padding(
+                    padding: const EdgeInsets.only(top: 4, bottom: 10),
+                    child: Text(
+                        mcpProfile == _McpConnectionProfile.core
+                            ? '加载常用工具，减少 AI 客户端的上下文用量。'
+                            : '加载全部工具，兼容只读取文本结果的客户端。',
+                        style: TextStyle(
+                            fontSize: 12,
+                            color: Theme.of(context).colorScheme.onSurfaceVariant))),
                 // 心跳过期但进程仍在时保留地址，同时由上方状态明确标注未确认。
                 if (endpointsAvailable && error == null) ...[
                   if (lanUrl.isNotEmpty)
@@ -749,7 +786,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                                 color: Theme.of(context)
                                     .colorScheme
                                     .onSurface
-                                    .withOpacity(.6)))),
+                                    .withValues(alpha: .6)))),
                   const SizedBox(height: 10),
                   _address(
                       context,
@@ -817,13 +854,15 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                         if (computerDetail != null)
                           Padding(
                               padding: const EdgeInsets.only(top: 2),
+                              // task-152：统一成副标题样式（原 11 号裸小字 ✗）：与状态行同级、最多两行省略
                               child: Text(computerDetail,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
-                                      fontSize: 11,
+                                      fontSize: 13,
                                       color: Theme.of(context)
                                           .colorScheme
-                                          .onSurface
-                                          .withOpacity(.6)))),
+                                          .onSurfaceVariant))),
                       ]),
                   trailing: computerLoading
                       ? const SizedBox(
@@ -869,7 +908,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                 const Divider(height: 18),
                 const Text(
                     '无障碍关闭后会保持关闭，不再后台自动补回。需要控件操作时，'
-                    '可手动开启，或点击 Shizuku 启动/下方修复按钮。',
+                    '可手动开启，或通过所选权限后端启动/下方修复按钮恢复。',
                     style: TextStyle(fontSize: 12, height: 1.5)),
                 const SizedBox(height: 6),
                 Align(
@@ -891,7 +930,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
               ])),
           const SizedBox(height: 6),
           // 接入指引放在权限之后：先看系统授权状态，再看怎么接客户端。
-          _clientSection(context),
+          _clientSection(context, localUrl, lanUrl),
           const SizedBox(height: 6),
           GlassSurface(
               child: ExpansionTile(

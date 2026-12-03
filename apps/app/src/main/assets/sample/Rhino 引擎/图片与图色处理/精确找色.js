@@ -1,15 +1,16 @@
 "rhino";
-if (!requestScreenCapture()) {
-    toast("请求截图失败");
-    stop();
-}
-var img = captureScreen();
-toastLog("开始找色");
-//0x1d75b3为编辑器默认主题蓝色字体(if, var等关键字)的颜色
-//找到颜色与0x1d75b3完全相等的颜色
-var point = findColorEquals(img, 0x006699);
-if (point) {
-    toastLog("x = " + point.x + ", y = " + point.y);
-} else {
-    toastLog("没有找到");
+// 绘制一块纯色，再查找第一个完全相同的像素。
+var canvas = new Canvas(64, 48);
+canvas.drawColor(colors.parseColor("#f8fafc"));
+var paint = new Paint();
+paint.setColor(colors.parseColor("#006699"));
+canvas.drawRect(12, 8, 24, 20, paint);
+
+var image = canvas.toImage();
+try {
+    var point = images.findColorEquals(image, "#006699");
+    if (!point) throw new Error("未找到示例色块");
+    toastLog("精确找色命中 (" + point.x + ", " + point.y + ")");
+} finally {
+    image.recycle();
 }

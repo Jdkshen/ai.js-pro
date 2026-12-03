@@ -1,67 +1,71 @@
-<html>
-
+<!doctype html>
+<html lang="zh-CN">
 <head>
-</head>
-
-<body>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>文件浏览器</title>
-    <h1 id="title">加载中...</h1>
-    <table id="files">
-    </table>
-
+    <style>
+        :root { color-scheme: light dark; }
+        body { margin: 0; padding: 16px; font: 16px system-ui, sans-serif; }
+        h1 { font-size: 20px; margin: 10px 0; overflow-wrap: anywhere; }
+        button { font: inherit; color: inherit; padding: 10px; cursor: pointer; }
+        ul { list-style: none; margin: 0; padding: 0; }
+        li { border-bottom: 1px solid GrayText; padding: 10px 0; }
+        li button { width: 100%; text-align: left; overflow-wrap: anywhere; }
+        p { overflow-wrap: anywhere; }
+    </style>
+</head>
+<body>
+    <button id="up" hidden>上一级</button>
+    <h1 id="directory">共享存储</h1>
+    <p id="status" role="status"></p>
+    <ul id="files"></ul>
     <script src="autojs://sdk/v1.js"></script>
     <script>
-        let title = document.getElementById('title');
-        let table = document.getElementById('files');
-        let currentDir;
+        const title = document.getElementById('directory');
+        const files = document.getElementById('files');
+        const statusMessage = document.getElementById('status');
+        const up = document.getElementById('up');
+        let parentDir = null;
+        let revision = 0;
 
-        changeDir('/sdcard');
-
-        // 在返回键/返回手势时，返回上一级目录
-        $autojs.handle('go-back', () => {
-            const i = currentDir.lastIndexOf('/');
-            if (i <= 0) {
-                $autojs.invoke('finish');
-                return;
-            }
-            changeDir(currentDir.substring(0, i));
-            return currentDir;
-        });
-
-        function changeDir(dir) {
-            currentDir = dir;
-
-            title.innerText = dir;
-            $autojs.invoke('listFiles', {
-                path: dir
-            }).then((files) => {
-                setFiles(dir, files);
-            }).catch(showError);
+        function goBack() {
+            return parentDir ? browse(parentDir) : $autojs.invoke('finish');
         }
 
-        function setFiles(dir, files) {
-            table.innerHTML = "";
-            let i = 0;
-            files.forEach(file => {
-                let row = table.insertRow(i);
-                if (file.type === "dir") {
-                    row.innerHTML = `<td><p style="color: blue;"><u>${file.name}</u></p></td>`;
-                    row.onclick = () => {
-                        if (file.type === 'dir') {
-                            changeDir(file.path);
-                        }
-                    };
-                } else {
-                    row.innerHTML = `<td><p>${file.name}</p></td>`;
+        async function browse(dir) {
+            const request = ++revision;
+            statusMessage.textContent = '正在读取文件夹…';
+            try {
+                const listing = await $autojs.invoke('listFiles', { path: dir });
+                if (request !== revision) return;
+                parentDir = listing.parent;
+                title.textContent = listing.path;
+                up.hidden = !parentDir;
+                const rows = document.createDocumentFragment();
+                for (const entry of listing.files) {
+                    const li = document.createElement('li');
+                    if (entry.type === 'dir') {
+                        const button = document.createElement('button');
+                        button.textContent = entry.name + '/';
+                        button.onclick = () => browse(entry.path);
+                        li.appendChild(button);
+                    } else {
+                        li.textContent = entry.name;
+                    }
+                    rows.appendChild(li);
                 }
-                i++;
-            });
+                files.textContent = '';
+                files.appendChild(rows);
+                statusMessage.textContent = listing.files.length ? '' : '此文件夹为空';
+            } catch (error) {
+                if (request === revision) statusMessage.textContent = String(error);
+            }
         }
 
-        function showError(err) {
-            table.innerText = err.toString();
-        }
+        up.onclick = goBack;
+        $autojs.handle('go-back', goBack);
+        browse('/sdcard');
     </script>
 </body>
-
 </html>

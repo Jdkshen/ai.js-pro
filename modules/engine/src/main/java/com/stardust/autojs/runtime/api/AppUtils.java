@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
+import androidx.annotation.Keep;
 import androidx.annotation.Nullable;
 import androidx.localbroadcastmanager.content.LocalBroadcastManager;
 
@@ -17,8 +18,11 @@ import com.stardust.util.IntentUtil;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 
+import org.mozilla.javascript.Scriptable;
+
 import java.lang.ref.WeakReference;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Created by Stardust on 2017/4/2.
@@ -29,8 +33,8 @@ public class AppUtils {
     private Context mContext;
     private volatile WeakReference<Activity> mCurrentActivity = new WeakReference<>(null);
     /**
-     * Auto.js Pro 的 top activity：与 currentActivity 不同——它在重叠 Activity 切换时不被
-     * pause 清空，只在被记录的 Activity 被销毁时置空（见 AutoJs 的生命周期回调）。
+     * AI.js Pro 的 top activity：与 currentActivity 不同——它在重叠 Activity 切换时不被
+     * pause 清空，只在被记录的 Activity 被销毁时置空（见 AI.js Pro 的生命周期回调）。
      */
     private volatile WeakReference<Activity> mTopActivity = new WeakReference<>(null);
     private final String mFileProviderAuthority;
@@ -112,7 +116,7 @@ public class AppUtils {
     }
 
     /**
-     * Auto.js Pro 的 `app.getApkInfo(path)`：解析 APK 文件返回 PackageInfo。
+     * AI.js Pro 的 `app.getApkInfo(path)`：解析 APK 文件返回 PackageInfo。
      * 已补上 sourceDir/publicSourceDir，因此 `apkInfo.applicationInfo.label`、
      * `apkInfo.applicationInfo.loadIcon(pm)` 都能直接拿到。
      *
@@ -132,7 +136,7 @@ public class AppUtils {
     }
 
     /**
-     * Android 的 ApplicationInfo 只有 `loadLabel(pm)`，而 Auto.js Pro 的脚本习惯直接读
+     * Android 的 ApplicationInfo 只有 `loadLabel(pm)`，而 AI.js Pro 的脚本习惯直接读
      * `applicationInfo.label`；这里给 applicationInfo 挂上一个带 `getLabel()` 的子类。
      */
     public static class LabeledApplicationInfo extends ApplicationInfo {
@@ -188,7 +192,7 @@ public class AppUtils {
     }
 
     /**
-     * Auto.js Pro 的同名方法：返回当前 top Activity（无则为 null）。
+     * AI.js Pro 的同名方法：返回当前 top Activity（无则为 null）。
      * 语义与 Pro 一致：created/resumed/started 时更新，仅在其被销毁时清空。
      */
     @ScriptInterface
@@ -197,14 +201,14 @@ public class AppUtils {
     }
 
     /**
-     * Auto.js Pro 的同名方法（内部注入用，脚本可调）。
+     * AI.js Pro 的同名方法（内部注入用，脚本可调）。
      */
     public void setTopActivity(Activity activity) {
         mTopActivity = new WeakReference<>(activity);
     }
 
     /**
-     * Auto.js Pro 的 app.getPathFromUri(uri)：把 content:// 等 Uri 解析为文件路径（失败为 null）。
+     * AI.js Pro 的 app.getPathFromUri(uri)：把 content:// 等 Uri 解析为文件路径（失败为 null）。
      */
     @Nullable
     @ScriptInterface
@@ -265,6 +269,55 @@ public class AppUtils {
         if (path == null)
             throw new NullPointerException("path == null");
         IntentUtil.viewFile(mContext, path, mFileProviderAuthority);
+    }
+
+    /**
+     * app.viewFile(path, {fresh:true}) 的 Rhino 入口。
+     *
+     * <p>无第二参时仍走上面的旧方法；带 options 时返回 ViewerResult：
+     * Rhino 可读 getter（viewerKey/fallback/fallbackReason/opened/path），复制失败会回退原路径并标记。
+     */
+    @Keep
+    @ScriptInterface
+    public IntentUtil.ViewerResult viewFile(String path, Object options) {
+        if (path == null)
+            throw new NullPointerException("path == null");
+        boolean fresh = parseFreshOption(options);
+        return IntentUtil.viewFileResult(mContext, path, null, mFileProviderAuthority, fresh);
+    }
+
+    private static boolean parseFreshOption(Object options) {
+        if (options == null) {
+            throw new IllegalArgumentException("app.viewFile 第二参 options 必须是对象，例如 {fresh:true}");
+        }
+        Object value = null;
+        if (options instanceof Scriptable) {
+            Scriptable scriptable = (Scriptable) options;
+            value = ScriptableObjectGet(scriptable, "fresh");
+            if (value == null || value == Scriptable.NOT_FOUND) {
+                return false;
+            }
+        } else if (options instanceof Map) {
+            Map<?, ?> map = (Map<?, ?>) options;
+            if (!map.containsKey("fresh")) {
+                return false;
+            }
+            value = map.get("fresh");
+        } else {
+            throw new IllegalArgumentException("app.viewFile 第二参 options 必须是对象，例如 {fresh:true}");
+        }
+        if (!(value instanceof Boolean)) {
+            throw new IllegalArgumentException("app.viewFile 的 options.fresh 必须是布尔值");
+        }
+        return (Boolean) value;
+    }
+
+    private static Object ScriptableObjectGet(Scriptable scriptable, String key) {
+        try {
+            return org.mozilla.javascript.ScriptableObject.getProperty(scriptable, key);
+        } catch (Throwable ignored) {
+            return Scriptable.NOT_FOUND;
+        }
     }
 
     @ScriptInterface

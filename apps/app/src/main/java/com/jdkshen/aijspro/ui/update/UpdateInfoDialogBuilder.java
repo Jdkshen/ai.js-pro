@@ -149,13 +149,15 @@ public class UpdateInfoDialogBuilder extends MaterialDialog.Builder {
     private void directlyDownload(VersionInfo info) {
         final File updateDirectory = new File(getContext().getCacheDir(), "updates");
         final String path = new File(updateDirectory, "AI-js-Pro.apk").getPath();
-        GitHubUpdateProxy.downloadWithFallback(info.downloadUrl,
-                        url -> DownloadManager.getInstance().downloadWithProgress(getContext(), url, path))
+        GitHubUpdateProxy.downloadFromSources(info.downloadCandidates(),
+                        url -> Observable.defer(() -> DownloadManager.getInstance()
+                                .downloadWithProgress(getContext(), url, path))
                 .subscribeOn(AndroidSchedulers.mainThread())
                 .flatMap(file -> Observable.fromCallable(() -> UpdatePackageVerifier.verify(
                                 getContext().getApplicationContext(), file, info.versionCode,
                                 info.downloadDigest))
-                        .subscribeOn(Schedulers.io()))
+                        .subscribeOn(Schedulers.io())))
+                .subscribeOn(AndroidSchedulers.mainThread())
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(file -> IntentUtil.installApkOrToast(getContext(), file.getPath(), AppFileProvider.AUTHORITY),
                         error -> {

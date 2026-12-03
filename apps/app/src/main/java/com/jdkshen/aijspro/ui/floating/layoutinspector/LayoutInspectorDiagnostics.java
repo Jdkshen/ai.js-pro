@@ -3,12 +3,11 @@ package com.jdkshen.aijspro.ui.floating.layoutinspector;
 import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
-import android.view.ContextThemeWrapper;
 import android.widget.Toast;
 
 import com.afollestad.materialdialogs.MaterialDialog;
 import com.jdkshen.aijspro.R;
-import com.jdkshen.aijspro.theme.dialog.ThemeColorMaterialDialogBuilder;
+import com.jdkshen.aijspro.ui.floating.FloatingUiStyle;
 import com.stardust.app.DialogUtils;
 import com.stardust.util.ClipboardUtil;
 import com.stardust.view.accessibility.LayoutInspector;
@@ -26,12 +25,12 @@ public final class LayoutInspectorDiagnostics {
         }
         if (sDialog != null) sDialog.dismiss();
         final String report = inspector.getCaptureLog();
-        Context themed = new ContextThemeWrapper(context, R.style.AppTheme);
-        MaterialDialog dialog = new ThemeColorMaterialDialogBuilder(themed)
+        Context themed = FloatingUiStyle.context(context);
+        MaterialDialog dialog = FloatingUiStyle.dialogBuilder(themed)
                 .title(R.string.text_layout_inspector_diagnostics)
                 .content(report)
                 .positiveText(R.string.text_layout_inspector_copy_log)
-                .negativeText(R.string.cancel)
+                .negativeText("关闭")
                 .onPositive((d, which) -> {
                     ClipboardUtil.setClip(themed, report);
                     Toast.makeText(themed, R.string.text_already_copy_to_clip, Toast.LENGTH_SHORT).show();
@@ -40,8 +39,13 @@ public final class LayoutInspectorDiagnostics {
                     if (sDialog == d) sDialog = null;
                 })
                 .build();
-        if (dialog.getContentView() != null) dialog.getContentView().setTextIsSelectable(true);
+        if (dialog.getContentView() != null) {
+            dialog.getContentView().setTextIsSelectable(true);
+            dialog.getContentView().setTextSize(FloatingUiStyle.BODY_SP);
+        }
         sDialog = dialog;
+        FloatingUiStyle.prepareDialog(dialog);
         DialogUtils.showDialog(dialog);
+        FloatingUiStyle.applyDialog(dialog);
     }
 }

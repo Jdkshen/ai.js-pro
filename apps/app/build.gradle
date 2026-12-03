@@ -153,6 +153,11 @@ if (flutterPocEnabled && !flutterPocPayload.isDirectory()) {
 }
 
 android {
+    testOptions {
+        unitTests {
+            returnDefaultValues = true   // android.util.Log 等桩方法返回默认值（NativeProjectStagingTest 需要）
+        }
+    }
     namespace 'com.jdkshen.aijspro'
     compileSdkVersion versions.compile
     buildToolsVersion versions.buildTool
@@ -234,8 +239,23 @@ android {
         // resources/new_api_database.ser，运行期 D8 不会读取它；排除后 APK 少约 2.9 MB。
         // 若将来真的要跑 R8（shrink/API modeling），删掉这条 exclude。
         resources {
-            excludes += ['resources/new_api_database.ser']
+            // task-98：ANTLR 3 **工具**的代码生成模板（org/antlr/codegen/templates/**，十余种目标
+            // 语言的 .stg，约 0.7 MiB 未压缩）运行期零命中 —— 全仓 org.antlr.codegen / stringtemplate
+            // 无调用点，我们只用 org.antlr.runtime（Node24DirectDexGenerator 的 import）。
+            // 只排 codegen，**保留 org/antlr/runtime 类**（它们在 dex 里，由 R8 保留规则守着）。
+            excludes += ['resources/new_api_database.ser', 'frameworks/**', 'org/antlr/codegen/**']
         }
+        // task-131 第 2 步：主程序不再内建 OCR（用户口径「OCR 彻底剥离成插件」）。
+        // mlkit 的库/模型由 Gradle 依赖（modules/engine 的 text-recognition-chinese AAR）带入，
+        // 仓库里没有可搬的源 ⇒ 这里**只从打包里排除**（代码仍可编译；backend=mlkit 走既有点名错误）。
+        // ppocr 的 lib 与 5 个模型已从宿主「搬家」到 plugins/ocr-plugin/payload/**（见该目录与锁文件）。
+        jniLibs {
+            excludes += ['**/libmlkit_google_ocr_pipeline.so', '**/libppocr.so']
+        }
+    }
+    androidResources {
+        // 同上：mlkit 的 42 个模型目录不再随主程序分发（aapt 按**文件/目录名**匹配）。
+        ignoreAssetsPattern = '!mlkit-google-ocr-models'
     }
 
     configurations.all {
@@ -596,6 +616,37 @@ repositories {
     }
 }
 
+// ARSCLib's desktop JAR bundles Android/XML Pull API definitions. Those names are
+// supplied by Android's boot class path: treating them as program types lets R8
+// incorrectly replace framework XmlResourceParser results with null. Keep the
+// resource implementation, but never feed its platform stubs to Android/R8.
+configurations {
+    toolkitArscUpstream {
+        canBeConsumed = false
+        canBeResolved = true
+        transitive = false
+    }
+}
+def sanitizeToolkitArsc = tasks.register('sanitizeToolkitArsc', Jar) {
+    archiveFileName.set('ARSCLib-1.4.0-android.jar')
+    destinationDirectory.set(layout.buildDirectory.dir('generated/toolkit-libs'))
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+    from({ zipTree(configurations.toolkitArscUpstream.singleFile) })
+    exclude 'android/**', 'org/xmlpull/v1/**'
+    exclude 'META-INF/*.SF', 'META-INF/*.RSA', 'META-INF/*.DSA', 'META-INF/*.EC'
+}
+def verifyToolkitAndroidApis = tasks.register('verifyToolkitAndroidApis', Exec) {
+    dependsOn sanitizeToolkitArsc
+    inputs.file(sanitizeToolkitArsc.flatMap { it.archiveFile })
+    inputs.file(rootProject.file('tools/check-android-platform-shadowing.py'))
+    doFirst {
+        commandLine pythonExecutable, rootProject.file('tools/check-android-platform-shadowing.py').absolutePath,
+                sanitizeToolkitArsc.get().archiveFile.get().asFile.absolutePath
+    }
+}
+tasks.named('preBuild').configure { dependsOn verifyToolkitAndroidApis }
+
 dependencies {
     // The app-wide Compose compiler also runs for the non-pilot variants.
     implementation 'androidx.compose.runtime:runtime:1.7.6'
@@ -682,7 +733,20 @@ dependencies {
     // fails the first QuickJS run with NoClassDefFoundError (ProxyObject/NativeObject).
     liteImplementation project(':rhino-language')
     implementation 'dev.rikka.shizuku:provider:11.0.3'
+    // vd 虚拟屏：UserService 绑定需要 api + aidl（provider 已在）
+    implementation 'dev.rikka.shizuku:api:11.0.3'
+    implementation 'dev.rikka.shizuku:aidl:11.0.3'
     implementation project(':apkbuilder')
+    // APK tools reuse the engine's pinned DEX implementation; resources stay pure Java.
+    implementation 'com.android.tools.build:apksig:8.6.1'
+    implementation 'org.smali:dexlib2:2.5.2'
+    implementation 'org.smali:baksmali:2.5.2'
+    implementation 'org.smali:smali:2.5.2'
+    toolkitArscUpstream 'io.github.reandroid:ARSCLib:1.4.0'
+    implementation files(sanitizeToolkitArsc.flatMap { it.archiveFile }).builtBy(sanitizeToolkitArsc)
+    // Plain JVM tests need the real API; the Android APK uses the boot API.
+    testImplementation 'xmlpull:xmlpull:1.1.3.1'
+    implementation 'com.google.re2j:re2j:1.8'
     if (flutterPocEnabled) {
         // Embedding and engine are pinned together in flutter-payload-base/runtime.json.
         // release 也必须是同一份 classes-only embedding + 同一套运行时依赖；只在 debug
@@ -926,6 +990,8 @@ def quickJsNativeSources = [
         'quickjs_jni.cpp',
         'native_frame_store.cpp',
         'native_frame_store.h',
+        'color_scan.h',
+        'native_color_scan.cpp',
         'xiangqi_board_detector.cpp',
         'xiangqi_board_detector.h',
         'script_crypto.c',
@@ -936,10 +1002,10 @@ def quickJsNativeSources = [
 ].collect { new File(quickJsNativeSourceDir, it) }
 def quickJsNativeLibraries = ['armeabi-v7a', 'arm64-v8a', 'x86'].collectMany { abi ->
     def names = ['libquickjs_jni.so', 'libaijscrypto.so']
-    if (abi == 'arm64-v8a') {
-        // PP-OCR（ncnn）只随包 arm64-v8a，其余 ABI 由 Java 侧回退到 ML Kit。
-        names += 'libppocr.so'
-    }
+    // task-131 第 2 步：libppocr.so 已从宿主「搬家」到 plugins/ocr-plugin/payload/lib/arm64-v8a/
+    // （由 OCR 插件提供；主程序/模板不再内建 OCR ⇒ 不再要求宿主 jniLibs 里存在它）。
+    // native 源仍在 modules/engine/src/main/cpp/ppocr/**，供插件载荷重建使用。
+    // 未装插件时 $ocr 走既有点名错误（不是崩溃）。
     names.collect { rootProject.file("modules/engine/src/main/jniLibs/${abi}/${it}") }
 }
 
@@ -965,6 +1031,51 @@ tasks.register('verifyQuickJsNativeLibrariesFresh') {
     }
 }
 
+// MCP 工具进程用的 Capstone JNI：源码/构建脚本/产物三者必须与 lock 一致，防止把旧 .so
+// 打进包（构建脚本只能在真机上跑，所以这里只校验哈希，不重编）。
+def toolkitNativeDir = file('src/main/toolkit-native')
+def toolkitNativeLib = file('src/main/jniLibs/arm64-v8a/libaijs_binarytools.so')
+def toolkitNativeLock = new File(toolkitNativeDir, 'binary-tools.lock.json')
+def toolkitNativeRecipe = rootProject.file('tools/build-toolkit-native.py')
+
+tasks.register('verifyToolkitNativeFresh') {
+    group = 'verification'
+    description = 'Fail packaging when the Capstone JNI library does not match its lock or sources.'
+    inputs.files(new File(toolkitNativeDir, 'binary_tools.cpp'), toolkitNativeLock, toolkitNativeLib, toolkitNativeRecipe)
+
+    doLast {
+        if (!toolkitNativeLib.isFile()) {
+            throw new GradleException('Missing toolkit native library: ' + toolkitNativeLib +
+                    ' — run tools/build-toolkit-native.py on an authorized arm64 device.')
+        }
+        def lock = new groovy.json.JsonSlurper().parse(toolkitNativeLock)
+        def digest = { File target ->
+            def md = java.security.MessageDigest.getInstance('SHA-256')
+            target.withInputStream { stream ->
+                byte[] buffer = new byte[65536]
+                int read
+                while ((read = stream.read(buffer)) > 0) { md.update(buffer, 0, read) }
+            }
+            md.digest().encodeHex().toString()
+        }
+        def problems = []
+        [['sourceSha256', new File(toolkitNativeDir, 'binary_tools.cpp')],
+         ['recipeSha256', toolkitNativeRecipe],
+         ['librarySha256', toolkitNativeLib]].each { entry ->
+            def actual = digest(entry[1])
+            if (lock[entry[0]] != actual) problems << (entry[0] + ' mismatch: lock=' + lock[entry[0]] + ' actual=' + actual)
+        }
+        if (lock['capstoneSha256'] != '240ebc834c51aae41ca9215d3190cc372fd132b9c5c8aa2d5f19ca0c325e28f9') {
+            problems << 'Capstone pin changed without a native rebuild'
+        }
+        if (!problems.isEmpty()) {
+            throw new GradleException('Toolkit native library is stale; rebuild it with ' +
+                    'tools/build-toolkit-native.py on an authorized arm64 device:\n - ' +
+                    problems.join('\n - '))
+        }
+    }
+}
+
 tasks.matching { it.name == 'preBuild' }.configureEach {
     dependsOn tasks.named('prepareXiangqiRelease')
     dependsOn tasks.named('verifyBundledSamplesNoNode')
@@ -973,6 +1084,7 @@ tasks.matching { it.name == 'preBuild' }.configureEach {
     dependsOn tasks.named('verifyCommonEngineSamples')
     dependsOn tasks.named('verifyBundledFindImageAssets')
     dependsOn tasks.named('verifyQuickJsNativeLibrariesFresh')
+    dependsOn tasks.named('verifyToolkitNativeFresh')
     dependsOn tasks.named('verifyImGuiFontSubset')
 }
 
@@ -1143,15 +1255,52 @@ tasks.register("verifySlimPackagingTemplate") {
                 }
                 return false
             }
-            def name = "com.stardust.autojs.inrt"
+            // dev-1413 修：这里原先写死 "com.stardust.autojs.inrt"，而 :inrt 早已改名
+            // com.jdkshen.aijspro.inrt（apps/inrt/build.gradle 的 applicationId），于是断言恒不命中、
+            // 每次只打一条 warn —— 检查形同虚设。改成从 :inrt 的 build.gradle 读 applicationId
+            // （单一事实来源，再次改名也不会哑），读不到才退回当前已知值。
+            def name = "com.jdkshen.aijspro.inrt"
+            def inrtBuildGradle = file("../inrt/build.gradle")
+            if (inrtBuildGradle.isFile()) {
+                def applicationIdMatcher = (inrtBuildGradle.text =~ /applicationId\s+["']([^"']+)["']/)
+                if (applicationIdMatcher.find()) {
+                    name = applicationIdMatcher.group(1)
+                } else {
+                    logger.warn("C-PKG: no applicationId in " + inrtBuildGradle + "; fallback " + name)
+                }
+            } else {
+                logger.warn("C-PKG: " + inrtBuildGradle + " not found; fallback " + name)
+            }
             boolean packageFound = containsBytes(manifestBytes, name.getBytes("UTF-8"))
                     || containsBytes(manifestBytes, name.getBytes("UTF-16LE"))
             if (!packageFound) {
                 // ASCII 日志：Windows 控制台/构建日志编码可能是 GBK，中文 warn 会乱码；
                 // 包名找不到只 warn 不阻断（大小/entry/lib 已硬校验），中文原因留在异常里。
-                logger.warn("C-PKG: package name not found in AXML string pool, skip package check; "
+                // dev-1413：warn 里带上期望包名与扫描字节数，避免"打了一条看不懂的 warn"。
+                logger.warn("C-PKG: expected package " + name + " not found in AXML string pool ("
+                        + manifestBytes.length + " bytes scanned, UTF-8/UTF-16LE); "
                         + "size/entries/lib checks passed")
             }
+            // task-98：① ANTLR 工具模板必须 0 条（packagingOptions 的 resources.excludes 生效）；
+            // ② org/antlr/runtime 的类必须仍在 dex（Node24DirectDexGenerator 依赖它，别把 ANTLR 整包排掉）。
+            def antlrCodegen = names.findAll { it.startsWith("org/antlr/codegen/") }
+            if (!antlrCodegen.isEmpty()) {
+                throw new GradleException("瘦身模板仍含 ANTLR codegen 模板 " + antlrCodegen.size()
+                        + " 条（task-98 的 excludes 已加，但模板是签入的二进制 ⇒ 先重建："
+                        + ".\tools\build-slim-template.ps1）：" + antlrCodegen.take(3))
+            }
+            // Lead 修（dev-1462）：原来只扫 names.find（= classes.dex），但 ANTLR runtime 实际落在
+            // classes4.dex（实测 classes.dex/-2/-3 均 -1、classes4.dex 命中）⇒ 必须扫**所有** classes*.dex。
+            def dexBytesList = []
+            names.findAll { it.startsWith("classes") && it.endsWith(".dex") }.each { d ->
+                dexBytesList.add(zip.getInputStream(zip.getEntry(d)).getBytes())
+            }
+            def dexHasMarker = dexBytesList.any { containsBytes(it, "org/antlr/runtime".getBytes("UTF-8")) }
+            if (dexBytesList.isEmpty() || !dexHasMarker) {
+                throw new GradleException("瘦身模板 dex 里找不到 org/antlr/runtime（Node24DirectDexGenerator 依赖它）；"
+                        + "别把 ANTLR 整包排除，只排 org/antlr/codegen/**")
+            }
+            logger.lifecycle("C-PKG: antlr runtime pinned in dex, codegen templates=" + antlrCodegen.size())
             logger.lifecycle("C-PKG: slim template OK size=" + size + " entries=" + names.size()
                     + " package=" + (packageFound ? name : "unverified")
                     + " general=" + json.general.size() + " opencv=" + json.opencv.size()

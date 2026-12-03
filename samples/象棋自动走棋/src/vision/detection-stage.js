@@ -73,7 +73,7 @@ function normalize(raw, box) {
     const offsetX = box ? box.x : 0;
     const offsetY = box ? box.y : 0;
     for (let i = 0; i < (raw ? raw.length : 0); i++) {
-        const item = raw[i];
+        let item = raw[i];
         if (!item) {
             continue;
         }
@@ -90,7 +90,7 @@ function normalize(raw, box) {
         if (!isFinite(x) || !isFinite(y)) {
             continue;
         }
-        const bounds = item.bounds || {};
+        let bounds = item.bounds || {};
         list.push({
             label: item.label,
             classId: item.classId,

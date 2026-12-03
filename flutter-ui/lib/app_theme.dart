@@ -34,7 +34,9 @@ class AppTheme {
     // Supply its legacy fields too, with an opaque tint so the canvas behind
     // a glass card cannot change the selected color.
     final selectedChip = Color.alphaBlend(
-        scheme.primary.withValues(alpha: .16), scheme.surface);
+      scheme.primary.withValues(alpha: .16),
+      scheme.surface,
+    );
     final foreground = WidgetStateProperty.resolveWith<Color>(
       (states) =>
           states.contains(WidgetState.disabled) ? disabled : scheme.primary,
@@ -64,10 +66,18 @@ class AppTheme {
       foregroundColor: filledForeground,
       backgroundColor: filledBackground,
       overlayColor: overlay(scheme.onPrimary),
+      minimumSize: const WidgetStatePropertyAll(Size(48, 44)),
+      shape: WidgetStatePropertyAll(
+        RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      ),
     );
     final plain = ButtonStyle(
       foregroundColor: foreground,
       overlayColor: overlay(scheme.primary),
+      minimumSize: const WidgetStatePropertyAll(Size(44, 44)),
+      shape: WidgetStatePropertyAll(
+        RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      ),
     );
     final selectedFill = WidgetStateProperty.resolveWith<Color>((states) {
       if (states.contains(WidgetState.disabled)) return disabled;
@@ -89,6 +99,32 @@ class AppTheme {
       appBarTheme: const AppBarTheme(
         backgroundColor: Colors.transparent,
         elevation: 0,
+      ),
+      cardTheme: CardThemeData(
+        elevation: 0,
+        color: scheme.surface,
+        margin: const EdgeInsets.symmetric(vertical: 6),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(18),
+          side: BorderSide(color: scheme.outlineVariant.withValues(alpha: .55)),
+        ),
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        fillColor: scheme.surfaceContainerHighest.withValues(alpha: .45),
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 14,
+          vertical: 14,
+        ),
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: BorderSide(color: scheme.outlineVariant),
+        ),
+      ),
+      dividerTheme: DividerThemeData(
+        color: scheme.outlineVariant.withValues(alpha: .6),
+        thickness: .6,
       ),
       switchTheme: SwitchThemeData(
         thumbColor: WidgetStateProperty.resolveWith((states) {
@@ -124,8 +160,13 @@ class AppTheme {
               : scheme.surfaceContainerHighest;
         }),
         checkmarkColor: scheme.primary,
-        labelStyle: TextStyle(color: WidgetStateColor.resolveWith((states) =>
-            states.contains(WidgetState.disabled) ? disabled : scheme.onSurface)),
+        labelStyle: TextStyle(
+          color: WidgetStateColor.resolveWith(
+            (states) => states.contains(WidgetState.disabled)
+                ? disabled
+                : scheme.onSurface,
+          ),
+        ),
         side: BorderSide(color: scheme.outline.withValues(alpha: .5)),
       ),
       radioTheme: RadioThemeData(

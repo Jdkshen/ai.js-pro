@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- FusionIDE 自适应图标背景（深海军蓝，见 branding 需求文档 §3.2） -->
+    <color name="ic_launcher_background">#080D1B</color>
     <color name="colorPrimary">#009688</color>
     <color name="colorPrimaryDark">#00796B</color>
     <color name="colorAccent">#03A9F4</color>
     <!-- 悬浮球 logo 的 tint（logo 是单色深色位图，靠它跟深浅主题反色） -->
-    <color name="floaty_logo_tint">#FF101418</color>
     <!-- Material 3 tonal palette (cyan/teal, Auto.js Pro style) -->
     <color name="m3_primary_container">#C0EAF5</color>
     <color name="m3_on_primary_container">#00363F</color>
@@ -42,4 +43,12 @@
     <color name="file_icon_background">#5cab7d</color>
 
 
+
+    <!-- FusionIDE 启动页品牌色 -->
+    <color name="splash_background">#080D1B</color>
+    <color name="splash_icon_background">#0B1526</color>
+    <color name="splash_title">#FFFFFF</color>
+    <color name="splash_subtitle">#A9BFDA</color>
+    <color name="splash_version_text">#7E96B5</color>
+    <color name="floaty_logo_tint">#FFEAF6FF</color>
 </resources>

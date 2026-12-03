@@ -80,3 +80,4 @@ container.close();
 panel.close();
 ball.close();
 console.log('=== FLOATY_CIRCLE_TOUCH_DONE ===');
+exit();

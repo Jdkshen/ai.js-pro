@@ -35,12 +35,13 @@
 
 <h2>2. 电脑客户端填写</h2>
 <p>客户端需支持 <b>HTTP MCP / Streamable HTTP</b>；服务器名填 <code>ai-js-pro</code>，URL 用手机页面显示的地址：</p>
-<pre>http://&lt;手机IP&gt;:8765/mcp</pre>
+<pre>http://&lt;手机IP&gt;:8765/mcp/core</pre>
+<p>日常运行脚本、查日志、读 API 文档用轻量地址 <code>/mcp/core</code>。需要发现全部工具时用 <code>/mcp</code>。同一会话只启用一个地址，切换后重连并刷新工具列表。</p>
 <p>通用配置示例：</p>
 <pre>{
   "mcpServers": {
     "ai-js-pro": {
-      "url": "http://192.168.10.6:8765/mcp"
+      "url": "http://192.168.10.6:8765/mcp/core"
     }
   }
 }</pre>
@@ -48,12 +49,12 @@
 
 <h2>3. Rikkahub / Rikk（同一台手机）</h2>
 <p>同一台手机不需要 ADB，也不用 WiFi，直接填本机地址：</p>
-<pre>http://127.0.0.1:8765/mcp</pre>
+<pre>http://127.0.0.1:8765/mcp/core</pre>
 <ol>
   <li>Rikkahub → <b>MCP</b> → 右上角 <b>+</b></li>
   <li>名称：<code>aijspro</code></li>
   <li>传输类型：<b>Streamable HTTP</b></li>
-  <li>服务器地址：<code>http://127.0.0.1:8765/mcp</code></li>
+  <li>服务器地址填 <code>http://127.0.0.1:8765/mcp/core</code></li>
   <li>打开“启用” → <b>保存</b></li>
 </ol>
 <img src="mcp/rik-settings-red.jpg" alt="Rikkahub 设置红色备注">
@@ -68,7 +69,7 @@
 
 <h2>5. 验证与排查</h2>
 <ul>
-  <li>连上后先调 <code>learn_autojs_skill</code>，再调 <code>get_status</code> / <code>list_engines</code>。</li>
+  <li>连上后先按需用 <code>learn_aijspro_skill</code> 读目录或指定章节，再调 <code>get_status</code> / <code>list_engines</code>。</li>
   <li>dev-1257 起，用 <code>search_api_docs</code> 查接口，再用 <code>read_api_doc</code> 读取参数和代码示例，与 App「API 文档」共用离线索引。更新后重连客户端/刷新工具列表。</li>
   <li><code>run_script</code> 用 <code>wait: true</code> 才能返回真实输出与错误。</li>
   <li>设备工具 <code>get_ui_layout</code> / <code>capture_screen</code> / <code>ui_*</code> / <code>app_*</code> 需要无障碍服务。</li>

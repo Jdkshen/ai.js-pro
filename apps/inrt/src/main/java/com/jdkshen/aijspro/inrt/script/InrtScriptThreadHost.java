@@ -2,17 +2,31 @@ package com.jdkshen.aijspro.inrt.script;
 
 import android.app.Application;
 import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.preference.PreferenceManager;
 import android.util.Log;
 
+import com.jdkshen.aijspro.inrt.BuildConfig;
+import com.jdkshen.aijspro.inrt.autojs.AutoJs;
+import com.jdkshen.aijspro.inrt.debuglog.InrtLogBridge;
 import com.stardust.app.GlobalAppContext;
 import com.stardust.autojs.ScriptEngineService;
+import com.stardust.autojs.core.console.ConsoleImpl;
 
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -22,7 +36,7 @@ import dalvik.system.DexClassLoader;
  * inrt :script 进程的「主线程 Looper 引擎宿主」（task-113 B）。
  *
  * <p>目标：让脚本引擎、工程 dex/so 解压与 native 初始化、脚本执行全部落在 :script 进程的
- * 主线程 Looper 上，和 Auto.js Pro 打包运行时的模型一致（Pro 真机证据：ImGuiBridge 的
+ * 主线程 Looper 上，和 AI.js Pro 打包运行时的模型一致（Pro 真机证据：ImGuiBridge 的
  * EGL pid==tid==main，nativeInit/控件调用/脚本都在 :script 进程主线程）。这样第三方
  * libImGuiBridge.so 的 JNI_OnLoad / ImGui context 创建线程与后续 nativeNewFrame/nativeButton
  * 调用线程一致，GImGui 上下文不会跨线程。
@@ -55,6 +69,12 @@ public final class InrtScriptThreadHost {
     /** 工程动态 dex（files/project/libs/*.dex|jar、files/project/.codecache/*.dex）的加载器。 */
     private static volatile ClassLoader sProjectClassLoader;
     private static volatile boolean sBootstrapDone;
+
+    /** Log-only VSCode bridge. Default off; enabled by project.json or the debug SharedPreferences key. */
+    private static final String LOG_BRIDGE_ENABLED_KEY = "inrt_log_bridge_enabled";
+    private static final String LOG_BRIDGE_DEVICE_ID_KEY = "inrt_log_bridge_device_id";
+    private static final Object LOG_BRIDGE_LOCK = new Object();
+    private static volatile InrtLogBridge sLogBridge;
 
     private InrtScriptThreadHost() {
     }
@@ -99,6 +119,11 @@ public final class InrtScriptThreadHost {
                 // 3) dex -> so 顺序的工程侧准备（全部在当前线程 = 脚本线程）。
                 runBootstrapOnScriptThread(context);
                 sInitialized = true;
+                // The bridge is a log-only debug tap; only the :script process owns the
+                // global console containing script logs. It must never run in the main process.
+                if (process != null && process.endsWith(":script")) {
+                    startLogBridgeIfEnabled(context);
+                }
                 Log.i(TAG, "C-INRT: process=" + process + " thread=" + sScriptThread.getName()
                         + "/" + sScriptThread.getId() + " HOST READY (script looper = process main looper)");
                 return true;
@@ -236,6 +261,7 @@ public final class InrtScriptThreadHost {
 
     /** 进程收尾（A 不主动调用；用于 :script 进程结束/测试）。主 Looper 不 quit，只清引用。 */
     public static void shutdown() {
+        stopLogBridge();
         synchronized (LOCK) {
             if (!sInitialized) {
                 return;
@@ -253,6 +279,155 @@ public final class InrtScriptThreadHost {
         }
     }
 
+    // ------------------------------------------------------------------ log-only VSCode bridge
+
+    private static void startLogBridgeIfEnabled(Context context) {
+        synchronized (LOG_BRIDGE_LOCK) {
+            if (sLogBridge != null) {
+                return;
+            }
+            if (!isLogBridgeEnabled(context)) {
+                Log.d(TAG, "C-INRT: log bridge disabled (launchConfig.logBridge=false, pref=false)");
+                return;
+            }
+            AutoJs autoJs;
+            try {
+                autoJs = AutoJs.Companion.getInstance();
+            } catch (Throwable error) {
+                Log.w(TAG, "C-INRT: log bridge skipped: inrt AutoJs unavailable", error);
+                return;
+            }
+            Object console = autoJs.getGlobalConsole();
+            if (!(console instanceof ConsoleImpl)) {
+                Log.w(TAG, "C-INRT: log bridge skipped: globalConsole is not ConsoleImpl");
+                return;
+            }
+            InrtLogBridge bridge = new InrtLogBridge(
+                    InrtLogBridge.DEFAULT_PORT,
+                    new InrtLogBridge.Hello(
+                            "FusionIDE",
+                            (Build.BRAND + " " + Build.MODEL).trim(),
+                            BuildConfig.VERSION_NAME,
+                            BuildConfig.VERSION_CODE,
+                            logBridgeDeviceId(context)),
+                    message -> Log.w(TAG, "C-INRT-LOG-BRIDGE: " + message));
+            try {
+                bridge.start();
+                bridge.attach(new ConsoleLogSource((ConsoleImpl) console));
+                sLogBridge = bridge;
+                Log.i(TAG, "C-INRT: log bridge started (log-only) port=" + InrtLogBridge.DEFAULT_PORT);
+            } catch (Throwable error) {
+                Log.w(TAG, "C-INRT: log bridge start failed (continue)", error);
+                try {
+                    bridge.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static void stopLogBridge() {
+        synchronized (LOG_BRIDGE_LOCK) {
+            InrtLogBridge bridge = sLogBridge;
+            sLogBridge = null;
+            if (bridge != null) {
+                try {
+                    bridge.close();
+                    Log.i(TAG, "C-INRT: log bridge stopped");
+                } catch (Throwable error) {
+                    Log.w(TAG, "C-INRT: log bridge stop failed", error);
+                }
+            }
+        }
+    }
+
+    private static boolean isLogBridgeEnabled(Context context) {
+        SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(context);
+        // Debug/runtime escape hatch for manual verification; default false.
+        if (preferences.getBoolean(LOG_BRIDGE_ENABLED_KEY, false)) {
+            Log.i(TAG, "C-INRT: log bridge enabled by SharedPreferences " + LOG_BRIDGE_ENABLED_KEY);
+            return true;
+        }
+        // Packaged project switch: assets/project/project.json -> launchConfig.logBridge.
+        try (InputStream input = context.getAssets().open("project/project.json")) {
+            byte[] bytes = readAll(input);
+            JSONObject root = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+            JSONObject launchConfig = root.optJSONObject("launchConfig");
+            boolean enabled = launchConfig != null && launchConfig.optBoolean("logBridge", false);
+            if (enabled) {
+                Log.i(TAG, "C-INRT: log bridge enabled by assets/project/project.json launchConfig.logBridge");
+            }
+            return enabled;
+        } catch (Exception error) {
+            Log.d(TAG, "C-INRT: log bridge project.json unavailable: " + error.getMessage());
+            return false;
+        }
+    }
+
+    private static String logBridgeDeviceId(Context context) {
+        SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(context);
+        String existing = preferences.getString(LOG_BRIDGE_DEVICE_ID_KEY, null);
+        if (existing != null && !existing.isEmpty()) {
+            return existing;
+        }
+        String id = UUID.randomUUID().toString();
+        preferences.edit().putString(LOG_BRIDGE_DEVICE_ID_KEY, id).apply();
+        return id;
+    }
+
+    private static byte[] readAll(InputStream input) throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int read;
+        while ((read = input.read(buffer)) != -1) {
+            output.write(buffer, 0, read);
+        }
+        return output.toByteArray();
+    }
+
+    /** Adapter from :script AutoJs.globalConsole (same backing listener as ConsoleView). */
+    private static final class ConsoleLogSource implements InrtLogBridge.LogSource {
+        private final ConsoleImpl console;
+        private final CopyOnWriteArrayList<InrtLogBridge.Listener> listeners = new CopyOnWriteArrayList<>();
+        private final ConsoleImpl.LogListener consoleListener = new ConsoleImpl.LogListener() {
+            @Override
+            public void onNewLog(ConsoleImpl.LogEntry logEntry) {
+                String line = logEntry.content == null ? "" : logEntry.content.toString();
+                for (InrtLogBridge.Listener listener : listeners) {
+                    try {
+                        listener.onLog(line);
+                    } catch (Throwable ignored) {
+                        // A broken network client must not break the console callback.
+                    }
+                }
+            }
+
+            @Override
+            public void onLogClear() {
+            }
+        };
+
+        ConsoleLogSource(ConsoleImpl console) {
+            this.console = console;
+        }
+
+        @Override
+        public void addListener(InrtLogBridge.Listener listener) {
+            if (listeners.isEmpty()) {
+                console.addLogListener(consoleListener);
+            }
+            listeners.addIfAbsent(listener);
+        }
+
+        @Override
+        public void removeListener(InrtLogBridge.Listener listener) {
+            listeners.remove(listener);
+            if (listeners.isEmpty()) {
+                console.removeLogListener(consoleListener);
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ 内部实现
 
     private static void runTaskOnScriptThread(Runnable task, String mode) {
@@ -262,6 +437,36 @@ public final class InrtScriptThreadHost {
             task.run();
         } catch (Throwable error) {
             Log.e(TAG, "C-INRT: script task failed mode=" + mode, error);
+            // task-156 P0.5：这条失败原来只进 logcat（用户 LogActivity 列表全空）。三通道投递：
+            // ① logcat（上面这行）；② 既有「可见启动提示」通道（AI.js Pro console -> LogActivity）；③ 主线程 Toast。
+            // 注意：logcat 会把 TAG 渲染成 `C-INRT  :`（冒号前有空格），grep 要搜 `script task failed` 这类正文，别搜 `C-INRT:`。
+            final String failureText = "脚本无法启动：密钥初始化失败（可能是签名证书/包名/加密盐与产物不一致）。"
+                    + "请用与当前安装包一致的证书重新打包。原因：" + error;
+            try {
+                com.jdkshen.aijspro.inrt.autojs.AutoJs autoJs = com.jdkshen.aijspro.inrt.autojs.AutoJs.Companion.getInstance();
+                if (autoJs != null && autoJs.getGlobalConsole() != null) {
+                    autoJs.getGlobalConsole().println(android.util.Log.WARN, failureText);
+                }
+            } catch (Throwable consoleError) {
+                Log.w("CINRT-PROBE", "console delivery failed", consoleError);
+            }
+            try {
+                android.content.Context appContext = com.stardust.app.GlobalAppContext.get();
+                if (appContext != null) {
+                    final android.content.Context toastContext = appContext.getApplicationContext();
+                    new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                android.widget.Toast.makeText(toastContext, failureText, android.widget.Toast.LENGTH_LONG).show();
+                            } catch (Throwable toastError) {
+                                Log.w("CINRT-PROBE", "toast failed", toastError);
+                            }
+                        }
+                    });
+                }
+            } catch (Throwable toastPostError) {
+                Log.w("CINRT-PROBE", "toast post failed", toastPostError);
+            }
         } finally {
             Log.d(TAG, "C-INRT: execute end mode=" + mode + " cost=" + (System.currentTimeMillis() - start) + "ms");
         }
@@ -283,8 +488,8 @@ public final class InrtScriptThreadHost {
     }
 
     /**
-     * 确保 inrt 的进程内单例 AutoJs 已创建（App.onCreate 正常会做；这里只兜底）。
-     * 用反射访问，避免 host 对 inrt AutoJs 的编译期依赖（A 的类可能持续改动）。
+     * 确保 inrt 的进程内单例 AI.js Pro 已创建（App.onCreate 正常会做；这里只兜底）。
+     * 用反射访问，避免 host 对 inrt AI.js Pro 的编译期依赖（A 的类可能持续改动）。
      */
     private static void ensureInrtAutoJs(Context context) throws Exception {
         try {
@@ -293,7 +498,7 @@ public final class InrtScriptThreadHost {
                 return;
             }
         } catch (Throwable ignored) {
-            // getInstance 不存在/非静态时忽略，继续反射 inrt AutoJs
+            // getInstance 不存在/非静态时忽略，继续反射 inrt AI.js Pro
         }
         Class<?> autoJsClass;
         try {

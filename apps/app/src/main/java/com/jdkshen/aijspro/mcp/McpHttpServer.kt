@@ -36,12 +36,32 @@ class McpHttpServer(
     val pageProvider: (() -> String)? = null,
     /** 危险选项：局域网(非 loopback)请求也不校验令牌。 */
     val allowUnauthenticatedLan: Boolean = false,
+    private val coreHandler: ((JsonObject) -> JsonObject?)? = null,
     val handler: (JsonObject) -> JsonObject?
 ) {
     private val connections = ConcurrentHashMap.newKeySet<Socket>()
     @Volatile private var listener: ServerSocket? = null
     private var workers: ThreadPoolExecutor? = null
     private var acceptThread: Thread? = null
+
+    /**
+     * 监听循环是否还在跑（进程内真实状态）：start() 置 true，循环退出/stop() 置 false。
+     * get_status.mcp 用它区分「服务实例还在但 accept 循环已死」与真正在监听（W4 task-10 A/B）。
+     */
+    @Volatile var acceptLoopAlive = false
+        private set
+    /** 监听侧最近一次失败摘要（accept 抛异常 / 503 写失败，含 Error）；null=本次进程内没失败过。 */
+    @Volatile var lastListenerFailure: String? = null
+        private set
+    /** 监听侧失败次数——用于区分「从没失败」与「失败过但还活着」（不许变静默僵尸）。 */
+    @Volatile var listenerFailureCount = 0
+        private set
+
+    /** 记录监听侧失败。只记录不抛出：调用方决定是否继续循环（这里一律继续）。 */
+    private fun noteListenerFailure(where: String, failure: Throwable) {
+        listenerFailureCount += 1
+        lastListenerFailure = where + ": " + failure.javaClass.simpleName + ": " + (failure.message ?: "")
+    }
 
     /** The bound port; supports port zero for isolated JVM tests. -1 means stopped. */
     val localPort: Int get() = listener?.localPort ?: -1
@@ -72,6 +92,7 @@ class McpHttpServer(
         )
         listener = server
         workers = executor
+        acceptLoopAlive = true
         acceptThread = Thread({ acceptConnections(server, executor) }, "mcp-http-accept").apply {
             isDaemon = true
             start()
@@ -82,6 +103,7 @@ class McpHttpServer(
     fun stop() {
         listener?.let { runCatching { it.close() } }
         listener = null
+        acceptLoopAlive = false
         workers?.shutdownNow()
         workers = null
         connections.forEach { runCatching { it.close() } }
@@ -90,28 +112,70 @@ class McpHttpServer(
         acceptThread = null
     }
 
-    private fun acceptConnections(server: ServerSocket, executor: ThreadPoolExecutor) {
-        while (!server.isClosed) {
-            val socket = try { server.accept() } catch (_: IOException) { break }
-            connections.add(socket)
-            try {
-                if (server.isClosed) {
-                    socket.close()
+    /**
+     * 可见性从 private 放宽到 internal：单测需要用一个可替换的 ServerSocket 驱动
+     * 「accept() 抛一次瞬时 IOException 之后是否还能继续 accept」（W4 task-5 A 的 seam）。运行时行为不变。
+     */
+    internal fun acceptConnections(server: ServerSocket, executor: ThreadPoolExecutor) {
+        try {
+            while (!server.isClosed) {
+                val socket = try { server.accept() } catch (failure: IOException) {
+                    // W4 task-5 A：这里以前是裸 break。accept() 只要抛一次瞬时 IOException
+                    // （EMFILE/ENFILE、ECONNABORTED），循环就永久退出：listener 仍占端口、
+                    // McpService.running/listeningPort 仍为真，get_status.mcp 继续报 listening=true，
+                    // 但端点再也不 accept；start() 见 listener!=null 直接 return、McpAutoLifecycle
+                    // 只在 !running 时拉起 → 没有任何自愈路径。
+                    // 保守改法：只有本 socket 已被 close()（stop() 的路径）才退出，否则短退避后重试。
+                    if (server.isClosed) break
+                    // W4 task-10 A：失败既要重试也必须可见——记录后 get_status.mcp.listener 能查到。
+                    noteListenerFailure("accept", failure)
+                    try { Thread.sleep(ACCEPT_RETRY_DELAY_MS) } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                    continue
+                }
+                connections.add(socket)
+                try {
+                    if (server.isClosed) {
+                        socket.close()
+                        connections.remove(socket)
+                        break
+                    }
+                    socket.soTimeout = READ_TIMEOUT_MS
+                    executor.execute {
+                        try { socket.use { serve(it) } } finally { connections.remove(socket) }
+                    }
+                } catch (failure: RejectedExecutionException) {
+                    // `.4` P1-G：503 也要给结构化 body（含恢复建议），别让调用方靠超时猜。
+                    // ⚠️ 写 socket 会抛异常（对端已断开时 IOException；OOM 时是 Error），绝不能让它穿出
+                    // while —— 那会杀死 accept 线程且无人重启（listener 仍占端口却再也不 accept，比 503 更糟）。
+                    // W4 task-10 A：这里从 catch (_: Exception) 扩到 Throwable（覆盖 Error），并且**记录失败**：
+                    // 记录 = 不会变成静默僵尸（get_status.mcp.listener.lastFailure/failureCount 可查），
+                    // 继续循环 = 不回到「占着端口再也不 accept」。close/remove 一律放 finally。
+                    try {
+                        respondJson(socket, 503, serviceBusyBody(), null)
+                    } catch (writeFailure: Throwable) {
+                        noteListenerFailure("respond_503", writeFailure)
+                    } finally {
+                        runCatching { socket.close() }
+                        connections.remove(socket)
+                    }
+                } catch (failure: IOException) {
+                    noteListenerFailure("prepare_socket", failure)
+                    runCatching { socket.close() }
                     connections.remove(socket)
-                    break
                 }
-                socket.soTimeout = READ_TIMEOUT_MS
-                executor.execute {
-                    try { socket.use { serve(it) } } finally { connections.remove(socket) }
-                }
-            } catch (_: RejectedExecutionException) {
-                runCatching { respond(socket, 503, "Service Unavailable") }
-                runCatching { socket.close() }
-                connections.remove(socket)
-            } catch (_: IOException) {
-                runCatching { socket.close() }
-                connections.remove(socket)
             }
+        } finally {
+            // 循环真的退出了（stop() 或 break）：get_status.mcp 必须能看出「已不在监听」。
+            //
+            // task-55（真机 flaky 的根因，产品侧）：这里必须**只在自己仍是当前监听器时**才清标志。
+            // 否则 stop()→start() 之后，上一轮循环稍后到达 finally 会把新循环刚置上的 true 清成 false
+            // → get_status.mcp 在重启后误报 listening=false（`running = liveListening && listenerAlive` 也跟着翻假），
+            // 单测 `acceptLoopAliveTracksStartAndStop` 因此偶发失败（不是测试写错，是产品状态机漏了「换代」）。
+            // stop() 已经把 listener 置 null 并同步清了标志，所以「不是当前监听器」时这里什么都不用做。
+            if (listener === server) acceptLoopAlive = false
         }
     }
 
@@ -142,10 +206,15 @@ class McpHttpServer(
             if (origin != null && corsOrigin == null) throw HttpError(403, "Forbidden")
             if (!validHost(headers["host"], socket)) throw HttpError(403, "Forbidden")
             val path = requestLine[1].substringBefore('?')
+            val requestHandler = when (path) {
+                "/mcp" -> handler
+                "/mcp/core" -> coreHandler
+                else -> null
+            }
             if (requestLine[0] == "OPTIONS") {
                 // Only a valid browser preflight gets the auth bypass. It never reaches the
                 // handler, and an origin-less OPTIONS keeps the legacy 405 response.
-                if (path != "/mcp") throw HttpError(404, "Not Found")
+                if (requestHandler == null) throw HttpError(404, "Not Found")
                 val allowedOrigin = corsOrigin ?: throw HttpError(405, "Method Not Allowed")
                 if (headers["access-control-request-method"] != McpCors.ALLOW_METHODS ||
                     !McpCors.allowsRequestHeaders(headers["access-control-request-headers"])) {
@@ -158,9 +227,9 @@ class McpHttpServer(
             // 不再校验 Authorization（客户端可继续带 Bearer，但内容被忽略），
             // 安全边界依赖 MCP 只在本机/可信局域网开启；token 字段仍保留用于兼容配置。
             // 若未来要恢复：改回 MessageDigest.isEqual(tokenDigest, sha256(candidate)) 即可。
-            if (path != "/mcp" && path != "/") throw HttpError(404, "Not Found")
+            if (requestHandler == null && path != "/") throw HttpError(404, "Not Found")
             if (requestLine[0] == "GET") {
-                // MCP Streamable HTTP 客户端会先 GET /mcp(Accept: text/event-stream) 探测 SSE；
+                // MCP Streamable HTTP 客户端会先用 GET (Accept: text/event-stream) 探测 SSE；
                 // 本服务无 SSE，必须返回 405 让客户端回退到 POST JSON-only 模式。
                 // 仅对浏览器类请求(无 text/event-stream)返回只读状态页。
                 if (headers["accept"].orEmpty().contains("text/event-stream", ignoreCase = true)) {
@@ -169,7 +238,7 @@ class McpHttpServer(
                 respondHtml(socket, pageProvider?.invoke() ?: defaultStatusPage(), corsOrigin)
                 return
             }
-            if (path != "/mcp") throw HttpError(404, "Not Found")
+            if (requestHandler == null) throw HttpError(404, "Not Found")
             val version = headers["mcp-protocol-version"] ?: "2025-03-26"
             if (version !in SUPPORTED_VERSIONS) throw HttpError(400, "Unsupported Protocol Version")
             if (requestLine[0] != "POST") throw HttpError(405, "Method Not Allowed")
@@ -202,7 +271,7 @@ class McpHttpServer(
             val request = message.asJsonObject
             if (!request.has("id")) {
                 try {
-                    handler(request)
+                    requestHandler(request)
                     respond(socket, 202, "Accepted", origin = corsOrigin)
                 } catch (_: Exception) {
                     // Notifications never receive a JSON-RPC response, even on handler failure.
@@ -211,7 +280,7 @@ class McpHttpServer(
                 return
             }
             val response = try {
-                handler(request) ?: rpcError(request.get("id"), -32603, "Internal error")
+                requestHandler(request) ?: rpcError(request.get("id"), -32603, "Internal error")
             } catch (_: Exception) {
                 rpcError(request.get("id"), -32603, "Internal error")
             }
@@ -396,8 +465,43 @@ class McpHttpServer(
         add("error", JsonObject().apply { addProperty("code", code); addProperty("message", message) })
     }
 
+    /** HTTP 原因短语：503 之前会被写成 “503 Bad Request”（`.4` 复核 J2）。 */
+    private fun reasonPhraseFor(status: Int): String = when (status) {
+        200 -> "OK"
+        204 -> "No Content"
+        400 -> "Bad Request"
+        403 -> "Forbidden"
+        404 -> "Not Found"
+        405 -> "Method Not Allowed"
+        406 -> "Not Acceptable"
+        415 -> "Unsupported Media Type"
+        417 -> "Expectation Failed"
+        500 -> "Internal Server Error"
+        503 -> "Service Unavailable"
+        else -> if (status in 200..299) "OK" else "Error"
+    }
+
+    /**
+     * 503 的结构化 body：字段形状与工具失败信封一致（`error` 是对象 + 顶层 `errorCode`），
+     * 这样客户端可以像处理工具失败一样处理它（`.4` 复核 J6）。
+     */
+    private fun serviceBusyBody() = JsonObject().apply {
+        add("error", JsonObject().apply {
+            addProperty("code", "service_busy")
+            addProperty("message", "MCP 连接队列已满（等待上限 $QUEUED_CONNECTIONS），本次请求未进入处理")
+            addProperty("recoverable", true)
+            addProperty("retrySameArguments", true)
+        })
+        addProperty("errorCode", "service_busy")
+        addProperty("recovery", "稍后重试；若持续出现，先 get_status.mcp 看服务状态（listening/port/lastError），必要时重开 App 让服务拉起")
+        addProperty("retryAfterMs", BUSY_RETRY_AFTER_MS)
+    }
+
+    /** Retry-After 的单位是整秒（向上取整），保证不低估退避时间。 */
+    private fun busyRetryAfterSeconds(): Long = (BUSY_RETRY_AFTER_MS + 999L) / 1000L
+
     private fun respondJson(socket: Socket, status: Int, body: JsonObject, origin: String?) {
-        respond(socket, status, if (status == 200) "OK" else "Bad Request",
+        respond(socket, status, reasonPhraseFor(status),
             body.toString().toByteArray(Charsets.UTF_8), origin)
     }
 
@@ -430,7 +534,7 @@ class McpHttpServer(
 <h1 style="font-size:22px;margin:0 0 6px;">AI.js Pro · 脚本 MCP</h1>
 <p style="color:#57606A;margin:0 0 20px;">Model Context Protocol 端点 — ${host}:${port}</p>
 <div style="background:#fff;border:1px solid #E1E4E8;border-radius:12px;padding:18px 20px;">
-<p style="margin:0 0 10px;"><strong>服务运行中</strong> · 端点只接受 <code>POST /mcp</code>（JSON-RPC 2.0）。</p>
+<p style="margin:0 0 10px;"><strong>服务运行中</strong> · 完整目录在 <code>/mcp</code>${if (coreHandler != null) "，常用工具在 <code>/mcp/core</code>" else ""}。</p>
 <p style="margin:0 0 4px;">浏览器无法直接"对话"，但可用支持 MCP 的客户端（VS Code、Claude、Codex 等）连接；
 或复制下面的命令在终端验证：</p>
 <pre style="background:#1F2328;color:#E6EDF3;border-radius:8px;padding:12px;overflow-x:auto;font-size:12px;line-height:1.6;">curl -X POST http://127.0.0.1:${port}/mcp \
@@ -438,7 +542,7 @@ class McpHttpServer(
   -H "Accept: application/json, text/event-stream" \
   -H "MCP-Protocol-Version: 2025-06-18" \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"browser","version":"1.0"}}}'</pre>
-<p style="margin:12px 0 0;color:#57606A;">认证：本机（127.0.0.1）访问免除 Bearer 校验；局域网访问需携带 <code>Authorization: Bearer &lt;token&gt;</code>。</p>
+<p style="margin:12px 0 0;color:#57606A;">连接配置可保留 <code>Authorization: Bearer &lt;token&gt;</code> 兼容客户端；当前局域网模式不校验令牌。逆向调用先读取 <code>reverse_guide</code>，再查 <code>reverse_capabilities</code> 和 <code>reverse_plan</code>。</p>
 </div>
 </div>
 </body></html>"""
@@ -460,6 +564,8 @@ class McpHttpServer(
             if (body.isNotEmpty()) append("Content-Type: application/json; charset=utf-8\r\n")
             if (status == 401) append("WWW-Authenticate: Bearer realm=\"AI.js Pro MCP\"\r\n")
             if (status == 405) append("Allow: POST\r\n")
+            // W4 task-12 A：503 补标准退避头（Retry-After 单位是秒），与 body.retryAfterMs 同源。
+            if (status == 503) append("Retry-After: " + busyRetryAfterSeconds() + "\r\n")
             append("\r\n")
         }.toByteArray(Charsets.US_ASCII)
         socket.getOutputStream().apply { write(header); write(body); flush() }
@@ -476,6 +582,10 @@ class McpHttpServer(
         private const val READ_TIMEOUT_MS = 5000
         private const val WORKER_COUNT = 4
         private const val QUEUED_CONNECTIONS = 16
+        /** 503 的退避建议（毫秒）：body.retryAfterMs 与 HTTP Retry-After 头同源（W4 task-12 A）。 */
+        private const val BUSY_RETRY_AFTER_MS = 1000L
+        /** accept() 瞬时失败后的重试间隔；只影响异常路径，正常 accept 不等待。 */
+        private const val ACCEPT_RETRY_DELAY_MS = 50L
         private const val HEADER_NAME_CHARS = "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
         // Some desktop bridges still send the last pre-Streamable-HTTP version while using the
         // modern POST endpoint. The message shapes used here are compatible with all three.

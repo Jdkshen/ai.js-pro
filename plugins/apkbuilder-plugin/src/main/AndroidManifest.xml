@@ -14,7 +14,7 @@
     <application
         android:allowBackup="false"
         android:hasCode="true"
-        android:label="APK 打包插件">
+        android:label="APK 打包组件">
 
         <meta-data
             android:name="org.autojs.plugin.sdk.registry"

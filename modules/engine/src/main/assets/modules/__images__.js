@@ -140,13 +140,17 @@ module.exports = function (runtime, scope) {
             return color & 0xFF;
         }
 
+        var ColorDetector = com.stardust.autojs.core.image.ColorDetector;
+        function compareColors(expected, actual, threshold, algorithm) {
+            if (algorithm === "equal") return ((expected ^ actual) & 0xffffff) === 0;
+            if (algorithm === "hs") return ColorDetector.matchesHS(expected, actual | 0, threshold);
+            return ColorDetector.matches(expected, actual | 0, threshold, algorithm);
+        }
+
         colors.isSimilar = function (c1, c2, threshold, algorithm) {
-            c1 = parseColor(c1);
-            c2 = parseColor(c2);
             threshold = threshold == undefined ? 4 : threshold;
             algorithm = algorithm == undefined ? "diff" : algorithm;
-            var colorDetector = getColorDetector(c1, algorithm, threshold);
-            return colorDetector.detectsColor(colors.red(c2), colors.green(c2), colors.blue(c2));
+            return compareColors(parseColor(c1), parseColor(c2), threshold, algorithm);
         }
 
         var javaImages = runtime.getImages();
@@ -452,9 +456,7 @@ module.exports = function (runtime, scope) {
             color = parseColor(color);
             algorithm = algorithm || "diff";
             threshold = threshold || defaultColorThreshold;
-            var colorDetector = getColorDetector(color, algorithm, threshold);
-            var pixel = images.pixel(img, x, y);
-            return colorDetector.detectsColor(colors.red(pixel), colors.green(pixel), colors.blue(pixel));
+            return compareColors(color, images.pixel(img, x, y), threshold, algorithm);
         }
 
         images.findColor = function (img, color, options) {
@@ -620,19 +622,331 @@ module.exports = function (runtime, scope) {
             return javaImages.toBytes(img, format, quality);
         }
 
-        images.readPixels = function (path) {
-            var img = images.read(path);
-            var bitmap = img.getBitmap();
-            var w = bitmap.getWidth();
-            var h = bitmap.getHeight();
-            var pixels = util.java.array("int", w * h);
-            bitmap.getPixels(pixels, 0, w, 0, 0, w, h);
-            img.recycle();
-            return {
-                data: pixels,
-                width: w,
-                height: h
+        /**
+         * 解析 pixelBuffer / readPixels 的图片参数：ImageWrapper（images.read / captureScreen /
+         * clip 的返回值）或图片路径。返回 { img, owned }，owned=true 表示图是我们读进来的、用完要回收。
+         */
+        function resolvePixelImage(source, funcName) {
+            if (source === undefined || source === null) {
+                throw new TypeError(funcName + ": 图片参数为空（需要 ImageWrapper 或图片路径）");
+            }
+            if (typeof source === "string") {
+                var loaded = images.read(source);
+                if (loaded === null || loaded === undefined) {
+                    throw new Error(funcName + ": 无法读取图片：" + source);
+                }
+                return { img: loaded, owned: true };
+            }
+            // Java ImageWrapper：三种后端都有 readPixels/getPixelBuffer（见 ImageWrapper.java）
+            if (typeof source.getPixelBuffer !== "function" && typeof source.readPixels !== "function") {
+                throw new TypeError(funcName + ": 需要 ImageWrapper（images.read / captureScreen / clip 的返回值）或图片路径，"
+                    + "实际收到 " + typeof source);
+            }
+            return { img: source, owned: false };
+        }
+
+        /** 解析 [x, y, width, height] / {x, y, width, height}，缺省是整图；越界与非法值提前报错。 */
+        function resolvePixelRegion(rect, image, funcName) {
+            var imgWidth = Number(image.getWidth());
+            var imgHeight = Number(image.getHeight());
+            var x = 0, y = 0, width = imgWidth, height = imgHeight;
+            if (rect !== undefined && rect !== null) {
+                if (typeof rect === "object" && rect.width !== undefined) {
+                    x = rect.x; y = rect.y; width = rect.width; height = rect.height;
+                } else if (typeof rect === "object" && rect.length === 4) {
+                    x = rect[0]; y = rect[1]; width = rect[2]; height = rect[3];
+                } else {
+                    throw new TypeError(funcName + ": rect 需要 [x, y, width, height] 或 {x, y, width, height}");
+                }
+                x = Number(x); y = Number(y); width = Number(width); height = Number(height);
+            }
+            if (!isFinite(x) || !isFinite(y) || !isFinite(width) || !isFinite(height)
+                || Math.floor(x) !== x || Math.floor(y) !== y
+                || Math.floor(width) !== width || Math.floor(height) !== height) {
+                throw new TypeError(funcName + ": rect 必须是整数 [x, y, width, height]，实际是 ["
+                    + [x, y, width, height] + "]");
+            }
+            if (width <= 0 || height <= 0) {
+                throw new RangeError(funcName + ": 区域宽高必须为正数，实际是 " + width + "x" + height);
+            }
+            if (x < 0 || y < 0 || x + width > imgWidth || y + height > imgHeight) {
+                throw new RangeError(funcName + ": 区域越界，region = [" + [x, y, width, height]
+                    + "], image.size = [" + [imgWidth, imgHeight] + "]");
+            }
+            return [x, y, width, height];
+        }
+
+        function releasePixelImage(resolved) {
+            if (resolved && resolved.owned) {
+                resolved.owned = false;
+                try { resolved.img.recycle(); } catch (e) { }
+            }
+        }
+
+        /**
+         * 零拷贝像素视图（三引擎找色性能实测报告 §3 P0-1）。
+         *
+         * 返回值字段（**rowStride 必须用，不能按 width 猜行宽**）：
+         *   buffer      像素缓冲区（Java ByteBuffer 切片，绝对下标从区域左上角算起）
+         *   width       区域宽度（像素）
+         *   height      区域高度（像素）
+         *   rowStride   **每行字节数**（ImageReader 按硬件对齐，通常 > width * pixelStride）
+         *   pixelStride 每像素字节数（RGBA_8888 / ARGB_8888 都是 4）
+         *   format      "RGBA_8888"（MediaImage 原生帧）或 "ARGB_8888"（Bitmap/Mat 后端拷贝）
+         *   isCopy      false = 零拷贝视图（MediaImage 后端）；true = 拷贝（Bitmap/Mat 后端）
+         *   pixelAt(x, y) / offsetOf(x, y) / release()
+         *
+         * 第 (x, y) 个像素的字节偏移：offset = y * rowStride + x * pixelStride（相对 buffer 起点）。
+         * 视图生命周期绑在来源图片上：img.recycle() 之后 buffer 即失效（会抛可读错误，不会读已释放帧）。
+         *
+         * 性能口径（报告 §1.3 / §3 P0-1）：QuickJS 99 ns/px、Node 9 ns/px、Rhino ≈383 ns/px。
+         * Rhino 下这里只暴露 ByteBuffer（Rhino 没有把 direct ByteBuffer 零拷贝包成 TypedArray 的公开
+         * 途径）；要做像素循环请把脚本放到 QuickJS / Node（引擎侧包 Uint8Array / Buffer 是后续 TODO）。
+         *
+         * 读法提醒（Rhino）：
+         *   - RGBA_8888（isCopy=false）：逐字节读要 `buffer.get(i) & 0xFF`（Java byte 是有符号的）；
+         *   - ARGB_8888（isCopy=true，Bitmap/Mat 后端）：按 int 读更自然，`buffer.asIntBuffer().get(n)`；
+         *   - 两种情况下第 (x, y) 个像素都从 `y * rowStride + x * pixelStride` 开始，别用 width*4。
+         *
+         * 传图片路径时会自己 images.read 并负责回收：Bitmap 后端（isCopy=true）立刻回收；
+         * MediaImage 后端（isCopy=false）视图还指着那帧，用完**必须**调 release()。
+         *
+         * @param img  ImageWrapper（images.read / captureScreen / clip 的返回值）或图片路径
+         * @param rect 可选 [x, y, width, height] 或 {x, y, width, height}，缺省整图
+         */
+        /**
+         * 找色：返回**全部**命中点（报告 §3 P0-2-4 / P1-1）。
+         * 原生 findMultiColors 只回首个点；多点巡检要 N 次全图扫描，这里一次扫完回数组。
+         * @param img ImageWrapper 或图片路径
+         * @param color int 颜色
+         * @param options {threshold?:number, region?:[x,y,width,height]}
+         * @returns Point[] 每项 {x, y}（帧/图像坐标，可直接喂 vdtap）
+         */
+        images.findColors = function (img, color, options) {
+            initIfNeeded();
+            options = options || {};
+            var resolved = resolvePixelImage(img, "images.findColors");
+            var wrapper = resolved.img;
+            var threshold = (options.threshold === undefined || options.threshold === null) ? 4 : options.threshold;
+            try {
+                var region = __findColorsRegion(options.region, wrapper);
+                var list = com.stardust.autojs.core.image.ImageColorScan
+                    .findColorsPacked(wrapper, parseColor(color) | 0, threshold | 0, region, colorFinder);
+                var out = [];
+                for (var i = 0; i < list.length; i += 2) out.push({ x: list[i], y: list[i + 1] });
+                return out;
+            } finally { releasePixelImage(resolved); }
+        };
+
+        /** 同 findColors，但返回扁平 int[] [x0,y0,x1,y1,…]，少一层对象分配。 */
+        images.findColorsPacked = function (img, color, options) {
+            initIfNeeded();
+            options = options || {};
+            var resolved = resolvePixelImage(img, "images.findColorsPacked");
+            var wrapper = resolved.img;
+            var threshold = (options.threshold === undefined || options.threshold === null) ? 4 : options.threshold;
+            try {
+                return com.stardust.autojs.core.image.ImageColorScan
+                    .findColorsPacked(wrapper, parseColor(color) | 0, threshold | 0, __findColorsRegion(options.region, wrapper), colorFinder);
+            } finally { releasePixelImage(resolved); }
+        };
+
+        function __findColorsRegion(raw, img) {
+            if (raw == null) return null;
+            if (raw instanceof Array) return buildRegion(raw, img);
+            if (raw.left !== undefined) return new org.opencv.core.Rect(raw.left, raw.top, raw.right - raw.left, raw.bottom - raw.top);
+            if (raw.x !== undefined) return buildRegion([raw.x, raw.y, raw.width, raw.height], img);
+            throw new TypeError("region must be [x,y,width,height] or a rectangle");
+        }
+
+        images.findMultiColorsAllPacked = function (img, firstColor, paths, options) {
+            options = options || {};
+            if (!(paths instanceof Array) || paths.length > 4096) throw new TypeError("paths must contain at most 4096 [dx,dy,color] entries");
+            var max = options.max == null ? 20000 : options.max;
+            if (typeof max !== "number") throw new TypeError("max must be a number");
+            if (!isFinite(max) || Math.floor(max) !== max || max < 1 || max > 1000000) throw new RangeError("max must be 1..1000000");
+            var threshold = options.threshold == null ? 4 : options.threshold;
+            if (typeof threshold !== "number" || !isFinite(threshold)) throw new TypeError("threshold must be finite");
+            var points = [];
+            for (var i = 0; i < paths.length; i++) {
+                var item = paths[i];
+                if (!(item instanceof Array) || item.length < 3)
+                    throw new TypeError("paths entries must be [dx,dy,color]");
+                var dx = item[0], dy = item[1];
+                if (typeof dx !== "number" || typeof dy !== "number") throw new TypeError("offsets must be numbers");
+                if (!isFinite(dx) || !isFinite(dy) || Math.floor(dx) !== dx || Math.floor(dy) !== dy
+                    || dx < -2147483648 || dx > 2147483647 || dy < -2147483648 || dy > 2147483647)
+                    throw new TypeError("offsets must be signed 32-bit integers");
+                points.push(dx, dy, parseColor(item[2]) | 0);
+            }
+            var resolved = resolvePixelImage(img, "images.findMultiColorsAllPacked");
+            try {
+                return com.stardust.autojs.core.image.ImageColorScan.findMultiColorsPacked(resolved.img,
+                    parseColor(firstColor) | 0, Math.max(0, Math.min(255, threshold)),
+                    __findColorsRegion(options.region, resolved.img), points, max, colorFinder);
+            } finally { releasePixelImage(resolved); }
+        };
+        images.findMultiColorsAll = function (img, firstColor, paths, options) {
+            var flat = images.findMultiColorsAllPacked(img, firstColor, paths, options), points = [];
+            for (var i = 0; i < flat.length; i += 2) points.push({x: flat[i], y: flat[i + 1]});
+            return points;
+        };
+
+        images.pixelBuffer = function (img, rect) {
+            var resolved = resolvePixelImage(img, "images.pixelBuffer");
+            var image = resolved.img;
+            var region;
+            try {
+                region = resolvePixelRegion(rect, image, "images.pixelBuffer");
+            } catch (e) {
+                releasePixelImage(resolved);
+                throw e;
+            }
+            var pixelBuffer;
+            try {
+                pixelBuffer = image.getPixelBuffer(region[0], region[1], region[2], region[3]);
+            } catch (e) {
+                releasePixelImage(resolved);
+                throw e;
+            }
+            // 元数据一次取出缓存到 JS 局部变量：JS 循环里每像素再跨一次 Java 取 rowStride 会把
+            // 「零拷贝」这点收益吃回去（报告 §1.3：java.* 兼容层调用 6.3 µs/次）。
+            var rowStride = pixelBuffer.getRowStride();
+            var pixelStride = pixelBuffer.getPixelStride();
+            var formatName = pixelBuffer.getFormatName();
+            var formatCode = pixelBuffer.getFormat();
+            var byteLength = pixelBuffer.getLength();
+            var isCopy = pixelBuffer.isCopy();
+            // Bitmap/Mat 后端是拷贝：视图不依赖来源图片，路径输入可以立刻回收，避免泄漏。
+            if (isCopy) {
+                releasePixelImage(resolved);
+            }
+            var result = {
+                buffer: pixelBuffer.getBuffer(),
+                width: region[2],
+                height: region[3],
+                rowStride: rowStride,
+                pixelStride: pixelStride,
+                format: formatName,
+                formatCode: formatCode,
+                byteLength: byteLength,
+                byteWidth: region[2] * pixelStride,
+                isCopy: isCopy,
+                offsetOf: function (x, y) {
+                    return y * rowStride + x * pixelStride;
+                },
+                pixelAt: function (x, y) {
+                    return pixelBuffer.pixel(Number(x), Number(y));
+                },
+                release: function () {
+                    pixelBuffer.release();
+                    releasePixelImage(resolved);
+                },
+                toString: function () {
+                    return "PixelBuffer(" + result.width + "x" + result.height
+                        + ", rowStride=" + rowStride + ", pixelStride=" + pixelStride
+                        + ", format=" + formatName + ", isCopy=" + isCopy + ")";
+                },
+                __pixelBuffer__: pixelBuffer
             };
+            return result;
+        };
+
+        /**
+         * 读像素（返回 { data: int[] ARGB, width, height }）。
+         *
+         * 三引擎找色实测（2026-11-15）发现的老问题：captureScreen / clip 出来的图是
+         * NativeFrame / MediaImage 后端，getBitmap() 拿不到像素，于是直接抛错。
+         * 现在优先走 ImageWrapper.readPixels（MediaImage 后端零拷贝，按 rowStride 逐行读，
+         * 不再整帧转 Bitmap/PNG）；只有拿不到像素时才退回 dev-1604 的「PNG 编码 -> 解码」兜底。
+         *
+         * 兼容旧签名 readPixels(path)；也接受 ImageWrapper，并可传第二参数 rect。
+         * 想做逐像素循环请用 images.pixelBuffer（更省）。
+         */
+        images.readPixels = function (img, rect) {
+            var resolved = resolvePixelImage(img, "images.readPixels");
+            var image = resolved.img;
+            var region;
+            try {
+                region = resolvePixelRegion(rect, image, "images.readPixels");
+            } catch (e) {
+                releasePixelImage(resolved);
+                throw e;
+            }
+            var data = null;
+            var cause = null;
+            try {
+                if (typeof image.readPixels === "function") {
+                    data = image.readPixels(region[0], region[1], region[2], region[3]);
+                }
+            } catch (e) {
+                data = null;
+                cause = e;
+            }
+            if (data === null || data === undefined) {
+                // 最后兜底（dev-1604）：PNG 编码 -> BitmapFactory 解码 -> getPixels。
+                var bitmap = images.__bitmapFromImage(image);
+                if (bitmap !== null && bitmap !== undefined) {
+                    var pixels = util.java.array("int", region[2] * region[3]);
+                    bitmap.getPixels(pixels, 0, region[2], region[0], region[1], region[2], region[3]);
+                    try { bitmap.recycle(); } catch (e2) { }
+                    data = pixels;
+                }
+            }
+            releasePixelImage(resolved);
+            if (data === null || data === undefined) {
+                throw cause || new Error("readPixels: 无法从该图取得像素（后端既无 pixelBuffer 也无法编码）");
+            }
+            return {
+                data: data,
+                width: region[2],
+                height: region[3]
+            };
+        };
+
+
+        /**
+         * 零拷贝截屏（MediaImage / ImageReader 后端，自研扩展 API，报告 §3 P0-1）。
+         *
+         * 返回 ImageWrapper，像素用 images.pixelBuffer(img) 直接取（isCopy=false、rowStride 来自
+         * ImageReader 的 planes[0]），不经过 Bitmap / PNG 往返。
+         *
+         * <b>帧归截图会话所有</b>：本包装是「借用」语义，不会 Image.close()；下一次
+         * images.captureScreen()/captureScreenPlane() 会把这个帧关掉，那时旧的 pixelBuffer 视图
+         * 会抛「截图帧已失效」而不是读到已释放内存 ⇒ **一次只持有一帧**，用完请 img.recycle()。
+         *
+         * 只适用于 MediaProjection 截图通道；无障碍截图 / 共享截图 / 隔离进程没有 ImageReader 帧，
+         * 会明确报错（此时请用 images.captureScreen()，它给的是 Bitmap 后端）。
+         *
+         * @param options 可选 { fresh: true 等最新帧, timeout: 毫秒 }
+         */
+        images.captureScreenPlane = function (options) {
+            options = options || {};
+            var rawImage;
+            try {
+                rawImage = (options.fresh === undefined && options.timeout === undefined)
+                    ? javaImages.captureScreenRaw()
+                    : javaImages.captureScreenRaw(options.fresh === true, Number(options.timeout));
+            } catch (e) {
+                throw new Error("captureScreenPlane: 当前截图通道没有 ImageReader 原始帧（需要用录屏授权后的普通截图；"
+                    + "无障碍/共享截图请改用 images.captureScreen()）：" + (e && e.message ? e.message : e));
+            }
+            if (rawImage === null || rawImage === undefined) {
+                throw new Error("captureScreenPlane: 截图通道没有返回 ImageReader 帧");
+            }
+            return com.stardust.autojs.core.image.ImageWrapper.ofBorrowedImagePlane(rawImage);
+        };
+
+        /** 把只有 NativeFrame 后端的图变成 Bitmap：PNG 编码 -> BitmapFactory 解码。 */
+        images.__bitmapFromImage = function (img) {
+            try {
+                var bytes = images.toBytes(img, "png", 100);
+                if (bytes == null) return null;
+                var BitmapFactory = android.graphics.BitmapFactory;
+                return BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+            } catch (e) {
+                return null;
+            }
         }
 
         images.matToImage = function (img) {
@@ -643,22 +957,6 @@ module.exports = function (runtime, scope) {
 
 
 
-
-        function getColorDetector(color, algorithm, threshold) {
-            switch (algorithm) {
-                case "rgb":
-                    return new com.stardust.autojs.core.image.ColorDetector.RGBDistanceDetector(color, threshold);
-                case "equal":
-                    return new com.stardust.autojs.core.image.ColorDetector.EqualityDetector(color);
-                case "diff":
-                    return new com.stardust.autojs.core.image.ColorDetector.DifferenceDetector(color, threshold);
-                case "rgb+":
-                    return new com.stardust.autojs.core.image.ColorDetector.WeightedRGBDistanceDetector(color, threshold);
-                case "hs":
-                    return new com.stardust.autojs.core.image.ColorDetector.HSDistanceDetector(color, threshold);
-            }
-            throw new Error("Unknown algorithm: " + algorithm);
-        }
 
 
         function toPointArray(points) {

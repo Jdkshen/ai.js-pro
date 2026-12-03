@@ -31,10 +31,18 @@ import android.view.ViewGroup;
 import android.widget.ImageView;
 import android.widget.PopupMenu;
 import android.widget.TextView;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.Button;
+import android.view.Gravity;
+import android.text.TextUtils;
 
 import com.stardust.pio.PFiles;
 
 import com.jdkshen.aijspro.R;
+import com.jdkshen.aijspro.theme.AppThemePalette;
+import com.jdkshen.aijspro.theme.AppThemeRepository;
+import com.jdkshen.aijspro.ui.floating.FloatingUiStyle;
 import com.jdkshen.aijspro.model.explorer.Explorer;
 import com.jdkshen.aijspro.model.explorer.ExplorerChangeEvent;
 import com.jdkshen.aijspro.model.explorer.ExplorerDirPage;
@@ -65,6 +73,9 @@ import java.util.Date;
 import java.util.Locale;
 import java.util.Stack;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 
 import io.reactivex.Observable;
 import io.reactivex.android.schedulers.AndroidSchedulers;
@@ -108,12 +119,34 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
     private String mPendingHighlightPath;
     private Disposable mLoadDisposable;
     private int mLoadGeneration;
+    private boolean mReloadOnAttach;
     // 页面栈搬到 ExplorerNavigationState（纯状态、可单测）：这里是它唯一的“View 侧”调用方。
     private final com.jdkshen.aijspro.ui.viewmodel.ExplorerNavigationState<ExplorerPageState> mPageStateHistory =
             new com.jdkshen.aijspro.ui.viewmodel.ExplorerNavigationState<>(new ExplorerPageState());
     private ExplorerPageState mCurrentPageState = mPageStateHistory.getCurrent();
     private ExplorerPageState mDisplayedPageState;
     private int mDirectorySpanSize = 2;
+    private boolean mFloatingPresentation;
+    private boolean mFloatingFileManager;
+    private String mPreparedProjectPath;
+    private Map<String, FloatingRow> mFloatingRows = Collections.emptyMap();
+    private final Runnable mFloatingReload = this::reload;
+    private LinearLayout mFloatingStatus;
+    private TextView mFloatingStatusTitle, mFloatingStatusDetail;
+    private Button mFloatingRetry;
+    private final AppThemeRepository.ThemeListener mFloatingThemeListener = palette -> applyThemeColors();
+    public interface FloatingActionMenuPresenter {
+        boolean show(int[] ids, String[] labels, String title);
+    }
+    private FloatingActionMenuPresenter mFloatingMenuPresenter;
+
+    public void setFloatingActionMenuPresenter(FloatingActionMenuPresenter presenter) {
+        mFloatingMenuPresenter = presenter;
+    }
+
+    public void setFloatingFileManager(boolean manageFiles) {
+        mFloatingFileManager = manageFiles;
+    }
     private final SimpleDateFormat mItemTimestampFormat =
             new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault());
 
@@ -170,7 +203,8 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
         // 状态栈与实际显示保持一致：否则后续 push 会把过期的“上一页”压进历史。
         mPageStateHistory.replaceCurrent(currentPageState);
         mCurrentPageState = currentPageState;
-        if (mCurrentPageState.page instanceof ExplorerProjectPage) {
+        mPreparedProjectPath = null;
+        if (!mFloatingPresentation && mCurrentPageState.page instanceof ExplorerProjectPage) {
             mProjectToolbar.setProject(currentPageState.page.toScriptFile());
             // Project actions are exposed from the fixed category bar in the Miuix layout.
             mProjectToolbar.setVisibility(GONE);
@@ -359,6 +393,65 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
         mDirectorySpanSize = directorySpanSize;
     }
 
+    /** Opt-in presentation for service overlays; the ordinary file explorer keeps its own layout. */
+    public void setFloatingPresentation() {
+        if (mFloatingPresentation) return;
+        mFloatingPresentation = true;
+        mDirectorySpanSize = 2;
+        // Its actions remain callable, but a hidden toolbar must not subscribe and re-read
+        // project.json on every explorer event while the floating browser is visible.
+        ViewGroup toolbarParent = (ViewGroup) mProjectToolbar.getParent();
+        if (toolbarParent != null) toolbarParent.removeView(mProjectToolbar);
+        FrameLayout body = new FrameLayout(getContext());
+        ViewGroup parent = (ViewGroup) mExplorerItemListView.getParent();
+        int index = parent.indexOfChild(mExplorerItemListView);
+        ViewGroup.LayoutParams layout = mExplorerItemListView.getLayoutParams();
+        parent.removeView(mExplorerItemListView);
+        parent.addView(body, index, layout);
+        body.addView(mExplorerItemListView, new FrameLayout.LayoutParams(-1, -1));
+        mFloatingStatus = new LinearLayout(getContext());
+        mFloatingStatus.setOrientation(LinearLayout.VERTICAL);
+        mFloatingStatus.setGravity(Gravity.CENTER);
+        mFloatingStatus.setPadding(fdp(24), fdp(24), fdp(24), fdp(24));
+        mFloatingStatus.setClickable(true);
+        mFloatingStatusTitle = new TextView(getContext());
+        mFloatingStatusTitle.setGravity(Gravity.CENTER);
+        mFloatingStatusTitle.setTextSize(FloatingUiStyle.BODY_SP);
+        mFloatingStatus.addView(mFloatingStatusTitle, new LinearLayout.LayoutParams(-1, -2));
+        mFloatingStatusDetail = new TextView(getContext());
+        mFloatingStatusDetail.setTextSize(FloatingUiStyle.SECONDARY_SP);
+        mFloatingStatusDetail.setGravity(Gravity.CENTER);
+        mFloatingStatusDetail.setMaxLines(4);
+        mFloatingStatusDetail.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        mFloatingStatusDetail.setPadding(0, fdp(8), 0, fdp(8));
+        mFloatingStatus.addView(mFloatingStatusDetail, new LinearLayout.LayoutParams(-1, -2));
+        mFloatingRetry = new Button(getContext());
+        mFloatingRetry.setText("重试");
+        mFloatingRetry.setAllCaps(false);
+        mFloatingRetry.setMinHeight(fdp(FloatingUiStyle.TOUCH_TARGET_DP));
+        mFloatingRetry.setOnClickListener(view -> onRefresh());
+        mFloatingStatus.addView(mFloatingRetry, new LinearLayout.LayoutParams(-2, -2));
+        body.addView(mFloatingStatus, new FrameLayout.LayoutParams(-1, -1));
+        mFloatingStatus.setVisibility(GONE);
+        mExplorerItemListView.setPadding(0, fdp(4), 0, fdp(8));
+        mPinnedCategoryHolder.mGoBack.setContentDescription("返回上级目录");
+        mPinnedCategoryHolder.mSort.setContentDescription("排序方式");
+        mPinnedCategoryHolder.mSortOrder.setContentDescription("切换升降序");
+        mPinnedCategoryHolder.mArrow.setContentDescription("项目操作");
+        if (isAttachedToWindow()) AppThemeRepository.get(getContext()).addListener(mFloatingThemeListener);
+        applyThemeColors();
+    }
+
+    private int fdp(float value) { return FloatingUiStyle.dp(getContext(), value); }
+
+    private void floatingStatus(String title, String detail, boolean retry) {
+        if (!mFloatingPresentation) return;
+        mFloatingStatusTitle.setText(title);
+        mFloatingStatusDetail.setText(detail);
+        mFloatingRetry.setVisibility(retry ? VISIBLE : GONE);
+        mFloatingStatus.setVisibility(VISIBLE);
+    }
+
     public void setFilter(Function<ExplorerItem, Boolean> filter) {
         mFilter = filter;
         reload();
@@ -383,6 +476,21 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
     /** Repaint cached rows without reloading the directory or losing scroll position. */
     public void applyThemeColors() {
         boolean dark = com.jdkshen.aijspro.theme.AppThemeRepository.get(getContext()).isDark();
+        AppThemePalette palette = FloatingUiStyle.palette(getContext());
+        if (mFloatingPresentation) {
+            setBackgroundColor(palette.popupBackground);
+            mProjectToolbar.setCardBackgroundColor(palette.surfaceSecondary);
+            mFloatingStatus.setBackgroundColor(palette.popupBackground);
+            mFloatingStatusTitle.setTextColor(palette.textPrimary);
+            mFloatingStatusDetail.setTextColor(palette.textSecondary);
+            mFloatingRetry.setTextColor(FloatingUiStyle.accentText(palette));
+            mFloatingRetry.setBackgroundTintList(null);
+            mFloatingRetry.setBackground(FloatingUiStyle.actionBackground(getContext(), palette.accentMuted, FloatingUiStyle.ROW_RADIUS_DP));
+            applyRowTheme(mPinnedCategoryHolder.itemView, true);
+            // Floating holders keep their view references and repaint once during rebinding.
+            mExplorerAdapter.notifyItemRangeChanged(0, mExplorerAdapter.getItemCount());
+            return;
+        }
         setBackgroundColor(dark ? 0xFF000000 : 0xFFF7F7F7);
         mProjectToolbar.setCardBackgroundColor(dark ? 0xFF1C1B1F : 0xFFFFFFFF);
         TextView projectName = mProjectToolbar.findViewById(R.id.project_name);
@@ -397,13 +505,20 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
 
     private void applyRowTheme(View row, boolean category) {
         boolean dark = com.jdkshen.aijspro.theme.AppThemeRepository.get(getContext()).isDark();
-        int primary = dark ? 0xFFE6E6E6 : 0xFF212121;
-        int secondary = dark ? 0xFFBDBDBD : 0xFF616161;
-        if (category) row.setBackgroundColor(dark ? 0xFF1C1B1F : 0xFFFFFFFF);
+        AppThemePalette palette = FloatingUiStyle.palette(getContext());
+        int primary = mFloatingPresentation ? palette.textPrimary : dark ? 0xFFE6E6E6 : 0xFF212121;
+        int secondary = mFloatingPresentation ? palette.textSecondary : dark ? 0xFFBDBDBD : 0xFF616161;
+        if (category) row.setBackgroundColor(mFloatingPresentation ? palette.surfaceSecondary : dark ? 0xFF1C1B1F : 0xFFFFFFFF);
         int[] textIds = {R.id.name, R.id.title, R.id.desc};
         for (int id : textIds) {
             TextView text = row.findViewById(id);
-            if (text != null) text.setTextColor(id == R.id.name ? primary : secondary);
+            if (text != null) {
+                text.setTextColor(id == R.id.name ? primary : secondary);
+                if (mFloatingPresentation) {
+                    text.setTextSize(id == R.id.name ? FloatingUiStyle.BODY_SP : FloatingUiStyle.SECONDARY_SP);
+                    if (id == R.id.name) text.setMaxLines(2);
+                }
+            }
         }
         int[] iconIds = {R.id.more, R.id.run, R.id.build, R.id.sync, R.id.back, R.id.collapse, R.id.order, R.id.sort};
         for (int id : iconIds) {
@@ -411,6 +526,10 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
             if (icon instanceof ImageView) {
                 androidx.core.widget.ImageViewCompat.setImageTintList((ImageView) icon,
                         android.content.res.ColorStateList.valueOf(secondary));
+                if (mFloatingPresentation) {
+                    icon.setBackground(FloatingUiStyle.actionBackground(getContext(), android.graphics.Color.TRANSPARENT, FloatingUiStyle.ROW_RADIUS_DP));
+                    icon.setMinimumHeight(fdp(FloatingUiStyle.TOUCH_TARGET_DP));
+                }
             }
         }
     }
@@ -448,27 +567,53 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
 
     @SuppressLint("CheckResult")
     private void loadItemList() {
+        if (mExplorer == null || mCurrentPageState.page == null) return;
+        removeCallbacks(mFloatingReload);
         final int generation = ++mLoadGeneration;
         if (mLoadDisposable != null) mLoadDisposable.dispose();
         final ExplorerPageState pageState = mCurrentPageState;
+        final Function<ExplorerItem, Boolean> filter = mFilter;
+        final ExplorerItemList pending = new ExplorerItemList();
+        ExplorerItemList.SortConfig config = new ExplorerItemList.SortConfig();
+        config.setDirSortType(mExplorerItemList.getDirSortType());
+        config.setFileSortType(mExplorerItemList.getFileSortType());
+        config.setDirSortedAscending(mExplorerItemList.isDirSortedAscending());
+        config.setFileSortedAscending(mExplorerItemList.isFileSortedAscending());
+        pending.setSortConfig(config);
+        mReloadOnAttach = false;
         setRefreshing(true);
-        mLoadDisposable = mExplorer.fetchChildren(pageState.page)
+        floatingStatus("正在读取文件", pageState.page.getPath(), false);
+        // The process-wide Explorer cache only observes its own mutation events. A new
+        // overlay must see files created/deleted by MCP, ADB or another file manager too.
+        // Read this directory once directly; posting an invalidation event would reload twice.
+        io.reactivex.Single<? extends ExplorerPage> children = mFloatingPresentation
+                ? mExplorer.getProvider().getExplorerPage(pageState.page)
+                : mExplorer.fetchChildren(pageState.page);
+        mLoadDisposable = children
                 .subscribeOn(Schedulers.io())
+                // Explorer marshals its cache update to main; move iteration/filtering back off UI.
+                .observeOn(Schedulers.io())
                 .flatMapObservable(page -> {
                     return Observable.fromIterable(page);
                 })
-                .filter(f -> mFilter == null ? true : mFilter.apply(f))
-                .collectInto(mExplorerItemList.cloneConfig(), ExplorerItemList::add)
-                .observeOn(Schedulers.computation())
+                .filter(f -> filter == null || filter.apply(f))
+                .collectInto(pending, ExplorerItemList::add)
                 .doOnSuccess(ExplorerItemList::sort)
+                .map(list -> new LoadedRows(list, mFloatingPresentation ? captureFloatingRows(list) : Collections.emptyMap()))
                 .observeOn(AndroidSchedulers.mainThread())
-                .subscribe(list -> {
+                .subscribe(loaded -> {
                     if (generation != mLoadGeneration || pageState != mCurrentPageState) return;
+                    ExplorerItemList list = loaded.items;
                     mExplorerItemList = list;
+                    mFloatingRows = loaded.rows;
                     mDisplayedPageState = pageState;
                     mExplorerAdapter.notifyDataSetChanged();
                     mPinnedCategoryHolder.bind(true, 0);
                     setRefreshing(false);
+                    if (mFloatingPresentation) {
+                        if (list.count() == 0) floatingStatus("此文件夹为空", pageState.page.getPath(), false);
+                        else mFloatingStatus.setVisibility(GONE);
+                    }
                     int scrollY = mCurrentPageState.scrollY;
                     Log.d(LOG_TAG, "loadItemList done, restore scrollY=" + scrollY);
                     // Queue the exact row AND pixel offset for the next layout. A delayed second
@@ -479,6 +624,7 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
                 }, error -> {
                     if (generation != mLoadGeneration) return;
                     setRefreshing(false);
+                    floatingStatus("无法读取文件夹", "请检查存储权限或目录是否可用，再点重试。\n" + pageState.page.getPath(), true);
                     android.widget.Toast.makeText(getContext(), error.getMessage(), android.widget.Toast.LENGTH_SHORT).show();
                 });
     }
@@ -540,6 +686,18 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
     @Subscribe
     public void onExplorerChange(ExplorerChangeEvent event) {
         Log.d(LOG_TAG, "on explorer change: " + event);
+        if (mFloatingPresentation) {
+            String path = mCurrentPageState.page.getPath();
+            ExplorerItem changed = event.getItem();
+            if (event.getAction() == ExplorerChangeEvent.ALL
+                    || (event.getPage() != null && path.equals(event.getPage().getPath()))
+                    || (changed != null && path.equals(changed.getPath()))) {
+                // Coalesce multi-file operations; the new sorted list and metadata arrive atomically.
+                removeCallbacks(mFloatingReload);
+                postDelayed(mFloatingReload, 70);
+            }
+            return;
+        }
         if ((event.getAction() == ExplorerChangeEvent.ALL)) {
             reload();
             return;
@@ -579,7 +737,8 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
     @Override
     public void onRefresh() {
         mExplorer.notifyChildrenChanged(mCurrentPageState.page);
-        mProjectToolbar.refresh();
+        if (mFloatingPresentation) mPreparedProjectPath = null;
+        else mProjectToolbar.refresh();
     }
 
 
@@ -690,6 +849,8 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
     }
 
     private boolean showMiuixActionMenu(int[] ids, String[] labels, String title) {
+        if (mFloatingPresentation && mFloatingMenuPresenter != null)
+            return mFloatingMenuPresenter.show(ids, labels, title);
         try {
             Class<?> host = Class.forName("com.jdkshen.aijspro.ui.explorer.MiuixExplorerMenuHost");
             host.getMethod("show", ExplorerView.class, int[].class, String[].class, String.class)
@@ -704,6 +865,7 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
     }
 
     private void showProjectActions() {
+        prepareCurrentProject();
         try {
             Class<?> host = Class.forName("com.jdkshen.aijspro.ui.explorer.MiuixProjectMenuHost");
             host.getMethod("show", ExplorerView.class).invoke(null, this);
@@ -715,13 +877,22 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
         }
     }
 
-    public void runCurrentProjectFromMiuix() { mProjectToolbar.run(); }
-    public void buildCurrentProjectFromMiuix() { mProjectToolbar.build(); }
+    private void prepareCurrentProject() {
+        if (!(mCurrentPageState.page instanceof ExplorerProjectPage)) return;
+        String path = mCurrentPageState.page.getPath();
+        if (!path.equals(mPreparedProjectPath)) {
+            mProjectToolbar.setProject(mCurrentPageState.page.toScriptFile());
+            mPreparedProjectPath = path;
+        }
+    }
+
+    public void runCurrentProjectFromMiuix() { prepareCurrentProject(); mProjectToolbar.run(); }
+    public void buildCurrentProjectFromMiuix() { prepareCurrentProject(); mProjectToolbar.build(); }
     public void syncCurrentProjectFromMiuix() {
         onRefresh();
         android.widget.Toast.makeText(getContext(), "项目已同步", android.widget.Toast.LENGTH_SHORT).show();
     }
-    public void editCurrentProjectFromMiuix() { mProjectToolbar.edit(); }
+    public void editCurrentProjectFromMiuix() { prepareCurrentProject(); mProjectToolbar.edit(); }
     public void shareCurrentProjectFromMiuix() { shareItem(getCurrentDirectory()); }
 
     private void shareItem(ScriptFile file) {
@@ -742,6 +913,12 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
 
     @SuppressLint("CheckResult")
     private void sort(final int sortType) {
+        if (mFloatingPresentation) {
+            mExplorerItemList.getSortConfig().setDirSortType(sortType);
+            mExplorerItemList.getSortConfig().setFileSortType(sortType);
+            reload();
+            return;
+        }
         setRefreshing(true);
         Observable.fromCallable(() -> {
             mExplorerItemList.sortAll(sortType);
@@ -760,9 +937,10 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        if (mFloatingPresentation) AppThemeRepository.get(getContext()).addListener(mFloatingThemeListener);
         if (mExplorer != null) {
             mExplorer.registerChangeListener(this);
-            if (mLoadDisposable != null && mLoadDisposable.isDisposed()) loadItemList();
+            if (mReloadOnAttach) loadItemList();
         }
 
     }
@@ -770,14 +948,22 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
     @Override
     protected void onDetachedFromWindow() {
         saveScrollPosition();
+        AppThemeRepository.get(getContext()).removeListener(mFloatingThemeListener);
+        removeCallbacks(mFloatingReload);
         super.onDetachedFromWindow();
         mLoadGeneration++;
+        // A real reattach must also catch changes made while this view had no listener.
+        // The first attach still does not reload a pre-show request that already completed.
+        mReloadOnAttach = mExplorer != null;
         if (mLoadDisposable != null) mLoadDisposable.dispose();
         if (mExplorer != null) mExplorer.unregisterChangeListener(this);
     }
 
 
     protected BindableViewHolder<?> onCreateViewHolder(LayoutInflater inflater, ViewGroup parent, int viewType) {
+        if (mFloatingPresentation && viewType != VIEW_TYPE_CATEGORY) {
+            return new FloatingRowViewHolder(inflater.inflate(R.layout.floating_explorer_row, parent, false));
+        }
         if (viewType == VIEW_TYPE_ITEM) {
             return new ExplorerItemViewHolder(inflater.inflate(R.layout.script_file_list_file, parent, false));
         } else if (viewType == VIEW_TYPE_PAGE) {
@@ -813,7 +999,8 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
         @SuppressWarnings("unchecked")
         @Override
         public void onBindViewHolder(BindableViewHolder<?> holder, int position) {
-            applyRowTheme(holder.itemView, getItemViewType(position) == VIEW_TYPE_CATEGORY);
+            if (!mFloatingPresentation || getItemViewType(position) == VIEW_TYPE_CATEGORY)
+                applyRowTheme(holder.itemView, getItemViewType(position) == VIEW_TYPE_CATEGORY);
             BindableViewHolder bindableViewHolder = (BindableViewHolder) holder;
             if (position < mExplorerItemList.groupCount()) {
                 bindableViewHolder.bind(mExplorerItemList.getItemGroup(position), position);
@@ -857,6 +1044,261 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
         }
     }
 
+    private static final class FloatingRow {
+        final String name, description;
+        final boolean directory, project, editable, runnable;
+        final FloatingExplorerFilePolicy.Icon icon;
+
+        FloatingRow(ExplorerItem item, SimpleDateFormat dates) {
+            name = ExplorerViewHelper.getDisplayName(item);
+            directory = item instanceof ExplorerPage;
+            project = item instanceof ExplorerProjectPage;
+            editable = !directory && FloatingExplorerFilePolicy.editable(name);
+            runnable = project || (!directory && FloatingExplorerFilePolicy.runnable(name));
+            long modified = item.lastModified();
+            description = FloatingExplorerFilePolicy.description(name, directory,
+                    directory ? 0 : item.getSize(), modified > 0 ? dates.format(new Date(modified)) : "");
+            icon = FloatingExplorerFilePolicy.icon(name, directory, project);
+        }
+    }
+
+    private static final class LoadedRows {
+        final ExplorerItemList items;
+        final Map<String, FloatingRow> rows;
+        LoadedRows(ExplorerItemList items, Map<String, FloatingRow> rows) {
+            this.items = items;
+            this.rows = rows;
+        }
+    }
+
+    /** Read filesystem attributes once on the loader, never from RecyclerView binding. */
+    private static Map<String, FloatingRow> captureFloatingRows(ExplorerItemList items) {
+        Map<String, FloatingRow> rows = new HashMap<>(items.count());
+        SimpleDateFormat dates = new SimpleDateFormat("yyyy-MM-dd", Locale.getDefault());
+        for (int i = 0; i < items.groupCount(); i++) {
+            if (Thread.currentThread().isInterrupted()) return Collections.emptyMap();
+            ExplorerItem item = items.getItemGroup(i);
+            rows.put(item.getPath(), new FloatingRow(item, dates));
+        }
+        for (int i = 0; i < items.itemCount(); i++) {
+            if (Thread.currentThread().isInterrupted()) return Collections.emptyMap();
+            ExplorerItem item = items.getItem(i);
+            rows.put(item.getPath(), new FloatingRow(item, dates));
+        }
+        return rows;
+    }
+
+    private int floatingIcon(FloatingExplorerFilePolicy.Icon icon) {
+        switch (icon) {
+            case FOLDER: return R.drawable.ic_folder_outline_24dp;
+            case PROJECT: return R.drawable.ic_floating_project;
+            case CODE: return R.drawable.ic_code_file_24dp;
+            case JSON: return R.drawable.ic_json_file_24dp;
+            case WEB: return R.drawable.ic_floating_web;
+            case TERMINAL: return R.drawable.ic_floating_terminal;
+            case TOUCH: return R.drawable.ic_floating_touch;
+            case IMAGE: return R.drawable.ic_floating_image;
+            case AUDIO: return R.drawable.ic_floating_audio;
+            case VIDEO: return R.drawable.ic_floating_video;
+            case ARCHIVE: return R.drawable.ic_floating_archive;
+            case APK: return R.drawable.ic_apk_file_24dp;
+            case BINARY: return R.drawable.ic_floating_binary;
+            default: return R.drawable.ic_floating_document;
+        }
+    }
+
+    private void runFloatingItem(ExplorerItem item) {
+        mSelectedItem = item;
+        if (item instanceof ExplorerProjectPage) {
+            try {
+                new com.stardust.autojs.project.ProjectLauncher(item.getPath())
+                        .launch(com.jdkshen.aijspro.autojs.AutoJs.getInstance().getScriptEngineService());
+            } catch (Exception error) {
+                android.widget.Toast.makeText(getContext(), error.getMessage(), android.widget.Toast.LENGTH_LONG).show();
+                return;
+            }
+        } else if (FloatingExplorerFilePolicy.runnable(item.getName())) {
+            if (!com.jdkshen.aijspro.external.HostScripts.runScript(getContext(), item.getPath())) {
+                android.widget.Toast.makeText(getContext(), "无法启动脚本，请检查运行服务或脚本文件", android.widget.Toast.LENGTH_LONG).show();
+                return;
+            }
+        } else return;
+        notifyOperated();
+    }
+
+    private void showFloatingItemOptions(ExplorerItem item, View anchor) {
+        mSelectedItem = item;
+        ArrayList<Integer> actions = new ArrayList<>();
+        ArrayList<String> labels = new ArrayList<>();
+        boolean directory = item instanceof ExplorerPage;
+        if (item instanceof ExplorerSamplePage) {
+            actions.add(R.id.reset_all);
+            labels.add(getResources().getString(R.string.text_reset_all_samples));
+        } else {
+            if (!directory && FloatingExplorerFilePolicy.runnable(item.getName())) {
+                // These two legacy operations still create ScriptFile sources directly.
+                // Do not send mjs/XML/uppercase names into the recorded-script fallback.
+                boolean legacySource = item.getName().endsWith(".js") || item.getName().endsWith(".auto");
+                if (legacySource) {
+                    actions.add(R.id.run_repeatedly); labels.add(getResources().getString(R.string.text_run_repeatedly));
+                }
+                actions.add(R.id.timed_task); labels.add(getResources().getString(R.string.text_timed_task));
+                if (legacySource) {
+                    actions.add(R.id.create_shortcut); labels.add(getResources().getString(R.string.text_send_shortcut));
+                }
+                if (FloatingExplorerFilePolicy.extension(item.getName()).matches("js|mjs")) {
+                    actions.add(R.id.action_build_apk); labels.add(getResources().getString(R.string.text_build_apk));
+                }
+            }
+            if (item.canRename()) { actions.add(R.id.rename); labels.add(getResources().getString(R.string.text_rename)); }
+            if (item.canDelete()) { actions.add(R.id.delete); labels.add(getResources().getString(R.string.text_delete)); }
+            if (!directory || item instanceof ExplorerProjectPage) {
+                actions.add(R.id.send); labels.add(getResources().getString(directory ? R.string.text_share_project : R.string.text_send));
+            }
+            if (!directory) {
+                actions.add(R.id.open_by_other_apps); labels.add(getResources().getString(R.string.text_open_by_other_apps));
+            }
+            if (item instanceof ExplorerSampleItem) {
+                actions.add(R.id.reset); labels.add(getResources().getString(R.string.text_reset_to_initial_content));
+            }
+        }
+        int[] ids = new int[actions.size()];
+        for (int i = 0; i < ids.length; i++) ids[i] = actions.get(i);
+        if (showMiuixActionMenu(ids, labels.toArray(new String[0]), ExplorerViewHelper.getDisplayName(item))) return;
+        PopupMenu menu = new PopupMenu(getContext(), anchor);
+        for (int i = 0; i < ids.length; i++) menu.getMenu().add(0, ids[i], i, labels.get(i));
+        menu.setOnMenuItemClickListener(ExplorerView.this);
+        menu.show();
+    }
+
+    private class FloatingRowViewHolder extends BindableViewHolder<ExplorerItem> {
+        private final TextView name, description, badge;
+        private final ImageView icon, edit, run, more;
+        private final View iconContainer;
+        private final GradientDrawable iconBackground = new GradientDrawable();
+        private final GradientDrawable rowBackground = new GradientDrawable();
+        private final GradientDrawable badgeBackground = new GradientDrawable();
+        private ExplorerItem item;
+        private FloatingRow row;
+        private AppThemePalette appliedPalette;
+        private int appliedIcon;
+
+        FloatingRowViewHolder(View view) {
+            super(view);
+            name = view.findViewById(R.id.name);
+            description = view.findViewById(R.id.desc);
+            badge = view.findViewById(R.id.floating_project_badge);
+            iconContainer = view.findViewById(R.id.floating_file_icon_container);
+            icon = view.findViewById(R.id.icon);
+            edit = view.findViewById(R.id.floating_file_edit);
+            run = view.findViewById(R.id.run);
+            more = view.findViewById(R.id.more);
+            iconBackground.setCornerRadius(fdp(12));
+            rowBackground.setCornerRadius(fdp(15));
+            badgeBackground.setCornerRadius(fdp(6));
+            iconContainer.setBackground(iconBackground);
+            badge.setBackground(badgeBackground);
+            view.setOnClickListener(ignored -> open());
+            edit.setOnClickListener(ignored -> edit());
+            run.setOnClickListener(ignored -> runFloatingItem(item));
+            more.setOnClickListener(ignored -> showFloatingItemOptions(item, more));
+        }
+
+        @Override public void bind(ExplorerItem item, int position) {
+            this.item = item;
+            row = mFloatingRows.get(item.getPath());
+            if (row == null) return; // Rows and their immutable metadata are published together.
+            name.setText(row.name);
+            description.setText(row.description);
+            name.setTypeface(null, row.project ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+            badge.setVisibility(row.project ? VISIBLE : GONE);
+            edit.setVisibility(row.editable ? VISIBLE : GONE);
+            run.setVisibility(row.runnable ? VISIBLE : GONE);
+            int iconResource = floatingIcon(row.icon);
+            if (appliedIcon != iconResource) {
+                appliedIcon = iconResource;
+                icon.setImageResource(iconResource);
+            }
+            edit.setContentDescription("编辑：" + row.name);
+            run.setContentDescription("运行：" + row.name);
+            more.setContentDescription("更多操作：" + row.name);
+            AppThemePalette palette = FloatingUiStyle.palette(getContext());
+            if (appliedPalette != palette) {
+                appliedPalette = palette;
+                name.setTextColor(palette.textPrimary);
+                description.setTextColor(palette.textSecondary);
+                int accent = FloatingUiStyle.accentText(palette);
+                badge.setTextColor(accent);
+                badgeBackground.setColor(ColorUtils.setAlphaComponent(palette.accent, 20));
+                for (ImageView action : new ImageView[]{edit, run, more}) {
+                    action.setImageTintList(android.content.res.ColorStateList.valueOf(palette.textSecondary));
+                    action.setBackground(FloatingUiStyle.actionBackground(getContext(), android.graphics.Color.TRANSPARENT, 12));
+                }
+                run.setImageTintList(android.content.res.ColorStateList.valueOf(palette.accent));
+                run.setBackground(FloatingUiStyle.actionBackground(getContext(), ColorUtils.setAlphaComponent(palette.accent, 20), 12));
+                viewBackground(palette);
+            }
+            int tint;
+            switch (row.icon) {
+                case FOLDER: tint = palette.isDark ? 0xFF9BB9DC : 0xFF52749D; break;
+                case TOUCH: case IMAGE: case AUDIO: case VIDEO:
+                    tint = FloatingUiStyle.workspaceTertiary(palette.isDark); break;
+                case DOCUMENT: case ARCHIVE: case BINARY: tint = palette.textSecondary; break;
+                default: tint = FloatingUiStyle.accentText(palette);
+            }
+            icon.setImageTintList(android.content.res.ColorStateList.valueOf(tint));
+            iconBackground.setColor(ColorUtils.compositeColors(ColorUtils.setAlphaComponent(tint, palette.isDark ? 31 : 18), FloatingUiStyle.workspaceSurface(palette.isDark)));
+            iconBackground.setStroke(fdp(1), ColorUtils.setAlphaComponent(tint, 33));
+            boolean highlighted = mPendingHighlightPath != null && samePath(mPendingHighlightPath, item.getPath());
+            rowBackground.setColor(highlighted ? palette.accentMuted : row.project
+                    ? ColorUtils.setAlphaComponent(palette.accent, 9) : android.graphics.Color.TRANSPARENT);
+            rowBackground.setStroke(fdp(1), row.project ? ColorUtils.setAlphaComponent(palette.accent, 38) : android.graphics.Color.TRANSPARENT);
+            RecyclerView.LayoutParams layout = (RecyclerView.LayoutParams) itemView.getLayoutParams();
+            int horizontal = fdp(row.project ? 12 : 6), vertical = fdp(row.project ? 4 : 0);
+            if (layout.leftMargin != horizontal || layout.topMargin != vertical) {
+                layout.setMargins(horizontal, vertical, horizontal, vertical);
+                itemView.setLayoutParams(layout);
+            }
+        }
+
+        private void viewBackground(AppThemePalette palette) {
+            itemView.setBackground(new android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf(palette.rowPressed), rowBackground, null));
+        }
+
+        private void open() {
+            if (row == null) return;
+            if (row.directory) { enterDirectChildPage((ExplorerPage) item); return; }
+            saveScrollPosition();
+            mSelectedItem = item;
+            if (mFloatingFileManager && row.editable) {
+                if (mOnItemClickListener != null) mOnItemClickListener.onItemClick(itemView, item);
+            } else if (row.runnable) {
+                if (!mFloatingFileManager && mOnItemClickListener != null)
+                    mOnItemClickListener.onItemClick(itemView, item);
+                else {
+                    runFloatingItem(item);
+                    return;
+                }
+            } else if (mFloatingFileManager) {
+                Scripts.INSTANCE.openByOtherApps(item.toScriptFile());
+            } else {
+                android.widget.Toast.makeText(getContext(), "此文件不能直接运行，请从文件管理打开", android.widget.Toast.LENGTH_SHORT).show();
+                return;
+            }
+            notifyOperated();
+        }
+
+        private void edit() {
+            if (row == null || !row.editable) return;
+            mSelectedItem = item;
+            Intent intent = com.jdkshen.aijspro.ui.editor.ProCodeEditorActivity.intent(getContext(), new File(item.getPath()));
+            if (!(getContext() instanceof Activity)) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(intent);
+            notifyOperated();
+        }
+    }
+
     protected class ExplorerItemViewHolder extends BindableViewHolder<ExplorerItem> {
 
         TextView mName;
@@ -875,7 +1317,7 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
             mDesc = itemView.findViewById(R.id.desc);
             mOptions = itemView.findViewById(R.id.more);
             mRun = itemView.findViewById(R.id.run);
-            mFirstCharBackground = (GradientDrawable) mFirstChar.getBackground();
+            mFirstCharBackground = (GradientDrawable) mFirstChar.getBackground().mutate();
             itemView.setOnClickListener(v -> onItemClick());
             mRun.setOnClickListener(v -> run());
             mOptions.setOnClickListener(v -> showOptionMenu());
@@ -890,6 +1332,7 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
                     mItemTimestampFormat.format(new Date(item.lastModified()))));
             mFirstChar.setText(ExplorerViewHelper.getIconText(item));
             mFirstCharBackground.setColor(ExplorerViewHelper.getIconColor(item));
+            if (mFloatingPresentation) mFirstCharBackground.setCornerRadius(fdp(FloatingUiStyle.ROW_RADIUS_DP));
             android.widget.ImageView fileIcon = itemView.findViewById(R.id.file_code_icon);
             int fileIconRes = ExplorerViewHelper.getFileIconRes(item);
             fileIcon.setVisibility(fileIconRes != 0 ? VISIBLE : GONE);
@@ -897,6 +1340,10 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
                 fileIcon.setImageResource(fileIconRes);
             }
             mRun.setVisibility(item.isExecutable() ? VISIBLE : GONE);
+            if (mFloatingPresentation) {
+                mRun.setContentDescription("运行：" + mName.getText());
+                mOptions.setContentDescription("更多操作：" + mName.getText());
+            }
             applyPendingHighlight(itemView, item.getPath());
         }
 
@@ -997,7 +1444,14 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
             mIcon.setImageResource(isProject
                     ? R.drawable.ic_project_compass_24dp
                     : R.drawable.ic_folder_outline_24dp);
+            if (mFloatingPresentation) {
+                AppThemePalette palette = FloatingUiStyle.palette(getContext());
+                mIcon.setBackground(FloatingUiStyle.surface(getContext(),
+                        isProject ? palette.surfaceSecondary : palette.accentMuted, FloatingUiStyle.ROW_RADIUS_DP));
+                mIcon.setImageTintList(android.content.res.ColorStateList.valueOf(palette.accent));
+            }
             mOptions.setVisibility(VISIBLE);
+            if (mFloatingPresentation) mOptions.setContentDescription("更多操作：" + mName.getText());
             mExplorerPage = data;
             applyPendingHighlight(itemView, data.getPath());
 
@@ -1081,6 +1535,7 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
             } else {
                 mTitle.setText(R.string.text_file);
             }
+            if (mFloatingPresentation) mTitle.setContentDescription(mCurrentPageState.page.getPath());
             mIsDir = isDirCategory;
             mArrow.setVisibility(projectPage ? VISIBLE : GONE);
             if (projectPage) mArrow.setImageResource(R.drawable.ic_project_compass_24dp);

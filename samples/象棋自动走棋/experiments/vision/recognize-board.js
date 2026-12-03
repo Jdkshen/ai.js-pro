@@ -237,13 +237,51 @@ function detectOnly(image, grid, options) {
  * @param path      图片路径
  * @param options.region/regionRatio  棋盘大致范围（紧贴棋盘外沿，误差 ≤ 半个格距）
  */
+/** 棋盘裁剪区（四周留 0.55 格边距；纯棋盘图会丢定位上下文，必须留边）。 */
+function boardCropBox(grid) {
+    const sx = grid.stepX, sy = grid.stepY;
+    return {
+        x: Math.max(0, Math.round(grid.originX - sx * 0.55)),
+        y: Math.max(0, Math.round(grid.originY - sy * 0.55)),
+        w: Math.round(8 * sx + sx * 1.1),
+        h: Math.round(9 * sy + sy * 1.1)
+    };
+}
+
 function recognizeImage(path, options) {
     const opts = options || {};
     const located = locateBoard.locateBoardInImage(path, opts);
     if (!located.ok) {
         return { ok: false, stage: "locate", reason: "定位失败：" + located.reason };
     }
-    return run(located.imageObject, located, opts, null);
+    const first = run(located.imageObject, located, opts, null);
+    // twoPass（opt-in）：整帧输入下棋子像素小，实测会系统漏检（标准开局 31/32）。
+    // 有未知格时裁出棋盘区再识别一次，实测 32/32、FEN 逐格正确（+约 0.6s，仅按需）。
+    if (!opts.twoPass || !first || !first.ok || !(first.unknownCells > 0) || !first.grid) return first;
+    if (typeof path !== "string") return first;
+    let crop = null, saved = null;
+    try {
+        const box = boardCropBox(first.grid);
+        const img = images.read(path);
+        crop = images.clip(img, box.x, box.y, box.w, box.h);
+        if (!crop) return first;
+        saved = path.replace(/\.png$/i, "") + ".board-crop.png";
+        images.save(crop, saved);
+        const second = recognizeImage(saved, Object.assign({}, opts, { twoPass: false }));
+        const info = {
+            firstUnknown: first.unknownCells,
+            secondOk: !!(second && second.ok),
+            secondUnknown: second && second.unknownCells,
+            cropBox: box
+        };
+        const better = (second && second.ok && (!first.ok || second.unknownCells < first.unknownCells)) ? second : first;
+        return Object.assign({}, better, { twoPass: info });
+    } catch (error) {
+        return Object.assign({}, first, { twoPass: { error: String(error && error.message || error) } });
+    } finally {
+        try { if (crop && crop.recycle) crop.recycle(); } catch (e) { }
+        try { if (saved && files.exists(saved)) files.remove(saved); } catch (e) { }
+    }
 }
 
 /** 识别当前屏幕：截图 → 定位棋盘 → 识别。 */

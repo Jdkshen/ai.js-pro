@@ -7,7 +7,6 @@ import android.content.IntentFilter
 import android.os.Build
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
-import org.json.JSONObject
 
 /**
  * task-156：把主进程的无障碍事件以同 UID 广播转发给 :node24 进程，供 Node 的
@@ -160,34 +159,10 @@ object AccessibilityEventForwarder {
     }
 
     private fun forward(context: Context, event: AccessibilityEvent) {
-        val payload = JSONObject()
-        payload.put("kind", kindOf(event))
-        payload.put("eventType", event.eventType)
-        payload.put("packageName", event.packageName?.toString() ?: "")
-        payload.put("className", event.className?.toString() ?: "")
-        payload.put("windowId", event.windowId)
-        payload.put("eventTime", event.eventTime)
-        val texts = event.text
-        payload.put("text", if (texts == null) "" else texts.joinToString(" "))
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
-            payload.put("contentChangeTypes", event.contentChangeTypes)
-        }
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            payload.put("windowChangeTypes", event.windowChanges)
-        }
+        // task-60：JSON 快照的唯一映射放在 com.stardust.automator.AccessibilityEventWrapper（纯 JVM 可单测）；
+        // task-64：Android → 包装对象的字段抽取也抽到 AccessibilityEventSnapshot，与 :script 本地直订通路共用一份。
         context.sendBroadcast(Intent(ACTION_EVENT)
                 .setPackage(context.packageName)
-                .putExtra("json", payload.toString()))
-    }
-
-    private fun kindOf(event: AccessibilityEvent): String = when (event.eventType) {
-        AccessibilityEvent.TYPE_VIEW_CLICKED -> "view_clicked"
-        AccessibilityEvent.TYPE_VIEW_LONG_CLICKED -> "view_long_clicked"
-        AccessibilityEvent.TYPE_WINDOWS_CHANGED -> "windows_changed"
-        AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> "window_state_changed"
-        AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> "window_content_changed"
-        AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED ->
-            if ((event.className?.toString() ?: "").contains("Toast", true)) "toast" else "notification"
-        else -> "accessibility_event"
+                .putExtra("json", AccessibilityEventSnapshot.wrapperOf(event).toJson()))
     }
 }

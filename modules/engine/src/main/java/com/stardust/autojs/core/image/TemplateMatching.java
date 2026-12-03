@@ -1,12 +1,9 @@
 package com.stardust.autojs.core.image;
 
-import android.util.TimingLogger;
-
 import com.stardust.autojs.core.opencv.OpenCVHelper;
 import com.stardust.util.Nath;
 
 import org.opencv.core.Core;
-import org.opencv.core.CvType;
 
 import com.stardust.autojs.core.opencv.Mat;
 
@@ -46,8 +43,6 @@ public class TemplateMatching {
         }
     }
 
-    private static final String LOG_TAG = "TemplateMatching";
-
     public static final int MAX_LEVEL_AUTO = -1;
     public static final int MATCHING_METHOD_DEFAULT = Imgproc.TM_CCOEFF_NORMED;
 
@@ -75,19 +70,16 @@ public class TemplateMatching {
     }
 
     /**
-     * 与 Auto.js Pro 9.3.11 的 `TemplateMatching.Options.useTransparentMask` 同语义：
-     * 模板带 alpha 通道时，全透明（alpha <= 127）的像素不参与匹配。
-     * 开启掩膜时若传入默认算法（TM_CCOEFF_NORMED），与 Pro 一样切换为 OpenCV 支持掩膜的 TM_CCORR_NORMED。
+     * 模板带 alpha 通道时，可用掩膜排除 alpha <= 127 的像素。
+     * 开启掩膜时，默认匹配算法切换为 TM_CCORR_NORMED。
      */
     public static List<Match> fastTemplateMatching(Mat img, Mat template, int matchMethod, float weakThreshold, float strictThreshold, int maxLevel, int limit, boolean useTransparentMask) {
         if (useTransparentMask && matchMethod == Imgproc.TM_CCOEFF_NORMED) {
             matchMethod = Imgproc.TM_CCORR_NORMED;
         }
-        TimingLogger logger = new TimingLogger(LOG_TAG, "fast_tm");
         if (maxLevel == MAX_LEVEL_AUTO) {
             //自动选取金字塔层数
             maxLevel = selectPyramidLevel(img, template);
-            logger.addSplit("selectPyramidLevel:" + maxLevel);
         }
         //保存每一轮匹配到模板图片在原图片的位置
         List<Match> finalMatchResult = new ArrayList<>();
@@ -100,37 +92,37 @@ public class TemplateMatching {
                     && !shouldContinueMatching(level, maxLevel)) {
                 break;
             }
-            // 放缩图片
             List<Match> currentMatchResult = new ArrayList<>();
             Mat src = getPyramidDownAtLevel(img, level);
-            Mat currentTemplate = getPyramidDownAtLevel(template, level);
-            Mat mask = useTransparentMask ? createTransparentMask(currentTemplate) : null;
-            // 如果在上一轮中没有匹配到图片，则考虑是否退出匹配
-            if (previousMatchResult.isEmpty()) {
-                Mat matchResult = matchTemplate(src, currentTemplate, matchMethod, mask);
-                getBestMatched(matchResult, currentTemplate, matchMethod, weakThreshold, currentMatchResult, limit, null);
-                OpenCVHelper.release(matchResult);
-            } else {
-                for (Match match : previousMatchResult) {
-                    // 根据上一轮的匹配点，计算本次匹配的区域
-                    Rect r = getROI(match.point, src, currentTemplate);
-                    Mat m = new Mat(src, r);
-                    Mat matchResult = matchTemplate(m, currentTemplate, matchMethod, mask);
-                    getBestMatched(matchResult, currentTemplate, matchMethod, weakThreshold, currentMatchResult, limit, r);
-                    OpenCVHelper.release(m);
-                    OpenCVHelper.release(matchResult);
+            Mat currentTemplate = null;
+            Mat mask = null;
+            Mat matchResult = null;
+            try {
+                currentTemplate = getPyramidDownAtLevel(template, level);
+                mask = useTransparentMask ? createTransparentMask(currentTemplate) : null;
+                matchResult = new Mat();
+                if (previousMatchResult.isEmpty()) {
+                    matchTemplate(src, currentTemplate, matchMethod, mask, matchResult);
+                    getBestMatched(matchResult, currentTemplate, matchMethod, weakThreshold, currentMatchResult, limit, null);
+                } else {
+                    // OpenCV rewrites the score matrix and keeps its allocation for same-sized refinements.
+                    for (Match match : previousMatchResult) {
+                        Rect r = getROI(match.point, src, currentTemplate);
+                        Mat region = new Mat(src, r);
+                        try {
+                            matchTemplate(region, currentTemplate, matchMethod, mask, matchResult);
+                            getBestMatched(matchResult, currentTemplate, matchMethod, weakThreshold, currentMatchResult, limit, r);
+                        } finally {
+                            OpenCVHelper.release(region);
+                        }
+                    }
                 }
-            }
-            if (mask != null) {
+            } finally {
+                OpenCVHelper.release(matchResult);
                 OpenCVHelper.release(mask);
+                if (src != img) OpenCVHelper.release(src);
+                if (currentTemplate != template) OpenCVHelper.release(currentTemplate);
             }
-
-            if (src != img)
-                OpenCVHelper.release(src);
-            if (currentTemplate != template)
-                OpenCVHelper.release(currentTemplate);
-
-            logger.addSplit("level:" + level + ", result:" + previousMatchResult);
 
             // 把满足强阈值的点找出来，加到最终结果列表
             if (!currentMatchResult.isEmpty()) {
@@ -151,8 +143,6 @@ public class TemplateMatching {
             isFirstMatching = false;
             previousMatchResult = currentMatchResult;
         }
-        logger.addSplit("result:" + finalMatchResult);
-        logger.dumpToLog();
         return finalMatchResult;
     }
 
@@ -168,8 +158,13 @@ public class TemplateMatching {
             rows = (rows + 1) / 2;
         }
         Mat r = new Mat(rows, cols, m.type());
-        Imgproc.resize(m, r, new Size(cols, rows));
-        return r;
+        try {
+            Imgproc.resize(m, r, new Size(cols, rows));
+            return r;
+        } catch (RuntimeException | Error failure) {
+            OpenCVHelper.release(r);
+            throw failure;
+        }
     }
 
     private static void pyrUp(Point p, int level) {
@@ -218,33 +213,28 @@ public class TemplateMatching {
 
 
     /**
-     * 与 Pro 的 `createTransparentMask` 同语义：取模板 alpha 通道，阈值 127 二值化成 0/1 掩膜。
-     * OpenCV 掩膜允许单通道（与模板同尺寸），与 Pro 的「BGR=1 + A=0/1 四通道」等价。
-     * 模板没有 alpha 通道时返回 null（退化：不启用掩膜）。
+     * 将模板 alpha 通道二值化成 0/1 掩膜，单通道掩膜应用于全部像素通道。
+     * 模板没有 alpha 通道时返回 null。
      */
     private static Mat createTransparentMask(Mat template) {
         if (template == null || template.empty() || template.channels() < 4) {
             return null;
         }
-        Mat alpha = new Mat();
-        Mat binary = new Mat();
+        Mat mask = new Mat();
         try {
-            Core.extractChannel(template, alpha, 3);
-            Imgproc.threshold(alpha, binary, 127, 1.0, Imgproc.THRESH_BINARY);
-            return binary;
+            Core.extractChannel(template, mask, 3);
+            Imgproc.threshold(mask, mask, 127, 1.0, Imgproc.THRESH_BINARY);
+            return mask;
         } catch (org.opencv.core.CvException error) {
-            OpenCVHelper.release(binary);
+            OpenCVHelper.release(mask);
             return null;
-        } finally {
-            OpenCVHelper.release(alpha);
+        } catch (RuntimeException | Error failure) {
+            OpenCVHelper.release(mask);
+            throw failure;
         }
     }
 
-    private static Mat matchTemplate(Mat img, Mat temp, int match_method) {
-        return matchTemplate(img, temp, match_method, null);
-    }
-
-    private static Mat matchTemplate(Mat img, Mat temp, int match_method, Mat mask) {
+    private static void matchTemplate(Mat img, Mat temp, int matchMethod, Mat mask, Mat result) {
         if (img == null || img.empty()) {
             throw new IllegalArgumentException("Source image is empty");
         }
@@ -257,23 +247,17 @@ public class TemplateMatching {
         }
         Mat matchingImage = img;
         Mat matchingTemplate = temp;
-        int result_cols = img.cols() - temp.cols() + 1;
-        int result_rows = img.rows() - temp.rows() + 1;
-        Mat result = null;
         try {
             if (img.channels() != temp.channels()) {
                 matchingImage = toGray(img, "source");
                 matchingTemplate = toGray(temp, "template");
             }
-            result = new Mat(result_rows, result_cols, CvType.CV_32FC1);
             if (mask == null) {
-                Imgproc.matchTemplate(matchingImage, matchingTemplate, result, match_method);
+                Imgproc.matchTemplate(matchingImage, matchingTemplate, result, matchMethod);
             } else {
-                Imgproc.matchTemplate(matchingImage, matchingTemplate, result, match_method, mask);
+                Imgproc.matchTemplate(matchingImage, matchingTemplate, result, matchMethod, mask);
             }
-            return result;
         } catch (org.opencv.core.CvException error) {
-            OpenCVHelper.release(result);
             throw new IllegalArgumentException("Template matching failed: source=" +
                     img.cols() + "x" + img.rows() + "x" + img.channels() +
                     ", template=" + temp.cols() + "x" + temp.rows() + "x" + temp.channels() +
@@ -285,17 +269,19 @@ public class TemplateMatching {
     }
 
     private static Mat toGray(Mat input, String role) {
-        if (input.channels() == 1) return input;
-        Mat gray = new Mat();
-        if (input.channels() == 3) {
-            Imgproc.cvtColor(input, gray, Imgproc.COLOR_BGR2GRAY);
-        } else if (input.channels() == 4) {
-            Imgproc.cvtColor(input, gray, Imgproc.COLOR_RGBA2GRAY);
-        } else {
-            OpenCVHelper.release(gray);
-            throw new IllegalArgumentException("Unsupported " + role + " image channel count: " + input.channels());
+        int channels = input.channels();
+        if (channels == 1) return input;
+        if (channels != 3 && channels != 4) {
+            throw new IllegalArgumentException("Unsupported " + role + " image channel count: " + channels);
         }
-        return gray;
+        Mat gray = new Mat();
+        try {
+            Imgproc.cvtColor(input, gray, channels == 3 ? Imgproc.COLOR_BGR2GRAY : Imgproc.COLOR_RGBA2GRAY);
+            return gray;
+        } catch (RuntimeException | Error failure) {
+            OpenCVHelper.release(gray);
+            throw failure;
+        }
     }
 
     private static void getBestMatched(Mat tmResult, Mat template, int matchMethod, float weakThreshold, List<Match> outResult, int limit, Rect rect) {
@@ -305,6 +291,7 @@ public class TemplateMatching {
                 break;
             }
             outResult.add(bestMatched);
+            if (i + 1 == limit) break;
             Point start = new Point(Math.max(0, bestMatched.point.x - template.width() + 1),
                     Math.max(0, bestMatched.point.y - template.height() + 1));
             Point end = new Point(Math.min(tmResult.width(), bestMatched.point.x + template.width()),
@@ -314,9 +301,7 @@ public class TemplateMatching {
     }
 
     private static Match getBestMatched(Mat tmResult, int matchMethod, float weakThreshold, Rect rect) {
-        TimingLogger logger = new TimingLogger(LOG_TAG, "best_matched_point");
         Core.MinMaxLocResult mmr = Core.minMaxLoc(tmResult);
-        logger.addSplit("minMaxLoc");
         double value;
         Point pos;
         if (matchMethod == Imgproc.TM_SQDIFF || matchMethod == Imgproc.TM_SQDIFF_NORMED) {
@@ -333,7 +318,6 @@ public class TemplateMatching {
             pos.x += rect.x;
             pos.y += rect.y;
         }
-        logger.addSplit("value:" + value);
         return new Match(pos, value);
     }
 

@@ -112,7 +112,7 @@ function count(chars) {
     let unknown = 0;
     const invalid = [];
     for (let i = 0; i < list.length; i++) {
-        const state = stateOf(list[i]);
+        let state = stateOf(list[i]);
         if (state === STATE_PIECE) {
             pieces += 1;
         } else if (state === STATE_EMPTY) {
@@ -152,8 +152,8 @@ function countCells(cells) {
     let empty = 0;
     let unknown = 0;
     for (let i = 0; i < list.length; i++) {
-        const cell = list[i];
-        const state = cell && cell.state ? cell.state : STATE_EMPTY;
+        let cell = list[i];
+        let state = cell && cell.state ? cell.state : STATE_EMPTY;
         if (state === STATE_PIECE) {
             pieces += 1;
         } else if (state === STATE_UNKNOWN) {

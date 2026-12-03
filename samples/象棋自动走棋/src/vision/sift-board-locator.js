@@ -69,12 +69,12 @@ function create(options) {
         const order = orderFor(image);
         let matched = false, prepareMs = 0;
         for (let i = 0; i < order.length; i++) {
-            const entry = matcherAt(order[i]);
-            const found = entry.matcher.match(image);
+            let entry = matcherAt(order[i]);
+            let found = entry.matcher.match(image);
             prepareMs = entry.matcher.templatePrepareMs || prepareMs;
             if (!found) continue;
             matched = true;
-            const grid = gridFrom(found, calibration, orientation);
+            let grid = gridFrom(found, calibration, orientation);
             if (!grid) continue;
             sticky = entry.ts;
             return { location: found, grid: grid, matched: true, prepareMs: prepareMs };

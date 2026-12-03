@@ -82,13 +82,13 @@ function pseudoMoves(board, fromCol, fromRow) {
 
     if (type === "R" || type === "C") {
         for (let d = 0; d < ORTHOGONAL.length; d++) {
-            const dc = ORTHOGONAL[d][0];
-            const dr = ORTHOGONAL[d][1];
+            let dc = ORTHOGONAL[d][0];
+            let dr = ORTHOGONAL[d][1];
             let col = fromCol + dc;
             let row = fromRow + dr;
             let jumped = false;
             while (inside(col, row)) {
-                const target = pieceAt(board, col, row);
+                let target = pieceAt(board, col, row);
                 if (type === "R") {
                     if (!target) {
                         push(moves, fromCol, fromRow, col, row, board);
@@ -115,10 +115,10 @@ function pseudoMoves(board, fromCol, fromRow) {
 
     if (type === "N") {
         for (let i = 0; i < HORSE.length; i++) {
-            const dc = HORSE[i][0];
-            const dr = HORSE[i][1];
-            const legCol = fromCol + (Math.abs(dc) === 2 ? (dc > 0 ? 1 : -1) : 0);
-            const legRow = fromRow + (Math.abs(dr) === 2 ? (dr > 0 ? 1 : -1) : 0);
+            let dc = HORSE[i][0];
+            let dr = HORSE[i][1];
+            let legCol = fromCol + (Math.abs(dc) === 2 ? (dc > 0 ? 1 : -1) : 0);
+            let legRow = fromRow + (Math.abs(dr) === 2 ? (dr > 0 ? 1 : -1) : 0);
             if (pieceAt(board, legCol, legRow)) {
                 continue; // 蹩马腿
             }
@@ -129,10 +129,10 @@ function pseudoMoves(board, fromCol, fromRow) {
 
     if (type === "B") {
         for (let i = 0; i < DIAGONAL.length; i++) {
-            const dc = DIAGONAL[i][0];
-            const dr = DIAGONAL[i][1];
-            const toCol = fromCol + dc * 2;
-            const toRow = fromRow + dr * 2;
+            let dc = DIAGONAL[i][0];
+            let dr = DIAGONAL[i][1];
+            let toCol = fromCol + dc * 2;
+            let toRow = fromRow + dr * 2;
             if (!inside(toCol, toRow)) {
                 continue;
             }
@@ -149,8 +149,8 @@ function pseudoMoves(board, fromCol, fromRow) {
 
     if (type === "A") {
         for (let i = 0; i < DIAGONAL.length; i++) {
-            const toCol = fromCol + DIAGONAL[i][0];
-            const toRow = fromRow + DIAGONAL[i][1];
+            let toCol = fromCol + DIAGONAL[i][0];
+            let toRow = fromRow + DIAGONAL[i][1];
             if (!inPalace(toCol, toRow, red)) {
                 continue;
             }
@@ -161,8 +161,8 @@ function pseudoMoves(board, fromCol, fromRow) {
 
     if (type === "K") {
         for (let i = 0; i < ORTHOGONAL.length; i++) {
-            const toCol = fromCol + ORTHOGONAL[i][0];
-            const toRow = fromRow + ORTHOGONAL[i][1];
+            let toCol = fromCol + ORTHOGONAL[i][0];
+            let toRow = fromRow + ORTHOGONAL[i][1];
             if (!inPalace(toCol, toRow, red)) {
                 continue;
             }
@@ -216,11 +216,11 @@ function kingsFacing(board) {
 function isAttacked(board, col, row, byRed) {
     for (let c = 0; c < COLS; c++) {
         for (let r = 0; r < ROWS; r++) {
-            const piece = board[idx(c, r)];
+            let piece = board[idx(c, r)];
             if (!piece || isRedPiece(piece) !== byRed) {
                 continue;
             }
-            const moves = pseudoMoves(board, c, r);
+            let moves = pseudoMoves(board, c, r);
             for (let i = 0; i < moves.length; i++) {
                 if (moves[i].toCol === col && moves[i].toRow === row) {
                     return true;

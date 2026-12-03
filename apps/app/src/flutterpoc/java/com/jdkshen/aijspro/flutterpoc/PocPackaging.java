@@ -140,7 +140,7 @@ final class PocPackaging {
                 .put("path", directory.getPath())
                 .put("config", config)
                 .put("revision", md5Bytes(bytes))
-                .put("engine", "node".equals(config.optString("type")) ? "node" : "rhino")
+                .put("engine", projectEngine(config))
                 .put("scripts", new JSONArray())
                 .put("installedPlugins", new JSONArray())
                 .put("packaging", new JSONObject()
@@ -248,6 +248,7 @@ final class PocPackaging {
                 .put("launchConfig", new JSONObject()
                         .put("displaySplash", true)
                         .put("hideLogs", false)
+                        .put("logBridge", false)
                         .put("stableMode", false)
                         .put("splashText", "AI.js Pro"));
         String main = null;
@@ -297,7 +298,7 @@ final class PocPackaging {
         }
         if (!config.has("launchConfig")) {
             config.put("launchConfig", new JSONObject()
-                    .put("displaySplash", true).put("hideLogs", false)
+                    .put("displaySplash", true).put("hideLogs", false).put("logBridge", false)
                     .put("stableMode", false).put("splashText", "AI.js Pro"));
         }
     }
@@ -308,63 +309,57 @@ final class PocPackaging {
         File directory = projectDir(activity, args.getString("path"));
         File configFile = new File(directory, ProjectConfig.CONFIG_FILE_NAME);
         String expectedRevision = args.optString("revision", "");
-        JSONObject previous = configFile.isFile()
-                ? new JSONObject(new String(readAll(configFile), StandardCharsets.UTF_8))
-                : null;
-        String currentRevision = previous == null ? "" : md5(configFile);
-        if (!expectedRevision.isEmpty() && !expectedRevision.equals(currentRevision)) {
-            throw new IOException("项目配置已在别处修改，请重新读取后再保存");
-        }
-        JSONObject incoming = args.optJSONObject("value");
-        if (incoming == null) {
-            throw new IOException("没有收到项目配置");
-        }
-        JSONObject merged = previous == null ? new JSONObject() : new JSONObject(previous.toString());
-        JSONObject signing = incoming.optJSONObject("signingConfig");
-        for (String key : new String[]{"name", "packageName", "versionName", "main", "icon", "type",
-                "engine", "scriptStorage", "signatureFingerprint"}) {
-            if (incoming.has(key)) merged.put(key, incoming.optString(key, ""));
-        }
-        if (incoming.has("versionCode")) {
-            merged.put("versionCode", incoming.optInt("versionCode", 1));
-        }
-        if (incoming.has("encryptLevel")) {
-            merged.put("encryptLevel", incoming.optInt("encryptLevel", 0));
-        }
-        merged.put("assets", incoming.optJSONArray("assets") == null ? new JSONArray() : incoming.optJSONArray("assets"));
-        merged.put("useFeatures", incoming.optJSONArray("useFeatures") == null ? new JSONArray() : incoming.optJSONArray("useFeatures"));
-        merged.put("abis", incoming.optJSONArray("abis") == null ? new JSONArray(KNOWN_ABIS) : incoming.optJSONArray("abis"));
-        if (incoming.optJSONObject("features") != null) merged.put("features", incoming.optJSONObject("features"));
-        if (incoming.optJSONObject("plugins") != null) merged.put("plugins", incoming.optJSONObject("plugins"));
-        if (incoming.optJSONObject("optimization") != null) merged.put("optimization", incoming.optJSONObject("optimization"));
-        if (incoming.optJSONObject("permissionConfig") != null) merged.put("permissionConfig", incoming.optJSONObject("permissionConfig"));
-        if (incoming.optJSONObject("launchConfig") != null) merged.put("launchConfig", incoming.optJSONObject("launchConfig"));
-        merged.put("signingConfig", signing == null ? new JSONObject() : signing);
+        ProjectConfigStore.update(configFile, expectedRevision, previous -> {
+            JSONObject incoming = args.optJSONObject("value");
+            if (incoming == null) {
+                throw new IOException("没有收到项目配置");
+            }
+            JSONObject merged = previous == null ? new JSONObject() : new JSONObject(previous.toString());
+            JSONObject signing = incoming.optJSONObject("signingConfig");
+            for (String key : new String[]{"name", "packageName", "versionName", "main", "icon", "type",
+                    "engine", "scriptStorage", "signatureFingerprint"}) {
+                if (incoming.has(key)) merged.put(key, incoming.optString(key, ""));
+            }
+            if (incoming.has("versionCode")) {
+                merged.put("versionCode", incoming.optInt("versionCode", 1));
+            }
+            if (incoming.has("encryptLevel")) {
+                merged.put("encryptLevel", incoming.optInt("encryptLevel", 0));
+            }
+            merged.put("assets", incoming.optJSONArray("assets") == null ? new JSONArray() : incoming.optJSONArray("assets"));
+            merged.put("useFeatures", incoming.optJSONArray("useFeatures") == null ? new JSONArray() : incoming.optJSONArray("useFeatures"));
+            merged.put("abis", incoming.optJSONArray("abis") == null ? new JSONArray(KNOWN_ABIS) : incoming.optJSONArray("abis"));
+            if (incoming.optJSONObject("features") != null) merged.put("features", incoming.optJSONObject("features"));
+            if (incoming.optJSONObject("plugins") != null) merged.put("plugins", incoming.optJSONObject("plugins"));
+            if (incoming.optJSONObject("optimization") != null) merged.put("optimization", incoming.optJSONObject("optimization"));
+            if (incoming.optJSONObject("permissionConfig") != null) merged.put("permissionConfig", incoming.optJSONObject("permissionConfig"));
+            if (incoming.optJSONObject("launchConfig") != null) merged.put("launchConfig", incoming.optJSONObject("launchConfig"));
+            merged.put("signingConfig", signing == null ? new JSONObject() : signing);
 
-        JSONObject signingPatch = args.optJSONObject("signing");
-        if (signingPatch != null) {
-            String keystore = signing == null ? "" : signing.optString("keystore", "");
-            if (signingPatch.optBoolean("clear", false)) {
-                if (!keystore.isEmpty()) {
-                    Pref.setPrefString(SigningOptions.INSTANCE.passwordPrefKey(keystore), "");
-                    Pref.setPrefString(KEY_ALIAS_PASSWORD + keystore, "");
-                }
-            } else {
-                if (!keystore.isEmpty() && signingPatch.has("password")
-                        && !signingPatch.optString("password", "").isEmpty()) {
-                    Pref.setPrefString(SigningOptions.INSTANCE.passwordPrefKey(keystore),
-                            signingPatch.optString("password"));
-                }
-                if (!keystore.isEmpty() && signingPatch.has("aliasPassword")
-                        && !signingPatch.optString("aliasPassword", "").isEmpty()) {
-                    Pref.setPrefString(KEY_ALIAS_PASSWORD + keystore,
-                            signingPatch.optString("aliasPassword"));
+            JSONObject signingPatch = args.optJSONObject("signing");
+            if (signingPatch != null) {
+                String keystore = signing == null ? "" : signing.optString("keystore", "");
+                if (signingPatch.optBoolean("clear", false)) {
+                    if (!keystore.isEmpty()) {
+                        Pref.setPrefString(SigningOptions.INSTANCE.passwordPrefKey(keystore), "");
+                        Pref.setPrefString(KEY_ALIAS_PASSWORD + keystore, "");
+                    }
+                } else {
+                    if (!keystore.isEmpty() && signingPatch.has("password")
+                            && !signingPatch.optString("password", "").isEmpty()) {
+                        Pref.setPrefString(SigningOptions.INSTANCE.passwordPrefKey(keystore),
+                                signingPatch.optString("password"));
+                    }
+                    if (!keystore.isEmpty() && signingPatch.has("aliasPassword")
+                            && !signingPatch.optString("aliasPassword", "").isEmpty()) {
+                        Pref.setPrefString(KEY_ALIAS_PASSWORD + keystore,
+                                signingPatch.optString("aliasPassword"));
+                    }
                 }
             }
-        }
-        normalize(merged, directory);
-        byte[] bytes = merged.toString(2).getBytes(StandardCharsets.UTF_8);
-        writeFile(configFile, bytes);
+            normalize(merged, directory);
+            return merged;
+        });
         return load(activity, directory.getPath());
     }
 
@@ -405,14 +400,34 @@ final class PocPackaging {
             ApkBuilderPluginHelper.TemplateStatus templateStatus =
                     ApkBuilderPluginHelper.templateStatus(context);
             File templateFile = ApkBuilderPluginHelper.cachedTemplateFile(context);
-            long templateBytes = templateFile.isFile() ? templateFile.length() : -1L;
+            // 文件组件形态是「原地读模板」（不复制到缓存）：cachedTemplateFile 可能不存在，
+            // 这时按 TemplateStatus.source 的绝对路径量实际选中的模板，报告里才能给出 SHA-256/字节数。
+            File measuredTemplate = templateFile != null && templateFile.isFile() ? templateFile : null;
+            if (measuredTemplate == null) {
+                String sourceHint = templateStatus.source == null ? "" : templateStatus.source.trim();
+                if (!sourceHint.isEmpty() && sourceHint.startsWith("/")) {
+                    File candidate = new File(sourceHint);
+                    if (candidate.isFile()) measuredTemplate = candidate;
+                }
+            }
+            long templateBytes = measuredTemplate == null ? -1L : measuredTemplate.length();
+            // 报告可追溯性（模板选择）：把实际选中模板的字节数与 SHA-256 一起记进作业报告；
+            // 选择/回退原因来自 ApkBuilderPluginHelper.TemplateStatus.detail，不能只留日志。
+            String templateSha256 = "";
+            if (measuredTemplate != null) {
+                try { templateSha256 = sha256(measuredTemplate); } catch (Throwable ignored) { }
+            }
             Log.i(TAG, "C-PKG: template available=" + templateStatus.available
                     + " source=" + templateStatus.source
                     + " detail=" + templateStatus.detail
                     + " size=" + templateBytes);
+            // task-115：把来源记进作业状态（同一份真值，不另起一套）
+            job.templateSource(templateStatus.source);
+            job.templateDetail(templateStatus.detail);
+            job.templateMetrics(templateBytes, templateSha256);
             if (!templateStatus.available) {
                 throw new IOException("打包模板未就绪：" + templateStatus.detail
-                        + "（请安装「APK 打包插件」，或把 template.apk 放到 /sdcard/template.apk）");
+                        + "（请在组件页下载打包组件，或检查手动覆盖模板）");
             }
             ProjectConfig projectConfig = ProjectConfig.fromProjectDir(directory.getPath());
             if (projectConfig == null) {
@@ -536,10 +551,30 @@ final class PocPackaging {
                     + " size=" + outApk.length() + " sha256=" + sha256
                     + " signed=" + signed + " package=" + installedPackage
                     + " configPackage=" + config.optString("packageName", ""));
+            // task-111：**必须先收 warnings 再置 success** —— 否则 job.success() 已经把 status=success 暴露出去，
+            // 而 warnings 要等到下一行才写，轮询 projectBuildStatus 会正好落在「success + warnings=[]」的窗口里
+            // （K40 dev-1467 实测就是这个窗口：size 已经有了、warnings 还是空数组）。
+            // 数据源优先结构化报告（task-110），报告里没有该键时**回退到打包器的实时列表**（双保险）。
+            try {
+                List<String> warningList = new ArrayList<>();
+                org.json.JSONObject report = builder.getPackagingReport();
+                org.json.JSONArray warningArray = report == null ? null : report.optJSONArray("packagingWarnings");
+                if (warningArray != null) {
+                    for (int i = 0; i < warningArray.length(); i++) warningList.add(warningArray.optString(i));
+                }
+                if (warningList.isEmpty()) {
+                    warningList.addAll(builder.getPackagingWarnings());
+                }
+                job.warnings(warningList);
+            } catch (Throwable error) {
+                // 不再静默：读取失败也要在页面上说明（而不是显示成「没有提示」）
+                job.warnings(java.util.Collections.singletonList(
+                        "打包提示读取失败：" + error.getClass().getSimpleName()));
+            }
             job.stage("success");
             job.event("打包完成：" + outApk.getName());
             job.success(outApk, sha256, config.optInt("versionCode", 1), config.optInt("encryptLevel", 0),
-                    config.optString("packageName", ""), abisOf(config));
+                    config.optString("packageName", ""), producedAbis(outApk));
             Log.i(TAG, "C-PKG: progress stage=success");
         } catch (Throwable error) {
             Log.w(TAG, "glass build failed", error);
@@ -610,9 +645,25 @@ final class PocPackaging {
         return result;
     }
 
-    private static JSONArray abisOf(JSONObject config) {
-        JSONArray abis = config.optJSONArray("abis");
-        return abis == null ? new JSONArray(KNOWN_ABIS) : abis;
+    static String projectEngine(JSONObject config) {
+        String explicit = config.optString("engine", "").trim();
+        if (!explicit.isEmpty()) return explicit;
+        return "node".equals(config.optString("type")) ? "node" : "rhino";
+    }
+
+    /** Artifact facts must reflect the APK, including builds where a requested ABI was unavailable. */
+    static JSONArray producedAbis(File apk) throws IOException {
+        java.util.Set<String> abis = new java.util.LinkedHashSet<>();
+        try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(apk)) {
+            Enumeration<? extends java.util.zip.ZipEntry> entries = zip.entries();
+            while (entries.hasMoreElements()) {
+                java.util.zip.ZipEntry entry = entries.nextElement();
+                String[] path = entry.getName().split("/");
+                if (!entry.isDirectory() && path.length == 3 && "lib".equals(path[0])
+                        && path[2].endsWith(".so")) abis.add(path[1]);
+            }
+        }
+        return new JSONArray(abis);
     }
 
     private static Object status(Activity activity, String rawPath, String id) throws Exception {
@@ -797,14 +848,14 @@ final class PocPackaging {
             throw new IOException("别名和口令不能为空");
         }
         JSONObject certificate = args.optJSONObject("certificate");
-        String commonName = certificate == null ? "AI.js Pro"
-                : certificate.optString("name", "AI.js Pro");
-        String organization = certificate == null ? "AI.js Pro"
-                : certificate.optString("organization", "AI.js Pro");
+        String commonName = certificate == null ? "FusionIDE"
+                : certificate.optString("name", "FusionIDE");
+        String organization = certificate == null ? "FusionIDE"
+                : certificate.optString("organization", "FusionIDE");
         String country = certificate == null ? "CN" : certificate.optString("country", "CN");
         SigningKey key = KeyStoreGenerator.generate(
-                commonName.isEmpty() ? "AI.js Pro" : commonName,
-                organization.isEmpty() ? "AI.js Pro" : organization,
+                commonName.isEmpty() ? "FusionIDE" : commonName,
+                organization.isEmpty() ? "FusionIDE" : organization,
                 country.isEmpty() ? "CN" : country);
         KeyStoreGenerator.save(key, target, password.toCharArray(), alias);
         Pref.setPrefString(SigningOptions.INSTANCE.passwordPrefKey(target.getPath()), password);
@@ -825,7 +876,8 @@ final class PocPackaging {
 
     // ------------------------------------------------------------ 工具
 
-    private static File projectDir(Activity activity, String rawPath) throws IOException {
+    // task-145：包内可见 —— ComponentsBridge 复用同一套路径白名单（不造第二份安全规则）。
+    static File projectDir(Activity activity, String rawPath) throws IOException {
         File directory = new File(rawPath).getCanonicalFile();
         File scripts = new File(Pref.getScriptDirPath()).getCanonicalFile();
         File internal = new File(activity.getFilesDir(), "flutter-single-file").getCanonicalFile();
@@ -840,7 +892,8 @@ final class PocPackaging {
         return directory;
     }
 
-    private static String md5(File file) throws Exception {
+    // task-145：包内可见 —— ComponentsBridge 用它与 projectSave 的 revision 口径保持一致。
+    static String md5(File file) throws Exception {
         return md5Bytes(readAll(file));
     }
 
@@ -904,23 +957,7 @@ final class PocPackaging {
     }
 
     private static void copyTree(File source, File target) throws IOException {
-        if (source.isDirectory()) {
-            if (!target.isDirectory() && !target.mkdirs()) {
-                throw new IOException("无法创建目录：" + target);
-            }
-            File[] children = source.listFiles();
-            if (children != null) {
-                for (File child : children) {
-                    copyTree(child, new File(target, child.getName()));
-                }
-            }
-            return;
-        }
-        File parent = target.getParentFile();
-        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
-            throw new IOException("无法创建目录：" + parent);
-        }
-        copyFile(source, target);
+        FsCopyTree.copy(source, target);
     }
 
     private static void copyFile(File source, File target) throws IOException {
@@ -984,7 +1021,8 @@ final class PocPackaging {
         final String id;
         final String path;
         final List<String> events = Collections.synchronizedList(new ArrayList<>());
-        final long startedAt = System.currentTimeMillis();
+        // task-121：改成非 final 才能在 Job.from() 里按落盘时间还原（原来读回文件的任务 startedAt 恒为「读取时刻」）。
+        long startedAt = System.currentTimeMillis();
         volatile String status = "running";
         volatile String stage = "starting";
         volatile String error = "";
@@ -1019,6 +1057,25 @@ final class PocPackaging {
             if (log != null) {
                 for (int i = 0; i < log.length(); i++) job.events.add(log.optString(i));
             }
+            // task-112（真根因）：**任务完成后 ACTIVE 已被清空（runBuild 的 finally），页面轮询只传 path
+            // ⇒ status() 必然走文件路径（readJob/latestJob）**；而这里原来不还原 warnings ⇒
+            // projectBuildStatus 恒返回 warnings:[]（内存路径有、文件路径丢）。两条读路径共用本方法。
+            JSONArray warnings = json.optJSONArray("warnings");
+            if (warnings != null) {
+                for (int i = 0; i < warnings.length(); i++) {
+                    String item = warnings.optString(i);
+                    if (item != null && !item.trim().isEmpty() && job.warnings.size() < 50) {
+                        job.warnings.add(item);
+                    }
+                }
+            }
+            // task-121：json() 会写的键必须在 from() 里还原，否则任务结束后走**文件**路径的轮询读回空
+            //（与 task-112 的 warnings 同一个坑：K40 dev-1470 实测 templateSource/templateLabel 都是空）。
+            // 空串保持空串（optString 的默认值就是 ""），**不造默认值**。
+            job.templateSource(json.optString("templateSource", ""));
+            job.templateDetail(json.optString("templateDetail", ""));
+            job.templateMetrics(json.optLong("templateBytes", -1L), json.optString("templateSha256", ""));
+            job.startedAt = json.optLong("startedAt", job.startedAt);
             return job;
         }
 
@@ -1030,6 +1087,59 @@ final class PocPackaging {
             return "running".equals(status);
         }
 
+        /** task-115：模板来源（原文，来自 ApkTemplateInspector 的 SOURCE_*）。 */
+        String templateSource = "";
+        /** 模板选择/回退原因（TemplateStatus.detail，来自组件模板或内置模板的判定说明）。 */
+        String templateDetail = "";
+        /** 实际选中模板的字节数（-1 = 文件不存在或不可读）。 */
+        long templateBytes = -1L;
+        /** 实际选中模板的 SHA-256（空串 = 未计算/文件不存在）。 */
+        String templateSha256 = "";
+
+        void templateSource(String value) {
+            templateSource = value == null ? "" : value;
+        }
+
+        void templateDetail(String value) {
+            templateDetail = value == null ? "" : value;
+        }
+
+        void templateMetrics(long bytes, String sha256Value) {
+            templateBytes = bytes;
+            templateSha256 = sha256Value == null ? "" : sha256Value;
+        }
+
+        /**
+         * 模板来源的中文标签。
+         *
+         * <p>接受**两种形态**（K40 dev-1470 实测踩过）：
+         * <ul>
+         *   <li>打包侧常量（bundled_assets / host_cache / sdcard_override）；</li>
+         *   <li>**路径形态** —— {@code ApkBuilderPluginHelper.templateStatus()} 的 source 字段给的其实是**路径/标签**
+         *       （{@code assets/template.apk}、{@code …/files/apk-builder/<ver>/template.apk}、{@code /sdcard/template.apk}、
+         *       插件标签），旧实现只认常量 ⇒ 真机上恒为空、页面那行不显示。</li>
+         * </ul>
+         * 两种形态都认不出就返回空串 ⇒ 页面**不显示**（拿不到就不猜）。
+         */
+        String templateLabel() {
+            String value = templateSource == null ? "" : templateSource.trim();
+            if (value.isEmpty()) return "";
+            if ("component".equals(value) || (value.contains("/files/components/apkbuilder/")
+                    && value.endsWith("/assets/template.apk")))
+                return "文件组件（打包运行模板）";
+            if (com.jdkshen.aijspro.build.ApkTemplateInspector.SOURCE_BUNDLED.equals(value)
+                    || value.startsWith("assets/") || value.endsWith("/assets/template.apk")
+                    || value.equals("assets/template.apk"))
+                return "随主程序分发（内置瘦身模板）";
+            if (com.jdkshen.aijspro.build.ApkTemplateInspector.SOURCE_HOST_CACHE.equals(value)
+                    || value.contains("apk-builder/"))
+                return "宿主缓存（内置模板与宿主 lib 合成）";
+            if (com.jdkshen.aijspro.build.ApkTemplateInspector.SOURCE_SDCARD.equals(value)
+                    || value.equals("/sdcard/template.apk") || value.startsWith("/sdcard/"))
+                return "外部文件（/sdcard/template.apk）";
+            return "";
+        }
+
         void stage(String value) {
             stage = value;
         }
@@ -1037,6 +1147,17 @@ final class PocPackaging {
         void event(String value) {
             if (events.size() < 80) {
                 events.add(value);
+            }
+        }
+
+        /** task-110：打包警告（原来只有 logcat 能看到）。只读展示用，最多 50 条。 */
+        final List<String> warnings = new ArrayList<>();
+
+        void warnings(List<String> values) {
+            warnings.clear();
+            if (values == null) return;
+            for (String item : values) {
+                if (item != null && !item.trim().isEmpty() && warnings.size() < 50) warnings.add(item);
             }
         }
 
@@ -1070,6 +1191,15 @@ final class PocPackaging {
                     .put("stage", stage)
                     .put("events", new JSONArray(events))
                     .put("startedAt", startedAt);
+            // task-110：成功结果里始终带 warnings（没有就是空数组）⇒ 页面能区分「没有提示」与「桥没返回该字段」
+            value.put("warnings", new JSONArray(warnings));
+            // task-115：模板来源（只读展示；label 为空 ⇒ 页面不显示该行）
+            value.put("templateSource", templateSource);
+            value.put("templateLabel", templateLabel());
+            // 模板可追溯性：改引擎/换组件后出问题能定位到「哪份模板、为什么选它」。
+            value.put("templateDetail", templateDetail);
+            value.put("templateBytes", templateBytes);
+            value.put("templateSha256", templateSha256);
             if (!error.isEmpty()) value.put("error", error);
             if (apk != null && apk.isFile()) {
                 value.put("path", apk.getPath());

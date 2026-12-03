@@ -4,7 +4,7 @@
 >
 > **2026-10-19 时效说明（dev-1112）**：现在共有 **Rhino / QuickJS / Node24 三引擎**。Node24（真实 Node v24.22.0，`"nodejs";` 入口，独立 `:node24` 进程）不在本文范围内，见 [`docs/reports/2026-10-17_Node24第三引擎与AutoJsPro示例集接入.md`](../reports/2026-10-17_Node24第三引擎与AutoJsPro示例集接入.md) 与 [`Node24 基础自动化 API`](../guides/Node24基础自动化API.md)。QuickJS 当前新增了 `:script` 选择器链、无障碍事件、Node 侧能力同步等，回归基线为 227/227（dev-1103）。
 
-> 2026-10-02 / dev-765 更新：QuickJS 已支持字符串布局的 `"ui";`、CommonJS require、Java 桥与 Canvas draw。下文的“第一批”能力表保留历史范围；现阶段画布与真实项目兼容情况见 [dev-765 验收](../reports/2026-10-02_QuickJS画布与佣兵项目兼容修复_dev765.md)。
+> 2026-10-02 / dev-765 更新：QuickJS 已支持字符串布局的 `"ui";`、CommonJS require、Java 桥与 Canvas draw。下文的“第一批”能力表保留历史范围；现阶段画布与真实项目兼容情况见 [dev-765 验收](../archive/reports-release//2026-10-02_QuickJS画布与佣兵项目兼容修复_dev765.md)。
 
 ## 1. 总体结构
 
@@ -263,7 +263,7 @@ try {
   另外新机上 160×320（像素多一倍）只比方形 160 慢 15%：固定开销（截图/预处理）占比不小，小方形换来的速度优势没有静态推理差距那么大。
 - 经典引擎（`ENGINE_CLASSIC`）：640 下 93ms，仍慢于新引擎。
 - OpenCL（`DNN_TARGET_OPENCL_FP16` 等）：自编 `WITH_OPENCL=ON` 版实测 **686ms** —— OpenCV DNN 的 OCL 后端仅针对 Intel GPU 优化，在 Adreno 上是负优化，**不要启用**。
-- **Android 14+ 的「共享一个应用」必须避开（dev-548 修）**：新系统（实测 Android 16）的截图授权弹窗多了一步「应用范围：共享一个应用 / 共享整个屏幕」，选前者后**只要被共享的应用不在前台，投屏就只回全黑帧且不报错**（实测帧亮度 mean=0.0、stddev=0.0；被共享应用在前台时 mean=31.8 正常），脚本会拿着黑图继续推理、什么都检不到——用户感受就是「没有画面给它推理」。`ScreenCaptureRequester` 现在在 API 34+ 显式调用 `createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())`，弹窗固定为「共享整个屏幕」一步授权（按钮变成「共享屏幕」），画面不再受前台应用影响；K40（Android 13）走原路径无变化（`PROBE_TIGHT ok=5 fail=0`）。
+- **截图范围由用户选择（2026-11-17 更正）**：授权请求恢复系统默认 `createScreenCaptureIntent()`，在支持的 Android 14+ 系统允许选择「单个应用 / 整个屏幕」。单应用只捕获所选窗口，不跟随脚本切换其他应用；目标不可见时应报告不可见，不能擅自扩大到整屏。跨应用自动化由用户在系统弹窗选择整屏。授权必须手动确认，已取消历史自动点击逻辑。授权页使用独立临时任务，结束只清除自身任务，避免从悬浮运行时前置主界面。历史强制整屏的测试仅代表旧版本，当前使用说明见 [截图授权与悬浮运行](../guides/截图授权与悬浮运行.md)。
 - 预处理骨架未变：letterbox（`LETTERBOX_GRAY=114`、居中、`min` 缩放）+ 1/255 归一化，坐标按 `(coord - pad) / scale` 回映；640 下预处理平均 **1.64ms**。
 - 内置模型沿革：`yolo26_320.onnx` → `yolo26_640.onnx`（dev-541，最大精度）→ **`yolo26_160.onnx` 为唯一内置**（dev-551；两者导出参数一致：opset 12 / simplify / end2end，输出 `[1,300,6]`）→ `yolo26_640.onnx` 于 dev-617 移出随包资源（无代码引用、白占 9.5MB，需要时从模型库导入）。六个示例与管理页 **都显式传尺寸**（内置 160 传 `inputSize:160`）；**引擎的 `inputSize` 缺省值仍保持 640**（面向任意第三方模型，直接用内置 160 时请显式传 160）。下文 45.42ms / 18.5 FPS / 26.4 FPS 等数字均为 **320 时期**数据，仅供参考。
 - MIUI 在工作区退到后台后会将纯脚本进程放入后台受限调度组。运行脚本期间现使用计数的前台服务租约，QuickJS 执行线程使用 `THREAD_PRIORITY_DISPLAY`；脚本结束后自动恢复线程优先级，且在用户未开启常驻服务时释放租约。K40 后台 150 帧同帧实测由约 **104–112ms** 恢复到平均 **44.37ms**（p50 **42.52ms** / p95 **54.48ms**）；完整截图 + YOLO 100 帧端到端为 **26.4 FPS**。

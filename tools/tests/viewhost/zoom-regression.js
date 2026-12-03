@@ -1,0 +1,378 @@
+/* Node-only regression checks for Android geometry and queue ordering.
+ * This models API side effects; it does not measure Android rendering/FPS.
+ * Run: node tests/zoom-regression.js
+ */
+"use strict";
+var fs = require("fs"), path = require("path"), vm = require("vm"), assert = require("assert");
+var root = path.resolve(__dirname, "..");
+var source = {};
+["host", "commands", "ui"].forEach(function (name) {
+    source[name] = fs.readFileSync(path.join(process.env.VIEWHOST_LIB_DIR || path.resolve(__dirname, "../../../apps/app/src/main/assets/mcp/viewhost/lib"), name + ".js"), "utf8");
+});
+
+function harness() {
+    var posts = [], animations = [], timers = [], errors = [], clock = 0, sizes = [];
+    function runnable(fn) { return typeof fn === "function" ? fn : function () { fn.run(); }; }
+    function LP(w, h) { this.width = w; this.height = h; this.gravity = 0; }
+    function View() {
+        this.lp = new LP(-2, -2); this.parent = null; this.children = [];
+        this.width = 0; this.height = 0; this.sx = 1; this.sy = 1;
+        this.minW = 0; this.minH = 0; this.visibility = 0; this.elevation = 0;
+        this.stats = { add: 0, remove: 0, lp: 0, request: 0, measure: 0, scale: 0 };
+    }
+    View.prototype.getParent = function () { return this.parent; };
+    View.prototype.getLayoutParams = function () { return this.lp; };
+    View.prototype.setLayoutParams = function (lp) { this.lp = lp; this.stats.lp++; };
+    View.prototype.getWidth = function () { return this.width; };
+    View.prototype.getHeight = function () { return this.height; };
+    View.prototype.getMeasuredWidth = function () { return this.width; };
+    View.prototype.getMeasuredHeight = function () { return this.height; };
+    View.prototype.setScaleX = function (x) { assert(Number.isFinite(x)); this.sx = x; this.stats.scale++; };
+    View.prototype.setScaleY = function (y) { assert(Number.isFinite(y)); this.sy = y; this.stats.scale++; };
+    View.prototype.getScaleX = function () { return this.sx; };
+    View.prototype.getScaleY = function () { return this.sy; };
+    View.prototype.setPivotX = View.prototype.setPivotY = function () {};
+    View.prototype.setClipChildren = View.prototype.setClipToPadding = function () {};
+    View.prototype.setBackground = View.prototype.setBackgroundColor = function () {};
+    View.prototype.setClickable = function () {};
+    View.prototype.setElevation = function (n) { this.elevation = n; };
+    View.prototype.getElevation = function () { return this.elevation; };
+    View.prototype.setVisibility = function (n) { this.visibility = n; };
+    View.prototype.getVisibility = function () { return this.visibility; };
+    View.prototype.setMinimumWidth = function (n) { this.minW = n; this.stats.request++; };
+    View.prototype.setMinimumHeight = function (n) { this.minH = n; this.stats.request++; };
+    View.prototype.getMinimumWidth = function () { return this.minW; };
+    View.prototype.getMinimumHeight = function () { return this.minH; };
+    View.prototype.requestLayout = View.prototype.forceLayout = function () { this.stats.request++; };
+    View.prototype.invalidate = function () {};
+    View.prototype.requestFocus = function () { return true; };
+    View.prototype.setTag = function (key, value) { if (!this.tags) this.tags = {}; this.tags[key] = value; };
+    View.prototype.getTag = function (key) { return this.tags ? this.tags[key] : null; };
+    View.prototype.getChildCount = function () { return this.children.length; };
+    View.prototype.getChildAt = function (i) { return this.children[i] || null; };
+    View.prototype.indexOfChild = function (child) { return this.children.indexOf(child); };
+    View.prototype.addView = function (child, indexOrLP, lp) {
+        assert(child, "cannot add null"); assert(!child.parent, "already has a parent");
+        var index = typeof indexOrLP === "number" ? indexOrLP : this.children.length;
+        if (typeof indexOrLP === "object") child.setLayoutParams(indexOrLP);
+        if (lp) child.setLayoutParams(lp);
+        this.children.splice(index, 0, child); child.parent = this; child.stats.add++;
+    };
+    View.prototype.removeView = function (child) {
+        var i = this.children.indexOf(child);
+        if (i >= 0) { this.children.splice(i, 1); child.parent = null; child.stats.remove++; }
+    };
+    View.prototype.removeViewAt = function (i) { this.removeView(this.children[i]); };
+    View.prototype.removeAllViews = function () {
+        while (this.children.length) this.removeView(this.children[this.children.length - 1]);
+    };
+    View.prototype.bringChildToFront = function (child) {
+        var i = this.children.indexOf(child); assert(i >= 0);
+        this.children.splice(i, 1); this.children.push(child);
+    };
+    View.prototype.bringToFront = function () { if (this.parent) this.parent.bringChildToFront(this); };
+    View.prototype.post = function (fn) { posts.push(runnable(fn)); return true; };
+    View.prototype.postOnAnimation = function (fn) { animations.push(runnable(fn)); };
+    View.prototype.postDelayed = function (fn, delay) { timers.push({ at: clock + delay, fn: runnable(fn) }); return true; };
+    View.prototype.removeCallbacks = function () { /* Generation checks remain observable. */ };
+    View.prototype.setOnTouchListener = function (fn) { this.touch = fn; };
+    View.prototype.setOnClickListener = function (fn) { this.click = fn; };
+    View.prototype.measure = function () { this.stats.measure++; };
+    var win = { root: new View(), hostArea: new View(), bar: new View(), bResize: new View(),
+        bDrag: new View(), bTitle: new View(), panel: new View(), tabRow: new View(),
+        bZoomIn: new View(), bZoomOut: new View(), bFit: new View(), bRestore: new View(), bExit: new View(),
+        getX: function () { return 0; }, getY: function () { return 0; },
+        setSize: function (w, h) { sizes.push([w, h]); },
+        disableFocus: function () {}, requestFocus: function () {} };
+    win.root.width = 648; win.root.height = 1000;
+    win.hostArea.width = 648; win.hostArea.height = 900;
+    win.root.lp = new LP(648, -2); win.hostArea.lp = new LP(-1, -2);
+    var ctx = {
+        console: console, device: { width: 1080, height: 2400 }, px: Math.round, C: function (n) { return n | 0; },
+        context: { getFilesDir: function(){ return "/private/test"; }, getResources: function () { return { getIdentifier: function () { return 0; } }; }, getPackageName: function () { return "test"; } },
+        android: { widget: { FrameLayout: View }, view: { View: View, Gravity: { CENTER: 17, TOP: 48, LEFT: 3 } },
+            graphics: { drawable: { ColorDrawable: function () {} } } },
+        java: { lang: { Runnable: function (o) { return o; } } },
+        reg: [], cur: -1, win: win, shuttingDown: false, _exiting: false, _winClosed: false, closed: false,
+        collapsed: false, dirty: false, postToWin: function (fn) { posts.push(fn); },
+        TAG_KEY: 123, PH_KEY: 124,
+        nowMs: function () { return clock; }, logAlways: function (s) { errors.push(String(s)); },
+        logVerbose: function () {}, signalWake: function () {}, toast: function () {},
+        setTimeout: function (fn, delay) { timers.push({ at: clock + delay, fn: fn }); }
+    };
+    View.LayoutParams = LP;
+    View.MeasureSpec = { AT_MOST: 1, EXACTLY: 2, makeMeasureSpec: function (size) { return size; } };
+    vm.createContext(ctx);
+    ["host", "commands", "ui"].forEach(function (name) { vm.runInContext(source[name], ctx, { filename: "lib/" + name + ".js" }); });
+    // UI theme/initial button wiring is outside the geometry under test.
+    posts.length = 0;
+    ["bumpLayout", "showPanelNow", "updateTitle", "syncPanelVisibility", "revealWin", "expectHostHeight", "applyBar", "restyleForWidth"].forEach(function (name) { ctx[name] = function () {}; });
+    ctx.itemWrapBg = function () { return null; };
+    ctx.findWinIndex = function () { return 0; };
+    ctx.minWinW = function () { return 486; };
+
+    function layoutView(v, parentW, parentH) {
+        var w = v.lp.width >= 0 ? v.lp.width : (v.lp.width === -1 ? parentW : v.width);
+        var h = v.lp.height >= 0 ? v.lp.height : (v.lp.height === -1 ? parentH : v.height);
+        v.width = w; v.height = h;
+        v.children.forEach(function (child) { layoutView(child, w, h); });
+        if (v.lp.height === -2 && v.children.length) v.height = Math.max.apply(Math, v.children.map(function (c) { return c.height; }).concat(v.minH));
+    }
+    function layout() {
+        win.root.width = win.root.lp.width > 0 ? win.root.lp.width : ctx.setW;
+        layoutView(win.hostArea, win.root.width, 900);
+    }
+    function flushPosts() {
+        var count = 0;
+        while (posts.length) { assert(++count < 10000, "unbounded post queue"); posts.shift()(); }
+    }
+    function frame() {
+        flushPosts();
+        var pending = animations.splice(0); clock += 16;
+        pending.forEach(function (fn) { fn(); }); flushPosts(); layout();
+    }
+    function drain() {
+        var rounds = 0;
+        while (posts.length || animations.length || timers.length) {
+            assert(++rounds <= 1000, "queues did not settle");
+            if (posts.length || animations.length) frame();
+            else {
+                timers.sort(function (a, b) { return a.at - b.at; });
+                var task = timers.shift(); clock = Math.max(clock, task.at); task.fn();
+            }
+        }
+        noErrors();
+    }
+    function noErrors() { assert.deepStrictEqual(errors, [], "production caught an exception: " + errors.join("\n")); }
+    function item(name, w, h, seq, winIdx) {
+        var v = new View(), wrap = new View();
+        v.width = w; v.height = h; v.lp = new LP(w, h); wrap.addView(v);
+        var it = { name: name, v: v, wrap: wrap, cv: new View(), vw: w, vh: h, hosted: true, dead: false, seq: seq || 1 };
+        if (winIdx !== undefined) it.winIdx = winIdx;
+        ctx.reg.push(it); if (ctx.cur < 0) ctx.cur = ctx.reg.length - 1;
+        return it;
+    }
+    function touch(action, x, y) {
+        var e = { ACTION_DOWN: 0, ACTION_UP: 1, ACTION_MOVE: 2, ACTION_CANCEL: 3,
+            getAction: function () { return action; }, getActionMasked: function () { return action; },
+            getRawX: function () { return x || 0; }, getRawY: function () { return y || 0; } };
+        assert(win.bResize.touch, "resizer listener missing"); win.bResize.touch(win.bResize, e);
+    }
+    return { c: ctx, win: win, item: item, drain: drain, frame: frame, flushPosts: flushPosts,
+        touch: touch, errors: errors, animations: animations, posts: posts, timers: timers, sizes: sizes, noErrors: noErrors };
+}
+
+function approx(a, b, message) { assert(Math.abs(a - b) < 0.0001, (message || "mismatch") + ": " + a + " vs " + b); }
+function snapshot(it) { return { v: Object.assign({}, it.v.stats), wrap: Object.assign({}, it.wrap.stats) }; }
+function assertStable(it, before) {
+    assert.strictEqual(it.v.stats.add, before.v.add, "content reattached");
+    assert.strictEqual(it.v.stats.remove, before.v.remove, "content detached");
+    assert.strictEqual(it.v.stats.lp, before.v.lp, "natural content LayoutParams changed");
+    assert.strictEqual(it.wrap.stats.add, before.wrap.add, "wrapper reattached");
+    assert.strictEqual(it.wrap.stats.remove, before.wrap.remove, "wrapper detached");
+}
+var cases = [], measurements = [];
+function test(name, fn) { cases.push({ name: name, run: fn }); }
+
+test("stack zoom preserves page and popup attachment/natural layout", function () {
+    var h = harness(), a = h.item("page", 1080, 1800, 1, 0), b = h.item("popup", 800, 300, 2, 1);
+    h.c.applyStack(); h.drain(); var sa = snapshot(a), sb = snapshot(b);
+    [0.5, 0.4, 0.55, 0.3, 0.6].forEach(function (z) { h.c.zoomV = z; h.c.fitHosted(a); h.drain(); assertStable(a, sa); assertStable(b, sb); });
+    approx(a.v.sx, 0.6); approx(b.v.sx, 0.6);
+});
+test("single-item scale/stretch switches keep content parent and natural size", function () {
+    var h = harness(), a = h.item("page", 1080, 1800);
+    h.c.stackMode = false; h.c.applyFit(a); h.drain(); var sa = snapshot(a);
+    h.c.zoomV = 0.4; h.c.applyFit(a); h.drain(); assertStable(a, sa);
+    h.c.fitMode = "stretch"; h.c.setW = 900; h.c.setH = 500; h.c.applyFit(a); h.drain();
+    assertStable(a, sa); approx(a.v.sx, 900 / 1080); approx(a.v.sy, 500 / 1800);
+    assert.strictEqual(a.v.lp.width, 1080); assert.strictEqual(a.v.lp.height, 1800);
+});
+test("scale target uses requested width while measured width is stale", function () {
+    var h = harness(); h.item("page", 1080, 1800);
+    h.win.hostArea.width = 648; h.c.setW = 900; h.c.setH = 0;
+    approx(h.c.autoScale(1080, 1800), 900 / 1080);
+});
+test("stretch target uses requested dimensions while measured size is stale", function () {
+    var h = harness(), a = h.item("page", 1080, 1800);
+    h.c.fitMode = "stretch"; h.c.setW = 900; h.c.setH = 500;
+    h.win.hostArea.width = 648; h.win.hostArea.height = 900;
+    var z = h.c.stackScale(a); approx(z.sx, 900 / 1080); approx(z.sy, 500 / 1800);
+});
+test("drag updates both transparent popup and visible base page", function () {
+    var h = harness(), a = h.item("page", 1080, 1800, 1, 0), b = h.item("popup", 800, 300, 2, 1);
+    h.c.applyStack(); h.drain(); var sa = snapshot(a), sb = snapshot(b);
+    h.c.applyDragGeom(540, 900); h.drain();
+    approx(a.v.sx, 0.5); approx(b.v.sx, 0.5); assertStable(a, sa); assertStable(b, sb);
+});
+test("drag keeps manual zoom factor and final fit does not jump", function () {
+    var h = harness(), a = h.item("page", 1080, 1800, 1, 0), b = h.item("popup", 800, 300, 2, 1);
+    h.c.zoomV = 0.3; h.c.applyStack(); h.drain();
+    h.c.applyDragGeom(810, 1350); h.drain(); var ax = a.v.sx, bx = b.v.sx;
+    h.c.setW = 810; h.c.setH = 0; h.c.fitHosted(a); h.drain();
+    approx(a.v.sx, ax, "page changed at commit"); approx(b.v.sx, bx, "popup changed at commit");
+});
+test("independent-fit drag and commit use the same per-item scales", function () {
+    var h = harness(), a = h.item("page", 1080, 1800, 1, 0), b = h.item("popup", 800, 300, 2, 1);
+    h.c.uniFit = false; h.c.applyStack(); h.drain(); h.c.applyDragGeom(540, 900); h.drain();
+    var ax = a.v.sx, bx = b.v.sx;
+    h.c.setW = 540; h.c.setH = 0; h.c.fitHosted(a); h.drain();
+    approx(a.v.sx, ax); approx(b.v.sx, bx); approx(b.v.sx, 540 / 800);
+});
+test("many moves before a frame have bounded work and latest target wins", function () {
+    var h = harness(), a = h.item("page", 1080, 1800);
+    h.c.applyStack(); h.drain(); var initialLP = a.wrap.stats.lp;
+    for (var i = 0; i < 100; i++) h.c.applyDragGeom(500 + i, 900);
+    assert(h.animations.length <= 1, "MOVE queued more than one animation"); h.drain();
+    approx(a.v.sx, 599 / 1080); assert(a.wrap.stats.lp - initialLP <= 2, "MOVE performed work per event");
+    if (h.c.resizePerf) measurements.push({ scenario: "100 MOVE before one frame", moves: h.c.resizePerf.moves,
+        mergedMoves: h.c.resizePerf.mergedMoves, frames: h.c.resizePerf.frames, wrapperLayoutUpdates: a.wrap.stats.lp - initialLP });
+});
+test("stretch UP commits last event before queued frame/layout has run", function () {
+    var h = harness(), a = h.item("page", 1080, 1800);
+    h.c.fitMode = "stretch"; h.c.setH = 900; h.c.applyStack(); h.drain(); h.c.bindResizer();
+    h.touch(0, 0, 0); h.touch(2, 100, -300); h.touch(1, 100, -300);
+    h.drain(); assert.strictEqual(h.c.setW, 748); assert.strictEqual(h.c.setH, 600, "UP used previous measured height");
+    approx(a.v.sx, 748 / 1080); approx(a.v.sy, 600 / 1800);
+});
+test("CANCEL flushes safely and another drag still works", function () {
+    var h = harness(), a = h.item("page", 1080, 1800);
+    h.c.applyStack(); h.drain(); h.c.bindResizer();
+    h.touch(0); h.touch(2, 80, 0); h.touch(3, 80, 0); h.drain();
+    var committed = h.c.setW;
+    assert.strictEqual(h.win.root.lp.width, committed, "cancel leaves root different from committed width");
+    h.touch(0); h.touch(2, 40, 0); h.touch(1, 40, 0); h.drain();
+    assert.strictEqual(h.c.setW, committed + 40); approx(a.v.sx, h.c.setW / 1080);
+});
+test("old drag frame cannot overwrite later RPC resize", function () {
+    var h = harness(), a = h.item("page", 1080, 1800);
+    h.c.applyStack(); h.drain(); h.c.applyDragGeom(800, 1300);
+    var r = {}; h.c.cmdResize({ w: 900, h: 500 }, r); h.drain();
+    assert(!r.err, r.err); assert.strictEqual(h.c.setW, 900); assert.strictEqual(h.win.root.lp.width, 900);
+    assert.strictEqual(h.win.hostArea.lp.height, 500); h.noErrors();
+});
+test("RPC resize burst settles with bounded fits and latest dimensions", function () {
+    var h = harness(), a = h.item("page", 1080, 1800), count = 0;
+    // New versions expose the synchronous pass. Older versions enqueue each pass
+    // through applyStack; instrument that public entry instead of counting zero.
+    var fitName = typeof h.c.applyStackNow === "function" ? "applyStackNow" : "applyStack";
+    var fit = h.c[fitName];
+    assert.strictEqual(typeof fit, "function", "stack layout API missing");
+    h.c[fitName] = function () { count++; return fit.apply(this, arguments); };
+    for (var i = 0; i < 30; i++) { var r = {}; h.c.cmdResize({ w: 700 + i, h: 500 }, r); assert(!r.err, r.err); }
+    h.drain(); assert.strictEqual(h.c.setW, 729); assert.strictEqual(h.win.root.lp.width, 729);
+    assert(count <= 5, "30 requests generated " + count + " layout calls via " + fitName);
+    assert.strictEqual(h.timers.length, 0); assert.strictEqual(a.v.lp.width, 1080);
+    if (h.c.resizePerf) measurements.push({ scenario: "30 RPC resize before draining", fitPasses: h.c.resizePerf.fitPasses,
+        contentLayoutUpdates: a.v.stats.lp, contentAddsAfterInitialAttach: a.v.stats.add - 1, contentRemoves: a.v.stats.remove,
+        finalWidth: h.c.setW, finalHeight: h.c.setH });
+});
+test("same-name same-size item replacement cannot reuse old attachment", function () {
+    var h = harness(), a = h.item("same", 1080, 1800, 1, 0);
+    h.c.applyStack(); h.drain();
+    a.hosted = false; var b = h.item("same", 1080, 1800, 2, 0); h.c.cur = 1;
+    h.c.applyStack(); h.drain();
+    assert.strictEqual(a.wrap.parent, null); assert.strictEqual(b.wrap.parent, h.win.hostArea);
+    assert.strictEqual(b.v.parent, b.wrap);
+});
+test("popup dismissal removes dimmer without detaching base page", function () {
+    var h = harness(), a = h.item("page", 1080, 1800, 1, 0), b = h.item("popup", 800, 300, 2, 1);
+    h.c.applyStack(); h.drain(); var before = snapshot(a);
+    assert.strictEqual(h.win.hostArea.children.length, 3);
+    b.hosted = false; h.c.applyStack(); h.drain();
+    assert.strictEqual(h.win.hostArea.children.length, 1);
+    assert.strictEqual(h.win.hostArea.children[0], a.wrap); assert.strictEqual(b.wrap.parent, null);
+    assertStable(a, before);
+});
+test("Z-order changes reorder existing wrappers without detaching", function () {
+    var h = harness(), a = h.item("a", 1080, 1800, 1, 0), b = h.item("b", 800, 300, 2, 1);
+    h.c.applyStack(); h.drain(); var sa = snapshot(a), sb = snapshot(b);
+    a.winIdx = 2; h.c.applyStack(); h.drain();
+    assert.strictEqual(h.win.hostArea.children[0], b.wrap);
+    assert.strictEqual(h.win.hostArea.children[2], a.wrap); assertStable(a, sa); assertStable(b, sb);
+});
+test("minimum sizes left by older layout cannot block shrinking", function () {
+    var h = harness(), a = h.item("page", 1080, 1800);
+    a.wrap.setMinimumWidth(1000); a.wrap.setMinimumHeight(2000);
+    h.c.applyStack(); h.drain(); h.c.applyDragGeom(540, 900); h.drain();
+    assert.strictEqual(a.wrap.minW, 0); assert.strictEqual(a.wrap.minH, 0);
+    assert.strictEqual(a.wrap.lp.width, 540); assert.strictEqual(a.wrap.lp.height, 900);
+});
+test("explicit resize height can be released by width-only resize", function () {
+    var h = harness(), a = h.item("page", 1080, 1800);
+    var r = {}; h.c.cmdResize({ w: 900, h: 500 }, r); h.drain(); assert.strictEqual(h.c.sizePinned, true);
+    h.c.cmdResize({ w: 600 }, r); h.drain();
+    assert.strictEqual(h.c.setH, 0); assert.strictEqual(h.c.sizePinned, false);
+    assert.strictEqual(h.win.hostArea.lp.height, 1000); approx(a.v.sx, 600 / 1080);
+});
+test("all dead items leave no wrappers or dimmer in host area", function () {
+    var h = harness(), a = h.item("page", 1080, 1800, 1, 0), b = h.item("popup", 800, 300, 2, 1);
+    h.c.applyStack(); h.drain(); a.dead = true; b.dead = true; h.c.applyStack(); h.drain();
+    assert.strictEqual(h.win.hostArea.children.length, 0);
+    assert.strictEqual(h.win.hostArea.lp.height, -2);
+});
+test("single-page drag UP releases temporary height before later zoom", function () {
+    var h = harness(), a = h.item("page", 1080, 1800);
+    h.c.stackMode = false; h.c.applyFit(a); h.drain(); h.c.bindResizer();
+    h.touch(0); h.touch(2, 100, 0); h.touch(1, 100, 0); h.drain();
+    assert.strictEqual(h.c.setH, 0);
+    h.c.zoomV = 0.3; h.c.fitHosted(a); h.drain();
+    assert.strictEqual(h.win.hostArea.height, 540, "single-page area retained previous drag height");
+});
+test("switching from stack to single-page does not retain stack height", function () {
+    var h = harness(), a = h.item("page", 1080, 1800, 1, 0), b = h.item("popup", 800, 300, 2, 1);
+    h.c.applyStack(); h.drain(); h.c.stackMode = false; h.c.cur = 0;
+    h.c.zoomV = 0.3; h.c.fitHosted(a); h.drain();
+    assert.strictEqual(h.win.hostArea.children.length, 1); assert.strictEqual(b.wrap.parent, null);
+    assert.strictEqual(h.win.hostArea.height, 540, "single-page area retained previous stack height");
+});
+test("restore during pending drag returns views and clears host children", function () {
+    var h = harness(), a = h.item("page", 1080, 1800, 1, 0), b = h.item("popup", 800, 300, 2, 1);
+    h.c.applyStack(); h.drain(); h.c.applyDragGeom(800, 1300); h.c.restoreAll(); h.drain();
+    assert.strictEqual(a.v.parent, a.cv); assert.strictEqual(b.v.parent, b.cv);
+    assert.strictEqual(a.v.sx, 1); assert.strictEqual(b.v.sx, 1);
+    assert.strictEqual(h.win.hostArea.children.length, 0);
+});
+test("single-page restore removes its empty wrapper", function () {
+    var h = harness(), a = h.item("page", 1080, 1800);
+    h.c.stackMode = false; h.c.applyFit(a); h.drain(); h.c.restoreAll(); h.drain();
+    assert.strictEqual(a.v.parent, a.cv); assert.strictEqual(h.win.hostArea.children.length, 0);
+});
+test("animation already queued becomes inert when window closes", function () {
+    var h = harness(), a = h.item("page", 1080, 1800);
+    h.c.applyStack(); h.drain(); var before = snapshot(a), dimensions = h.sizes.length;
+    h.c.applyDragGeom(800, 1300); h.c.fitHosted(a); h.c._winClosed = true; h.drain();
+    assertStable(a, before); assert.strictEqual(h.sizes.length, dimensions);
+});
+test("UP without moving resumes layout requested while handle was held", function () {
+    var h = harness(); h.item("page", 1080, 1800, 1, 0);
+    h.c.applyStack(); h.drain(); h.c.bindResizer(); h.touch(0);
+    var popup = h.item("popup", 800, 300, 2, 1); h.c.fitHosted(popup); h.drain();
+    h.touch(1); h.drain(); assert.strictEqual(popup.wrap.parent, h.win.hostArea);
+});
+test("CANCEL without moving resumes layout requested while handle was held", function () {
+    var h = harness(); h.item("page", 1080, 1800, 1, 0);
+    h.c.applyStack(); h.drain(); h.c.bindResizer(); h.touch(0);
+    var popup = h.item("popup", 800, 300, 2, 1); h.c.fitHosted(popup); h.drain();
+    h.touch(3); h.drain(); assert.strictEqual(popup.wrap.parent, h.win.hostArea);
+});
+test("zoom at limit is a no-op", function () {
+    var h = harness(), a = h.item("page", 1080, 1800), calls = 0;
+    h.c.applyStack(); h.drain(); h.c.zoomV = h.c.zoomMax;
+    h.c.fitHosted = function () { calls++; }; h.c.nudgeZoom(1.15);
+    assert.strictEqual(calls, 0, "upper limit queued another fit");
+    h.c.zoomV = 0.05; h.c.nudgeZoom(1 / 1.15); assert.strictEqual(calls, 0, "lower limit queued another fit");
+});
+
+if (require.main === module) {
+var failures = 0;
+cases.forEach(function (t) {
+    try { t.run(); console.log("PASS " + t.name); }
+    catch (e) { failures++; console.error("FAIL " + t.name + "\n" + e.stack); }
+});
+console.log("\n" + (cases.length - failures) + "/" + cases.length + " passed");
+measurements.forEach(function (m) { console.log("METRIC " + JSON.stringify(m)); });
+process.exitCode = failures ? 1 : 0;
+
+}
+module.exports = { harness: harness };

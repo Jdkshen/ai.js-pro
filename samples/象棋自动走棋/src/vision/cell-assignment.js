@@ -76,22 +76,22 @@ function assign(detections, grid, options) {
     const frameUsable = opts.frameQuality >= 0.5;
 
     for (let i = 0; i < (detections ? detections.length : 0); i++) {
-        const det = detections[i];
+        let det = detections[i];
         if (!det || !isFinite(det.x) || !isFinite(det.y)) {
             continue;
         }
         stats.detected++;
-        const weak = det.score != null && det.score < opts.minScore;
+        let weak = det.score != null && det.score < opts.minScore;
         if (weak && (det.score == null || det.score < opts.weakScore)) {
             continue;   // 连弱证据都算不上 → 丢掉
         }
-        const hit = geometryModule.nearest(grid, det.x, det.y);
+        let hit = geometryModule.nearest(grid, det.x, det.y);
         if (!hit.inside) {
             stats.outOfBoard++;
             continue;
         }
-        const index = hit.row * geometryModule.COLS + hit.col;
-        const cell = cells[index];
+        let index = hit.row * geometryModule.COLS + hit.col;
+        let cell = cells[index];
         cell.residual = Math.max(cell.residual, hit.normalized);
         cell.candidates.push({
             label: det.label,
@@ -222,7 +222,7 @@ function assign(detections, grid, options) {
 function cellsToChars(cells) {
     const chars = new Array(90);
     for (let i = 0; i < 90; i++) {
-        const cell = cells[i];
+        let cell = cells[i];
         if (cell.state === STATE_PIECE) {
             chars[i] = cell.piece;
         } else if (cell.state === STATE_UNKNOWN) {

@@ -1,7 +1,7 @@
 "quickjs";
 // OpenCV 直连与帧互转
 // 用途：帧↔Mat 互转后直接调用 OpenCV Java API（与 Rhino 写法一致），并演示 inRange / findAllPointsForColor
-// 前置：截图授权（未授权时用 OpenCV 合成帧演示）
+// 已有可用截图时使用截图，否则使用 OpenCV 合成帧。
 // 覆盖：images
 
 function withFrame(callback) {
@@ -15,9 +15,12 @@ function withFrame(callback) {
     if (frame === null || frame === undefined) {
         var opencv = images.opencv;
         var mat = new opencv.Mat(64, 64, opencv.CvType.CV_8UC4);
-        mat.setTo(new opencv.Scalar(16, 96, 240, 255));   // BGRA
-        frame = images.matToImage(mat);
-        mat.release();
+        try {
+            mat.setTo(new opencv.Scalar(16, 96, 240, 255));   // RGBA
+            frame = images.matToImage(mat);
+        } finally {
+            mat.release();
+        }
         synthetic = true;
     }
     try {
@@ -79,6 +82,9 @@ withFrame(function (frame, synthetic) {
         threshold: 4,
         region: [0, 0, Math.min(200, frame.width), Math.min(200, frame.height)]
     });
+    if (synthetic && points.length !== frame.width * frame.height) {
+        throw new Error('合成帧颜色读取或 Mat 通道转换失败');
+    }
     console.log('findAllPointsForColor 命中 ' + points.length + ' 个点'
         + (points.length > 0 ? '，第一个 ' + JSON.stringify(points[0]) : ''));
 
@@ -91,4 +97,4 @@ withFrame(function (frame, synthetic) {
     }
 });
 
-console.log('OpenCV 直连示例结束（images.opencv 提供 Mat/Core/Imgproc/CvType/Scalar/Size/Point/Rect/Bitmap/BitmapFactory）');
+console.log('QUICKJS_OPENCV_FRAME_OK');

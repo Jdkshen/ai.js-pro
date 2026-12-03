@@ -93,7 +93,7 @@ public final class StartupPermissionRestore {
                         if (restored && FloatyWindowManger.showCircularMenu()) {
                             Pref.setOverlayRevokedPrompted(false);
                             Log.i(TAG, "已通过 Shizuku 恢复悬浮窗权限并重新显示悬浮菜单");
-                            GlobalAppContext.toast("已通过 Shizuku 恢复悬浮窗权限");
+                            toastAfterSplash("已通过 Shizuku 恢复悬浮窗权限");
                         } else {
                             clearOverlayIntentAndPrompt();
                         }
@@ -149,7 +149,7 @@ public final class StartupPermissionRestore {
                         .restoreAccessibilityByShizukuIfAuthorized(A11Y_RESTORE_TIMEOUT_MS);
                 if (restored) {
                     Log.i(TAG, "已通过 Shizuku 自动恢复无障碍服务");
-                    GlobalAppContext.toast("已通过 Shizuku 恢复无障碍服务");
+                    toastAfterSplash("已通过 Shizuku 恢复无障碍服务");
                     return;
                 }
             }
@@ -159,5 +159,14 @@ public final class StartupPermissionRestore {
         } catch (Throwable error) {
             Log.w(TAG, "恢复无障碍状态失败", error);
         }
+    }
+
+    /**
+     * FusionIDE 启动屏（约 1.1s）期间不弹提示，避免盖住品牌画面/版本号；
+     * 延后到进入主界面之后再弹。
+     */
+    private static void toastAfterSplash(final String message) {
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                () -> GlobalAppContext.toast(message), 1900);
     }
 }

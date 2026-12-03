@@ -48,20 +48,70 @@ class App : MultiDexApplication() {
 
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(base)
+        // Shizuku 的 UserService（:vd）本身就是 shell 身份的服务进程，再跑一遍客户端初始化没必要，
+        // 而且它在那个进程里可能抛异常 —— 一旦从 attachBaseContext 逃出去，makeApplication 失败，
+        // Shizuku 会直接 System.exit(1)，服务永远回连不上（真机表现：客户端 8 秒后 VD_BIND_TIMEOUT）。
+        val processName = runCatching { getProcessName() }.getOrNull()
+        val isVdProcess = processName != null && processName.endsWith(":vd")
+        if (!isVdProcess) {
+            // Shizuku delivers its binder only to the provider's process. Enable the SDK's
+            // multi-process bridge before any provider/onCreate work; each process then
+            // lazily fetches the binder on demand (never synchronously here).
+            com.stardust.autojs.runtime.api.ShizukuClient.attach(base)
+        }
         // Android 9+ forbids sharing a WebView data directory across processes.
         // Configure before providers/onCreate can initialize WebView, including
         // QuickJS :script and Node :node24. Keep the main process's existing data.
-        if (android.os.Build.VERSION.SDK_INT >= 28) {
-            val process = getProcessName()
-            if (process != base.packageName) {
-                android.webkit.WebView.setDataDirectorySuffix(process.replace(':', '_'))
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                // :vd 进程里 getProcessName() 可能返回 null（真机实测）⇒ 直接用包名兜底，
+                // 绝不能让它抛（Kotlin 会把非空声明编译成 Intrinsics.checkNotNull）。
+                val process = processName ?: base.packageName
+                if (process != base.packageName) {
+                    android.webkit.WebView.setDataDirectorySuffix(process.replace(':', '_'))
+                }
             }
+        } catch (t: Throwable) {
+            android.util.Log.w("App", "attachBaseContext webview suffix failed: " + t)
         }
     }
 
     override fun onCreate() {
         super.onCreate()
         GlobalAppContext.set(this)
+        // :vd 是 Shizuku 起的虚拟屏服务进程：只需要 GlobalAppContext（VdHost.serviceArgs 用），
+        // 引擎/Flutter/日志/图片库一律不初始化，避免把 shell 进程拖重或抛异常。
+        val vdProcess = runCatching { getProcessName() }.getOrNull()
+        if (vdProcess != null && vdProcess.endsWith(":vd")) {
+            instance = WeakReference(this)
+            android.util.Log.i("App", ":vd 进程：跳过主进程初始化")
+            return
+        }
+        com.stardust.autojs.components.ComponentAutoProvisioner.setCatalogUrlResolver { host ->
+            com.jdkshen.aijspro.network.UpdateSourceSettings.fileCatalogUrl(host)
+        }
+        // 预热虚拟屏服务：Shizuku 首次冷启动要 >45 秒（fork shell 进程 + 加载 113MB APK 的 dex），
+        // 提前在 App 启动后拉起，用户点 pip/vdstart 时只剩 12ms 级。失败无害。
+        // §4.17.3：只在主进程预热（:script / :tools 里 Shizuku binder 投递不到，绑不上 UserService）
+        if (runCatching { getProcessName() }.getOrNull() == packageName) {
+            runCatching { com.jdkshen.aijspro.vd.VdHost.prewarm() }
+            // §4.20.3：首次 attach 原来靠「3 次 × 3s 硬重试」，用户会看到 6~9 秒黑屏。
+            // 正确做法是监听 Shizuku binder 到达就立刻预热（binder 来得比固定轮询早）。
+            runCatching {
+                rikka.shizuku.Shizuku.addBinderReceivedListener {
+                    android.util.Log.i("App", "Shizuku binder received -> prewarm vd")
+                    runCatching { com.jdkshen.aijspro.vd.VdHost.prewarm() }
+                }
+                rikka.shizuku.Shizuku.addBinderDeadListener {
+                    android.util.Log.w("App", "Shizuku binder dead -> vd service cache dropped")
+                    runCatching { com.jdkshen.aijspro.vd.VdHost.onBinderDead() }
+                }
+            }
+        }
+        // APK parsers run on demand in their own process, without engines, UI or schedulers.
+        // task-43：手势派发计数器目录（dev_gesture_probe 读它把「派发次数」与框架回调表条目数对起来）。
+        com.stardust.automator.GestureDispatchProbe.init(java.io.File(filesDir, "gesture-probe"))
+        if (com.stardust.autojs.execution.ScriptProcessIdentity.suffix(this) == ":tools") return
         com.stardust.autojs.core.floaty.RuntimeFloatyService.installRouting()
         if (com.stardust.autojs.execution.ScriptProcessIdentity.suffix(this) != ":script") {
             com.jdkshen.aijspro.ui.floating.layoutinspector.InspectorCaptureService.installRemote(this)
@@ -76,6 +126,7 @@ class App : MultiDexApplication() {
         setUpStaticsTool()
         setUpDebugEnvironment()
         init()
+        com.stardust.autojs.components.ComponentRegistry.gcOnStartupAsync(this)
         // Every Node pool service gets an Application too. Only the main process restores
         // scripts, starts MCP/PC connections, schedules tasks and restores the launcher bubble.
         if (!com.jdkshen.aijspro.external.HostProcess.isMain(this)) return

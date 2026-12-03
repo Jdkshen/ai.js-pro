@@ -1,7 +1,7 @@
 "quickjs";
 // 图色查找补充接口
 // 用途：findColorEquals / detectsColor / findImageInRegion / colors 工具补充用法 / countColor 颜色计数
-// 前置：截图授权（未授权时用 OpenCV 合成帧）
+// 已有可用截图时使用截图，否则使用 OpenCV 合成帧。
 // 覆盖：images / colors
 
 function withFrame(callback) {
@@ -15,9 +15,12 @@ function withFrame(callback) {
     if (frame === null || frame === undefined) {
         var opencv = images.opencv;
         var mat = new opencv.Mat(64, 64, opencv.CvType.CV_8UC4);
-        mat.setTo(new opencv.Scalar(16, 96, 240, 255));
-        frame = images.matToImage(mat);
-        mat.release();
+        try {
+            mat.setTo(new opencv.Scalar(16, 96, 240, 255));
+            frame = images.matToImage(mat);
+        } finally {
+            mat.release();
+        }
         synthetic = true;
     }
     try {
@@ -51,12 +54,15 @@ withFrame(function (frame, synthetic) {
         console.log('findImageInRegion(全屏) = ' + JSON.stringify(found));
 
         // 8x8 过小区域（模板 32x32 > 区域 8x8）：与 Rhino/Pro 一致 —— 报「Template … is larger than …」错误
+        var rejectedOversizedTemplate = false;
         try {
-            var missRegion = images.findImageInRegion(frame, template, 0, 0, 8, 8, 0.9);
-            console.log('findImageInRegion(8x8 过小区域) = ' + JSON.stringify(missRegion) + '（预期为报错，不应走到这里）');
+            images.findImageInRegion(frame, template, 0, 0, 8, 8, 0.9);
         } catch (error) {
-            console.log('findImageInRegion(8x8 过小区域) 报错 = ' + error);
+            if (!String(error).includes('larger than')) throw error;
+            rejectedOversizedTemplate = true;
+            console.log('findImageInRegion 已拒绝过小的搜索区域');
         }
+        if (!rejectedOversizedTemplate) throw new Error('过小的模板搜索区域未被拒绝');
     } finally {
         template.recycle();
     }
@@ -71,9 +77,11 @@ withFrame(function (frame, synthetic) {
 
     // 5) countColor：数「与参考色相近」的像素个数（纯原生计数、不建对象；比 findAllPointsForColor 省内存）
     var region = [0, 0, Math.min(200, frame.width), Math.min(200, frame.height)];
+    var exactCount = images.countColor(frame, target, { region: region, threshold: 0 });
+    if (synthetic && exactCount !== region[2] * region[3]) throw new Error('合成帧精确计数不符');
     console.log('countColor(' + region[2] + 'x' + region[3] + ', threshold 4) = '
         + images.countColor(frame, target, { region: region, threshold: 4 })
-        + '，threshold 0（精确）= ' + images.countColor(frame, target, { region: region, threshold: 0 }));
+        + '，threshold 0（精确）= ' + exactCount);
     console.log('countColor 不给 region = 整帧计数 = ' + images.countColor(frame, target));
 });
 

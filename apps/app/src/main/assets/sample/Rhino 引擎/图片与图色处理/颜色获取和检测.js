@@ -1,18 +1,18 @@
 "rhino";
-if (!requestScreenCapture()) {
-    toast("请求截图失败");
-    exit();
+var x = 8;
+var y = 6;
+var canvas = new Canvas(16, 12);
+canvas.drawColor(colors.parseColor("#73bdb6"));
+var image = canvas.toImage();
+
+try {
+    var color = images.pixel(image, x, y);
+    log("(" + x + ", " + y + ") " + colors.toString(color));
+    log("R = " + colors.red(color) + ", G = " + colors.green(color) + ", B = " + colors.blue(color));
+    // 对同一张图做取色和判色，避免截屏间画面变化。
+    var matched = images.detectsColor(image, "#74bdb7", x, y, 3, "rgb");
+    if (!matched) throw new Error("相近的示例颜色未通过检测");
+    toastLog("相近颜色检测通过");
+} finally {
+    image.recycle();
 }
-sleep(2000);
-var x = 760;
-var y = 180;
-//获取在点(x, y)处的颜色
-var c = images.pixel(captureScreen(), x, y);
-//显示该颜色
-var msg = "";
-msg += "在位置(" + x + ", " + y + ")处的颜色为" + colors.toString(c);
-msg += "\nR = " + colors.red(c) + ", G = " + colors.green(c) + ", B = " + colors.blue(c);
-//检测在点(x, y)处是否有颜色#73bdb6 (模糊比较)
-var isDetected = images.detectsColor(captureScreen(), "#73bdb6", x, y);
-msg += "\n该位置是否匹配到颜色#73bdb6: " + isDetected;
-alert(msg);

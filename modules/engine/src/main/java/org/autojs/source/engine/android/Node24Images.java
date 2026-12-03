@@ -5,6 +5,7 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
+import android.graphics.ColorSpace;
 import android.os.Build;
 import android.system.Os;
 import android.util.Base64;
@@ -13,6 +14,7 @@ import android.util.Log;
 import com.stardust.app.GlobalAppContext;
 import com.stardust.autojs.core.image.FeatureMatcher;
 import com.stardust.autojs.core.image.ImageFeatures;
+import com.stardust.autojs.core.image.BitmapColorSearch;
 import com.stardust.autojs.core.image.TemplateMatching;
 import com.stardust.autojs.core.opencv.Mat;
 import com.stardust.autojs.core.opencv.OpenCVHelper;
@@ -53,6 +55,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -91,7 +94,7 @@ public final class Node24Images implements AutoCloseable {
      * （node-smem 负责），或先在 JS 侧 resize/clip 分块读取。
      */
     private static final int MAX_PIXEL_FETCH_BYTES = 256 * 1024;
-    private static final int MAX_OFFSET_COLORS = 1024;
+    private static final int MAX_OFFSET_COLORS = 4096;
     /** matchTemplateMulti 单次最多模板数（限制一次宿主调用的 OpenCV 工作量）。 */
     private static final int MAX_MULTI_TEMPLATES = 64;
 
@@ -110,6 +113,9 @@ public final class Node24Images implements AutoCloseable {
     private static final long MAX_CACHED_SOURCE_MAT_BYTES = 32L * 1024 * 1024;
     /** 超过该像素数的源图不做缓存（避免单张 4K/超大图的 Mat 长期占内存）。 */
     private static final long MAX_CACHED_SOURCE_PIXELS = 4_000_000L;
+    /** 单次找图共享模板缓存，小模板才保留转换结果。 */
+    private static final long MAX_SINGLE_CACHED_TEMPLATE_PIXELS =
+            MAX_CACHED_SOURCE_MAT_BYTES / (4L * MAX_CACHED_TEMPLATE_MATS);
     /** 多模板并行 worker 上限；requests 可用 {threads:1..4} 覆盖（1=串行）。 */
     private static final int MATCH_MAX_THREADS = 4;
     /**
@@ -155,6 +161,8 @@ public final class Node24Images implements AutoCloseable {
     private final long mMaxImagePixels;
     private final long mMaxTotalPixels;
     private final Map<Integer, Bitmap> mBitmaps = new LinkedHashMap<>();
+    // P0-5：图片登记时间（只用于超限错误/只读诊断，与 mBitmaps 同生命周期；受本实例锁保护）。
+    private final Map<Integer, Long> mBitmapCreatedAt = new LinkedHashMap<>();
     // task-172：特征对象（detectAndComputeFeatures）— 与图片句柄 id 分开编号。
     private final Map<Integer, FeatureState> mFeatures = new LinkedHashMap<>();
     private int mNextId = 1;
@@ -173,6 +181,8 @@ public final class Node24Images implements AutoCloseable {
 
     // task-31：木色行列扫描的整帧 ARGB 像素复用缓冲（Bitmap.getPixels 一次读入）。
     private int[] mBoardPixels;
+    /** Reuse the bounded input slab for synchronized pixel read and count requests. */
+    private int[] mPixelScratch;
 
     /** Phase E：Raw 截图像素 direct buffer 单槽复用（不计入 Bitmap 预算；close() 释放）。 */
     private final RawPixelBufferSlot mRawPixels = new RawPixelBufferSlot();
@@ -227,6 +237,13 @@ public final class Node24Images implements AutoCloseable {
                     return ok(findColor(request, false));
                 case "findMultiColors":
                     return ok(findColor(request, true));
+                case "findMultiColorsAll":
+                    int max = request.has("max") ? requireInt(request, "max") : 20000;
+                    if (max < 1 || max > 1000000) throw new IllegalArgumentException("max must be 1..1000000");
+                    int[] matches = scanColors(request, true, max);
+                    JSONArray flat = new JSONArray();
+                    for (int coordinate : matches) flat.put(coordinate);
+                    return ok(flat);
                 case "findImage":
                     return ok(findImage(request));
                 case "matchTemplate":
@@ -273,6 +290,12 @@ public final class Node24Images implements AutoCloseable {
                 case "recycle":
                     recycle(request.optInt("id", -1));
                     return ok(Boolean.TRUE);
+                // P0-5：只读诊断（不改变句柄；仅在显式调用时遍历，不参与热路径）。
+                case "diagnostics":
+                case "handles":
+                case "imageHandles":
+                case "image_handles":
+                    return ok(diagnostics());
                 default:
                     return error("image 不支持的操作：" + action
                             + "（支持 read/write/pixel/findColor/findMultiColors/"
@@ -280,7 +303,8 @@ public final class Node24Images implements AutoCloseable {
                             + "analyzeXiangqiBoard/detectXiangqiCircles/"
                             + "grayscale/clip/threshold/resize/sizeOf/countColor/"
                             + "getPixels/samplePixels/pixelsToFile/detectsColor/detectsMultiColors/recycle/"
-                            + "detectAndComputeFeatures/matchFeatures/recycleFeatures）");
+                            + "detectAndComputeFeatures/matchFeatures/recycleFeatures/"
+                            + "diagnostics(handles/imageHandles/image_handles)）");
             }
         } catch (Throwable failure) {
             Log.w(TAG, "image action failed: " + request, failure);
@@ -617,6 +641,7 @@ public final class Node24Images implements AutoCloseable {
             int id = mNextId++;
             JSONObject response = descriptor(id, bitmap);
             mBitmaps.put(id, bitmap);
+            mBitmapCreatedAt.put(id, System.currentTimeMillis());
             mLivePixels += (long) width * (long) height;
             registered = true;
             return response;
@@ -859,39 +884,33 @@ public final class Node24Images implements AutoCloseable {
     }
 
     private JSONObject findColor(JSONObject request, boolean multi) throws Exception {
+        int[] match = scanColors(request, multi, 1);
+        return match.length == 0 ? null : point(match[0], match[1]);
+    }
+
+    private int[] scanColors(JSONObject request, boolean multi, int max) throws Exception {
         ensureOpen();
         Bitmap bitmap = requireBitmap(requireId(request));
         int color = parseColor(request.opt("color"), "color");
         int threshold = parseThreshold(request);
         Region region = parseRegion(request.opt("region"), bitmap.getWidth(), bitmap.getHeight());
-        OffsetColor[] offsets = multi ? parseOffsetColors(request) : null;
-
-        int[] pixels = new int[region.width * region.height];
-        bitmap.getPixels(pixels, 0, region.width, region.x, region.y, region.width, region.height);
-        if (!multi) {
-            int[] local = findFirstColor(pixels, region.width, region.height, color, threshold);
-            return local == null ? null : point(region.x + local[0], region.y + local[1]);
+        JSONArray raw = request.optJSONArray("offsetColors");
+        OffsetColor[] offsets = !multi || (raw != null && raw.length() == 0)
+                ? new OffsetColor[0] : parseOffsetColors(request);
+        int[] pattern = new int[offsets.length * 3];
+        for (int i = 0; i < offsets.length; i++) {
+            pattern[i * 3] = offsets[i].offsetX; pattern[i * 3 + 1] = offsets[i].offsetY;
+            pattern[i * 3 + 2] = offsets[i].color;
         }
-        for (int localY = 0; localY < region.height; localY++) {
-            int row = localY * region.width;
-            for (int localX = 0; localX < region.width; localX++) {
-                if (!colorMatches(color, pixels[row + localX], threshold)) {
-                    continue;
-                }
-                if (matchesOffsets(bitmap, region.x + localX, region.y + localY, offsets, threshold)) {
-                    return point(region.x + localX, region.y + localY);
-                }
-            }
-        }
-        return null;
+        return BitmapColorSearch.find(bitmap, color, pattern, threshold,
+                region.x, region.y, region.width, region.height, max);
     }
 
     /**
      * 用 OpenCV 模板匹配在源图中查找模板。返回匹配左上角（源图坐标）或 {@code null}；
      * 模板大于搜索区域、阈值非法时抛错，不伪造「未找到」。
      *
-     * <p>源图/模板都来自 {@link #mBitmaps}，这里只做临时 Mat 转换；Mat 在 finally 释放，
-     * 绝不回收或移除借用的 Bitmap 句柄，调用方仍可继续使用两张图。
+     * <p>源图和模板 Mat 复用现有按句柄缓存，超出缓存范围的 Mat 在调用结束时释放。
      */
     private JSONObject findImage(JSONObject request) throws Exception {
         ensureOpen();
@@ -913,22 +932,19 @@ public final class Node24Images implements AutoCloseable {
                     + region.width + "x" + region.height);
         }
         ensureOpenCv();
-        Mat sourceMat = new Mat();
-        Mat templateMat = new Mat();
         Mat regionMat = null;
-        try {
-            Utils.bitmapToMat(source, sourceMat);
-            Utils.bitmapToMat(template, templateMat);
-            Mat search = sourceMat;
+        try (MatLease sourceLease = acquireSourceMat(sourceId, source);
+             MatLease templateLease = acquireSingleTemplateMat(templateId, template)) {
+            Mat search = sourceLease.mat;
             if (region.x != 0 || region.y != 0
                     || region.width != source.getWidth()
                     || region.height != source.getHeight()) {
-                regionMat = new Mat(sourceMat, new Rect(region.x, region.y,
+                regionMat = new Mat(sourceLease.mat, new Rect(region.x, region.y,
                         region.width, region.height));
                 search = regionMat;
             }
             Point matched = TemplateMatching.fastTemplateMatching(
-                    search, templateMat, TemplateMatching.MATCHING_METHOD_DEFAULT,
+                    search, templateLease.mat, TemplateMatching.MATCHING_METHOD_DEFAULT,
                     (float) weakThreshold, (float) threshold, level);
             if (matched == null) {
                 return null;
@@ -940,11 +956,7 @@ public final class Node24Images implements AutoCloseable {
         } catch (Throwable error) {
             throw new IllegalStateException("模板匹配失败：" + describe(error), error);
         } finally {
-            if (regionMat != null) {
-                OpenCVHelper.release(regionMat);
-            }
-            OpenCVHelper.release(templateMat);
-            OpenCVHelper.release(sourceMat);
+            OpenCVHelper.release(regionMat);
         }
     }
 
@@ -962,27 +974,25 @@ public final class Node24Images implements AutoCloseable {
         double weakThreshold = parseSimilarity(request, "weakThreshold", 0.6d);
         int level = parseMatchLevel(request);
         int limit = Math.max(1, Math.min(4096, request.optInt("limit", 32)));
+        boolean useTransparentMask = request.optBoolean("transparentMask", false);
         Region region = parseRegion(request.opt("region"), source.getWidth(), source.getHeight());
         if (template.getWidth() > region.width || template.getHeight() > region.height) {
             throw new IllegalArgumentException("Template " + template.getWidth() + "x" + template.getHeight()
                     + " is larger than source/search region " + region.width + "x" + region.height);
         }
         ensureOpenCv();
-        Mat sourceMat = new Mat();
-        Mat templateMat = new Mat();
         Mat regionMat = null;
-        try {
-            Utils.bitmapToMat(source, sourceMat);
-            Utils.bitmapToMat(template, templateMat);
-            Mat search = sourceMat;
+        try (MatLease sourceLease = acquireSourceMat(sourceId, source);
+             MatLease templateLease = acquireSingleTemplateMat(templateId, template)) {
+            Mat search = sourceLease.mat;
             if (region.x != 0 || region.y != 0 || region.width != source.getWidth()
                     || region.height != source.getHeight()) {
-                regionMat = new Mat(sourceMat, new Rect(region.x, region.y, region.width, region.height));
+                regionMat = new Mat(sourceLease.mat, new Rect(region.x, region.y, region.width, region.height));
                 search = regionMat;
             }
             List<TemplateMatching.Match> matches = TemplateMatching.fastTemplateMatching(
-                    search, templateMat, TemplateMatching.MATCHING_METHOD_DEFAULT,
-                    (float) weakThreshold, (float) threshold, level, limit, false);
+                    search, templateLease.mat, TemplateMatching.MATCHING_METHOD_DEFAULT,
+                    (float) weakThreshold, (float) threshold, level, limit, useTransparentMask);
             JSONArray array = new JSONArray();
             for (TemplateMatching.Match match : matches) {
                 array.put(new JSONObject()
@@ -996,11 +1006,7 @@ public final class Node24Images implements AutoCloseable {
         } catch (Throwable error) {
             throw new IllegalStateException("模板匹配失败：" + describe(error), error);
         } finally {
-            if (regionMat != null) {
-                OpenCVHelper.release(regionMat);
-            }
-            OpenCVHelper.release(templateMat);
-            OpenCVHelper.release(sourceMat);
+            OpenCVHelper.release(regionMat);
         }
     }
 
@@ -1097,7 +1103,7 @@ public final class Node24Images implements AutoCloseable {
     }
 
     /** 模板/源图 Mat 的租约：cached=true 时 Mat 归缓存所有，调用方不要 release。 */
-    private static final class MatLease {
+    private static final class MatLease implements AutoCloseable {
         final Mat mat;
         final boolean cached;
 
@@ -1105,17 +1111,31 @@ public final class Node24Images implements AutoCloseable {
             this.mat = mat;
             this.cached = cached;
         }
+
+        @Override
+        public void close() {
+            if (!cached) OpenCVHelper.release(mat);
+        }
     }
 
     /** 缓存的 Mat 及其字节数（源图缓存按字节做 LRU 预算）。 */
     private static final class CachedMat {
         final Mat mat;
         final long bytes;
+        final int generation;
 
-        CachedMat(Mat mat, long bytes) {
+        CachedMat(Mat mat, long bytes, int generation) {
             this.mat = mat;
             this.bytes = bytes;
+            this.generation = generation;
         }
+    }
+
+    private MatLease acquireSingleTemplateMat(int id, Bitmap bitmap) {
+        if ((long) bitmap.getWidth() * bitmap.getHeight() > MAX_SINGLE_CACHED_TEMPLATE_PIXELS) {
+            return new MatLease(createMatchMat(bitmap), false);
+        }
+        return acquireTemplateMat(id, bitmap);
     }
 
     /**
@@ -1123,17 +1143,14 @@ public final class Node24Images implements AutoCloseable {
      * （真机约 0.07ms/模板）。缓存满时释放最久未用的模板 Mat（访问顺序 LRU）。
      */
     private MatLease acquireTemplateMat(int id, Bitmap bitmap) {
+        int generation = bitmap.getGenerationId();
         CachedMat cached = mTemplateMats.get(id);
         if (cached != null) {
-            return new MatLease(cached.mat, true);
+            if (cached.generation == generation) return new MatLease(cached.mat, true);
+            mTemplateMats.remove(id);
+            OpenCVHelper.release(cached.mat);
         }
-        Mat mat = new Mat();
-        try {
-            Utils.bitmapToMat(bitmap, mat);
-        } catch (Throwable error) {
-            OpenCVHelper.release(mat);
-            throw error;
-        }
+        Mat mat = createMatchMat(bitmap);
         if (mTemplateMats.size() >= MAX_CACHED_TEMPLATE_MATS) {
             Iterator<Map.Entry<Integer, CachedMat>> iterator = mTemplateMats.entrySet().iterator();
             if (iterator.hasNext()) {
@@ -1142,7 +1159,7 @@ public final class Node24Images implements AutoCloseable {
                 OpenCVHelper.release(evicted);
             }
         }
-        mTemplateMats.put(id, new CachedMat(mat, 0L));
+        mTemplateMats.put(id, new CachedMat(mat, 0L, generation));
         return new MatLease(mat, true);
     }
 
@@ -1151,23 +1168,21 @@ public final class Node24Images implements AutoCloseable {
      * （region 搜索 / 多个 action 复用）可以完全省掉；超过 4M 像素的大图不缓存。
      */
     private MatLease acquireSourceMat(int id, Bitmap bitmap) {
+        int generation = bitmap.getGenerationId();
         CachedMat cached = mSourceMats.get(id);
         if (cached != null) {
-            return new MatLease(cached.mat, true);
+            if (cached.generation == generation) return new MatLease(cached.mat, true);
+            mSourceMats.remove(id);
+            mCachedSourceMatBytes -= cached.bytes;
+            OpenCVHelper.release(cached.mat);
         }
         long pixels = (long) bitmap.getWidth() * (long) bitmap.getHeight();
-        Mat mat = new Mat();
-        try {
-            Utils.bitmapToMat(bitmap, mat);
-        } catch (Throwable error) {
-            OpenCVHelper.release(mat);
-            throw error;
-        }
+        Mat mat = createMatchMat(bitmap);
         if (pixels > MAX_CACHED_SOURCE_PIXELS) {
             return new MatLease(mat, false);
         }
         long bytes = pixels * 4L;
-        mSourceMats.put(id, new CachedMat(mat, bytes));
+        mSourceMats.put(id, new CachedMat(mat, bytes, generation));
         mCachedSourceMatBytes += bytes;
         Iterator<Map.Entry<Integer, CachedMat>> iterator = mSourceMats.entrySet().iterator();
         while ((mSourceMats.size() > MAX_CACHED_SOURCE_MATS
@@ -1178,6 +1193,17 @@ public final class Node24Images implements AutoCloseable {
             OpenCVHelper.release(evicted.mat);
         }
         return new MatLease(mat, true);
+    }
+
+    private static Mat createMatchMat(Bitmap bitmap) {
+        Mat mat = new Mat();
+        try {
+            Utils.bitmapToMat(bitmap, mat);
+            return mat;
+        } catch (RuntimeException | Error failure) {
+            OpenCVHelper.release(mat);
+            throw failure;
+        }
     }
 
     /** 释放某个图片句柄关联的缓存 Mat（Bitmap 被回收/失效时调用）。 */
@@ -1274,9 +1300,17 @@ public final class Node24Images implements AutoCloseable {
     /** 等待并行任务结束，并把首个失败按原异常类型抛回（IllegalArgumentException 保持原样）。 */
     private static void awaitFutures(List<Future<?>> futures, AtomicReference<Throwable> failure,
             String what) throws Exception {
+        // task-153【7】①: 一次钉死「是否可能主线程」——主线程调用直接抛具名错误（同 Node24Client:118 的口径）。
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            throw new IllegalStateException(what + "不能在主线程调用（会阻塞 UI）");
+        }
         for (Future<?> future : futures) {
             try {
-                future.get();
+                // task-153【7】②: 无上限等待改成有上限 + cancel(true)，超时给具名错误。
+                future.get(120, TimeUnit.SECONDS);
+            } catch (TimeoutException timedOut) {
+                future.cancel(true);
+                throw new IllegalStateException(what + "超时（>120s）：已取消并行任务", timedOut);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new IllegalStateException(what + "被中断", interrupted);
@@ -1740,7 +1774,7 @@ public final class Node24Images implements AutoCloseable {
     /**
      * 颜色计数（宿主 {@code images.countColor(img, color, {region, threshold})}）：
      * 与找色同一套比较规则（RGB 三通道最大差值 &lt;= threshold，忽略 alpha），返回命中像素数。
-     * 按行读取像素，内存只占一行，避免整帧 int[] 分配。
+     * 分块取色，减少 Bitmap JNI 调用，同时限制临时缓冲大小。
      */
     private int countColor(JSONObject request) throws Exception {
         ensureOpen();
@@ -1748,17 +1782,33 @@ public final class Node24Images implements AutoCloseable {
         int color = parseColor(request.opt("color"), "color");
         int threshold = parseThreshold(request);
         Region region = parseRegion(request.opt("region"), bitmap.getWidth(), bitmap.getHeight());
-        int[] row = new int[region.width];
+        int rowsPerBlock = pixelBlockRows(region, Integer.BYTES);
+        int[] pixels = pixelScratch(rowsPerBlock * region.width);
         int count = 0;
-        for (int y = 0; y < region.height; y++) {
-            bitmap.getPixels(row, 0, region.width, region.x, region.y + y, region.width, 1);
-            for (int x = 0; x < region.width; x++) {
-                if (colorMatches(color, row[x], threshold)) {
+        for (int y = 0; y < region.height; y += rowsPerBlock) {
+            int rows = Math.min(rowsPerBlock, region.height - y);
+            bitmap.getPixels(pixels, 0, region.width, region.x, region.y + y, region.width, rows);
+            int end = rows * region.width;
+            for (int i = 0; i < end; i++) {
+                if (colorMatches(color, pixels[i], threshold)) {
                     count++;
                 }
             }
         }
         return count;
+    }
+
+    private static int pixelBlockRows(Region region, int bytesPerPixel) {
+        return Math.max(1, Math.min(region.height, PIXEL_FILE_BLOCK_BYTES / (region.width * bytesPerPixel)));
+    }
+
+    private int[] pixelScratch(int count) {
+        // Large single rows are valid, but do not retain them for the lifetime of the script.
+        if (count > MAX_PIXEL_FETCH_BYTES) return new int[count];
+        if (mPixelScratch == null || mPixelScratch.length < count || mPixelScratch.length > count * 2) {
+            mPixelScratch = new int[count];
+        }
+        return mPixelScratch;
     }
 
     // ------------------------------------------------------------------
@@ -2432,18 +2482,14 @@ public final class Node24Images implements AutoCloseable {
                     + "（" + bytes + " 字节，单次上限 " + (MAX_PIXEL_FETCH_BYTES / 1024) + "KB 原始像素；"
                     + "请先 resize/clip 分块读取，或改用文件通道（node-smem 负责））");
         }
-        int[] pixels = new int[region.width * region.height];
+        int count = region.width * region.height;
+        int[] pixels = pixelScratch(count);
         bitmap.getPixels(pixels, 0, region.width, region.x, region.y, region.width, region.height);
-        byte[] raw;
+        byte[] raw = new byte[(int) bytes];
         if (argb) {
-            raw = new byte[pixels.length * 4];
-            ByteBuffer buffer = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
-            for (int pixel : pixels) {
-                buffer.putInt(pixel);
-            }
+            ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer().put(pixels, 0, count);
         } else {
-            raw = new byte[pixels.length];
-            for (int i = 0; i < pixels.length; i++) {
+            for (int i = 0; i < count; i++) {
                 int pixel = pixels[i];
                 int r = (pixel >> 16) & 0xFF;
                 int g = (pixel >> 8) & 0xFF;
@@ -2473,16 +2519,7 @@ public final class Node24Images implements AutoCloseable {
         if (count <= 0 || count > 65536) {
             throw new IllegalArgumentException("samplePixels 点数非法：" + count + "（1..65536）");
         }
-        int width = bitmap.getWidth();
-        int height = bitmap.getHeight();
-        byte[] raw = new byte[count * 4];
-        ByteBuffer buffer = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
-        for (int i = 0; i < count; i++) {
-            JSONArray point = points.optJSONArray(i);
-            int x = point.getInt(0);
-            int y = point.getInt(1);
-            buffer.putInt(x < 0 || y < 0 || x >= width || y >= height ? 0 : bitmap.getPixel(x, y));
-        }
+        byte[] raw = samplePixelBytes(bitmap, points, false);
         return new JSONObject()
                 .put("count", count)
                 .put("data", Base64.encodeToString(raw, Base64.NO_WRAP));
@@ -2739,10 +2776,9 @@ public final class Node24Images implements AutoCloseable {
         }
         File target = pixelTargetFile(request.optString("path", ""));
         int rowBytes = region.width * bytesPerPixel;
-        int rowsPerBlock = Math.max(1, Math.min(region.height,
-                PIXEL_FILE_BLOCK_BYTES / Math.max(1, rowBytes)));
+        int rowsPerBlock = pixelBlockRows(region, bytesPerPixel);
         byte[] block = new byte[rowsPerBlock * rowBytes];
-        int[] pixels = new int[rowsPerBlock * region.width];
+        int[] pixels = pixelScratch(rowsPerBlock * region.width);
         FileOutputStream output = new FileOutputStream(target); // 覆盖写；同进程读方在返回后同步读
         try {
             int row = 0;
@@ -2810,62 +2846,50 @@ public final class Node24Images implements AutoCloseable {
      * 大点数时先用一次 getPixels 取「所有合法点的包围盒」再索引，避免 1.38 万次逐点 JNI getPixel；
      * 稀疏点仍走逐点 getPixel（各自更便宜）。
      */
-    private JSONObject pixelsPointsToFile(JSONObject request, Bitmap bitmap, JSONArray points) throws Exception {
+    private byte[] samplePixelBytes(Bitmap bitmap, JSONArray points, boolean fileRequest)
+            throws JSONException {
         int count = points.length();
-        if (count <= 0 || count > MAX_PIXEL_FILE_POINTS) {
-            throw new IllegalArgumentException("pixelsToFile points 数量非法：" + count
-                    + "（1.." + MAX_PIXEL_FILE_POINTS + "）");
-        }
         int width = bitmap.getWidth();
         int height = bitmap.getHeight();
+        int[] bbox = null;
+        int bboxWidth = 0;
         int minX = Integer.MAX_VALUE;
         int minY = Integer.MAX_VALUE;
-        int maxX = -1;
-        int maxY = -1;
-        int inBounds = 0;
-        for (int i = 0; i < count; i++) {
-            JSONArray point = points.optJSONArray(i);
-            if (point == null || point.length() != 2) {
-                throw new IllegalArgumentException("pixelsToFile points[" + i + "] 必须是 [x,y]");
+        if (count >= 1024 && (fileRequest || supportsSampleBatch(bitmap))) {
+            int maxX = -1;
+            int maxY = -1;
+            int inBounds = 0;
+            for (int i = 0; i < count; i++) {
+                JSONArray point = samplePoint(points, i, fileRequest);
+                int x = fileRequest ? point.optInt(0, 0) : point.getInt(0);
+                int y = fileRequest ? point.optInt(1, 0) : point.getInt(1);
+                if (x < 0 || y < 0 || x >= width || y >= height) continue;
+                inBounds++;
+                minX = Math.min(minX, x);
+                minY = Math.min(minY, y);
+                maxX = Math.max(maxX, x);
+                maxY = Math.max(maxY, y);
             }
-            int x = point.optInt(0, 0);
-            int y = point.optInt(1, 0);
-            if (x < 0 || y < 0 || x >= width || y >= height) {
-                continue;
+            if (inBounds >= 1024) {
+                bboxWidth = maxX - minX + 1;
+                int bboxHeight = maxY - minY + 1;
+                long bboxPixels = (long) bboxWidth * bboxHeight;
+                long sampleBudget = fileRequest ? (long) count * 1500L : (long) inBounds * 32L;
+                // Read clustered points in one call, without expanding truly sparse sets to a full frame.
+                if (bboxPixels * Integer.BYTES <= MAX_POINTS_BBOX_BYTES
+                        && bboxPixels <= sampleBudget) {
+                    bbox = bboxPixels <= MAX_PIXEL_FETCH_BYTES
+                            ? pixelScratch((int) bboxPixels) : new int[(int) bboxPixels];
+                    bitmap.getPixels(bbox, 0, bboxWidth, minX, minY, bboxWidth, bboxHeight);
+                }
             }
-            inBounds++;
-            if (x < minX) {
-                minX = x;
-            }
-            if (y < minY) {
-                minY = y;
-            }
-            if (x > maxX) {
-                maxX = x;
-            }
-            if (y > maxY) {
-                maxY = y;
-            }
-        }
-        int bboxWidth = maxX < 0 ? 0 : maxX - minX + 1;
-        int bboxHeight = maxY < 0 ? 0 : maxY - minY + 1;
-        long bboxPixels = (long) bboxWidth * (long) bboxHeight;
-        // 逐点 getPixel 约 3.3µs/点；包围盒 getPixels 约 2~3ns/像素 → 点数多且包围盒不稀疏时用包围盒。
-        boolean useBBox = inBounds >= 1024
-                && bboxPixels > 0L
-                && bboxPixels * 4L <= MAX_POINTS_BBOX_BYTES
-                && bboxPixels <= (long) count * 1500L;
-        int[] bbox = null;
-        if (useBBox) {
-            bbox = new int[(int) bboxPixels];
-            bitmap.getPixels(bbox, 0, bboxWidth, minX, minY, bboxWidth, bboxHeight);
         }
         byte[] raw = new byte[count * 4];
         ByteBuffer buffer = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
         for (int i = 0; i < count; i++) {
-            JSONArray point = points.optJSONArray(i);
-            int x = point.optInt(0, 0);
-            int y = point.optInt(1, 0);
+            JSONArray point = samplePoint(points, i, fileRequest);
+            int x = fileRequest ? point.optInt(0, 0) : point.getInt(0);
+            int y = fileRequest ? point.optInt(1, 0) : point.getInt(1);
             int pixel;
             if (x < 0 || y < 0 || x >= width || y >= height) {
                 pixel = 0; // 与 samplePixels 的越界语义一致
@@ -2876,6 +2900,33 @@ public final class Node24Images implements AutoCloseable {
             }
             buffer.putInt(pixel);
         }
+        return raw;
+    }
+
+    private static JSONArray samplePoint(JSONArray points, int index, boolean fileRequest) throws JSONException {
+        if (!fileRequest) return points.getJSONArray(index);
+        JSONArray point = points.optJSONArray(index);
+        if (point == null || point.length() != 2) {
+            throw new IllegalArgumentException("pixelsToFile points[" + index + "] 必须是 [x,y]");
+        }
+        return point;
+    }
+
+    private static boolean supportsSampleBatch(Bitmap bitmap) {
+        if (bitmap.getConfig() != Bitmap.Config.ARGB_8888) return false;
+        if (Build.VERSION.SDK_INT < 26) return !bitmap.hasAlpha();
+        ColorSpace colorSpace = bitmap.getColorSpace();
+        return colorSpace != null && colorSpace.getId() == ColorSpace.Named.SRGB.ordinal()
+                && (!bitmap.hasAlpha() || (android.os.Process.is64Bit() && bitmap.isPremultiplied()));
+    }
+
+    private JSONObject pixelsPointsToFile(JSONObject request, Bitmap bitmap, JSONArray points) throws Exception {
+        int count = points.length();
+        if (count <= 0 || count > MAX_PIXEL_FILE_POINTS) {
+            throw new IllegalArgumentException("pixelsToFile points 数量非法：" + count
+                    + "（1.." + MAX_PIXEL_FILE_POINTS + "）");
+        }
+        byte[] raw = samplePixelBytes(bitmap, points, true);
         File target = pixelTargetFile(request.optString("path", ""));
         FileOutputStream output = new FileOutputStream(target);
         try {
@@ -3039,6 +3090,7 @@ public final class Node24Images implements AutoCloseable {
     private void recycle(int id) {
         // 先失效 Mat 缓存：Bitmap 一旦回收，缓存的 Mat 快照也没有意义且占内存。
         invalidateCachedMats(id);
+        mBitmapCreatedAt.remove(id);
         Bitmap bitmap = mBitmaps.remove(id);
         if (bitmap == null) {
             // 契约要求 recycle 幂等：未知/已回收句柄也返回 true。
@@ -3074,6 +3126,7 @@ public final class Node24Images implements AutoCloseable {
             }
         }
         mLivePixels = 0L;
+        mBitmapCreatedAt.clear();
         for (Iterator<Map.Entry<Integer, FeatureState>> iterator = mFeatures.entrySet().iterator();
              iterator.hasNext(); ) {
             FeatureState state = iterator.next().getValue();
@@ -3094,6 +3147,7 @@ public final class Node24Images implements AutoCloseable {
         }
         releaseCachedMats();
         releaseBoardScratchMats();
+        mPixelScratch = null;
         mRawPixels.release(); // Phase E：Raw 像素 direct buffer 复用缓存（close 后不得长期占用）
         deleteAutoPixelFileQuietly();
     }
@@ -3135,6 +3189,7 @@ public final class Node24Images implements AutoCloseable {
         }
         if (bitmap.isRecycled()) {
             mBitmaps.remove(id);
+            mBitmapCreatedAt.remove(id);
             invalidateCachedMats(id);
             mLivePixels = Math.max(0L, mLivePixels - (long) bitmap.getWidth() * (long) bitmap.getHeight());
             throw new IllegalArgumentException("图片句柄已回收：" + id);
@@ -3199,13 +3254,78 @@ public final class Node24Images implements AutoCloseable {
     void checkRegisterBudget(int width, int height) {
         if (mBitmaps.size() >= mMaxLiveImages) {
             throw new IllegalStateException("图片句柄数量已达上限（" + mMaxLiveImages
-                    + "），请先 recycle() 不再使用的图片");
+                    + "；registeredPixels=" + mLivePixels + "/" + mMaxTotalPixels
+                    + "，liveCount=" + mBitmaps.size()
+                    + "，最近创建的句柄（最多5个）=" + recentHandlesJson(5)
+                    + "）。是否忘记 recycle()？请调用 images.recycle(img) / img.recycle()，"
+                    + "或宿主 action=recycle {id}；任务结束/宿主 close() 也会统一释放；只读诊断："
+                    + "__ajsHostValue({kind:'image',action:'diagnostics'})");
         }
         long pixels = (long) width * (long) height;
         if (mLivePixels + pixels > mMaxTotalPixels) {
-            throw new IllegalStateException("图片总像素超过上限（" + mMaxTotalPixels
-                    + "），请先 recycle() 不再使用的图片");
+            throw new IllegalStateException("图片总像素超过上限（registeredPixels=" + mLivePixels
+                    + "/" + mMaxTotalPixels
+                    + "，本次新增=" + pixels
+                    + "，liveCount=" + mBitmaps.size()
+                    + "，最近创建的句柄（最多5个）=" + recentHandlesJson(5)
+                    + "）。是否忘记 recycle()？请调用 images.recycle(img) / img.recycle()，"
+                    + "或宿主 action=recycle {id}；任务结束/宿主 close() 也会统一释放；只读诊断："
+                    + "__ajsHostValue({kind:'image',action:'diagnostics'})");
         }
+    }
+
+    /**
+     * P0-5：只读诊断。只在显式调用时遍历存活句柄（最多 256 个），不影响注册热路径；
+     * 调用方已在本实例 synchronized 锁内。返回 registeredPixels/limit/liveCount/handles。
+     */
+    private JSONObject diagnostics() throws JSONException {
+        JSONObject result = new JSONObject();
+        result.put("registeredPixels", mLivePixels);
+        result.put("limit", mMaxTotalPixels);
+        result.put("liveCount", mBitmaps.size());
+        result.put("maxLiveImages", mMaxLiveImages);
+        result.put("maxImagePixels", mMaxImagePixels);
+        result.put("closed", mClosed);
+        result.put("handles", handlesJson(Integer.MAX_VALUE));
+        result.put("hint", "handles[].ageMs 为登记后经过的毫秒数；用完图片请 recycle(id) / images.recycle(img) / img.recycle()，任务结束/宿主 close() 会统一释放");
+        return result;
+    }
+
+    /** 最近创建的最多 limit 个句柄（新→旧），字段 id/width/height/ageMs；仅供错误/诊断使用。 */
+    private JSONArray recentHandlesJson(int limit) {
+        return handlesJson(limit);
+    }
+
+    /** 存活句柄快照；limit<=0 表示全部。按登记时间新→旧排序，不修改任何状态。 */
+    private JSONArray handlesJson(int limit) {
+        JSONArray array = new JSONArray();
+        try {
+            List<Map.Entry<Integer, Long>> entries = new ArrayList<>(mBitmapCreatedAt.entrySet());
+            long now = System.currentTimeMillis();
+            int emitted = 0;
+            for (int i = entries.size() - 1; i >= 0; i--) {
+                if (limit > 0 && emitted >= limit) {
+                    break;
+                }
+                Map.Entry<Integer, Long> entry = entries.get(i);
+                int id = entry.getKey();
+                Bitmap bitmap = mBitmaps.get(id);
+                if (bitmap == null || bitmap.isRecycled()) {
+                    continue;
+                }
+                long createdAt = entry.getValue() == null ? now : entry.getValue();
+                JSONObject handle = new JSONObject();
+                handle.put("id", id);
+                handle.put("width", bitmap.getWidth());
+                handle.put("height", bitmap.getHeight());
+                handle.put("ageMs", Math.max(0L, now - createdAt));
+                array.put(handle);
+                emitted++;
+            }
+        } catch (JSONException ignored) {
+            // JSONObject.put(int/long) 理论上不会失败；诊断不能反过来影响业务。
+        }
+        return array;
     }
 
     private static void recycleQuietly(Bitmap bitmap) {
@@ -3432,7 +3552,7 @@ public final class Node24Images implements AutoCloseable {
     static OffsetColor[] parseOffsetColors(JSONObject request) {
         JSONArray array = request.optJSONArray("offsetColors");
         if (array == null) {
-            // 兼容 JS 侧按 Auto.js 习惯传 colors 的写法；协议字段仍以 offsetColors 为准。
+            // 兼容 JS 侧按 AI.js Pro 习惯传 colors 的写法；协议字段仍以 offsetColors 为准。
             array = request.optJSONArray("colors");
         }
         if (array == null || array.length() == 0) {
@@ -3456,11 +3576,11 @@ public final class Node24Images implements AutoCloseable {
     }
 
     static boolean colorMatches(int expected, int actual, int threshold) {
-        int dr = Math.abs(((expected >> 16) & 0xFF) - ((actual >> 16) & 0xFF));
-        int dg = Math.abs(((expected >> 8) & 0xFF) - ((actual >> 8) & 0xFF));
-        int db = Math.abs((expected & 0xFF) - (actual & 0xFF));
         // alpha 不参与比较（协议明确忽略 alpha）。
-        return dr <= threshold && dg <= threshold && db <= threshold;
+        if (threshold == 0) return ((expected ^ actual) & 0x00ffffff) == 0;
+        return Math.abs(((expected >>> 16) & 255) - ((actual >>> 16) & 255)) <= threshold
+                && Math.abs(((expected >>> 8) & 255) - ((actual >>> 8) & 255)) <= threshold
+                && Math.abs((expected & 255) - (actual & 255)) <= threshold;
     }
 
     /** 行优先找第一个颜色匹配点，返回区域内的局部坐标；找不到返回 null。 */

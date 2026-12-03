@@ -7,14 +7,22 @@ import org.junit.Test
 class McpToolCatalogTest {
     @Test
     fun publicToolContractContainsCanonicalToolsAndAllProAliases() {
-        assertEquals(60, McpToolCatalog.canonicalNames.size)
-        assertEquals(69, McpToolCatalog.names.size)
+        assertEquals(227, McpToolCatalog.canonicalNames.size)
+        // 2026-11-13 改名兼容钉子：旧的 snake_case 名必须仍能调到新工具（老客户端/老 prompt 不断）
+        assertEquals("learn_aijspro_skill", McpToolCatalog.canonicalName("learn_autojs_skill"))
+        assertEquals(239, McpToolCatalog.names.size)
         assertEquals(McpToolCatalog.names.size, McpToolCatalog.names.toSet().size)
         assertTrue(McpToolCatalog.names.all { it.matches(Regex("[a-zA-Z][a-zA-Z0-9_]*")) })
         assertEquals("get_status", McpToolCatalog.names.first())
-        assertEquals("workspace_cleanup", McpToolCatalog.canonicalNames[25])
+        assertEquals("workspace_cleanup", McpToolCatalog.canonicalNames[26])
         assertEquals("closeOverlays", McpToolCatalog.names.last())
-        assertEquals(setOf("getUiLayout", "captureScreen", "checkSyntax", "runScript", "learnAutoJsSkill", "stopAllScripts", "getMcpLog", "listOverlays", "closeOverlays"), McpToolCatalog.aliases.keys)
+        assertTrue("shell_rish" in McpToolCatalog.canonicalNames)
+        assertTrue("app_freeform" in McpToolCatalog.canonicalNames)
+        assertTrue("file_component_remove" in McpToolCatalog.canonicalNames)
+        assertEquals("fileComponentRemove", McpToolCatalog.dispatchAliases.getValue("file_component_remove"))
+        assertEquals("shellRish", McpToolCatalog.dispatchAliases.getValue("shell_rish"))
+        assertTrue("shellRish" !in McpToolCatalog.names)
+        assertEquals(setOf("getUiLayout", "captureScreen", "checkSyntax", "runScript", "learnAutoJsSkill", "learn_autojs_skill", "learnAutojsSkill", "stopAllScripts", "getMcpLog", "listOverlays", "closeOverlays", "vd"), McpToolCatalog.aliases.keys)
         McpToolCatalog.aliases.forEach { (alias, canonical) ->
             assertTrue(canonical in McpToolCatalog.canonicalNames)
             assertEquals(canonical, McpToolCatalog.canonicalName(alias))
@@ -23,17 +31,19 @@ class McpToolCatalogTest {
 
     @Test
     fun learnAutoJsSkillKeepsProSpellingAndAlsoAcceptsDeterministicCamelCase() {
-        assertEquals("learn_autojs_skill", McpToolCatalog.canonicalName("learnAutoJsSkill"))
-        assertEquals("learn_autojs_skill", McpToolCatalog.canonicalName("learnAutojsSkill"))
+        assertEquals("learn_aijspro_skill", McpToolCatalog.canonicalName("learnAutoJsSkill"))
+        assertEquals("learn_aijspro_skill", McpToolCatalog.canonicalName("learnAutojsSkill"))
         assertTrue("learnAutoJsSkill" in McpToolCatalog.names)
-        assertTrue("learnAutojsSkill" !in McpToolCatalog.names)
-        assertEquals(69, McpToolCatalog.names.size)
+        // 2026-11-13：learnAutojsSkill 现在是**正式兼容别名**（进 aliases ⇒ 会出现在 names/tools/list），
+        // 不再是「只派发不广播的 dispatch 别名」⇒ 断言从 !in 改成 in。
+        assertTrue("learnAutojsSkill" in McpToolCatalog.names)
+        assertEquals(239, McpToolCatalog.names.size)
         assertEquals(McpToolCatalog.names.size, McpToolCatalog.names.toSet().size)
     }
 
     @Test
     fun everyCanonicalToolHasADeterministicCamelCaseDispatchAliasWithoutGrowingTheList() {
-        assertEquals(60, McpToolCatalog.dispatchAliases.size)
+        assertEquals(227, McpToolCatalog.dispatchAliases.size)
         McpToolCatalog.canonicalNames.forEach { canonical ->
             val alias = McpToolCatalog.dispatchAliases.getValue(canonical)
             assertEquals(camelCase(canonical), alias)

@@ -367,8 +367,10 @@ public class ScriptOperations {
     }
 
     public void createShortcut(ScriptFile file) {
-        mContext.startActivity(new Intent(mContext, ShortcutCreateActivity.class)
-                .putExtra(ShortcutCreateActivity.EXTRA_FILE, file));
+        Intent intent = new Intent(mContext, ShortcutCreateActivity.class)
+                .putExtra(ShortcutCreateActivity.EXTRA_FILE, file);
+        if (!DialogUtils.isActivityContext(mContext)) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        mContext.startActivity(intent);
     }
 
     public void delete(final ScriptFile scriptFile) {

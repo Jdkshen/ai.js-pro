@@ -268,7 +268,9 @@ if (-not $SkipBuild) {
                 # Self-hosted updates must coexist with the original Auto.js Pro.
                 # Its debug provider authority is global, so the default APK can
                 # fail installation with INSTALL_FAILED_CONFLICTING_PROVIDER.
-                & '.\gradlew.bat' $gradleTask '-PdevPluginUsbDiscovery=false' '--console=plain'
+                # Flutter（玻璃）界面是主界面：dev 通道必须带 payload 构建，
+                # 否则会静默发出「没有 Flutter 界面」的包（dev-1636 事故）。
+                & '.\gradlew.bat' $gradleTask '-PdevPluginUsbDiscovery=false' '-PflutterPoc=true' '-PflutterPocAbi=arm64-v8a' '--console=plain'
             } finally {
                 $ErrorActionPreference = $previousEap
             }
@@ -299,6 +301,21 @@ if (-not $apk) {
 }
 Write-Host ("apk          : {0}" -f $apk.Name)
 
+# --- 3.5 Flutter payload 硬校验（防止再发 dev-1636 那种没有 Flutter 界面的包）----------
+# 主界面是 Flutter（玻璃 UI）；缺 libapp.so / flutter_assets 的包在手机上只会显示旧原生界面。
+Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
+$flutterProbe = [IO.Compression.ZipFile]::OpenRead($apk.FullName)
+try {
+    $hasLibapp = @($flutterProbe.Entries | Where-Object { $_.FullName -eq 'lib/arm64-v8a/libapp.so' }).Count -gt 0
+    $flutterAssetCount = @($flutterProbe.Entries | Where-Object { $_.FullName -like 'assets/flutter_assets/*' }).Count
+} finally {
+    $flutterProbe.Dispose()
+}
+if (-not $hasLibapp -or $flutterAssetCount -le 0) {
+    throw ("APK 缺少 Flutter payload（libapp.so={0} / flutter_assets 条目={1}）：{2}。构建必须带 -PflutterPoc=true（apps/app/build.gradle:28）。" -f $hasLibapp, $flutterAssetCount, $apk.Name)
+}
+Write-Host ("flutter      : libapp.so OK / flutter_assets {0} 条" -f $flutterAssetCount) -ForegroundColor DarkGray
+
 # Refuse to publish a stale/wrong APK or one that conflicts with Auto.js Pro.
 # This check also protects the -SkipBuild path before serve-updates.ps1 writes
 # the live manifest.
@@ -315,6 +332,8 @@ if ($LASTEXITCODE -ne 0 -or $manifestDump -match 'org\.autojs\.autojspro\.debug\
 }
 
 # Validate before copying any live update files, including the -SkipBuild path.
+& python (Join-Path $PSScriptRoot 'check-android-platform-shadowing.py') $apk.FullName
+if ($LASTEXITCODE -ne 0) { throw 'Android/XML Pull API shadowing detected; no update published' }
 if ($Abi -in @('arm64-v8a', 'x86_64')) {
     & python (Join-Path $PSScriptRoot 'check-android-16kb.py') $apk.FullName --abi $Abi
     if ($LASTEXITCODE -ne 0) { throw 'APK failed the 16KB ELF/RELRO/ZIP gate; no update published' }

@@ -13,6 +13,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import com.google.gson.JsonObject
 import com.jdkshen.aijspro.R
 import com.jdkshen.aijspro.Pref
 import java.io.File
@@ -34,6 +35,28 @@ class McpService : Service() {
         startForeground(NOTIFICATION_ID, notification("正在启动本地 MCP"))
         try {
             val router = McpTools(applicationContext, ::record)
+            fun dispatch(request: JsonObject, profile: McpDiscoveryProfile): JsonObject? {
+                synchronized(events) {
+                    requestCount++
+                    lastRequestAt = System.currentTimeMillis()
+                }
+                val method = request.get("method")?.asString.orEmpty()
+                val name = if (method == "tools/call") {
+                    request.get("params")?.takeIf { it.isJsonObject }?.asJsonObject
+                        ?.get("name")?.takeIf { it.isJsonPrimitive }?.asString ?: method
+                } else method
+                val started = System.nanoTime()
+                try {
+                    val response = router.handle(request, profile)
+                    val failed = response?.has("error") == true ||
+                        response?.getAsJsonObject("result")?.get("isError")?.asBoolean == true
+                    if (request.has("id")) record("$name · ${if (failed) "调用失败" else "完成"} · ${(System.nanoTime() - started) / 1_000_000} ms")
+                    return response
+                } catch (error: Exception) {
+                    record("$name · 调用失败 · ${(System.nanoTime() - started) / 1_000_000} ms · ${error.localizedMessage}")
+                    throw error
+                }
+            }
             toolCount = router.toolNames().size
             val requestedPort = McpSettings.port(this)
             var startedEndpoint: McpHttpServer? = null
@@ -52,28 +75,8 @@ class McpService : Service() {
                     endpoint = McpHttpServer("0.0.0.0", candidate, McpSettings.token(this),
                         McpSettings.localCompatibility(this),
                         allowUnauthenticatedLan = McpSettings.allowLanWithoutToken(this),
-                        handler = { request ->
-                            synchronized(events) {
-                                requestCount++
-                                lastRequestAt = System.currentTimeMillis()
-                            }
-                            val method = request.get("method")?.asString.orEmpty()
-                            val name = if (method == "tools/call") {
-                                request.get("params")?.takeIf { it.isJsonObject }?.asJsonObject
-                                    ?.get("name")?.takeIf { it.isJsonPrimitive }?.asString ?: method
-                            } else method
-                            val started = System.nanoTime()
-                            try {
-                                val response = router.handle(request)
-                                val failed = response?.has("error") == true ||
-                                    response?.getAsJsonObject("result")?.get("isError")?.asBoolean == true
-                                if (request.has("id")) record("$name · ${if (failed) "调用失败" else "完成"} · ${(System.nanoTime() - started) / 1_000_000} ms")
-                                response
-                            } catch (error: Exception) {
-                                record("$name · 调用失败 · ${(System.nanoTime() - started) / 1_000_000} ms · ${error.localizedMessage}")
-                                throw error
-                            }
-                        },
+                        coreHandler = { dispatch(it, McpDiscoveryProfile.CORE) },
+                        handler = { dispatch(it, McpDiscoveryProfile.FULL) },
                         pageProvider = {
                             statusPage(router, candidate, true, McpSettings.token(this))
                         })
@@ -103,9 +106,11 @@ class McpService : Service() {
             }
             tools = router
             server = startedEndpoint
+            activeServer = startedEndpoint
             val localUrl = "http://127.0.0.1:" + boundPort + "/mcp"
             val lanUrl = lanAddress(boundPort)
-            McpStateStore.saveRunning(this, boundPort, localUrl, lanUrl)
+            listeningPort = boundPort
+            McpStateStore.saveRunning(this, boundPort, localUrl, lanUrl, autoStarted)
             running = true
             lastError = null
             // task-118：MCP 由用户手动/自动开启即视为完整授权——不再要求额外打开「编辑/运行授权」开关。
@@ -139,6 +144,7 @@ class McpService : Service() {
     override fun onDestroy() {
         stopHeartbeat()
         running = false
+        listeningPort = 0
         allowWrite = false
         allowExecution = false
         tools?.stopRuns()
@@ -146,6 +152,7 @@ class McpService : Service() {
         tools = null
         server?.stop()
         server = null
+        activeServer = null
         McpStateStore.saveStopped(this, lastError)
         record(if (autoStopped) "服务已停止 · 自动" else "服务已停止")
         autoStopped = false
@@ -203,7 +210,7 @@ class McpService : Service() {
 <h1 style="font-size:22px;margin:0 0 6px;">AI.js Pro · 脚本 MCP</h1>
 <p style="color:#57606A;margin:0 0 20px;">Model Context Protocol 端点 — ${if (lan) "0.0.0.0" else "127.0.0.1"}:$port · $mode</p>
 <div style="background:#fff;border:1px solid #E1E4E8;border-radius:12px;padding:18px 20px;margin-bottom:16px;">
-<p style="margin:0 0 10px;"><strong>服务运行中</strong> · 端点只接受 <code>POST /mcp</code>（JSON-RPC 2.0）。</p>
+<p style="margin:0 0 10px;"><strong>服务运行中</strong> · MCP 客户端可连接 <code>/mcp/core</code> 载入常用工具，或连接 <code>/mcp</code> 载入完整工具目录。</p>
 <p style="margin:0 0 4px;color:#57606A;">浏览器无法直接“对话”，请使用支持 MCP 的客户端（VS Code / Claude / Codex 等）连接；或在终端验证：</p>
 <pre style="background:#1F2328;color:#E6EDF3;border-radius:8px;padding:12px;overflow-x:auto;font-size:12px;line-height:1.6;">curl -X POST http://127.0.0.1:$port/mcp \
   -H "Content-Type: application/json" \
@@ -258,7 +265,15 @@ class McpService : Service() {
         @Volatile var running = false
             private set
         @Volatile var lastError: String? = null
+            private set(value) {
+                field = value
+                lastErrorAt = if (value == null) 0L else System.currentTimeMillis()
+            }
+        /** lastError 的写入时刻（0=当前无错误）；W4 task-10 C 的自动拉起冷却用它。 */
+        @Volatile var lastErrorAt = 0L
             private set
+        /** 当前进程内正在监听的实例（onDestroy 清空）；只用于给 get_status.mcp 报监听侧健康。 */
+        @Volatile private var activeServer: McpHttpServer? = null
         @Volatile var allowWrite = false
         @Volatile var allowExecution = false
         @Volatile var requestCount = 0
@@ -266,6 +281,9 @@ class McpService : Service() {
         @Volatile var toolCount = 0
             private set
         @Volatile var autoStarted = false   // 本次启动是否为自动触发（App 回前台）
+        /** 进程内真实监听端口（0=未监听）；`get_status.mcp.listening` 用它，而不是心跳推断。 */
+        @Volatile var listeningPort = 0
+            private set
         @Volatile var autoStopped = false   // 本次停止是否为自动触发（退后台超时）
         @Volatile var lastRequestAt = 0L    // 最近一次 MCP 请求时间（用于自动停止感知活跃连接）
         private val events = CopyOnWriteArrayList<String>()
@@ -281,6 +299,23 @@ class McpService : Service() {
             McpStateStore.saveStopped(context)
             context.applicationContext.stopService(Intent(context, McpService::class.java))
         }
+
+        /**
+         * W4 task-10 A：给 `get_status.mcp.listener` 用的进程内监听侧健康快照。
+         * null = 本进程没有活着的 MCP 服务实例（此时 listening 必为 false）。
+         */
+        data class ListenerHealth(val alive: Boolean, val failureCount: Int, val lastFailure: String?)
+
+        fun listenerHealth(): ListenerHealth? = activeServer?.let {
+            ListenerHealth(it.acceptLoopAlive, it.listenerFailureCount, it.lastListenerFailure)
+        }
+
+        /**
+         * W4 task-10 C：App 回前台是否允许自动拉起（策略是纯函数 [McpAutoStartPolicy]）。
+         * 不再是「失败过就永不再试」——失败后冷却 RETRY_AFTER_MS 再允许，与 recovery 文案一致。
+         */
+        fun canAutoStart(): Boolean =
+            McpAutoStartPolicy.shouldAutoStart(running, lastError, System.currentTimeMillis() - lastErrorAt)
 
         // task-105：状态以持久化 + 心跳为准（UI 不再只信 running 内存布尔）。
         fun readState(context: Context): McpStateStore.State = McpStateStore.read(context)

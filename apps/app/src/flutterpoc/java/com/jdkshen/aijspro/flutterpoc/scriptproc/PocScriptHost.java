@@ -37,7 +37,7 @@ import java.util.Map;
  * native 项目、UI 模式脚本都走 :script。Phase0 的 :native 路径保留不删，作为可回退的兜底。
  *
  * <p>为什么隔离：脚本把宿主进程跑崩（native 段错误、OOM 等）只死 :script 进程，主界面
- * （Flutter/原生页）以及 AutoJs 引擎本身不受影响；主进程通过 binder death 感知崩溃、清任务、
+ * （Flutter/原生页）以及 AI.js Pro 引擎本身不受影响；主进程通过 binder death 感知崩溃、清任务、
  * 提示一次，再重新绑定即可继续跑。
  *
  * <p>协议（与 {@code ScriptHostService} 逐字一致，服务在 AndroidManifest 里声明为
@@ -234,7 +234,7 @@ public final class PocScriptHost {
      * @throws IOException 开关已关闭，或 :script 服务同步绑定失败（未注册/不允许绑定），
      *                     调用方（{@code PocRuntime}）据此回退旧执行路径
      */
-    public static void run(Context context, File scriptFile, File workDir) throws IOException {
+    public static String run(Context context, File scriptFile, File workDir) throws IOException {
         if (scriptFile == null) {
             throw new IOException("脚本文件不存在");
         }
@@ -259,7 +259,7 @@ public final class PocScriptHost {
         message.setData(data);
         message.replyTo = CLIENT;
         if (dispatch(message)) {
-            return;
+            return TOKEN_PREFIX + token;
         }
         // 连不上服务：把刚插入的任务和排队的 RUN 撤回，让调用方能立刻回退旧路径。
         synchronized (LOCK) {
@@ -303,34 +303,43 @@ public final class PocScriptHost {
      *
      * @param id 协议 token（任务列表 token 去掉 {@link #TOKEN_PREFIX} 前缀后的部分）
      */
-    public static void stop(String id) {
+    public static boolean stop(String id) {
         if (id == null || id.isEmpty()) {
-            return;
+            return false;
         }
-        // 先乐观移出列表：任务页/「停止全部」不必等服务的 FINISHED 回执。
-        synchronized (LOCK) {
-            Task task=TASKS.get(id);
-            if (task!=null) task.state="stopping";
-        }
-        RemoteScriptExecution actor=ACTORS.get(id);
-        if (actor!=null) actor.markStopRequested();
         Message message = Message.obtain(null, WHAT_STOP);
         Bundle data = new Bundle();
         data.putString("token", id);
         message.setData(data);
+        RemoteScriptExecution actor;
+        boolean cancelledPending;
         Messenger target;
         synchronized (LOCK) {
+            Task task = TASKS.get(id);
+            actor = ACTORS.get(id);
+            if (task == null && actor == null) return false;
+            if (actor != null) actor.markStopRequested();
+            cancelledPending = PENDING.removeIf(queued ->
+                    queued.what == WHAT_RUN && id.equals(queued.getData().getString("token")));
+            if (cancelledPending) {
+                TASKS.remove(id);
+                ACTORS.remove(id);
+            } else if (task != null) {
+                task.state = "stopping";
+            }
             target = service;
-            if (target == null && (binding || bound)) {
-                // 正在连接：排队，连上后立刻补发，避免 STOP 丢失。
+            if (!cancelledPending && target == null && (binding || bound)) {
                 PENDING.add(message);
-                return;
+                return true;
             }
         }
-        if (target != null) {
-            send(target, message);
+        if (cancelledPending) {
+            if (actor != null) actor.failed(null, STOP_MESSAGE);
+            return true;
         }
-        // 完全没有连接：脚本进程本就不存在，没有可停的脚本，直接忽略。
+        if (target == null) return false;
+        send(target, message);
+        return true;
     }
 
     /** 停止 :script 进程里所有脚本（「停止全部」/悬浮控制条 ⏹ 用）。 */

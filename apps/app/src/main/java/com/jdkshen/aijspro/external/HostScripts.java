@@ -22,10 +22,7 @@ import java.lang.reflect.Method;
  * <p><b>失败即回退</b>：类不存在（非 flutterPoc 构建）、Phase1 路由开关关闭、宿主同步绑定失败，
  * 一律返回 false / 静默返回，调用方继续走旧的主进程路径 —— 这就是任务要求里的 flag 保护。
  *
- * <p>运行入口统一转到 {@code PocRuntime.runScript(Context, String)} 而不是直接调
- * {@code PocScriptHost.run}：auto 模式暂留主进程 / native 项目 → {@code :native} / 其余 → {@code :script}
- * 的路由只在 PocRuntime 一处决定（PocRuntime 自己的注释也要求这样），避免「Flutter 页一套、定时任务一套」
- * 打架；宿主绑定失败时 PocRuntime 内部也会回退主进程旧路径。
+ * <p>运行入口统一转到 {@code PocRuntime.runScript(Context, String)}，脚本的宿主路由由 PocRuntime 决定。
  *
  * <p>已知边界：宿主 RUN 只是「已入队」，真正的启动确认与连接超时（PocScriptHost 内部 8s）主进程侧拿不到
  * 回调；要做「启动超时后自动回退」需要给 PocScriptHost 加 public 的 started/connected 查询，属跨源集
@@ -99,28 +96,35 @@ public final class HostScripts {
      * @return true 表示已被宿主链路接管（含 PocRuntime 内部回退）；false 表示调用方应回退旧路径
      */
     public static boolean runScript(Context context, String path) {
+        return runScriptWithToken(context, path) != null;
+    }
+
+    /**
+     * 返回宿主任务在运行列表中的 token，供只停止本次运行的调用方使用。
+     * @return 已提交的任务 token，未提交时为 null
+     */
+    public static String runScriptWithToken(Context context, String path) {
         if (context == null || path == null || path.isEmpty()) {
-            return false;
+            return null;
         }
         resolve();
         Method method = sRunScript;
         if (method == null) {
-            return false;
+            return null;
         }
         Context target = context.getApplicationContext();
         if (target == null) {
             target = context;
         }
         try {
-            method.invoke(null, target, path);
-            return true;
+            return (String) method.invoke(null, target, path);
         } catch (InvocationTargetException error) {
             // PocRuntime.runScript 对文件不存在/非法扩展名抛 IOException，由旧路径再走一次以保留原有提示。
             Log.w(TAG, "宿主链路执行失败，回退旧路径：" + path, error.getCause());
-            return false;
+            return null;
         } catch (Throwable error) {
             Log.w(TAG, "宿主链路执行失败，回退旧路径：" + path, error);
-            return false;
+            return null;
         }
     }
 

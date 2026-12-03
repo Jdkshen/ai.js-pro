@@ -225,6 +225,9 @@
           throw apiError('宿主没有返回真实插件入口和 Java 对象：' + packageName);
         }
         loadedMainScripts[packageName] = record.mainScriptPath;
+        if (record.componentId === 'ocr') {
+          return require('ocr');
+        }
         var index = require(record.mainScriptPath);
         if (typeof index !== 'function') throw apiError('插件入口 module.exports 必须是函数');
         var javaObject = api.wrapJavaValue(record.javaObject);

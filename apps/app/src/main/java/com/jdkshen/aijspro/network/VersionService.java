@@ -77,9 +77,9 @@ public class VersionService {
     }
 
     public Observable<VersionInfo> checkForUpdates() {
-        return checkAccelerated()
-                .onErrorResumeNext((Throwable error) -> checkGitHubDirect())
-                .subscribeOn(Schedulers.io());
+        return VersionSourceChecks.combine(VersionSourceChecks.TIMEOUT_MS,
+                new String[]{GitHubUpdateProxy.UPDATE_SOURCE, "https://api.github.com/repos/Jdkshen/ai.js-pro/releases"},
+                Observable.defer(this::checkAccelerated), Observable.defer(this::checkGitHubDirect));
     }
 
     Observable<VersionInfo> checkAccelerated() {
@@ -102,11 +102,10 @@ public class VersionService {
                 .subscribeOn(Schedulers.io());
     }
 
-    /** 自建更新源（{@code update.json}）的网址；留空表示用内置 GitHub 加速源。 */
+    /** The configured source is additive; an empty value keeps the public source alone. */
     public static String updateSourceUrl(Context context) {
         try {
-            String value = Pref.getPrefString(context.getString(R.string.key_update_source_url), "");
-            return value == null ? "" : value.trim();
+            return UpdateSourceSettings.customUrl(context);
         } catch (Exception e) {
             // 读设置失败不该让「检查更新」整个不可用，退回内置源。
             return "";
@@ -114,16 +113,34 @@ public class VersionService {
     }
 
     /**
-     * 检查更新：配了自建更新源就走自建源（可以放局域网或自己的服务器，不依赖 GitHub），
-     * 否则先走内置 GitHub 加速源，失败后直连 GitHub Releases。
+     * Custom and public checks run concurrently. Prefer the newest compatible release;
+     * equal versions prefer the custom source and retain matching-SHA public mirrors.
      */
     public Observable<VersionInfo> checkForUpdates(Context context) {
         final String source = updateSourceUrl(context);
         if (isEmpty(source) || GitHubUpdateProxy.isDefaultProxySource(source)) {
             return checkForUpdates();
         }
-        return Observable.fromCallable(() -> fromManifest(readText(source), source))
-                .subscribeOn(Schedulers.io());
+        return checkConfiguredSource(source);
+    }
+
+    Observable<VersionInfo> checkConfiguredSource(String source) {
+        return VersionSourceChecks.combine(VersionSourceChecks.TIMEOUT_MS + 1000,
+                new String[]{source, GitHubUpdateProxy.UPDATE_SOURCE},
+                Observable.defer(() -> checkCustomSource(source)),
+                Observable.defer(this::checkForUpdates));
+    }
+
+    Observable<VersionInfo> checkCustomSource(String source) {
+        return Observable.fromCallable(() -> fromManifest(readText(source), source));
+    }
+
+    public static List<String> updateSourceUrls(Context context) {
+        List<String> urls = new ArrayList<>();
+        String custom = updateSourceUrl(context);
+        if (!isEmpty(custom) && !GitHubUpdateProxy.isDefaultProxySource(custom)) urls.add(custom);
+        urls.add(GitHubUpdateProxy.UPDATE_SOURCE);
+        return urls;
     }
 
     /** 纯 Java 的空串判断：解析路径不依赖 android.text.TextUtils，单测里才能直接跑。 */
@@ -136,8 +153,8 @@ public class VersionService {
         HttpURLConnection connection = (HttpURLConnection) new URL(
                 GitHubUpdateProxy.manifestRequestUrl(url, System.currentTimeMillis())).openConnection();
         connection.setUseCaches(false);
-        connection.setConnectTimeout(15000);
-        connection.setReadTimeout(15000);
+        connection.setConnectTimeout(2500);
+        connection.setReadTimeout(3500);
         connection.setRequestProperty("Accept", "application/json");
         connection.setRequestProperty("Cache-Control", "no-cache");
         try {
@@ -150,6 +167,7 @@ public class VersionService {
                 byte[] buffer = new byte[8192];
                 int read;
                 while ((read = in.read(buffer)) > 0) {
+                    if (out.size() + read > 1024 * 1024) throw new IOException("更新清单超过 1 MiB");
                     out.write(buffer, 0, read);
                 }
                 return stripByteOrderMark(out.toString("UTF-8"));

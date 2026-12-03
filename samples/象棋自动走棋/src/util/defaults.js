@@ -13,13 +13,13 @@
 function mergeDefaults(defaults, options) {
     const result = {};
     const hasOwn = Object.prototype.hasOwnProperty;
-    for (const key in defaults) {
+    for (let key in defaults) {
         if (hasOwn.call(defaults, key)) {
             result[key] = defaults[key];
         }
     }
     if (options) {
-        for (const key in options) {
+        for (let key in options) {
             if (hasOwn.call(options, key) && options[key] !== undefined) {
                 result[key] = options[key];
             }

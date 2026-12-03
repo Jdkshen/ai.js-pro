@@ -6385,6 +6385,23 @@ JSValue JS_NewArray(JSContext *ctx)
                                  JS_CLASS_ARRAY, NULL);
 }
 
+JSValue JS_NewArrayFromInt32(JSContext *ctx, int count, const int32_t *values)
+{
+    JSValue array = JS_NewArray(ctx);
+    if (JS_IsException(array) || count == 0)
+        return array;
+    JSObject *object = JS_VALUE_GET_OBJ(array);
+    if (expand_fast_array(ctx, object, count)) {
+        JS_FreeValue(ctx, array);
+        return JS_EXCEPTION;
+    }
+    for (int i = 0; i < count; i++)
+        object->u.array.u.values[i] = js_int32(values[i]);
+    object->u.array.count = count;
+    object->prop[0].u.value = js_int32(count);
+    return array;
+}
+
 // note: takes ownership of |values|, unlike js_create_array
 JSValue JS_NewArrayFrom(JSContext *ctx, int count, const JSValue *values)
 {

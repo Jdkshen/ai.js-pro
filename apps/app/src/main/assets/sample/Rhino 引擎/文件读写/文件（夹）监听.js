@@ -1,17 +1,28 @@
 "rhino";
-// 监听脚本文件夹（无法监听二级目录），可以监听该文件夹的所有事件，
-// 包括修改、创建等，无论这些行为是否由Auto.js本身作出
-let watcher = $files.observe("/sdcard/脚本");
-watcher.on("any", (event, path) => {
-    log("事件: %s 相对路径: %s", event, path);
+// 只监听本次示例目录中的文件事件。文件夹监听不会递归到子目录。
+var dir = files.path("./observer-demo-" + Date.now());
+var path = files.join(dir, "example.txt");
+files.ensureDir(dir + "/");
+var watcher = null;
+
+function cleanup() {
+    if (watcher) {
+        watcher.stopWatching();
+        watcher = null;
+    }
+    if (files.exists(path)) files.remove(path);
+    if (files.isDir(dir)) files.removeDir(dir);
+}
+
+events.on("exit", cleanup);
+watcher = files.observe(dir);
+watcher.on("any", function (event, relativePath) {
+    log("事件 %s，相对路径 %s", event, relativePath);
 });
-
-// 创建一个文件，看看是否能监听到
-$files.create("/sdcard/脚本/_test_for_file_observer.txt");
-sleep(1000);
-// 一秒后删除文件
-$files.remove("/sdcard/脚本/_test_for_file_observer.txt");
-
-// 停止监听
-watcher.stopWatching();
-// 停止监听后
+setTimeout(function () {
+    files.write(path, "监听示例");
+}, 150);
+setTimeout(function () {
+    files.remove(path);
+}, 450);
+setTimeout(cleanup, 1000);

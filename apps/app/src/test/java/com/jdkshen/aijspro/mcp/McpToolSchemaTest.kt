@@ -6,6 +6,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class McpToolSchemaTest {
+    @Test fun privilegeControlDoesNotExposePairingSecrets() {
+        val schema = McpToolSchema.privilegeControlSchema()
+        val fields = schema.getAsJsonObject("properties")
+        assertFalse(fields.has("code"))
+        assertFalse(fields.getAsJsonObject("action").getAsJsonArray("enum").any { it.asString == "pair" })
+        assertEquals(65535, fields.getAsJsonObject("port").get("maximum").asInt)
+        assertFalse(schema.get("additionalProperties").asBoolean)
+    }
     @Test fun documentationSchemasPublishRequiredIdFiltersAndBoundedNativeIntegers() {
         val search = McpToolSchema.searchApiDocsSchema()
         assertFalse(search.has("required"))
@@ -26,6 +34,39 @@ class McpToolSchemaTest {
         val poll = McpToolSchema.objectSchema("waitMillis", "eof").getAsJsonObject("properties")
         assertEquals("integer", poll.getAsJsonObject("waitMillis").get("type").asString)
         assertEquals("boolean", poll.getAsJsonObject("eof").get("type").asString)
+    }
+
+    @Test fun terminalBackendIsStrictAndShellRishKeepsTheSameAsyncJobSchema() {
+        val terminal = McpToolSchema.terminalSchema()
+        val terminalFields = terminal.getAsJsonObject("properties")
+        val backend = terminalFields.getAsJsonObject("backend")
+        assertEquals("string", backend.get("type").asString)
+        assertEquals("app", backend.get("default").asString)
+        assertEquals(listOf("app", "shizuku", "adb"), backend.getAsJsonArray("enum").map { it.asString })
+        assertEquals(300, terminalFields.getAsJsonObject("timeoutSeconds").get("default").asInt)
+        assertEquals(3600, terminalFields.getAsJsonObject("timeoutSeconds").get("maximum").asInt)
+        assertEquals(listOf("command"), terminal.getAsJsonArray("required").map { it.asString })
+        assertFalse(terminal.get("additionalProperties").asBoolean)
+
+        val rish = McpToolSchema.shellRishSchema()
+        val rishFields = rish.getAsJsonObject("properties")
+        assertFalse(rishFields.has("backend"))
+        assertEquals("object", rishFields.getAsJsonObject("env").get("type").asString)
+        assertEquals(300, rishFields.getAsJsonObject("timeoutSeconds").get("default").asInt)
+        assertEquals(3600, rishFields.getAsJsonObject("timeoutSeconds").get("maximum").asInt)
+        assertEquals(listOf("command"), rish.getAsJsonArray("required").map { it.asString })
+        assertFalse(rish.get("additionalProperties").asBoolean)
+    }
+
+    @Test fun runScriptPublishesMcpWaitBoundsSeparateFromNodeScriptLifetime() {
+        val timeout = McpToolSchema.runSchema().getAsJsonObject("properties").getAsJsonObject("timeoutSeconds")
+        assertEquals(1, timeout.get("minimum").asInt)
+        assertEquals(600, timeout.get("maximum").asInt)
+        assertEquals(60, timeout.get("default").asInt)
+        val description = timeout.get("description").asString
+        assertTrue(description.contains("MCP 等待上限"))
+        assertTrue(description.contains("1 小时"))
+        assertTrue(description.contains("不是脚本生命周期"))
     }
 
     @Test

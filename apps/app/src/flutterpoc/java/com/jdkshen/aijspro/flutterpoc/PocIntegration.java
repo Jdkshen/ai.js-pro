@@ -112,6 +112,33 @@ final class PocIntegration {
             case "sampleAction":
                 return sampleAction(activity, args);
             // ---- 玻璃打包页 ---------------------------------------------------
+            // task-96：只读的产物「大小构成」（数据源=产物本身；失败时页面不显示该行）
+            case "apkBreakdown":
+                return ApkBreakdownBridge.execute(activity, args);
+            // ---- 组件管理（task-145 / T2）：只读列举 + 一键裁剪（写 project.json 的既有开关）----
+            case "componentsList":
+            case "componentsTrim":
+                return ComponentsBridge.execute(activity, method, args);
+            // ---- 应用信息（更新源 / 检查更新 / 关于…，PocAppInfo）------------------
+            // ⚠️ MCP 反射走的是这一份（PocBridge 那份只服务 Flutter 路由）⇒ 漏登记就 UnsupportedOperationException：
+            // dev-1500 真机抓到的 updateSource 就是漏在这里（PocBridge:433-440 有、这里没有）。
+            // 一次补全整组，避免同类缺口再来一次。
+            case "checkUpdate":
+            case "updateSource":
+            case "openIssueReport":
+            case "openAbout":
+            case "openLicenses":
+            case "editorSettings":
+            case "aboutInfo":
+                return PocAppInfo.execute(activity, method, args);
+            // ---- 插件目录（task-131 batch B）：清单/下载/进度/停用 ----------------
+            case "pluginCatalog":
+            case "pluginInstall":
+            case "pluginInstallStatus":
+            case "pluginUninstall":
+            case "openInstallPermissionSettings":
+            case "createLauncherShortcut":
+                return PluginBridge.execute(activity, method, args);
             case "projectLoad":
             case "projectSave":
             case "projectBuild":
@@ -125,6 +152,8 @@ final class PocIntegration {
             case "nativePackagingRequest":
                 return PocPackaging.execute(activity, method, args);
             default:
+                // 源码复查 ①(1a)：MCP 反射路径也要留日志（原来只有异常，被上层吞掉后就查不到）。
+                android.util.Log.w("GlassFlutterPoc", "PocIntegration 未登记的方法（MCP 分发名单缺）：" + method);
                 throw new UnsupportedOperationException("POC 尚未实现集成桥方法：" + method);
         }
     }
@@ -594,7 +623,14 @@ final class PocIntegration {
                 return false;
             }
         }
-        return mcpRunning() == expected;
+        // ④（源码复查）：同一上限（timeoutMs）不变，但超时要**可解释** —— 原来只 return false，
+        // 调用方只能看到「失败」，不知道是等超时还是状态真不对。
+        boolean finalState = mcpRunning() == expected;
+        if (!finalState) {
+            Log.w(TAG, "waitForMcpRunning 超时：expected=" + expected + " 实际=" + mcpRunning()
+                    + " 上限=" + timeoutMs + "ms（桥是同步调用：这次阻塞就是 " + timeoutMs + "ms 量级）");
+        }
+        return finalState;
     }
 
     // ---- 插件 -------------------------------------------------------------

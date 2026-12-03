@@ -1,0 +1,27 @@
+AI.js Pro wireless ADB component
+
+This product contains software developed by RikkaApps and Shizuku contributors.
+The pairing protocol and cryptographic transcript were adapted from RikkaApps/Shizuku,
+commit b844bc491f1790c72328e1a8e5b2349f8978f0ea, licensed under Apache License 2.0.
+Changes: standalone C++ TLS1.3 exporter and ADB shell_v2 transport, JNI names, RAII
+cleanup, network deadlines, bounded output, encrypted persistent identity, fixed
+error codes and removal of all protocol/private-key logging. The manager APK,
+manager images, application ID and manager permissions are not included.
+
+Upstream trademark clarification (README.md, same commit): the launcher images
+may only display Shizuku itself; forks must not use Shizuku as their app name,
+moe.shizuku.privileged.api as their application ID, or declare
+moe.shizuku.manager.permission.* permissions. This component does none of these.
+
+This product includes software developed by the OpenSSL Project for use in the
+OpenSSL Toolkit (https://www.openssl.org/).
+This product includes cryptographic software written by Eric Young (eay@cryptsoft.com).
+This product includes software written by Tim Hudson (tjh@cryptsoft.com).
+It includes BoringSSL, Google LLC and contributors, from source commit
+571a7432a19592c620fa316abde47770dad4f82b (OpenSSL, SSLeay, ISC, and MIT licenses).
+Exact license text is included in BoringSSL-LICENSE.txt, including third_party/fiat.
+The dependency is the exact Maven prefab used by the pinned Shizuku source;
+its SHA-256 and its packaging/source commits are recorded in sources.lock.json.
+
+Local component additions are licensed under Apache License 2.0.
+No endorsement by upstream authors is implied.

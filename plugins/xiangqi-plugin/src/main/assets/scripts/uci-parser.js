@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MIT
 "use strict";
 // Pure UCI output parser; no dependency on host Java or native JNI.
+function parseTerminal(raw) {
+  var m = /(?:^|\n)info string xq-terminal (draw|win|loss) reason ([a-z-]+)/.exec(raw);
+  if (!m) return null;
+  return { ok: false, gameOver: true, code: "game-over", outcome: m[1], reason: m[2],
+    move: null, error: m[1] === "draw" ? "引擎规则已判和，停止走棋" : "引擎规则已判定胜负，停止走棋", raw: raw };
+}
 function parseInfoLine(line) {
   var info = { multipv: 1, pv: [] };
   var m = /\bmultipv (\d+)/.exec(line); if (m) { info.multipv = parseInt(m[1], 10); }
@@ -30,6 +36,11 @@ function mapCandidate(info) {
 /** UCI 原始输出 -> 与 QuickJsHostBridge.pikafishAnalyzeInternal 同形状的结果。 */
 function parseUci(raw) {
   raw = raw == null ? '' : String(raw);
+  var terminal = parseTerminal(raw);
+  if (terminal) return terminal;
+  if (/(?:^|\n)info string thermal-paused:/.test(raw)) {
+    return { ok: false, thermalPaused: true, error: 'thermal-critical', raw: raw };
+  }
   var bestmove = null, byPv = {};
   var lines = raw.split('\n');
   for (var i = 0; i < lines.length; i++) {
@@ -45,12 +56,16 @@ function parseUci(raw) {
     byPv[info.multipv] = info; // 同路取最后一条（深度更大）
   }
   var keys = Object.keys(byPv).map(Number).sort(function (a, b) { return a - b; });
-  if (keys.length === 0 && (!bestmove || bestmove === '(none)')) {
+  var usableBestmove = bestmove && /^[a-i][0-9][a-i][0-9]$/.test(bestmove);
+  if (bestmove !== null && !usableBestmove) {
+    return { ok: false, error: '引擎未返回合法着法', raw: raw };
+  }
+  if (keys.length === 0 && !usableBestmove) {
     return { ok: false, error: raw.length ? raw : '引擎没有输出' };
   }
   var candidates = keys.length ? keys.map(function (k) { return mapCandidate(byPv[k]); }) : [{ multipv: 1, move: bestmove, pv: [] }];
   var top = candidates[0];
-  var result = { ok: true, move: (bestmove && bestmove !== '(none)') ? bestmove : top.move, candidates: candidates, raw: raw };
+  var result = { ok: true, move: usableBestmove ? bestmove : top.move, candidates: candidates, raw: raw };
   if (top.scoreCp !== undefined) { result.scoreCp = top.scoreCp; }
   if (top.mate !== undefined) { result.mate = top.mate; }
   if (top.depth !== undefined) { result.depth = top.depth; }
@@ -61,4 +76,4 @@ function parseUci(raw) {
   return result;
 }
 
-module.exports = { parseUci };
+module.exports = { parseUci: parseUci, parseTerminal: parseTerminal };

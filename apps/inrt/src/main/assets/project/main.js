@@ -1,1 +1,1 @@
-toast("Hello, AI.js Pro");
+toast("Hello, FusionIDE");

@@ -2,9 +2,8 @@
 // 分析棋盘(analyzeXiangqiBoard)
 // 用内置 board.png 分析棋盘外框/网格/棋子圆，输出 32 子、未知格与 FEN。
 const files = require('files');
-const OUT = '/sdcard/脚本/_nodeapi_probe_/07_analyzeXiangqiBoard.json';
+const OUT = require('path').join(__dirname, '07_analyzeXiangqiBoard.json');
 function writeResult(value) {
-    try { files.mkdir('/sdcard/脚本/_nodeapi_probe_'); } catch (ignored) { }
     try { files.write(OUT, JSON.stringify(value)); } catch (error) { console.error('写结果失败：', error); }
     console.log(JSON.stringify(value));
 }

@@ -30,6 +30,7 @@ import com.stardust.autojs.execution.ScriptExecution;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
+import org.autojs.source.engine.android.Node24Tools;
 
 import java.io.File;
 import java.io.IOException;
@@ -55,9 +56,34 @@ final class PocBridge {
 
     private static final String TAG = "GlassFlutterPoc";
     static final String CHANNEL = "autojs.local.bridge";
+
+    /** F2：从 computerPluginState 的返回里取稳定状态码（看不懂就 unknown，绝不抛）。 */
+    private static String debugStateOf(Object linkState) {
+        try {
+            if (linkState instanceof JSONObject) {
+                JSONObject json = (JSONObject) linkState;
+                String state = json.optString("state", "");
+                if (!state.isEmpty()) return state;
+                if (json.has("connected")) return json.optBoolean("connected") ? "connected" : "disconnected";
+            }
+            if (linkState instanceof java.util.Map) {
+                java.util.Map<?, ?> map = (java.util.Map<?, ?>) linkState;
+                Object state = map.get("state");
+                if (state != null) return String.valueOf(state);
+                Object connected = map.get("connected");
+                if (connected instanceof Boolean) return ((Boolean) connected) ? "connected" : "disconnected";
+            }
+        } catch (Throwable ignored) {
+        }
+        return "unknown";
+    }
     private static final String PREFS_GLASS = "flutter-glass";
     private static final int MAX_ENTRIES = 5000;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final ExecutorService TOOL_READER = new java.util.concurrent.ThreadPoolExecutor(1, 1, 0,
+            java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue<>(8), task -> {
+                Thread thread = new Thread(task, "poc-toolkit-reader"); thread.setDaemon(true); return thread;
+            });
     // Directory polling must never block touch input, stop commands or catalogue
     // icon requests. Keep its FIFO separate from the catalogue reader.
     private static final ExecutorService DIRECTORY_READER = Executors.newSingleThreadExecutor(task -> {
@@ -75,6 +101,37 @@ final class PocBridge {
         thread.setDaemon(true);
         return thread;
     });
+    /**
+     * task-153：组件安装/停用专用 FIFO。安装要解压 + 逐文件算 sha256（秒级），
+     * 与目录/插件图标共用 CATALOG_READER 会把抽屉图标和本地目录一起堵住。
+     */
+    private static final ExecutorService COMPONENT_READER = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "poc-component-reader");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    /**
+     * 后台读线程路由（task-153 从原来的多层三元抽出来，免得「哪个方法走哪条 FIFO」被埋进一行里）。
+     *
+     * <p>与 task-145 的既有分配**逐字一致**，新增的只有 {@link #COMPONENT_READER} 一档
+     * （{@code componentsFileInstall} / {@code componentsFileDeactivate}）。</p>
+     */
+    private static ExecutorService readerFor(String method) {
+        if ("toolkitCall".equals(method)) {
+            return TOOL_READER;
+        }
+        if ("list".equals(method) || "scriptsRoot".equals(method)) {
+            return DIRECTORY_READER;
+        }
+        if ("logs".equals(method)) {
+            return LOG_READER;
+        }
+        if ("componentsFileInstall".equals(method) || "componentsFileDeactivate".equals(method)) {
+            return COMPONENT_READER;
+        }
+        return CATALOG_READER;
+    }
     /** 运行设置键：与重建线 RuntimePreferences 的契约一致（settings_page.dart 会校验）。 */
     private static final String[] RUNTIME_NUMERIC = {
             "consoleMaxLogCount", "logMaxFileSize", "logMaxBackups", "consoleInitialReadFileSize"
@@ -85,7 +142,6 @@ final class PocBridge {
             "key_show_print_margin", "key_enable_live_completion", "key_enable_js_lint",
             "key_enable_lsp", "key_enable_magnifier", "key_foreground_service"
     };
-    private static final String[] RUNTIME_STRINGS = {"key_npm_registry", "key_script_dir_path"};
 
     /** task-177 去 Miuix 后唯一界面线；Flutter 页面互跳仍用它。 */
     private static final String GLASS_ACTIVITY = "com.jdkshen.aijspro.flutterpoc.GlassFlutterActivity";
@@ -117,11 +173,21 @@ final class PocBridge {
             // Asset traversal and PackageManager/icon decoding can take hundreds
             // of milliseconds. A Future in Dart does not move this handler off
             // Android's main thread; only the completed JSON reply belongs there.
-            if ("list".equals(method) || "logs".equals(method)
-                    || "localCatalog".equals(method) || "pluginIcon".equals(method)) {
+            // task-145：组件管理要扫一遍本机 App 安装包的 zip 条目（脏活）⇒ 也丢到后台读线程；
+            // 落在下面的 else 分支（CATALOG_READER），与本地目录/插件图标共用一条 FIFO。
+            // task-153：文件形态组件三个方法**也必须在名单里**（历史教训：名单与 switch 只登记一处 ⇒
+            // 真机上表现为「点了没反应」）；install/deactivate 由 readerFor 再分到 COMPONENT_READER。
+            if ("list".equals(method) || "scriptsRoot".equals(method) || "logs".equals(method)
+                    || "localCatalog".equals(method) || "pluginIcon".equals(method) || "toolkitCall".equals(method)
+                    || "componentsList".equals(method) || "componentsTrim".equals(method)
+                    || "componentsFileList".equals(method) || "componentsFileInstall".equals(method)
+                    || "componentsFileDeactivate".equals(method)
+                    // task-156：自动下载状态（只要读 <id>/active 与内存状态，毫秒级 ⇒ 落默认的
+                    // CATALOG_READER，不占 COMPONENT_READER，安装进行中也能刷状态）
+                    || "componentsAutoStatus".equals(method) || "privilegeControl".equals(method)
+                    || "privilegePairingControl".equals(method)) {
                 final JSONObject catalogArgs = args;
-                ExecutorService reader = "list".equals(method) ? DIRECTORY_READER
-                        : "logs".equals(method) ? LOG_READER : CATALOG_READER;
+                ExecutorService reader = readerFor(method);
                 reader.execute(() -> {
                     String response;
                     Trace.beginSection("AJS.reader." + resolvedMethod);
@@ -196,12 +262,40 @@ final class PocBridge {
 
     private static Object execute(Activity activity, String method, JSONObject args) throws Exception {
         switch (method) {
+            case "privilegeControl":
+                return com.jdkshen.aijspro.privilege.InternalAdbController.call(activity, args, true);
+            case "privilegePairingControl": {
+                String action = args.optString("action", "state");
+                if ("start".equals(action))
+                    return com.jdkshen.aijspro.privilege.InternalAdbPairingService.startAssistant(activity);
+                if ("stop".equals(action))
+                    return com.jdkshen.aijspro.privilege.InternalAdbPairingService.stopAssistant(activity);
+                if ("state".equals(action))
+                    return com.jdkshen.aijspro.privilege.InternalAdbPairingService.status(activity);
+                throw new IllegalArgumentException("未知的配对助手操作");
+            }
+            case "privilegeNotificationSettings": {
+                JSONObject helper = com.jdkshen.aijspro.privilege.InternalAdbPairingService.status(activity);
+                Intent settings = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, activity.getPackageName());
+                if (Build.VERSION.SDK_INT >= 26 && helper.optBoolean("notificationsAllowed", true)
+                        && !helper.optBoolean("channelAllowed", true)) {
+                    settings.setAction(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                            .putExtra(Settings.EXTRA_CHANNEL_ID, helper.optString("channelId", "internal_adb_pairing_assistant"));
+                }
+                activity.startActivity(settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                return Boolean.TRUE;
+            }
+            case "wirelessDebugSettings":
+                activity.startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                return Boolean.TRUE;
             case "bootstrap":
                 return bootstrap(activity);
             case "appearance":
                 return new JSONObject().put("dark", AppThemeRepository.get(activity).isDark());
             case "scriptsRoot":
-                return new JSONObject().put("path", Pref.getScriptDirPath());
+                return scriptsRoot(activity, args);
             case "list":
                 return list(activity, args);
             case "theme":
@@ -278,6 +372,9 @@ final class PocBridge {
                 File dir = path.isEmpty() ? new File(Pref.getScriptDirPath()) : new File(path);
                 Intent intent = new Intent().setClassName(activity, TERMINAL_ACTIVITY)
                         .putExtra("working_directory", dir.getAbsolutePath());
+                String backend = args.optString("backend", "app");
+                if (!backend.matches("app|shizuku|adb")) throw new IllegalArgumentException("未知终端后端");
+                intent.putExtra("backend", backend);
                 activity.startActivity(intent);
                 return Boolean.TRUE;
             }
@@ -330,6 +427,14 @@ final class PocBridge {
                 return PocSamples.library(activity);
 
             // ---- MCP / 插件 / 示例 / 快捷方式（PocIntegration）------------------
+            case "toolkitCall": {
+                File toolkitRoot = new File(Pref.getScriptDirPath(), com.jdkshen.aijspro.mcp.McpSettings.INSTANCE.operationPath(activity));
+                JSONObject payload = args.optJSONObject("arguments");
+                com.google.gson.JsonObject parsed = new com.google.gson.JsonParser().parse(payload == null ? "{}" : payload.toString()).getAsJsonObject();
+                com.google.gson.JsonObject result = com.jdkshen.aijspro.mcp.McpToolkitBridge.call(activity, toolkitRoot, args.optString("name", "toolkit_status"), parsed);
+                if (result.has("ok") && !result.get("ok").getAsBoolean()) throw new IOException(result.getAsJsonObject("error").get("message").getAsString());
+                return new JSONObject(result.toString());
+            }
             case "mcpState":
             case "mcpSet":
             case "pluginStates":
@@ -341,6 +446,21 @@ final class PocBridge {
             case "sampleAction":
             case "openBuildPage":
             // ---- 玻璃打包页（PocPackaging）-----------------------------------
+            // task-100：只读大小构成（漏登记会被当「未知方法」拒掉，Dart 侧静默吞掉 ⇒ 真机看不到那一行）
+            case "apkBreakdown":
+            // ---- 组件管理（task-145 / T2：只读列举 + 一键裁剪，不做下载）----------
+            // task-100 教训：桥方法**两处登记**（这里 + PocIntegration 分发），少一处会被当未知方法拒掉
+            case "componentsList":
+            case "componentsTrim":
+            // ---- 插件目录（task-131 batch B）----------------------------------
+            case "pluginCatalog":
+            case "pluginInstall":
+            case "pluginInstallStatus":
+            case "pluginUninstall":
+            // task-131：「去设置」入口（用户主动点击才调；检查路径不会自动跳）
+            case "openInstallPermissionSettings":
+            // task-131：桌面快捷方式（可选入口，用户主动点击）
+            case "createLauncherShortcut":
             case "projectLoad":
             case "projectSave":
             case "projectBuild":
@@ -354,6 +474,19 @@ final class PocBridge {
             case "nativePackagingRequest":
             case "pendingAction":
                 return PocIntegration.execute(activity, method, args);
+
+            // ---- 文件形态组件（task-153：files/components/<id>/ 的列表/安装/停用）----
+            // ⚠️ 这三个**故意直接调 ComponentsBridge**，不经过 PocIntegration：PocIntegration 是 MCP
+            // 反射路径的分发口，本任务的写作用域只有 ComponentsBridge / PocBridge / 桥文档，
+            // 没有在那边登记（Flutter 侧不受影响）。以后要让 MCP 也能装组件，去
+            // PocIntegration.execute 里加 case 即可，不要改这里。
+            case "componentsFileList":
+            case "componentsFileInstall":
+            case "componentsFileDeactivate":
+            // task-156：自动下载状态（同样直连 ComponentsBridge，理由同上：PocIntegration 是 MCP 反射路径的
+            // 分发口，本次写作用域不含它；将来要让 MCP 也能读状态，去 PocIntegration.execute 加 case 即可）
+            case "componentsAutoStatus":
+                return ComponentsBridge.execute(activity, method, args);
 
             // ---- 系统选择器 / 网络（异步回复）----------------------------------
             case "importWorkspace":
@@ -398,8 +531,12 @@ final class PocBridge {
             case "aboutInfo":
                 return PocAppInfo.execute(activity, method, args);
 
-            case "computerPluginState":
-                return PocDeviceLink.state(activity);
+            case "computerPluginState": {
+                // F2：电脑/调试连接状态变化时推一条事件（只在变化时，且 Flutter 不在时是 no-op）。
+                Object linkState = PocDeviceLink.state(activity);
+                GlassFlutterActivity.emitDebugConnectionState(debugStateOf(linkState), null);
+                return linkState;
+            }
             case "computerPluginSet":
                 throw new IllegalStateException("异步桥方法不应走到同步分支");
 
@@ -413,6 +550,8 @@ final class PocBridge {
             case "importRecords":
                 return PocImportRecords.list(activity);
             default:
+                // 源码复查 ①(1a)：先留一条日志再抛 —— 否则「方法没登记」在真机上只有 Dart 侧那层，难以定位。
+                android.util.Log.w("GlassFlutterPoc", "PocBridge 未登记的方法（Flutter 路由名单缺）：" + method);
                 throw new UnsupportedOperationException("POC 尚未实现桥方法：" + method);
         }
     }
@@ -561,8 +700,10 @@ final class PocBridge {
                 Pref.setStableModeEnabled(args.optBoolean("value", false));
             } else if (Arrays.asList(RUNTIME_FLAGS).contains(key)) {
                 prefs.edit().putBoolean(key, args.optBoolean("value", false)).apply();
-            } else if (Arrays.asList(RUNTIME_STRINGS).contains(key)) {
-                prefs.edit().putString(key, args.optString("value", "")).apply();
+            } else if ("key_script_dir_path".equals(key)) {
+                scriptsRoot(activity, new JSONObject().put("path", args.getString("value")));
+            } else if (Node24Tools.NPM_REGISTRY_KEY.equals(key)) {
+                Node24Tools.setNpmRegistry(activity, args.getString("value"));
             } else {
                 throw new IOException("未知的运行设置");
             }
@@ -576,10 +717,7 @@ final class PocBridge {
         for (String flag : RUNTIME_FLAGS) {
             result.put(flag, prefs.getBoolean(flag, false));
         }
-        for (String key : RUNTIME_STRINGS) {
-            String value = prefs.getString(key, null);
-            result.put(key, value == null ? JSONObject.NULL : value);
-        }
+        result.put(Node24Tools.NPM_REGISTRY_KEY, Node24Tools.npmRegistry(activity));
         result.put("key_script_dir_path", Pref.getScriptDirPath());
         return result;
     }
@@ -648,8 +786,13 @@ final class PocBridge {
         if (path == null || path.trim().isEmpty()) {
             return null;
         }
-        File file = new File(path);
-        return file.isFile() && file.canRead() ? file : null;
+        try {
+            File file = new File(path).getCanonicalFile();
+            File root = new File(Pref.getScriptDirPath()).getCanonicalFile();
+            return within(file, root) && file.isFile() && file.canRead() ? file : null;
+        } catch (IOException error) {
+            return null;
+        }
     }
 
     private static File firstScript(File directory, int depth) {
@@ -667,7 +810,7 @@ final class PocBridge {
             if (name.startsWith(".")) {
                 continue;
             }
-            if (child.isFile() && name.toLowerCase(Locale.ROOT).endsWith(".js")) {
+            if (child.isFile() && name.toLowerCase(Locale.ROOT).matches(".+\\.(js|mjs)")) {
                 return child;
             }
             if (child.isDirectory() && firstDirectory == null) {
@@ -683,6 +826,16 @@ final class PocBridge {
             intent.addFlags(flags);
         }
         activity.startActivity(intent);
+    }
+
+    private static JSONObject scriptsRoot(Activity activity, JSONObject args) throws Exception {
+        if (args.has("path")) {
+            if (!(args.get("path") instanceof String)) throw new IOException("脚本目录必须是文字路径");
+            File directory = com.jdkshen.aijspro.storage.file.ScriptDirectory.prepare(args.getString("path"),
+                    android.os.Environment.getExternalStorageDirectory(), SampleFiles.sampleRoot(activity));
+            Pref.setScriptDirPath(directory.getPath());
+        }
+        return new JSONObject().put("path", Pref.getScriptDirPath()).put("saved", args.has("path"));
     }
 
     private static JSONArray list(Activity activity, JSONObject args) throws Exception {
@@ -709,27 +862,11 @@ final class PocBridge {
         if (query.length() > 256) {
             throw new IOException("搜索表达式不能超过 256 个字符");
         }
-        String needle = query.toLowerCase(Locale.ROOT);
         boolean showHidden = args.optBoolean("showHidden", false);
-        File[] children = directory.listFiles();
-        if (children == null) {
-            throw new IOException("无法读取目录：" + directory.getName());
-        }
         List<JSONObject> files = new ArrayList<>();
-        for (File child : children) {
+        for (File child : com.jdkshen.aijspro.storage.file.WorkspaceListing.read(directory, query,
+                args.optBoolean("regex", false), args.optBoolean("recursive", false), showHidden, MAX_ENTRIES)) {
             String name = child.getName();
-            if (name.startsWith(".autojs-glass-") || name.startsWith(".flutter-")) {
-                continue;
-            }
-            if (!showHidden && name.startsWith(".")) {
-                continue;
-            }
-            if (!needle.isEmpty() && !name.toLowerCase(Locale.ROOT).contains(needle)) {
-                continue;
-            }
-            if (files.size() >= MAX_ENTRIES) {
-                throw new IOException("目录条目超过 " + MAX_ENTRIES + "，请进入子目录后再搜索");
-            }
             // Snapshot metadata once, rather than stat() on every sort comparison.
             boolean isDirectory = child.isDirectory();
             files.add(new JSONObject()

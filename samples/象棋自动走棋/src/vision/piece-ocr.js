@@ -70,8 +70,8 @@ const ALIAS = { "帅": "K", "将": "k", "仕": "A", "士": "a", "相": "B", "象
 function classOf(text) {
     const s = String(text == null ? "" : text).trim();
     for (let i = 0; i < s.length; i++) {
-        const ch = s.charAt(i);
-        const cls = CLASS_OF_GLYPH[ch];
+        let ch = s.charAt(i);
+        let cls = CLASS_OF_GLYPH[ch];
         if (cls) {
             return { glyph: ch, cls: cls };
         }

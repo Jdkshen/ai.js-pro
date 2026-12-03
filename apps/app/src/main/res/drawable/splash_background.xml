@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FusionIDE 启动页背景：深海军蓝纵向渐变 + 中心品牌光晕（见品牌需求文档 §3.2） -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <gradient android:angle="270"
+                android:startColor="#0A1120"
+                android:centerColor="#101A33"
+                android:endColor="#080D1B"
+                android:type="linear" />
+        </shape>
+    </item>
+    <item android:gravity="center">
+        <shape android:shape="oval">
+            <gradient android:type="radial"
+                android:gradientRadius="260dp"
+                android:startColor="#3D168BFF"
+                android:endColor="#00168BFF" />
+        </shape>
+    </item>
+</layer-list>

@@ -23,7 +23,7 @@ import java.util.zip.ZipFile;
  *
  * <p><b>为什么是 PC 编译</b>：Google 只发布 x86_64 的 aapt2（linux/windows/osx），
  * <b>没有 arm64/Android 版本</b>（dl.google.com 上 {@code *-linux-arm64.jar} / {@code *-android.jar} 全是 404），
- * 设备上跑不了 aapt2；Android 10+ 也禁止从 app data 目录 exec。所以工程 {@code res/} 在电脑上编好，
+ * 当前可选组件也可提供 Android AAPT2，需满足目标 SDK 的执行策略。工程 {@code res/} 可在电脑或受控手机组件中编译，
  * 产物推到设备后由这里挂进宿主进程。
  *
  * <p><b>怎么挂</b>：新建一个 {@link AssetManager}，先 {@code addAssetPath(app.apk)} 再叠上资源包，
@@ -35,6 +35,30 @@ import java.util.zip.ZipFile;
  * <p>没有这份产物时一切照旧：引擎用自己的名字表 + {@code 0x7e} 段合成 id（能跑布局，但上面那几个调用点不行）。
  */
 public class CompiledProjectResources {
+
+    /**
+     * task-130(b)：资源包与**当前宿主**不匹配时的可执行文案（原生侧那句「资源包与宿主资源表不匹配」
+     * 在预编译库里、我们改不了）——这里给出我们自己的、能照着做的指引，且**不静默**。
+     *
+     * <p>判据：sidecar 里的宿主摘要 == 当前宿主摘要时**完全不进这里**（行为逐字不变）。
+     */
+    /** 取当前宿主资源表摘要；取不到返回 null（只用于日志，绝不影响判定结果）。 */
+    public static String hostResourcesSha256OrNull(String appApkPath) {
+        try {
+            return hostResourcesSha256(appApkPath);
+        } catch (Throwable error) {
+            return null;
+        }
+    }
+
+    public static String staleResourcePackMessage(String expectedHostDigest, String actualHostDigest, File apk) {
+        return "工程资源包与当前宿主不匹配，已忽略该资源包（回落到无工程资源）：" + apk
+                + "；期望宿主=" + (expectedHostDigest == null ? "(legacy-size)" : expectedHostDigest)
+                + " 当前宿主=" + (actualHostDigest == null ? "(unknown)" : actualHostDigest)
+                + "。修法：对**当前设备上的宿主**重新编译 project-res.apk"
+                + "（MCP: android_resources_compile，或宿主内资源编译入口），再重新打包；"
+                + "不要伪改 project-res.json 的摘要。";
+    }
 
     private static final String LOG_TAG = "CompiledProjectRes";
     private static final String SIDECAR_NAME = "project-res.json";
@@ -112,6 +136,9 @@ public class CompiledProjectResources {
         String appApkPath = context.getApplicationInfo().sourceDir;
         Sidecar sidecar = Sidecar.read(apk);
         if (!sidecar.matchesAppApk(appApkPath)) {
+            // task-130(b)：给**我们自己的**可执行指引（原生侧还有一句难懂的，但这里先说清怎么办）。
+            Log.w(LOG_TAG, staleResourcePackMessage(sidecar.mAppResourcesSha256,
+                    hostResourcesSha256OrNull(appApkPath), apk));
             return null;
         }
         try {
@@ -157,8 +184,16 @@ public class CompiledProjectResources {
                 }
                 try (InputStream input = zip.getInputStream(table)) { resourcePackage = ResourceTablePackage.read(input); }
             }
-            if (!Sidecar.read(archive).matchesAppApk(host)) {
-                throw new IllegalArgumentException("资源包与宿主资源表不匹配，请重新编译：" + archive);
+            Sidecar sidecar = Sidecar.read(archive);
+            if (!sidecar.matchesAppApk(host)) {
+                Log.w(LOG_TAG, staleResourcePackMessage(sidecar.mAppResourcesSha256,
+                        hostResourcesSha256OrNull(host), archive));
+                String expected = sidecar.mAppResourcesSha256 == null ? "legacy-size:" + sidecar.mAppApkSize : sidecar.mAppResourcesSha256;
+                String actual;
+                try { actual = hostResourcesSha256(host); } catch (Exception error) { actual = "unavailable:" + error.getMessage(); }
+                throw new IllegalArgumentException("资源包与宿主资源表不匹配，请重新编译：" + archive
+                        + "；资源包要求=" + expected + "；当前宿主=" + actual
+                        + "。可用 android_resources_compile 按本机宿主生成资源；不要手改摘要。");
             }
         }
         AssetManager assets = newAssetManager();

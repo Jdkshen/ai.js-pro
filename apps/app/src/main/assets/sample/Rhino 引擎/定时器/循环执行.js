@@ -1,10 +1,7 @@
 "rhino";
-var i = 0;
-
-setInterval(function() {
-    i++;
-    toast(i * 4 + "秒");
-    if (i == 5) {
-        exit();
-    }
-}, 4000);
+var count = 0;
+var timer = setInterval(function () {
+    count++;
+    toastLog("循环任务第 " + count + " 次");
+    if (count === 3) clearInterval(timer);
+}, 800);

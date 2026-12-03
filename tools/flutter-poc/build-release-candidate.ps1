@@ -49,6 +49,14 @@ param(
     [switch]$NoUsbDiscovery,
     # 显式重建 AOT；默认复用已锁定的 output/flutter-poc/payload。
     [switch]$RebuildAot,
+    # Lead 2026-11-10：出包前跑构件新鲜度自检（模板/AOT 是否跟得上源码）。STALE 直接失败；急用可 -SkipFreshnessCheck。
+    [switch]$SkipFreshnessCheck,
+# Lead 2026-11-12：UI 颜色对比度门禁（ui-contrast --audit --strict）。急用可跳过。
+[switch]$SkipUiContrast,
+# Lead 2026-11-12：Flutter↔原生本地桥契约门禁（tools/flutter-bridge-contract.mjs --strict）。急用可跳过。
+[switch]$SkipBridgeContract,
+# Lead 2026-11-12：PowerShell 编码门禁（.ps1 必须带 UTF-8 BOM）。急用可跳过。
+[switch]$SkipPs1Encoding,
     [switch]$AotOffline,
     [string]$BaselineApk = '',
     [double]$MaxTotalMiB = -1,
@@ -163,7 +171,89 @@ Write-Host ("版本: {0} / {1}" -f $effectiveVersionCode, $effectiveVersionName)
 Write-Host ("日志: {0}" -f $logPath) -ForegroundColor DarkGray
 Push-Location $repo
 try {
-    & .\gradlew.bat @gradleArgs *> $logPath
+    # Lead 2026-11-10：出包前的构件新鲜度门禁（今天两次真机踩坑都是「构件静默过期」：
+#   模板没重建 -> 打包版跑旧引擎；AOT 没 -RebuildAot -> UI 文案看不见）。
+if (-not $SkipFreshnessCheck) {
+    $freshness = Join-Path $repo 'tools/check-artifact-freshness.ps1'
+    if (Test-Path -LiteralPath $freshness -PathType Leaf) {
+        # Lead 2026-11-11：带 -RebuildAot 时**跳过 AOT 那项检查** —— 门禁跑在 AOT 重建**之前**，
+        # 此刻 payload 必然比 flutter-ui 源码旧（STALE(kind=aot)），是**假阳性**：加了 -RebuildAot 就是
+        # 明确表示「马上要从源码重建 AOT」⇒ 再要求先满足 AOT 新鲜度是自相矛盾（此前每次都要手动补
+        # -SkipFreshnessCheck 才能出包，且会把模板那项真检查一起关掉，风险更大）。
+        # 模板那项**照跑**（模板不会因 -RebuildAot 而重建，STALE 仍必须拦住）。
+        $freshnessArgs = @('-Root', $repo, '-Deep')
+        if ($RebuildAot) { $freshnessArgs += '-SkipAot' }
+        Write-Host ('[0/5] 构件新鲜度自检（tools/check-artifact-freshness.ps1 -Deep{0}）' -f $(if ($RebuildAot) { ' -SkipAot（本版将由 -RebuildAot 重建 AOT）' } else { '' })) -ForegroundColor Cyan
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $freshness @freshnessArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw ('构件已过期：先跑 tools/build-slim-template.ps1（模板）或加 -RebuildAot（Flutter AOT）；' +
+                   '确要强过请显式加 -SkipFreshnessCheck。')
+        }
+    } else {
+        Write-Host '[0/5] 跳过构件新鲜度自检（脚本不存在）' -ForegroundColor DarkGray
+    }
+}
+
+# Lead 2026-11-12：UI 颜色对比度门禁（WCAG）。
+#  · 只查**硬编码字面量**（scheme.* 派生色算不了）⇒ 判据用非文本门槛 3:1；
+#  · 已知误报类走白名单 tools/ui-contrast-allow.json（每条带理由，人工确认过）；
+#  · 精确门禁仍是 flutter-ui/test/contrast_test.dart 的数值断言（随 flutter test 跑）。
+#  急用可 -SkipUiContrast。
+if (-not $SkipUiContrast) {
+    $contrast = Join-Path $repo 'tools/ui-contrast.mjs'
+    $contrastTest = Join-Path $repo 'tools/tests/ui-contrast.test.mjs'
+    if ((Test-Path -LiteralPath $contrast -PathType Leaf) -and (Test-Path -LiteralPath $contrastTest -PathType Leaf)) {
+        Write-Host '[0.5/5] UI 颜色对比度检查（ui-contrast --audit --strict）' -ForegroundColor Cyan
+        & node $contrastTest 2>&1 | Select-Object -Last 2
+        if ($LASTEXITCODE -ne 0) { throw 'UI 对比度工具自测失败：node tools/tests/ui-contrast.test.mjs' }
+        Push-Location $repo
+        try { & node $contrast --audit --strict 2>&1 | Select-Object -Last 6; $contrastExit = $LASTEXITCODE }
+        finally { Pop-Location }
+        if ($contrastExit -ne 0) {
+            throw ('UI 颜色对比度不达标：node tools/ui-contrast.mjs --audit --strict（确认是误报就加进 ' +
+                   'tools/ui-contrast-allow.json 并写理由；急用 -SkipUiContrast）')
+        }
+    }
+}
+
+# Lead 2026-11-12：Flutter↔原生本地桥契约门禁。
+#  背景：本会话新增的 7 个桥方法（pluginCatalog/pluginInstall/pluginInstallStatus/pluginUninstall/
+#  openInstallPermissionSettings/createLauncherShortcut/apkBreakdown）**都没进成文契约** ✗；
+#  而「桥名三处同步」（PocBridge 路由 / PocIntegration 分发 / docs/guides/Flutter本地桥API.md）
+#  漂移一次就是静默失效 —— 本会话已栽过两次（updateSource、apkBreakdown）。急用 -SkipBridgeContract。
+if (-not $SkipBridgeContract) {
+    $bridgeContract = Join-Path $repo 'tools/flutter-bridge-contract.mjs'
+    if (Test-Path -LiteralPath $bridgeContract -PathType Leaf) {
+        Write-Host '[0.6/5] Flutter 桥契约检查（flutter-bridge-contract --strict）' -ForegroundColor Cyan
+        Push-Location $repo
+        try { & node $bridgeContract --strict 2>&1 | Select-Object -Last 4; $bridgeExit = $LASTEXITCODE }
+        finally { Pop-Location }
+        if ($bridgeExit -ne 0) {
+            throw ('Flutter 桥契约缺口：node tools/flutter-bridge-contract.mjs --strict ' +
+                   '（补 docs/guides/Flutter本地桥API.md 的方法总表；急用 -SkipBridgeContract）')
+        }
+    }
+}
+
+# Lead 2026-11-12：PowerShell 编码门禁（每个 .ps1 必须带 UTF-8 BOM）。
+#  血泪教训（三次）：本仓库 .ps1 里全是中文，缺 BOM 时 PS 5.1 按 GBK 解析 ⇒ 中文变乱码 ⇒
+#  Parser::ParseFile 报 26–32 个「意外的标记」错，而 git diff 里只看到几行改动、根本看不出来。
+#  触发方式极隐蔽：**用编辑工具改写 .ps1 会静默丢 BOM**。本轮实测 37 个 .ps1 里 16 个缺 BOM
+#  （5 个含中文 = 真危险），已全部补齐并确认 34 个 .ps1 全部 0 语法错。
+if (-not $SkipPs1Encoding) {
+    $ps1Gate = Join-Path $repo 'tools/check-ps1-encoding.mjs'
+    if (Test-Path -LiteralPath $ps1Gate -PathType Leaf) {
+        Write-Host '[0.7/5] PowerShell 编码门禁（check-ps1-encoding）' -ForegroundColor Cyan
+        Push-Location $repo
+        try { & node $ps1Gate --quiet 2>&1 | Select-Object -Last 6; $ps1Exit = $LASTEXITCODE }
+        finally { Pop-Location }
+        if ($ps1Exit -ne 0) {
+            throw ('有 .ps1 缺 UTF-8 BOM：node tools/check-ps1-encoding.mjs ' +
+                   '（缺 BOM 会被 PS 5.1 按 GBK 解析中文 ⇒ 语法错；急用 -SkipPs1Encoding）')
+        }
+    }
+}
+& .\gradlew.bat @gradleArgs *> $logPath
     $gradleExit = $LASTEXITCODE
 } finally {
     Pop-Location
@@ -283,6 +373,9 @@ if ($null -eq $python) {
     }
 
     $auditScript = Join-Path $repo 'tools\audit-apk-size.py'
+    Write-Host 'Checking for bundled Android/XML Pull platform definitions' -ForegroundColor Cyan
+    & $python.Source (Join-Path $repo 'tools\check-android-platform-shadowing.py') $apk.FullName --report (Join-Path $outRoot "platform-api-$stamp.json")
+    if ($LASTEXITCODE -ne 0) { throw 'Android/XML Pull API shadowing detected; refusing candidate.' }
     Write-Host 'Checking Retrofit signatures in final DEX' -ForegroundColor Cyan
     & $python.Source (Join-Path $repo 'tools\check-apk-retrofit.py') $apk.FullName
     if ($LASTEXITCODE -ne 0) { throw 'Retrofit generic signatures/annotations were stripped; refusing candidate.' }

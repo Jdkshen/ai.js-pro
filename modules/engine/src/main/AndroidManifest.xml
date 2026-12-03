@@ -53,6 +53,8 @@
         <activity
             android:name="com.stardust.autojs.core.image.capture.ScreenCaptureRequestActivity"
             android:process=":script"
+            android:exported="false"
+            android:taskAffinity=""
             android:excludeFromRecents="true"
             android:theme="@style/ScriptTheme.Transparent"/>
 
@@ -68,6 +70,7 @@
             android:name="org.autojs.source.engine.android.Node24CaptureConsentActivity"
             android:process=":node24"
             android:exported="false"
+            android:taskAffinity=""
             android:excludeFromRecents="true"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:theme="@style/ScriptTheme.Transparent"/>
@@ -75,6 +78,7 @@
             android:name="org.autojs.source.engine.android.Node24CaptureConsentActivity3"
             android:process=":node24_3"
             android:exported="false"
+            android:taskAffinity=""
             android:excludeFromRecents="true"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:theme="@style/ScriptTheme.Transparent"/>
@@ -82,6 +86,7 @@
             android:name="org.autojs.source.engine.android.Node24CaptureConsentActivity2"
             android:process=":node24_2"
             android:exported="false"
+            android:taskAffinity=""
             android:excludeFromRecents="true"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:theme="@style/ScriptTheme.Transparent"/>
@@ -89,6 +94,7 @@
             android:name="org.autojs.source.engine.android.Node24CaptureConsentActivity1"
             android:process=":node24_1"
             android:exported="false"
+            android:taskAffinity=""
             android:excludeFromRecents="true"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:theme="@style/ScriptTheme.Transparent"/>
@@ -116,6 +122,11 @@
                 android:resource="@xml/accessibility_service_config"/>
         </service>
 
+        <provider
+            android:name="com.stardust.autojs.runtime.api.shizuku.ShizukuCompatProvider"
+            android:authorities="${applicationId}.shizuku.exec"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
     </application>
 
 </manifest>

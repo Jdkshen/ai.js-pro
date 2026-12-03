@@ -3,15 +3,14 @@ package com.stardust.autojs.core.console;
 import android.content.Context;
 import android.content.ContextWrapper;
 import androidx.annotation.Nullable;
+import android.util.DisplayMetrics;
 import android.view.ContextThemeWrapper;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.TextView;
 
-import com.stardust.enhancedfloaty.FloatyService;
 import com.stardust.enhancedfloaty.ResizableExpandableFloaty;
 import com.stardust.enhancedfloaty.ResizableExpandableFloatyWindow;
-import com.stardust.util.ScreenMetrics;
 import com.stardust.util.ViewUtil;
 import com.stardust.autojs.R;
 
@@ -38,12 +37,12 @@ public class ConsoleFloaty extends ResizableExpandableFloaty.AbstractResizableEx
 
     @Override
     public int getInitialWidth() {
-        return WindowManager.LayoutParams.WRAP_CONTENT; //ScreenMetrics.getDeviceScreenWidth() * 2 / 3;
+        return WindowManager.LayoutParams.WRAP_CONTENT;
     }
 
     @Override
     public int getInitialHeight() {
-        return WindowManager.LayoutParams.WRAP_CONTENT;//ScreenMetrics.getDeviceScreenHeight() / 3;
+        return WindowManager.LayoutParams.WRAP_CONTENT;
     }
 
     @Override
@@ -74,8 +73,13 @@ public class ConsoleFloaty extends ResizableExpandableFloaty.AbstractResizableEx
     }
 
     private void setInitialMeasure(final View view) {
-        view.post(() -> ViewUtil.setViewMeasure(view, ScreenMetrics.getDeviceScreenWidth() * 2 / 3,
-                ScreenMetrics.getDeviceScreenHeight() / 3));
+        // A script process may not have started an Activity to initialize ScreenMetrics.
+        DisplayMetrics metrics = view.getResources().getDisplayMetrics();
+        int width = metrics.widthPixels * 2 / 3;
+        int height = metrics.heightPixels / 3;
+        if (width > 0 && height > 0) {
+            view.post(() -> ViewUtil.setViewMeasure(view, width, height));
+        }
     }
 
     private void initConsoleTitle(View view) {
@@ -97,7 +101,7 @@ public class ConsoleFloaty extends ResizableExpandableFloaty.AbstractResizableEx
     }
 
     private void setWindowOperationIconListeners(View view, final ResizableExpandableFloatyWindow window) {
-        view.findViewById(R.id.close).setOnClickListener(v -> window.close());
+        view.findViewById(R.id.close).setOnClickListener(v -> mConsole.hide(window));
         view.findViewById(R.id.move_or_resize).setOnClickListener(v -> {
             if (mMoveCursor.getVisibility() == View.VISIBLE) {
                 mMoveCursor.setVisibility(View.GONE);

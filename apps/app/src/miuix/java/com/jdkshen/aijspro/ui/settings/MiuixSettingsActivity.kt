@@ -355,7 +355,7 @@ class MiuixSettingsActivity : ComponentActivity() {
             Toast.makeText(this, getString(R.string.text_update_source_invalid), Toast.LENGTH_LONG).show()
             return
         }
-        putStrPref(R.string.key_update_source_url, value)
+        com.jdkshen.aijspro.network.UpdateSourceSettings.setCustomUrl(this, value)
         revision++
         MiuixPopupUtil.dismissDialog(updateSourceShow)
     }

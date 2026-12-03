@@ -63,6 +63,7 @@ target_link_libraries(quickjs PRIVATE log m)
 add_library(quickjs_jni SHARED
         quickjs_jni.cpp
         native_frame_store.cpp
+        native_color_scan.cpp
         sift_matcher.cpp
         xiangqi_board_detector.cpp
         imgui_overlay.cpp
@@ -92,7 +93,7 @@ target_link_options(quickjs_jni PRIVATE
         "-Wl,-z,max-page-size=16384"
         "-Wl,-z,common-page-size=16384"
         "$<$<CONFIG:Release>:-Wl,--strip-all>")
-target_link_libraries(quickjs_jni PRIVATE quickjs ${OPENCV_LIBS} log dl GLESv3)
+target_link_libraries(quickjs_jni PRIVATE quickjs ${OPENCV_LIBS} jnigraphics log dl GLESv3)
 
 # 脚本解密的原生实现：单独一个小 .so，不依赖 QuickJS/OpenCV，
 # 这样 Rhino 工程的产物不必为了解密把整个引擎加载起来。

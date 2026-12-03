@@ -13,6 +13,8 @@ import com.stardust.autojs.rhino.ArrowFunctionSupport;
 import com.stardust.autojs.rhino.NativeJavaObjectWithPrototype;
 
 import org.mozilla.javascript.BaseFunction;
+
+import com.stardust.autojs.rhino.ScriptFunctions;
 import org.mozilla.javascript.Context;
 import org.mozilla.javascript.Function;
 import org.mozilla.javascript.NativeJavaObject;
@@ -112,7 +114,7 @@ public class NativeView extends NativeJavaObjectWithPrototype {
      * <p>
      * 现代 Chromium WebView 只在「文档开始」时注入 addJavascriptInterface 注册的对象，
      * 而历史上这个桥是在 onPageFinished 才注册的，于是页面里 `window.rhino` 一直是 undefined、
-     * 页面回调脚本的能力失效（Auto.js 经典写法就是「先 setWebViewClient 再 loadUrl」）。
+     * 页面回调脚本的能力失效（AI.js Pro 经典写法就是「先 setWebViewClient 再 loadUrl」）。
      */
     public static class SetWebViewClientFunction extends BaseFunction {
 
@@ -122,6 +124,8 @@ public class NativeView extends NativeJavaObjectWithPrototype {
         private final WebView mWebView;
 
         SetWebViewClientFunction(Function original, WebView webView) {
+            // task-52：包装器必须带 scope 与 Function.prototype（否则 webView.setWebViewClient.apply(...) 找不到 apply）。
+            super(original.getParentScope(), ScriptFunctions.functionPrototype(original.getParentScope()));
             mOriginal = original;
             mWebView = webView;
         }

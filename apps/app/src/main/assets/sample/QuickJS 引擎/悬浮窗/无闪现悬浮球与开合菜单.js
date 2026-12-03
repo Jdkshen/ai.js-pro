@@ -81,6 +81,7 @@ setOpen(true);
 sleep(1500);
 setOpen(false);
 sleep(800);
-console.log('=== FLOATY_MENU_DEMO_DONE ===');
 menu.close();
 ball.close();
+console.log('=== FLOATY_MENU_DEMO_DONE ===');
+exit();

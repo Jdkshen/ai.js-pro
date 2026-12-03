@@ -1214,9 +1214,42 @@
       appCall('startActivity', [toWire(pkg)]);
       return true;
     },
-    viewFile: function (path) {
+    viewFile: function (path, options) {
       // 与 image 一致：相对路径按入口脚本目录解析，宿主只接收绝对路径。
       var absolute = resolveImagePath(path, 'app.viewFile 路径');
+      if (options !== undefined) {
+        if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+          throw hostError('app.viewFile 第二参 options 必须是对象，例如 {fresh:true}');
+        }
+        var hasFresh = Object.prototype.hasOwnProperty.call(options, 'fresh');
+        var fresh = hasFresh ? options.fresh : false;
+        if (typeof fresh !== 'boolean') {
+          throw hostError('app.viewFile 的 options.fresh 必须是布尔值');
+        }
+        if (fresh) {
+          try {
+            var context = autojs && autojs.androidContext;
+            if (!context) { throw new Error('Android context 不可用'); }
+            var authority = String(context.getPackageName()) + '.fileprovider';
+            var util = javaApi.findClass('com.stardust.util.IntentUtil');
+            var json = util.viewFileResultJson(context, absolute, authority, true);
+            if (typeof json !== 'string') {
+              throw new Error('viewFileResultJson 返回非字符串');
+            }
+            return JSON.parse(json);
+          } catch (error) {
+            // 复制/Java 调用意外失败：仍尝试旧入口打开原路径，并把 fallback 明确返回给调用方。
+            var fallback = appCall('viewFile', [absolute]);
+            if (typeof fallback !== 'boolean') {
+              throw hostError('app.viewFile 返回值非法（期望 boolean）：' + String(fallback));
+            }
+            return {
+              opened: fallback, fresh: false, fallback: true, viewerKey: null,
+              path: absolute, fallbackReason: String(error && error.message ? error.message : error)
+            };
+          }
+        }
+      }
       var value = appCall('viewFile', [absolute]);
       if (typeof value !== 'boolean') {
         throw hostError('app.viewFile 返回值非法（期望 boolean）：' + String(value));
@@ -3309,6 +3342,7 @@
       weakThreshold: weakThreshold,
       level: level,
       limit: limit,
+      transparentMask: Boolean(options.transparentMask),
       region: region
     });
     var matches = value && value.matches;
@@ -4118,6 +4152,29 @@
     return normalizeImagePoint(hostValue(request), 'findMultiColors');
   }
 
+  function imageFindMultiColorsAllPackedSync(image, firstColor, paths, options) {
+    var frame = wrapImage(image);
+    options = normalizeImageOptions(options);
+    var max = options.max == null ? 20000 : requireInt(options.max, 'max', 1, 1000000);
+    if (!Array.isArray(paths)) throw apiTypeError('paths must be [[dx,dy,color],...]');
+    if (paths.length > 4096) throw apiRangeError('paths supports at most 4096 offsets');
+    var request = {kind: 'image', action: 'findMultiColorsAll', id: frame._id,
+      color: colorToInt(firstColor), offsetColors: paths.length ? parseOffsetColors(paths, 'findMultiColorsAll') : [],
+      threshold: imageThreshold(options), max: max};
+    var region = normalizeImageRegion(options.region, frame);
+    if (region) request.region = region;
+    var flat = hostValue(request);
+    if (!Array.isArray(flat) || flat.length % 2 !== 0) throw hostError('findMultiColorsAll returned invalid coordinates');
+    for (var i = 0; i < flat.length; i++) if (!isIntegerValue(flat[i])) throw hostError('findMultiColorsAll returned invalid coordinate');
+    return flat;
+  }
+
+  function imageFindMultiColorsAllSync(image, firstColor, paths, options) {
+    var flat = imageFindMultiColorsAllPackedSync(image, firstColor, paths, options), points = [];
+    for (var i = 0; i < flat.length; i += 2) points.push({x: flat[i], y: flat[i + 1]});
+    return points;
+  }
+
   function imageDetectsColor(image, color, x, y, options) {
     var frame = wrapImage(image);
     options = normalizeImageOptions(options);
@@ -4241,6 +4298,10 @@
     findColorSync: imageFindColorSync,
     findMultiColors: promiseCall(imageFindMultiColorsSync),
     findMultiColorsSync: imageFindMultiColorsSync,
+    findMultiColorsAll: promiseCall(imageFindMultiColorsAllSync),
+    findMultiColorsAllSync: imageFindMultiColorsAllSync,
+    findMultiColorsAllPacked: promiseCall(imageFindMultiColorsAllPackedSync),
+    findMultiColorsAllPackedSync: imageFindMultiColorsAllPackedSync,
     findImage: promiseCall(imageFindImageSync),
     findImageSync: imageFindImageSync,
     matchTemplate: promiseCall(imageMatchTemplateSync),
@@ -4290,7 +4351,13 @@
         return true;
       }
       return wrapImage(image).recycle();
-    }
+    },
+    /**
+     * 只读诊断：当前存活图片句柄与已注册像素总额（P0-5 反馈：连抓 11 帧后只报「图片总像素超过上限」
+     * 却不知道是哪个句柄泄漏）。返回 {registeredPixels, limit, liveCount, handles:[{id,width,height,ageMs}]}。
+     */
+    diagnostics: function () { return imageHostCall('diagnostics'); },
+    handles: function () { return imageHostCall('diagnostics'); }
   };
 
   // ------------------------------------------------------------------
@@ -6193,14 +6260,15 @@
     };
   })();
   var shellOptions = {};
+  var shellToolsClass = null;
   var shellTools = null;
   var shellJobs = new Set();
   function shellQuote(value) { return "'" + String(value).replace(/'/g, "'\\''") + "'"; }
   function prepareShellTools(cwd) {
     if (process.platform !== 'android' || !rawHost) return;
     if (!shellTools) {
-      shellTools = JSON.parse(javaApi.findClass('org.autojs.source.engine.android.Node24Tools')
-        .prepare(autojs.androidContext));
+      shellToolsClass = javaApi.findClass('org.autojs.source.engine.android.Node24Tools');
+      shellTools = JSON.parse(shellToolsClass.prepare(autojs.androidContext));
       process.execPath = shellTools.node;
       var fs = require('fs'), path = require('path');
       var bin = path.join(shellTools.root, 'bin');
@@ -6256,8 +6324,51 @@
     }
     if ((process.env.PATH || '').split(':').indexOf(bin) < 0) process.env.PATH = bin + ':' + process.env.PATH;
   }
+
+  function shellEnvironment(overrides) {
+    if (process.platform !== 'android' || !rawHost) {
+      return overrides ? Object.assign({}, process.env, overrides) : process.env;
+    }
+    var env = Object.assign({}, process.env);
+    function isRegistryKey(key) { return key.toLowerCase() === 'npm_config_registry'; }
+    if (Object.keys(overrides || {}).some(isRegistryKey)) {
+      // An explicit command registry wins even with different key casing.
+      Object.keys(env).filter(isRegistryKey).forEach(function(key) { delete env[key]; });
+    } else if (!Object.keys(env).some(isRegistryKey)) {
+      // Read per command so an existing Node worker sees settings changes.
+      var registry = shellToolsClass.npmRegistry(autojs.androidContext);
+      if (registry) env.npm_config_registry = String(registry);
+    }
+    return Object.assign(env, overrides);
+  }
+
+  var shizukuClass = 'com.stardust.autojs.runtime.api.shizuku.ShizukuFacade';
+  var shizukuModule = {
+    isAvailable: function () { return !!javaCall({op:'static', cls:shizukuClass, method:'isAvailable', args:[]}); },
+    hasPermission: function () { return !!javaCall({op:'static', cls:shizukuClass, method:'hasPermission', args:[]}); },
+    getState: function () { return JSON.parse(String(javaCall({op:'static', cls:shizukuClass, method:'stateJson', args:[]}))); },
+    requestPermission: function (timeout) {
+      if (timeout === undefined) timeout = 60000;
+      if (!Number.isInteger(timeout) || timeout < 1000 || timeout > 120000) return Promise.reject(new TypeError('授权timeout必须为1000..120000毫秒整数'));
+      return javaAsyncCall({op:'static',cls:shizukuClass,method:'requestPermission'},[timeout],'worker');
+    },
+    shell: function (command, options) {
+      if (typeof command !== 'string') return Promise.reject(new TypeError('command必须为字符串'));
+      if (options !== undefined && (options === null || typeof options !== 'object' || Array.isArray(options))) return Promise.reject(new TypeError('options必须为对象'));
+      return javaAsyncCall({op:'static',cls:shizukuClass,method:'executeJson'},[command,JSON.stringify(options || {})],'worker')
+        .then(function(value){return JSON.parse(String(value));});
+    }
+  };
+  globalThis.shizuku = shizukuModule;
   function runShell(command, options, emitter) {
     options = Object.assign({}, shellOptions, options || {});
+    if (options.shizuku === true || options.backend === 'shizuku') {
+      if (options.root === true) return Promise.reject(apiError('root和shizuku不能同时启用'));
+      return shizukuModule.shell(command, options).then(function(result) {
+        if (emitter) String(result.result || '').split(/\r?\n/).forEach(function(line){if(line)emitter.emit('line',line);});
+        return result;
+      });
+    }
     prepareShellTools(options.cwd);
     return new Promise(function(resolve,reject) {
       var child, timer, result = '', error = '';
@@ -6266,8 +6377,8 @@
         var executable = options.shell || (android ? '/system/bin/sh' : process.platform === 'win32' ? process.env.ComSpec : '/bin/sh');
         var args = process.platform === 'win32' && /cmd(?:\.exe)?$/i.test(executable)
           ? ['/d','/s','/c',String(command)] : ['-c',String(command)];
-        child = require('child_process').spawn(executable, args, {cwd:options.cwd || process.cwd(),env:options.env
-            ? Object.assign({},process.env,options.env) : process.env,detached:process.platform !== 'win32',stdio:[emitter ? 'pipe' : 'ignore','pipe','pipe']});
+        child = require('child_process').spawn(executable, args, {cwd:options.cwd || process.cwd(),
+            env:shellEnvironment(options.env),detached:process.platform !== 'win32',stdio:[emitter ? 'pipe' : 'ignore','pipe','pipe']});
       } catch(e) {reject(e);return;}
       var job = {child:child, emitter:emitter, kill:function() {
         try { if(process.platform !== 'win32') process.kill(-child.pid,'SIGTERM'); else child.kill(); } catch(e) { }
@@ -6716,6 +6827,7 @@
     notification: notificationModule,
     work_manager: workManagerReal,
     shell: shellModule,
+    shizuku: shizukuModule,
     sensors: sensorsModule,
     yolo: yoloModule
   };
@@ -6743,6 +6855,7 @@
   autojs.notification = notificationModule;
   autojs.work_manager = workManagerReal;
   autojs.shell = shellModule;
+  autojs.shizuku = shizukuModule;
   autojs.sensors = sensorsModule;
   autojs.yolo = yoloModule;
   // 第三方象棋工程的适配层直接用全局 yolo.load(...)，这里补全局别名（等价 Pro 的 yolo）。

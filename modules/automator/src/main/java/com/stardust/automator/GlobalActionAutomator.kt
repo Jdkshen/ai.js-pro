@@ -29,6 +29,9 @@ class GlobalActionAutomator(private val mHandler: Handler?, private val serviceP
          * 抓：`adb logcat -s DshGesture:V`
          */
         const val GESTURE_TAG = "DshGesture"
+
+        /** 诊断计数器里的站点名（dev_gesture_probe 的 bySite 用它归类）。 */
+        const val GESTURE_PROBE_SITE = "GlobalActionAutomator"
     }
 
     private val service: AccessibilityService
@@ -112,8 +115,21 @@ class GlobalActionAutomator(private val mHandler: Handler?, private val serviceP
 
     @RequiresApi(api = Build.VERSION_CODES.N)
     private fun gesturesWithHandler(handler: Handler, description: GestureDescription): Boolean {
+        // task-60（P0-3）：阻塞等待只有在「回调投递线程」上才会必然死锁（该线程自己在 wait，回调永远送不到）
+        // → 具名异常；主线程可用但会卡 UI → 只记 warning（不改既有行为，避免误伤现在能跑的脚本）。
+        val caller = Thread.currentThread()
+        val callerLooper = Looper.myLooper()
+        GestureThreadGuard.refusesBlockingGesture(caller.name,
+                callerLooper != null && callerLooper === handler.looper)?.let {
+            throw GestureOnMainThreadException(it)
+        }
+        if (callerLooper != null && callerLooper === Looper.getMainLooper()) {
+            Log.w(GESTURE_TAG, GestureThreadGuard.mainThreadWarning(caller.name, "strokes=" + description.strokeCount))
+        }
         val result = VolatileDispose<Boolean>()
         Log.d(GESTURE_TAG, "submit strokes=" + description.strokeCount)
+        // 诊断计数（带回调 = 会进框架回调表的那条路径）；未 init 时是 no-op，绝不影响手势。
+        GestureDispatchProbe.record(GESTURE_PROBE_SITE, true)
         service.dispatchGesture(description, object : AccessibilityService.GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription) {
                 Log.d(GESTURE_TAG, "completed strokes=" + gestureDescription.strokeCount)
@@ -135,6 +151,7 @@ class GlobalActionAutomator(private val mHandler: Handler?, private val serviceP
         val result = VolatileBox(false)
         val handler = Handler(Looper.myLooper()!!)
         Log.d(GESTURE_TAG, "submit(no-handler) strokes=" + description.strokeCount)
+        GestureDispatchProbe.record(GESTURE_PROBE_SITE, true)
         service.dispatchGesture(description, object : AccessibilityService.GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription) {
                 Log.d(GESTURE_TAG, "completed(no-handler)")
@@ -158,6 +175,7 @@ class GlobalActionAutomator(private val mHandler: Handler?, private val serviceP
         for (stroke in strokes) {
             builder.addStroke(stroke)
         }
+        GestureDispatchProbe.record(GESTURE_PROBE_SITE, false)
         service.dispatchGesture(builder.build(), null, null)
     }
 

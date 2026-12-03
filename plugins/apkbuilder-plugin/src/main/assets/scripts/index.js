@@ -13,12 +13,12 @@
 module.exports = function (plugin) {
     var sdk = (plugin && typeof plugin.unwrap === "function") ? plugin.unwrap() : plugin;
     if (!sdk) {
-        throw new Error("插件对象为空：宿主没有把插件 SDK 实例传进来");
+        throw new Error("组件对象为空：宿主没有把插件 SDK 实例传进来");
     }
     var capabilities = decodeJson(typeof sdk.capabilities === "function" ? sdk.capabilities() : null) || {};
 
     return {
-        /** 插件 APK 版本。 */
+        /** 当前组件版本（文件组件读取 component.json）。 */
         version: capabilities.versionName == null ? "" : String(capabilities.versionName),
         /** {versionName, versionCode, templateAsset, templateSize, templateReady}。 */
         capabilities: capabilities,

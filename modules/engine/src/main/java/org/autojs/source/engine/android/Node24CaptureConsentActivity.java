@@ -11,12 +11,14 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Display;
 import android.view.WindowManager;
 
 import com.stardust.autojs.core.image.capture.ScreenCapturer;
+import com.stardust.autojs.core.image.capture.ScreenCaptureIntents;
 import com.stardust.util.ScreenMetrics;
 
 import org.json.JSONException;
@@ -29,7 +31,6 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * {@code kind:"projection"} 的 :node24 专用授权 Activity + 会话状态。
@@ -51,6 +52,7 @@ public class Node24CaptureConsentActivity extends Activity {
     private static final int RESULT_TIMEOUT = RESULT_FIRST_USER + 24;
     /** 宿主等待预算（协议 55s）；Activity 自身提前 1s 结束，避免和宿主超时赛跑。 */
     private static final long REQUEST_TIMEOUT_MS = 55_000L;
+    private static final long RELAY_START_TIMEOUT_MS = 1_200L;
     private static final long ACTIVITY_TIMEOUT_MS = 54_000L;
     private static final long DEFAULT_CAPTURE_TIMEOUT_MS = 5_000L;
     private static final int MAX_CAPTURE_DIMENSION = 16_384;
@@ -60,11 +62,12 @@ public class Node24CaptureConsentActivity extends Activity {
     private static final Map<String, Pending> PENDING = new HashMap<>();
 
     private String mToken;
+    private Pending mPending;
     private Handler mHandler;
     private final Runnable mTimeout = new Runnable() {
         @Override
         public void run() {
-            complete(mToken, RESULT_TIMEOUT, null, true);
+            complete(mToken, RESULT_TIMEOUT, null, true, Node24CaptureConsentActivity.this);
             finishConsent(Node24CaptureConsentActivity.this);
         }
     };
@@ -86,41 +89,41 @@ public class Node24CaptureConsentActivity extends Activity {
         }
         Intent intent = getIntent();
         mToken = intent == null ? null : intent.getStringExtra(EXTRA_TOKEN);
-        Pending pending = pending(mToken);
+        Pending pending = claimActivity(mToken, this, savedInstanceState != null);
         if (pending == null) {
-            // 没有当前 job 的 token（旧请求/伪造 Intent）：不弹窗、不接收结果。
+            // A late/duplicate page owns no request, including in onDestroy.
+            mToken = null;
             finish();
             return;
         }
-        pending.activity = new WeakReference<>(this);
-        if (pending.delivered.get()) {
-            // request 在 onCreate 之前已被取消/超时：不要再弹系统授权页。
-            finish();
-            return;
-        }
+        mPending = pending;
 
         MediaProjectionManager manager = (MediaProjectionManager)
                 getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         if (manager == null) {
-            complete(mToken, RESULT_CANCELED, null, false);
+            complete(mToken, RESULT_CANCELED, null, false, this);
             finish();
             return;
         }
         try {
-            // :node24 里没有无障碍服务实例：让主进程代持自动点击（整屏授权框）。
-            CaptureConsentBridge.arm(this);
-            // 与主进程一致：API 34+ 强制整屏授权，避免单应用模式切 App 黑帧。
-            startActivityForResult(
-                    com.stardust.autojs.core.image.capture.ScreenCaptureIntents.create(manager),
-                    REQUEST_PROJECTION);
-            if (pending.delivered.get()) {
-                finish();
+            // A recreated owner receives the existing child's result; do not request twice.
+            if (savedInstanceState == null && !pending.launch.runIfOwned(this, () ->
+                    startActivityForResult(ScreenCaptureIntents.create(manager), REQUEST_PROJECTION))) {
+                if (pending.launch.remainingMillis() == 0L) {
+                    complete(mToken, RESULT_TIMEOUT, null, true, this);
+                }
+                finishConsent(this);
                 return;
             }
-            mHandler.postDelayed(mTimeout, ACTIVITY_TIMEOUT_MS);
+            if (pending.launch.isCompleted()) {
+                finishConsent(this);
+                return;
+            }
+            mHandler.postDelayed(mTimeout, Math.min(ACTIVITY_TIMEOUT_MS,
+                    Math.max(0L, pending.launch.remainingMillis() - 1_000L)));
         } catch (Throwable error) {
             Log.w(TAG, "start screen capture consent failed", error);
-            complete(mToken, RESULT_CANCELED, null, false);
+            complete(mToken, RESULT_CANCELED, null, false, this);
             finish();
         }
     }
@@ -134,8 +137,7 @@ public class Node24CaptureConsentActivity extends Activity {
         if (mHandler != null) {
             mHandler.removeCallbacks(mTimeout);
         }
-        CaptureConsentBridge.disarm(this);
-        complete(mToken, resultCode, data, false);
+        complete(mToken, resultCode, data, false, this);
         finish();
     }
 
@@ -145,10 +147,24 @@ public class Node24CaptureConsentActivity extends Activity {
             mHandler.removeCallbacks(mTimeout);
         }
         // 用户返回/Activity 被系统回收且没有结果 = 拒绝；不把旧 token 留给后续任务。
-        if (!isChangingConfigurations()) {
-            complete(mToken, RESULT_CANCELED, null, false);
+        if (isChangingConfigurations()) {
+            if (mPending != null) mPending.launch.releaseForRecreation(this);
+        } else {
+            complete(mToken, RESULT_CANCELED, null, false, this);
         }
+        mPending = null;
         super.onDestroy();
+    }
+
+    @Override
+    public void finish() {
+        Intent intent = getIntent();
+        if (ScreenCaptureIntents.shouldRemoveRequestTask(isTaskRoot(),
+                intent == null ? 0 : intent.getFlags())) {
+            super.finishAndRemoveTask();
+        } else {
+            super.finish();
+        }
     }
 
     /**
@@ -190,6 +206,7 @@ public class Node24CaptureConsentActivity extends Activity {
          * {@link ScreenCapturer}。一个 job 最多成功建立一次投屏会话。
          */
         public boolean request(Context context, JSONObject options) throws Exception {
+            final long deadline = SystemClock.elapsedRealtime() + REQUEST_TIMEOUT_MS;
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
                 throw new IllegalStateException("屏幕截图需要 Android 5.0 及以上");
             }
@@ -226,7 +243,7 @@ public class Node24CaptureConsentActivity extends Activity {
                         : context.getResources().getDisplayMetrics().densityDpi;
                 explicitSize = requestedWidth > 0 || requestedHeight > 0;
                 token = newToken();
-                pending = new Pending();
+                pending = new Pending(deadline);
                 mPendingToken = token;
                 synchronized (PENDING) {
                     PENDING.put(token, pending);
@@ -238,41 +255,41 @@ public class Node24CaptureConsentActivity extends Activity {
             String consentClass = consentActivityClassForCurrentProcess(context);
             Intent intent = new Intent().setClassName(context.getPackageName(), consentClass)
                     .putExtra(EXTRA_TOKEN, token)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+                    .addFlags(ScreenCaptureIntents.requestActivityFlags());
             // task-180：:node24 是后台进程，直接 startActivity 会被后台启动限制拦下；
             // 先让主进程（通常可见）通过 PendingIntent 启动本授权页，1.2s 内未收到页面回调则直连兜底。
-            boolean relayed = false;
+            boolean relaySent = false;
             try {
                 Intent relay = new Intent("com.jdkshen.aijspro.NODE24_CAPTURE_CONSENT")
                         .setPackage(context.getPackageName())
                         .putExtra(EXTRA_TOKEN, token)
                         .putExtra("org.autojs.source.engine.android.NODE24_CAPTURE_ACTIVITY", consentClass);
                 context.sendBroadcast(relay);
-                relayed = true;
+                relaySent = true;
             } catch (Throwable relayError) {
                 Log.w(TAG, "broadcast capture consent relay failed", relayError);
             }
-            if (!relayed) {
+            boolean delivered;
+            try {
+                // Sending a broadcast is not an acknowledgement: inrt may have no relay.
+                if (relaySent) pending.launch.awaitRelay(RELAY_START_TIMEOUT_MS);
                 try {
-                    context.startActivity(intent);
+                    pending.launch.startFallback(() -> context.startActivity(intent));
                 } catch (Throwable error) {
                     Node24CaptureConsentActivity.cancelPending(token);
                     throw new IllegalStateException("无法打开系统屏幕截图授权界面：" + describe(error), error);
                 }
-            }
-
-            boolean delivered;
-            try {
-                delivered = pending.done.await(REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                delivered = pending.done.await(pending.launch.remainingMillis(), TimeUnit.MILLISECONDS);
             } catch (InterruptedException interrupted) {
                 Node24CaptureConsentActivity.cancelPending(token);
                 Thread.currentThread().interrupt();
                 throw new IllegalStateException("等待屏幕截图授权被中断", interrupted);
+            } finally {
+                synchronized (mLock) {
+                    if (token.equals(mPendingToken)) mPendingToken = null;
+                }
             }
             synchronized (mLock) {
-                if (token.equals(mPendingToken)) {
-                    mPendingToken = null;
-                }
                 if (mClosed) {
                     Node24CaptureConsentActivity.cancelPending(token);
                     throw new IllegalStateException("本次 Node 任务的屏幕投影已释放");
@@ -453,27 +470,29 @@ public class Node24CaptureConsentActivity extends Activity {
     // 授权回调（同进程，token 精确匹配）
     // ------------------------------------------------------------------
 
-    private static Pending pending(String token) {
+    private static Pending claimActivity(String token, Activity activity, boolean recreation) {
         if (token == null || token.isEmpty()) {
             return null;
         }
         synchronized (PENDING) {
-            return PENDING.get(token);
+            Pending pending = PENDING.get(token);
+            if (pending == null || !pending.launch.claim(activity, recreation)) return null;
+            pending.activity = new WeakReference<>(activity);
+            return pending;
         }
     }
 
-    private static boolean complete(String token, int resultCode, Intent data, boolean timedOut) {
+    private static boolean complete(String token, int resultCode, Intent data, boolean timedOut,
+                                    Activity owner) {
         if (token == null || token.isEmpty()) {
             return false;
         }
-        Pending pending;
         synchronized (PENDING) {
-            pending = PENDING.remove(token);
+            Pending pending = PENDING.get(token);
+            if (pending == null || !pending.complete(resultCode, data, timedOut, owner)) return false;
+            PENDING.remove(token);
+            return true;
         }
-        if (pending == null) {
-            return false;
-        }
-        return pending.complete(resultCode, data, timedOut);
     }
 
     /** 取消 pending（超时/中断/任务关闭）；幂等，迟到的系统结果会因 token 不在表里被丢弃。 */
@@ -483,24 +502,31 @@ public class Node24CaptureConsentActivity extends Activity {
         }
         Pending pending;
         synchronized (PENDING) {
-            pending = PENDING.remove(token);
+            pending = PENDING.get(token);
+            if (pending != null) {
+                pending.complete(RESULT_CANCELED, null, false, null);
+                PENDING.remove(token);
+            }
         }
         if (pending != null) {
-            pending.complete(RESULT_CANCELED, null, false);
             pending.finishActivity();
         }
     }
 
     private static final class Pending {
         final CountDownLatch done = new CountDownLatch(1);
-        final AtomicBoolean delivered = new AtomicBoolean(false);
+        final Node24CaptureLaunchState<Activity> launch;
         volatile int resultCode = RESULT_CANCELED;
         volatile Intent data;
         volatile boolean timedOut;
         volatile WeakReference<Activity> activity;
 
-        boolean complete(int code, Intent result, boolean timeout) {
-            if (!delivered.compareAndSet(false, true)) {
+        Pending(long deadline) {
+            launch = new Node24CaptureLaunchState<>(deadline, SystemClock::elapsedRealtime);
+        }
+
+        boolean complete(int code, Intent result, boolean timeout, Activity owner) {
+            if (!(owner == null ? launch.complete() : launch.completeIfOwned(owner))) {
                 return false;
             }
             resultCode = code;

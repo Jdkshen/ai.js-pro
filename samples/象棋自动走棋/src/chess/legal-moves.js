@@ -88,11 +88,11 @@ function allLegalMoves(board, side) {
     const moves = [];
     for (let col = 0; col < COLS; col++) {
         for (let row = 0; row < ROWS; row++) {
-            const piece = board[rules.idx(col, row)];
+            let piece = board[rules.idx(col, row)];
             if (!piece || rules.isRedPiece(piece) !== red) {
                 continue;
             }
-            const list = legalMoves(board, col, row);
+            let list = legalMoves(board, col, row);
             for (let i = 0; i < list.length; i++) {
                 moves.push(list[i]);
             }
@@ -144,7 +144,7 @@ function matchObserved(board, side, observed) {
     const candidates = [];
     const moves = allLegalMoves(board, side);
     for (let i = 0; i < moves.length; i++) {
-        const after = applyMove(board, moves[i]).board;
+        let after = applyMove(board, moves[i]).board;
         if (boardMatches(after, observed)) {
             candidates.push(moves[i]);
         }
@@ -168,12 +168,12 @@ function boardMatches(board, observed) {
         return false;
     }
     for (let i = 0; i < board.length; i++) {
-        const expected = observed[i];
+        let expected = observed[i];
         if (expected === "?" || expected === undefined) {
             continue;
         }
-        const actual = board[i] || null;
-        const wanted = expected || null;
+        let actual = board[i] || null;
+        let wanted = expected || null;
         if (actual !== wanted) {
             return false;
         }
@@ -185,8 +185,8 @@ function boardMatches(board, observed) {
 function diffBoards(before, after) {
     const diff = [];
     for (let i = 0; i < before.length; i++) {
-        const a = before[i] || null;
-        const b = after[i] || null;
+        let a = before[i] || null;
+        let b = after[i] || null;
         if (a !== b) {
             diff.push({ index: i, col: i % COLS, row: Math.floor(i / COLS), before: a, after: b });
         }

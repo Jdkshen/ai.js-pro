@@ -16,6 +16,7 @@ public class VersionServiceProxyTest {
     public void invalidProxyManifestFallsBackToGitHub() {
         AtomicInteger directRequests = new AtomicInteger();
         VersionInfo directInfo = new VersionInfo();
+        directInfo.versionCode = 1621;
         VersionService service = new VersionService() {
             @Override
             Observable<VersionInfo> checkAccelerated() {
@@ -33,14 +34,15 @@ public class VersionServiceProxyTest {
             }
         };
         service.checkForUpdates().test().awaitDone(5, java.util.concurrent.TimeUnit.SECONDS)
-                .assertValue(directInfo).assertComplete();
+                .assertValue(value -> value.versionCode == 1621).assertComplete();
         assertEquals(1, directRequests.get());
     }
 
     @Test
-    public void successfulProxyDoesNotContactDirectGitHub() {
+    public void successfulProxyAndDirectAreBothChecked() {
         AtomicInteger directRequests = new AtomicInteger();
         VersionInfo proxyInfo = new VersionInfo();
+        proxyInfo.versionCode = 1621;
         VersionService service = new VersionService() {
             @Override
             Observable<VersionInfo> checkAccelerated() {
@@ -54,7 +56,25 @@ public class VersionServiceProxyTest {
             }
         };
         service.checkForUpdates().test().awaitDone(5, java.util.concurrent.TimeUnit.SECONDS)
-                .assertValue(proxyInfo).assertComplete();
-        assertEquals(0, directRequests.get());
+                .assertValue(value -> value.versionCode == 1621).assertComplete();
+        assertEquals(1, directRequests.get());
+    }
+
+    @Test public void configuredSourceStillRunsPublicCheckWhenItFails() {
+        AtomicInteger publicChecks = new AtomicInteger();
+        VersionService service = new VersionService() {
+            @Override Observable<VersionInfo> checkCustomSource(String source) {
+                return Observable.error(new IOException("LAN unavailable"));
+            }
+            @Override public Observable<VersionInfo> checkForUpdates() {
+                publicChecks.incrementAndGet();
+                VersionInfo info = new VersionInfo(); info.versionCode = 1621;
+                return Observable.just(info);
+            }
+        };
+        service.checkConfiguredSource("http://lan/update.json").test()
+                .awaitDone(5, java.util.concurrent.TimeUnit.SECONDS)
+                .assertValue(value -> value.versionCode == 1621).assertComplete();
+        assertEquals(1, publicChecks.get());
     }
 }

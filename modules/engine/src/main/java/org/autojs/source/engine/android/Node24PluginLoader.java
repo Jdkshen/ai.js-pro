@@ -19,7 +19,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
 
-/** Loads installed Auto.js SDK APKs. Java values use the existing HostBridge codec. */
+/** Loads installed AI.js Pro SDK APKs. Java values use the existing HostBridge codec. */
 public final class Node24PluginLoader {
     public static final String KEY_REGISTRY = "org.autojs.plugin.sdk.registry";
     private static final String TAG = "Node24PluginLoader";
@@ -38,6 +38,24 @@ public final class Node24PluginLoader {
             throw new IllegalArgumentException("plugins.load 需要 packageName");
         LoadedPlugin cached = loaded.get(packageName);
         if (cached != null) return record(cached);
+        String componentId = com.stardust.autojs.components.ComponentPluginAliases.idForPackage(packageName);
+        if (componentId != null) {
+            PluginRuntime runtime = new PluginRuntime(new File(context.getFilesDir(), "plugins").getAbsolutePath());
+            com.stardust.autojs.components.ComponentPluginBridge.Loaded component =
+                    com.stardust.autojs.components.ComponentPluginBridge.load(context, packageName,
+                            runtime, runtime.getTopLevelScope());
+            LoadedPlugin item = new LoadedPlugin();
+            item.name = packageName;
+            item.componentId = componentId;
+            item.instance = component.instance;
+            item.pluginContext = component.context;
+            item.directory = component.scriptsDir;
+            item.mainScriptPath = component.mainScript.getCanonicalPath();
+            item.assetDir = component.descriptor.metadata().assetsScriptDir();
+            item.version = component.descriptor.version();
+            loaded.put(packageName, item);
+            return record(item);
+        }
         ApplicationInfo app;
         try {
             app = context.getPackageManager().getApplicationInfo(packageName, PackageManager.GET_META_DATA);
@@ -110,7 +128,9 @@ public final class Node24PluginLoader {
         return new JSONObject().put("packageName", item.name)
                 .put("mainScriptPath", item.mainScriptPath)
                 .put("scriptsDir", item.directory.getCanonicalPath())
-                .put("assetsScriptDir", item.assetDir).put("version", item.version);
+                .put("assetsScriptDir", item.assetDir).put("version", item.version)
+                .put("componentId", item.componentId == null ? JSONObject.NULL : item.componentId)
+                .put("kind", item.componentId == null ? "third-party-apk" : "file-form");
     }
 
     public synchronized boolean unload(String packageName) {
@@ -139,8 +159,10 @@ public final class Node24PluginLoader {
         try { item.instance.getClass().getMethod("onUnload").invoke(item.instance); }
         catch (NoSuchMethodException ignored) { }
         catch (Exception failure) { Log.w(TAG, "插件 onUnload 失败", failure); }
-        try { deleteOwned(item.directory, cacheRoot); }
-        catch (IOException failure) { Log.w(TAG, "清理插件脚本失败", failure); }
+        if (item.componentId == null) {
+            try { deleteOwned(item.directory, cacheRoot); }
+            catch (IOException failure) { Log.w(TAG, "清理插件脚本失败", failure); }
+        }
     }
 
     private static void validateAssetPath(String path) throws IOException {
@@ -195,7 +217,7 @@ public final class Node24PluginLoader {
     }
 
     private static final class LoadedPlugin {
-        String name, mainScriptPath, assetDir;
+        String name, mainScriptPath, assetDir, componentId;
         Object version;
         Object instance;
         Context pluginContext;

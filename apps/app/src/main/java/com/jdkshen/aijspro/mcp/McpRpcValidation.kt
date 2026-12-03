@@ -18,7 +18,8 @@ internal data class McpToolCall(
  * It is stateless so one request can never observe another request's shape state.
  */
 internal object McpRpcValidation {
-    private val supportedMethods = setOf("initialize", "ping", "tools/list", "tools/call")
+    private val supportedMethods = setOf("initialize", "ping", "tools/list", "tools/call",
+        "resources/list","resources/templates/list","resources/read","prompts/list","prompts/get")
 
     fun isSupportedMethod(method: String): Boolean = method in supportedMethods
 
@@ -39,7 +40,14 @@ internal object McpRpcValidation {
         if (requestedName.isBlank()) throw McpInvalidParamsException("参数 name 不能为空")
         val canonicalName = McpToolCatalog.canonicalName(requestedName)
         if (canonicalName !in McpToolCatalog.canonicalNames) {
-            throw McpInvalidParamsException("未知工具：$requestedName")
+            throw McpInvalidParamsException(buildString {
+            append("未知工具：").append(requestedName)
+            // `.4` P0-1：只报「未知工具」时调用方只能穷举；给出近邻名 + schema 入口。
+            // task-33：近邻池含族前缀别名（它们不进 tools/list，但名字应该能被提示出来）。
+            val near = McpToolSuggest.suggest(requestedName, McpToolCatalog.names + McpToolCatalog.familyAliases.keys)
+            if (near.isNotEmpty()) append("。最接近的：").append(near.joinToString("、"))
+            append("；用 tool_schema{\"tool\":\"<名字>\"} 可看参数与必填项。")
+        })
         }
         val arguments = when (val element = paramsObject.get("arguments")) {
             null -> JsonObject()

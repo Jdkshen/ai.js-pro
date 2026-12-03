@@ -26,3 +26,7 @@
 
 -dontwarn org.mozilla.javascript.**
 -keep class org.mozilla.javascript.** { *; }
+
+# Shared image search JNI and script-facing entry points in standalone APKs.
+-keep class com.stardust.autojs.core.image.NativeColorSearch { *; }
+-keep class com.stardust.autojs.core.image.ImageColorScan { public static *; }

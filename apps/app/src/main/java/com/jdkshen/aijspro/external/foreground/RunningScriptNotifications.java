@@ -111,7 +111,7 @@ final class RunningScriptNotifications {
         NotificationCompat.Builder builder=new NotificationCompat.Builder(owner,ForegroundService.CHANEL_ID)
                 .setSmallIcon(R.drawable.ic_ai_js_pro_notification).setContentTitle(tasks.size()+" 个脚本运行中")
                 .setContentText(current.engine+" · "+current.name).setStyle(new NotificationCompat.BigTextStyle().bigText(state.details()))
-                .setSubText("AI.js Pro").setContentIntent(details).setWhen(start).setUsesChronometer(true)
+                .setSubText(owner.getText(R.string.app_name)).setContentIntent(details).setWhen(start).setUsesChronometer(true)
                 .setOngoing(true).setOnlyAlertOnce(true).setSound(null).setVibrate(new long[0]).setCategory(NotificationCompat.CATEGORY_PROGRESS)
                 .addAction(R.drawable.ic_close_white_48dp,"停止当前",stopOne)
                 .addAction(R.drawable.ic_close_white_48dp,"停止全部",stopAll);

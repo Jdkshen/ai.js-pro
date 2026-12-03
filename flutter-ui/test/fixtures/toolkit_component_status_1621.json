@@ -1,0 +1,375 @@
+{
+  "components": [
+    {
+      "id": "jadx",
+      "name": "JADX",
+      "description": "DEX / Java 反编译，独立子进程运行",
+      "installed": true,
+      "version": "v1",
+      "available": true,
+      "builtin": false,
+      "installable": true,
+      "reason": "",
+      "availableVersion": null,
+      "downloadBytes": null,
+      "installedBytes": 2942367,
+      "sourceLabel": "自定义源",
+      "downloadSource": {
+        "id": "custom",
+        "label": "自定义源",
+        "url": "http://192.168.10.7:8080/components/jadx-arm64-v1.json"
+      },
+      "sources": [
+        {
+          "id": "custom",
+          "label": "自定义源",
+          "url": "http://192.168.10.7:8080/components/jadx-arm64-v1.json"
+        },
+        {
+          "id": "github",
+          "label": "GitHub 公网",
+          "url": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/jadx-arm64-v1.json"
+        }
+      ],
+      "sourceErrors": [],
+      "manifestUrl": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/jadx-arm64-v1.json",
+      "backend": "isolated-app-process",
+      "componentKind": "mcp-tool"
+    },
+    {
+      "id": "apk-resources",
+      "name": "Android 资源与 Java 编译",
+      "description": "aapt2、android.jar 与 Java 编译依赖，按需安装",
+      "installed": false,
+      "available": false,
+      "builtin": false,
+      "installable": true,
+      "reason": "",
+      "availableVersion": null,
+      "downloadBytes": null,
+      "installedBytes": 0,
+      "sourceLabel": "",
+      "downloadSource": null,
+      "sources": [
+        {
+          "id": "custom",
+          "label": "自定义源",
+          "url": "http://192.168.10.7:8080/components/apk-resources-arm64-v1.json"
+        },
+        {
+          "id": "github",
+          "label": "GitHub 公网",
+          "url": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/apk-resources-arm64-v1.json"
+        }
+      ],
+      "sourceErrors": [],
+      "manifestUrl": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/apk-resources-arm64-v1.json",
+      "backend": "isolated-native-process",
+      "componentKind": "mcp-tool"
+    },
+    {
+      "id": "apktool",
+      "name": "Apktool",
+      "description": "APK 资源解码与回编",
+      "installed": true,
+      "version": "v1",
+      "available": true,
+      "builtin": false,
+      "installable": true,
+      "reason": "",
+      "availableVersion": null,
+      "downloadBytes": null,
+      "installedBytes": 5336010,
+      "sourceLabel": "GitHub 公网",
+      "downloadSource": {
+        "id": "github",
+        "label": "GitHub 公网",
+        "url": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/apktool-arm64-v1.json"
+      },
+      "sources": [
+        {
+          "id": "custom",
+          "label": "自定义源",
+          "url": "http://192.168.10.7:8080/components/apktool-arm64-v1.json"
+        },
+        {
+          "id": "github",
+          "label": "GitHub 公网",
+          "url": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/apktool-arm64-v1.json"
+        }
+      ],
+      "sourceErrors": [],
+      "manifestUrl": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/apktool-arm64-v1.json",
+      "backend": "isolated-app-process",
+      "componentKind": "mcp-tool"
+    },
+    {
+      "id": "radare2",
+      "name": "Radare2",
+      "description": "原生程序分析、反汇编与常驻分析会话",
+      "installed": false,
+      "available": false,
+      "builtin": false,
+      "installable": true,
+      "reason": "",
+      "availableVersion": null,
+      "downloadBytes": null,
+      "installedBytes": 0,
+      "sourceLabel": "",
+      "downloadSource": null,
+      "sources": [
+        {
+          "id": "custom",
+          "label": "自定义源",
+          "url": "http://192.168.10.7:8080/components/radare2-arm64-v1.json"
+        },
+        {
+          "id": "github",
+          "label": "GitHub 公网",
+          "url": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/radare2-arm64-v1.json"
+        }
+      ],
+      "sourceErrors": [],
+      "manifestUrl": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/radare2-arm64-v1.json",
+      "backend": "isolated-native-process",
+      "componentKind": "mcp-tool"
+    },
+    {
+      "id": "r2ghidra",
+      "name": "Ghidra 反编译扩展",
+      "description": "Radare2 的原生代码反编译插件，需要匹配的 Radare2",
+      "installed": false,
+      "available": false,
+      "builtin": false,
+      "installable": true,
+      "reason": "",
+      "availableVersion": null,
+      "downloadBytes": null,
+      "installedBytes": 0,
+      "sourceLabel": "",
+      "downloadSource": null,
+      "sources": [
+        {
+          "id": "custom",
+          "label": "自定义源",
+          "url": "http://192.168.10.7:8080/components/r2ghidra-arm64-v1.json"
+        },
+        {
+          "id": "github",
+          "label": "GitHub 公网",
+          "url": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/r2ghidra-arm64-v1.json"
+        }
+      ],
+      "sourceErrors": [],
+      "manifestUrl": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/r2ghidra-arm64-v1.json",
+      "backend": "isolated-native-process",
+      "componentKind": "mcp-tool"
+    },
+    {
+      "id": "yara",
+      "name": "YARA",
+      "description": "二进制规则匹配",
+      "installed": false,
+      "available": false,
+      "builtin": false,
+      "installable": true,
+      "reason": "",
+      "availableVersion": null,
+      "downloadBytes": null,
+      "installedBytes": 0,
+      "sourceLabel": "",
+      "downloadSource": null,
+      "sources": [
+        {
+          "id": "custom",
+          "label": "自定义源",
+          "url": "http://192.168.10.7:8080/components/yara-arm64-v1.json"
+        },
+        {
+          "id": "github",
+          "label": "GitHub 公网",
+          "url": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/yara-arm64-v1.json"
+        }
+      ],
+      "sourceErrors": [],
+      "manifestUrl": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/yara-arm64-v1.json",
+      "backend": "isolated-native-process",
+      "componentKind": "mcp-tool"
+    },
+    {
+      "id": "unicorn",
+      "name": "Unicorn",
+      "description": "有界指令模拟",
+      "installed": false,
+      "available": false,
+      "builtin": false,
+      "installable": true,
+      "reason": "",
+      "availableVersion": null,
+      "downloadBytes": null,
+      "installedBytes": 0,
+      "sourceLabel": "",
+      "downloadSource": null,
+      "sources": [
+        {
+          "id": "custom",
+          "label": "自定义源",
+          "url": "http://192.168.10.7:8080/components/unicorn-arm64-v1.json"
+        },
+        {
+          "id": "github",
+          "label": "GitHub 公网",
+          "url": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/unicorn-arm64-v1.json"
+        }
+      ],
+      "sourceErrors": [],
+      "manifestUrl": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/unicorn-arm64-v1.json",
+      "backend": "isolated-native-process",
+      "componentKind": "mcp-tool"
+    },
+    {
+      "id": "frida",
+      "name": "Frida Gadget 客户端",
+      "description": "连接已运行的 Gadget 应用，支持令牌认证；无需 Root 或 Server",
+      "installed": false,
+      "available": false,
+      "builtin": false,
+      "installable": true,
+      "reason": "",
+      "availableVersion": null,
+      "downloadBytes": null,
+      "installedBytes": 0,
+      "sourceLabel": "",
+      "downloadSource": null,
+      "sources": [
+        {
+          "id": "custom",
+          "label": "自定义源",
+          "url": "http://192.168.10.7:8080/components/frida-arm64-v1.json"
+        },
+        {
+          "id": "github",
+          "label": "GitHub 公网",
+          "url": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/frida-arm64-v1.json"
+        }
+      ],
+      "sourceErrors": [],
+      "manifestUrl": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/frida-arm64-v1.json",
+      "backend": "isolated-native-process",
+      "componentKind": "mcp-tool"
+    },
+    {
+      "id": "frida-gadget",
+      "name": "Frida Gadget",
+      "description": "免 Root 应用插桩载荷，需集成到目标 APK",
+      "installed": false,
+      "available": false,
+      "builtin": false,
+      "installable": true,
+      "reason": "",
+      "availableVersion": null,
+      "downloadBytes": null,
+      "installedBytes": 0,
+      "sourceLabel": "",
+      "downloadSource": null,
+      "sources": [
+        {
+          "id": "custom",
+          "label": "自定义源",
+          "url": "http://192.168.10.7:8080/components/frida-gadget-arm64-v1.json"
+        },
+        {
+          "id": "github",
+          "label": "GitHub 公网",
+          "url": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/frida-gadget-arm64-v1.json"
+        }
+      ],
+      "sourceErrors": [],
+      "manifestUrl": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/frida-gadget-arm64-v1.json",
+      "backend": "apk-payload-only",
+      "componentKind": "mcp-tool"
+    },
+    {
+      "id": "cpp",
+      "name": "C / C++ 工具链",
+      "description": "Clang、LLD 与 ARM64 Android 编译环境，使用终端原有仓库",
+      "installed": false,
+      "available": false,
+      "builtin": false,
+      "installable": true,
+      "reason": "",
+      "availableVersion": null,
+      "downloadBytes": null,
+      "installedBytes": 0,
+      "sourceLabel": "",
+      "downloadSource": null,
+      "sources": [
+        {
+          "id": "custom",
+          "label": "自定义源",
+          "url": "http://192.168.10.7:8080/toolchains/cpp-arm64-v1.json"
+        },
+        {
+          "id": "github",
+          "label": "GitHub 公网",
+          "url": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/cpp-arm64-v1.json"
+        }
+      ],
+      "sourceErrors": [],
+      "manifestUrl": "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/cpp-arm64-v1.json",
+      "backend": "isolated-native-process",
+      "componentKind": "mcp-tool"
+    },
+    {
+      "id": "d8",
+      "name": "D8 / R8",
+      "description": "随主程序提供，通过应用更新维护",
+      "installed": true,
+      "version": "builtin",
+      "available": true,
+      "builtin": true,
+      "installable": false,
+      "reason": "内建能力，无需单独下载",
+      "availableVersion": "builtin",
+      "downloadBytes": null,
+      "installedBytes": null,
+      "sourceLabel": "内建",
+      "sources": [],
+      "componentKind": "mcp-tool"
+    },
+    {
+      "id": "smali",
+      "name": "Smali / Baksmali",
+      "description": "随主程序提供，通过应用更新维护",
+      "installed": true,
+      "version": "builtin",
+      "available": true,
+      "builtin": true,
+      "installable": false,
+      "reason": "内建能力，无需单独下载",
+      "availableVersion": "builtin",
+      "downloadBytes": null,
+      "installedBytes": null,
+      "sourceLabel": "内建",
+      "sources": [],
+      "componentKind": "mcp-tool"
+    },
+    {
+      "id": "apksig",
+      "name": "APK 签名与验签",
+      "description": "随主程序提供，通过应用更新维护",
+      "installed": true,
+      "version": "builtin",
+      "available": true,
+      "builtin": true,
+      "installable": false,
+      "reason": "内建能力，无需单独下载",
+      "availableVersion": "builtin",
+      "downloadBytes": null,
+      "installedBytes": null,
+      "sourceLabel": "内建",
+      "sources": [],
+      "componentKind": "mcp-tool"
+    }
+  ]
+}

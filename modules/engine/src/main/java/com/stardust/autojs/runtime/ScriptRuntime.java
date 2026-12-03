@@ -172,7 +172,7 @@ public class ScriptRuntime {
     @ScriptVariable
     public final UI ui;
 
-    /** Auto.js Pro exposes the UI module also as {@code $ui}; mirror that alias. */
+    /** AI.js Pro exposes the UI module also as {@code $ui}; mirror that alias. */
     @ScriptVariable
     public final UI $ui;
 
@@ -301,7 +301,8 @@ public class ScriptRuntime {
         yolo = new Yolo(context);
         sqlite = new Sqlite(context, files, this);
         crypto = new Crypto();
-        zips = new Zips(context);
+        // 传 files 让 $zip.* 的相对路径与 files.path() 用同一个脚本 cwd（官方示例依赖这一点）。
+        zips = new Zips(context, files);
         debug = new Debug(this);
         powerManager = new PowerManager(context);
     }
@@ -320,6 +321,9 @@ public class ScriptRuntime {
         events = new Events(uiHandler.getContext(), accessibilityBridge, this);
         mThread = Thread.currentThread();
         sensors = new Sensors(uiHandler.getContext(), this);
+        // task-79 片3：SJBC 只读入口（脚本里 sjbc.run(path) → {prints,steps,entries,certShaUsed}）。
+        // 只多挂一个对象，不改任何既有行为；主密钥来自本包签名证书（见 SjbcKeySource）。
+        putProperty("sjbc", new com.stardust.autojs.sjbc.SjbcApi(uiHandler.getContext(), null));
     }
 
     public TopLevelScope getTopLevelScope() {

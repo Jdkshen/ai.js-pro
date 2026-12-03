@@ -14,6 +14,6 @@ const result = {
 
 console.log("QUICKJS_SMOKE_OK", result);
 Promise.resolve("microtask").then(value => console.info("QUICKJS_PROMISE_OK", value));
-toast("QuickJS 2026-06-04 运行成功");
+toast("QuickJS 运行成功");
 
 result;

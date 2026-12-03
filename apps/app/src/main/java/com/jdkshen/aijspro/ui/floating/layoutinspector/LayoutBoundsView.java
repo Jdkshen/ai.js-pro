@@ -17,6 +17,9 @@ import android.view.View;
 
 import com.stardust.view.accessibility.NodeInfo;
 import com.stardust.util.ViewUtil;
+import com.jdkshen.aijspro.theme.AppThemePalette;
+import com.jdkshen.aijspro.theme.AppThemeRepository;
+import com.jdkshen.aijspro.ui.floating.FloatingUiStyle;
 
 import java.util.ArrayList;
 import java.util.ArrayDeque;
@@ -29,13 +32,12 @@ import java.util.IdentityHashMap;
 
 public class LayoutBoundsView extends View {
 
-    private static final int COLOR_SHADOW = 0x6a000000;
     private NodeInfo mTouchedNode;
     private Paint mBoundsPaint;
     private Paint mFillingPaint;
     private OnNodeInfoSelectListener mOnNodeInfoSelectListener;
-    private int mTouchedNodeBoundsColor = Color.RED;
-    private int mNormalNodeBoundsColor = Color.GREEN;
+    private int mTouchedNodeBoundsColor;
+    private int mNormalNodeBoundsColor;
     private final RectF mTouchedNodeBounds = new RectF();
     private final Path mBoundsPath = new Path();
     private final IdentityHashMap<NodeInfo, InspectorHitIndex.Item<NodeInfo>> mGeometry = new IdentityHashMap<>();
@@ -98,11 +100,15 @@ public class LayoutBoundsView extends View {
 
 
     private void init() {
+        AppThemePalette palette = FloatingUiStyle.palette(getContext());
+        mTouchedNodeBoundsColor = palette.accent;
+        mNormalNodeBoundsColor = androidx.core.graphics.ColorUtils.setAlphaComponent(palette.accent, 160);
         mBoundsPaint = new Paint();
+        mBoundsPaint.setAntiAlias(true);
         mBoundsPaint.setStyle(Paint.Style.STROKE);
         mFillingPaint = new Paint();
         mFillingPaint.setStyle(Paint.Style.FILL);
-        mFillingPaint.setColor(COLOR_SHADOW);
+        mFillingPaint.setColor(palette.scrim);
         setWillNotDraw(false);
         mStatusBarHeight = ViewUtil.getStatusBarHeight(getContext());
     }
@@ -124,9 +130,17 @@ public class LayoutBoundsView extends View {
         mBoundsPaint.setColor(mNormalNodeBoundsColor);
         canvas.drawPath(mBoundsPath, mBoundsPaint);
         if (mTouchedGeometry != null) {
+            float normalWidth = mBoundsPaint.getStrokeWidth();
+            // A contrasting halo keeps the themed selection visible on an arbitrary captured screen.
+            mBoundsPaint.setStrokeWidth(normalWidth + FloatingUiStyle.dp(getContext(), 3));
+            mBoundsPaint.setColor(FloatingUiStyle.onColor(mTouchedNodeBoundsColor));
+            canvas.drawRect(mTouchedGeometry.left, mTouchedGeometry.top,
+                    mTouchedGeometry.right, mTouchedGeometry.bottom, mBoundsPaint);
+            mBoundsPaint.setStrokeWidth(normalWidth + FloatingUiStyle.dp(getContext(), 1));
             mBoundsPaint.setColor(mTouchedNodeBoundsColor);
             canvas.drawRect(mTouchedGeometry.left, mTouchedGeometry.top,
                     mTouchedGeometry.right, mTouchedGeometry.bottom, mBoundsPaint);
+            mBoundsPaint.setStrokeWidth(normalWidth);
         }
         canvas.restore();
     }

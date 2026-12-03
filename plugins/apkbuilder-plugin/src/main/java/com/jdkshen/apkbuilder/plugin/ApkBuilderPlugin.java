@@ -9,6 +9,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -41,12 +42,26 @@ public final class ApkBuilderPlugin {
     private final Object mRuntime;
     @SuppressWarnings("unused")
     private final Object mScope;
+    private final File mComponentDir;
+    private final File mComponentAssets;
+    private final JSONObject mComponentManifest;
 
     ApkBuilderPlugin(Context hostContext, Context pluginContext, Object runtime, Object scope) {
         mHostContext = hostContext;
         mPluginContext = pluginContext;
         mRuntime = runtime;
         mScope = scope;
+        mComponentDir = FileComponentPaths.componentDir(pluginContext);
+        mComponentAssets = FileComponentPaths.assetsDir(pluginContext, mComponentDir);
+        if (mComponentDir == null) mComponentManifest = null;
+        else {
+            try {
+                mComponentManifest = new JSONObject(FileComponentPaths.manifestJson(pluginContext));
+                mComponentManifest.getString("version");
+            } catch (JSONException error) {
+                throw new IllegalStateException("打包组件版本清单无效", error);
+            }
+        }
     }
 
     // ---------------------------------------------------------------- 宿主（脚本侧）约定的成员
@@ -77,7 +92,7 @@ public final class ApkBuilderPlugin {
         }
         long expected = templateSize();
         if (expected < TEMPLATE_MIN_BYTES) {
-            throw new IOException("插件里的 template.apk 大小异常：" + expected + " 字节");
+            throw new IOException("组件里的 template.apk 大小异常：" + expected + " 字节");
         }
         File target = new File(targetDir, TEMPLATE_ASSET);
         if (target.isFile() && target.length() == expected) {
@@ -109,7 +124,7 @@ public final class ApkBuilderPlugin {
 
     /** 直接读插件里的模板（宿主只想流式转发时用；打包页要文件，用 {@link #ensureTemplate}）。 */
     public InputStream openTemplate() throws IOException {
-        return assets().open(TEMPLATE_ASSET, AssetManager.ACCESS_STREAMING);
+        return openAsset(TEMPLATE_ASSET);
     }
 
     /**
@@ -122,6 +137,10 @@ public final class ApkBuilderPlugin {
 
     /** 插件里模板的字节数（取自资产表；资产被压缩时退回流式统计，不真读进内存）。 */
     public long templateSize() {
+        if (mComponentAssets != null) {
+            File source = new File(mComponentAssets, TEMPLATE_ASSET);
+            return source.isFile() ? source.length() : -1;
+        }
         try {
             return assets().openFd(TEMPLATE_ASSET).getLength();
         } catch (IOException e) {
@@ -148,6 +167,9 @@ public final class ApkBuilderPlugin {
         result.put("templateAsset", TEMPLATE_ASSET);
         result.put("templateSize", templateSize());
         result.put("templateReady", templateSize() >= TEMPLATE_MIN_BYTES);
+        result.put("componentKind", mComponentDir == null ? "installed-apk" : "file-form");
+        result.put("templateFile", mComponentAssets == null ? ""
+                : new File(mComponentAssets, TEMPLATE_ASSET).getAbsolutePath());
         return result.toString();
     }
 
@@ -157,9 +179,14 @@ public final class ApkBuilderPlugin {
         return mPluginContext.getAssets();
     }
 
+    private InputStream openAsset(String name) throws IOException {
+        if (mComponentAssets != null) return new FileInputStream(new File(mComponentAssets, name));
+        return assets().open(name, AssetManager.ACCESS_STREAMING);
+    }
+
     private void copyAsset(String name, File target) throws IOException {
         byte[] buffer = new byte[64 * 1024];
-        try (InputStream input = assets().open(name, AssetManager.ACCESS_STREAMING);
+        try (InputStream input = openAsset(name);
              OutputStream output = new FileOutputStream(target)) {
             int read;
             while ((read = input.read(buffer)) > 0) {
@@ -170,11 +197,13 @@ public final class ApkBuilderPlugin {
     }
 
     private String versionName() {
+        if (mComponentManifest != null) return mComponentManifest.optString("version", "");
         PackageInfo info = packageInfo();
         return info == null || info.versionName == null ? "" : info.versionName;
     }
 
     private int versionCode() {
+        if (mComponentManifest != null) return mComponentManifest.optInt("versionCode", 0);
         PackageInfo info = packageInfo();
         return info == null ? 0 : info.versionCode;
     }

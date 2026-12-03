@@ -4,6 +4,7 @@ import org.junit.Test;
 
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.assertEquals;
 
 /**
  * 进 native 之前的局面校验：非法 FEN 会让 Pikafish 解析非法局面并**静默带走整个进程**
@@ -11,6 +12,14 @@ import static org.junit.Assert.assertTrue;
  * 这些是纯函数，JVM 上直接测。
  */
 public class XiangqiPluginValidationTest {
+
+    @Test public void exposesAutoJsIntegerProtocolVersion() throws Exception {
+        // Auto.js Pro casts this reflection result to Integer before loading scripts.
+        assertEquals(int.class, XiangqiPlugin.class.getMethod("getVersion").getReturnType());
+        XiangqiPlugin sdk = new XiangqiPlugin(null, null, null, null);
+        assertEquals(1, sdk.getVersion());
+        assertEquals("scripts", sdk.getAssetsScriptDir());
+    }
 
     private static final String START_FEN =
             "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1";
@@ -49,13 +58,19 @@ public class XiangqiPluginValidationTest {
         assertTrue(XiangqiPlugin.isValidPositionCommand("position fen " + START_FEN));
     }
 
+    @Test public void acceptsStartposWithHistory() {
+        assertTrue(XiangqiPlugin.isValidPositionCommand("position startpos"));
+        assertTrue(XiangqiPlugin.isValidPositionCommand("position startpos moves h2e2 h7e7"));
+    }
+
     @Test
     public void rejectsPositionCommandWithMalformedMoves() {
         assertFalse(XiangqiPlugin.isValidPositionCommand(
                 "position fen " + START_FEN + " moves h2"));           // 半截着法
         assertFalse(XiangqiPlugin.isValidPositionCommand(
                 "position fen " + START_FEN + " moves h2e2 h2e2x"));   // 多一个字符
-        assertFalse(XiangqiPlugin.isValidPositionCommand("position startpos moves h2e2"));
+        assertFalse(XiangqiPlugin.isValidPositionCommand("position startpos moves h2"));
+        assertFalse(XiangqiPlugin.isValidPositionCommand("position startposevil moves h2e2"));
         assertFalse(XiangqiPlugin.isValidPositionCommand(
                 "position " + START_FEN + " moves h2e2"));
     }

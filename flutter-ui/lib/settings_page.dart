@@ -1,5 +1,21 @@
 part of 'main.dart';
 
+const _npmRegistryKey = 'key_npm_registry';
+const _npmOfficialRegistry = 'https://registry.npmjs.org/';
+const _npmMirrorRegistry = 'https://registry.npmmirror.com/';
+
+bool _validNpmRegistry(String value) {
+  if (value.isEmpty) return true;
+  final uri = Uri.tryParse(value.contains('://') ? value : 'https://$value');
+  return uri != null &&
+      (uri.scheme == 'https' || uri.scheme == 'http') &&
+      uri.host.isNotEmpty &&
+      !uri.authority.contains('@') &&
+      !uri.hasQuery &&
+      !uri.hasFragment &&
+      !RegExp(r'[\s\\]').hasMatch(value);
+}
+
 class GeneralSettingsPage extends StatefulWidget {
   final String root;
   final ValueChanged<bool> onTheme;
@@ -119,7 +135,17 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
     try {
       final values = checked(await LocalBridge.call(
           'runtimePreferences', {'key': key, 'value': value}));
-      if (values[key] != value) throw StateError('设置保存结果尚未确认');
+      final saved = values[key];
+      if (key == _npmRegistryKey) {
+        // The native bridge normalizes a valid URL before returning it.
+        if (saved is! String ||
+            !_validNpmRegistry(saved) ||
+            saved.isEmpty != (value == '')) {
+          throw StateError('设置保存结果尚未确认');
+        }
+      } else if (saved != value) {
+        throw StateError('设置保存结果尚未确认');
+      }
       EditorPreferences.instance.apply(values);
       if (mounted) {
         setState(() {
@@ -128,7 +154,11 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
         });
       }
     } catch (e) {
-      if (mounted) setState(() => error = e.toString());
+      if (mounted) {
+        setState(() => error = key == _npmRegistryKey
+            ? 'npm 镜像未保存，请检查地址后重试。'
+            : e.toString());
+      }
     } finally {
       if (mounted) {
         setState(() => updating = null);
@@ -190,7 +220,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
     }
   }
 
-  /// 更新源空串表示内置源，所以读失败时也保持空串（显示“内置源”）。
+  /// 空串只使用默认公网源；自定义源与默认公网源同时检查。
   Future<void> loadUpdateSource() async {
     try {
       final reply = await LocalBridge.call('updateSource');
@@ -212,7 +242,8 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                     controller: controller,
                     autofocus: true,
                     decoration: const InputDecoration(
-                        hintText: '留空表示使用内置更新源', helperText: '填写更新清单所在地址')),
+                        hintText: '自定义更新清单地址（可选）',
+                        helperText: '与默认公网源同时检查；留空只用公网源', helperMaxLines: 2)),
                 actions: [
                   TextButton(
                       onPressed: () => Navigator.pop(dialog),
@@ -249,8 +280,8 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
   void openLicensesPage() {
     Navigator.of(context).push(MaterialPageRoute<void>(
         builder: (_) => const LicensePage(
-            applicationName: 'AI.js Pro',
-            applicationLegalese: 'AI.js Pro · 本地脚本运行器')));
+            applicationName: _appDisplayName,
+            applicationLegalese: '$_appDisplayName · 本地脚本运行器')));
   }
 
   /// 检查更新 / 问题反馈：仍交给原生实现（更新检查/下载/安装链路在 Java 侧）。
@@ -276,7 +307,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                 controller: controller,
                 autofocus: true,
                 decoration: const InputDecoration(
-                    labelText: '目录路径', helperText: '填写目录路径，新目录会自动创建'),
+                    labelText: '目录路径', helperText: '新目录会自动创建，原目录中的文件不会移动'),
               ),
               actions: [
                 TextButton(
@@ -295,9 +326,12 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
     setState(() => updating = 'scriptsRoot');
     try {
       final result = await LocalBridge.call('scriptsRoot', {'path': value});
-      if (result is! Map || result['path'] is! String)
+      if (result is! Map || result['path'] is! String || result['saved'] != true)
         throw StateError('目录保存结果未确认');
-      if (mounted) setState(() => configuredRoot = result['path'] as String);
+      if (mounted) {
+        setState(() => configuredRoot = result['path'] as String);
+        message(context, '脚本目录已保存，返回脚本页即可使用');
+      }
     } catch (e) {
       if (mounted) message(context, '脚本目录未修改：$e');
     } finally {
@@ -328,32 +362,44 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
             : (value) => update(key, value));
   }
 
-  Future<void> editText(String key, String title) async {
-    final controller =
-        TextEditingController(text: preferences?[key] as String? ?? '');
+  Future<void> editNpmRegistry() async {
+    final saved = preferences?[_npmRegistryKey];
     final value = await showDialog<String>(
-        context: context,
-        builder: (dialog) => AlertDialog(
-                title: Text(title),
-                content: TextField(
-                    controller: controller,
-                    autofocus: true,
-                    decoration:
-                        const InputDecoration(hintText: '留空表示使用运行库默认值')),
-                actions: [
-                  TextButton(
-                      onPressed: () => Navigator.pop(dialog),
-                      child: const Text('取消')),
-                  TextButton(
-                      onPressed: () =>
-                          Navigator.pop(dialog, controller.text.trim()),
-                      child: const Text('保存'))
-                ]));
+      context: context,
+      builder: (_) => _NpmRegistryDialog(
+        initialValue: saved is String && _validNpmRegistry(saved) ? saved : '',
+      ),
+    );
     if (value == null || !mounted) return;
-    await update(key, value);
+    await update(_npmRegistryKey, value);
   }
 
-  // 对齐 AI.js Pro：设置页行全部走 Miuix 库默认 ——
+  Widget npmRegistryTile() {
+    final saved = preferences?[_npmRegistryKey];
+    final String subtitle;
+    if (saved is! String || saved.isEmpty) {
+      subtitle = '官方默认 · $_npmOfficialRegistry';
+    } else if (_validNpmRegistry(saved)) {
+      subtitle = saved;
+    } else {
+      subtitle = '原镜像地址无效，请重新选择';
+    }
+    return ListTile(
+      key: const ValueKey('pref-key_npm_registry'),
+      title: const Text('npm 镜像'),
+      subtitle: Text(subtitle),
+      trailing: updating == _npmRegistryKey
+          ? const SizedBox(
+              width: 20,
+              height: 20,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : const Icon(Icons.chevron_right),
+      onTap: loading || updating != null ? null : editNpmRegistry,
+    );
+  }
+
+  // 对齐 FusionIDE：设置页行全部走 Miuix 库默认 ——
   // SmallTitle `14.sp` Medium（原为 12）、行标题 `17.sp` Medium、摘要 `14.sp`。
   Widget heading(String value) => Padding(
       padding: const EdgeInsets.fromLTRB(12, 18, 12, 8),
@@ -361,7 +407,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
           style: TextStyle(
               fontSize: 14,
               fontWeight: FontWeight.w500,
-              color: Theme.of(context).colorScheme.onSurface.withOpacity(.6))));
+              color: Theme.of(context).colorScheme.onSurface.withValues(alpha: .6))));
 
   @override
   Widget build(BuildContext context) => GlassBackground(
@@ -455,25 +501,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                             GlassSurface(
                                 blur: false,
                                 padding: EdgeInsets.zero,
-                                child: ListTile(
-                                    key:
-                                        const ValueKey('pref-key_npm_registry'),
-                                    title: const Text('npm 镜像'),
-                                    subtitle: Text(
-                                        preferences!['key_npm_registry']
-                                                as String? ??
-                                            '默认 registry.npmjs.org'),
-                                    trailing: updating == 'key_npm_registry'
-                                        ? const SizedBox(
-                                            width: 20,
-                                            height: 20,
-                                            child: CircularProgressIndicator(
-                                                strokeWidth: 2))
-                                        : const Icon(Icons.chevron_right),
-                                    onTap: loading || updating != null
-                                        ? null
-                                        : () => editText(
-                                            'key_npm_registry', 'npm 镜像'))),
+                                child: npmRegistryTile()),
                           heading('编辑器'),
                           GlassSurface(
                               blur: false,
@@ -581,8 +609,9 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                                     leading: const Icon(Icons.link),
                                     title: const Text('更新源'),
                                     subtitle: Text(updateSource.isEmpty
-                                        ? '内置源'
-                                        : updateSource),
+                                        ? '默认公网源'
+                                        : '自定义源 + 默认公网源\n$updateSource',
+                                        maxLines: 3, overflow: TextOverflow.ellipsis),
                                     trailing: updating == 'updateSource'
                                         ? const SizedBox(
                                             width: 20,
@@ -618,6 +647,93 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                               ])),
                         ])))
           ])));
+}
+
+class _NpmRegistryDialog extends StatefulWidget {
+  final String initialValue;
+
+  const _NpmRegistryDialog({required this.initialValue});
+
+  @override
+  State<_NpmRegistryDialog> createState() => _NpmRegistryDialogState();
+}
+
+class _NpmRegistryDialogState extends State<_NpmRegistryDialog> {
+  final _formKey = GlobalKey<FormState>();
+  late final _address = TextEditingController(text: widget.initialValue);
+
+  @override
+  void dispose() {
+    _address.dispose();
+    super.dispose();
+  }
+
+  void _select(String address) {
+    _address.text = address;
+    _formKey.currentState?.validate();
+  }
+
+  void _save() {
+    if (_formKey.currentState!.validate()) {
+      Navigator.pop(context, _address.text.trim());
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+        title: const Text('npm 镜像'),
+        scrollable: true,
+        content: Form(
+          key: _formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('用于 Node.js 脚本调用内置 npm 安装依赖，下次执行 npm 命令时使用。'),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  ActionChip(
+                    label: const Text('官方默认'),
+                    onPressed: () => _select(''),
+                  ),
+                  ActionChip(
+                    label: const Text('npmmirror'),
+                    onPressed: () => _select(_npmMirrorRegistry),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              TextFormField(
+                controller: _address,
+                keyboardType: TextInputType.url,
+                autocorrect: false,
+                enableSuggestions: false,
+                textInputAction: TextInputAction.done,
+                decoration: const InputDecoration(
+                  labelText: '镜像地址',
+                  hintText: _npmOfficialRegistry,
+                  helperText: '留空使用 npm 官方源',
+                  errorMaxLines: 2,
+                ),
+                validator: (value) => _validNpmRegistry(value?.trim() ?? '')
+                    ? null
+                    : '请输入镜像域名或 HTTP(S) 地址，勿带账号、密码或查询参数',
+                onFieldSubmitted: (_) => _save(),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+          TextButton(onPressed: _save, child: const Text('保存')),
+        ],
+      );
 }
 
 class _RuntimeNumberDialog extends StatefulWidget {
@@ -945,7 +1061,7 @@ class _GlassAboutPageState extends State<GlassAboutPage> {
 
   @override
   Widget build(BuildContext context) {
-    final muted = Theme.of(context).colorScheme.onSurface.withOpacity(.6);
+    final muted = Theme.of(context).colorScheme.onSurface.withValues(alpha: .6);
     final versionName = _text('versionName', '');
     final versionCode = _text('versionCode', '');
     final versionLabel = versionName.isEmpty
@@ -991,7 +1107,7 @@ class _GlassAboutPageState extends State<GlassAboutPage> {
                                                     height: 104,
                                                     fit: BoxFit.cover))),
                                         const SizedBox(height: 16),
-                                        const Text('AI.js Pro',
+                                        const Text(_appDisplayName,
                                             textAlign: TextAlign.center,
                                             style: TextStyle(
                                                 fontSize: 24,

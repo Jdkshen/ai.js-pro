@@ -649,5 +649,5 @@ images 四条 §5.11、automator 三条 + `getPath` + `isAlive` §5.12、`startF
 ## 11. 依据
 
 - [Auto.js Pro 官方 API 文档（335 页）](C:/Users/18101/Downloads/Auto.js%20Pro官方API文档.pdf)：唯一来源，页码与 PDF 实际页号一致。
-- [第一代 API 兼容性与 V8 选型](Auto.jsPro_API兼容性与V8选型.md)、[兼容现状报告](../reports/2026-09-15_第一代API兼容现状.md)。
+- [第一代 API 兼容性与 V8 选型](Auto.jsPro_API兼容性与V8选型.md)、[兼容现状报告](../archive/reports-2026-09/2026-09-15_第一代API兼容现状.md)。
 - 脚本与中间产物：`tools/pro-api/`、`.artifacts/pro-api-*.json`、`.artifacts/probe-*.log`。

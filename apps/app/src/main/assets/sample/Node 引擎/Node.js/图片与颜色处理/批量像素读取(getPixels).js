@@ -1,20 +1,23 @@
 "nodejs";
 // 批量像素读取(getPixels)
-// 一次宿主调用读取整块像素（argb/gray），对比逐像素 pixel() 的调用开销。
+// 同时演示矩形批读、散点批读及颜色计数。使用内置图片，无需截图授权。
+const assert = require('assert').strict;
+const path = require('path');
 const files = require('files');
-const OUT = '/sdcard/脚本/_nodeapi_probe_/01_getPixels.json';
+const OUT = require('path').join(__dirname, '01_getPixels.json');
 function writeResult(value) {
-    try { files.mkdir('/sdcard/脚本/_nodeapi_probe_'); } catch (ignored) { }
     try { files.write(OUT, JSON.stringify(value)); } catch (error) { console.error('写结果失败：', error); }
     console.log(JSON.stringify(value));
 }
 
 const images = require('image');
+let image;
 try {
-    const base = typeof __dirname === 'string' ? __dirname : files.cwd();
-    const image = images.readImageSync(base + '/template.png');
+    image = images.readImageSync(path.join(__dirname, 'template.png'));
     const size = images.sizeOf(image);
-    const region = [0, 0, Math.min(48, size.width), Math.min(48, size.height)];
+    const width = Math.min(48, size.width);
+    const height = Math.min(48, size.height);
+    const region = [0, 0, width, height];
 
     // argb：4 字节/像素，适合直接做颜色判断；gray：1 字节/像素，适合匹配/OCR。
     const argbStarted = Date.now();
@@ -24,13 +27,29 @@ try {
     const gray = image.getPixels({ format: 'gray', region: region });
     const grayMs = Date.now() - grayStarted;
 
-    // 逐像素对照：只取 4x4 个点，说明「桥调用次数」的差异。
+    assert.equal(argb.data.length, width * height * 4);
+    assert.equal(gray.data.length, width * height);
+    // getPixels 的 ARGB 数据按小端排列，像素值仍为 0xAARRGGBB。
+    const bytes = new DataView(argb.data.buffer, argb.data.byteOffset, argb.data.byteLength);
+    const points = [[0, 0], [width - 1, 0], [0, height - 1], [width - 1, height - 1]];
+    const sampled = image.samplePixels(points);
     const pixelStarted = Date.now();
-    const pixels = [];
-    for (let y = 0; y < 4; y++) {
-        for (let x = 0; x < 4; x++) pixels.push(image.pixel(x, y));
-    }
+    points.forEach(([x, y], index) => {
+        const value = image.pixel(x, y);
+        const pixel = Number(typeof value.toInt === 'function' ? value.toInt() : value) | 0;
+        assert.equal(bytes.getInt32((y * width + x) * 4, true), pixel);
+        assert.equal(sampled[index], pixel);
+    });
     const pixelMs = Date.now() - pixelStarted;
+
+    const target = bytes.getInt32(0, true);
+    let expectedCount = 0;
+    for (let offset = 0; offset < bytes.byteLength; offset += 4) {
+        // 找色和颜色计数都忽略 alpha。
+        if ((bytes.getInt32(offset, true) & 0xffffff) === (target & 0xffffff)) expectedCount++;
+    }
+    const count = image.countColor(target, { threshold: 0, region });
+    assert.equal(count, expectedCount);
 
     writeResult({
         ok: true,
@@ -46,11 +65,14 @@ try {
             bytes: gray.data.length, firstValues: Array.from(gray.data.slice(0, 8)), ms: grayMs
         },
         pixelCompare: {
-            count: pixels.length, ms: pixelMs,
-            note: 'pixel() 每个点一次宿主调用；getPixels 一次取回整块区域，适合批量分析'
-        }
+            count: points.length, ms: pixelMs,
+            note: 'pixel() 适合查单点，samplePixels() 适合散点，getPixels() 适合读取整块区域'
+        },
+        colorCount: count
     });
-    image.recycle();
 } catch (error) {
     writeResult({ ok: false, api: 'Image.getPixels', error: String(error && error.stack || error) });
+    process.exitCode = 1;
+} finally {
+    if (image) image.recycle();
 }

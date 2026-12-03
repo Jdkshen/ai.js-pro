@@ -10,9 +10,12 @@ import com.stardust.autojs.runtime.accessibility.AccessibilityConfig;
 import com.stardust.theme.ThemeColorManager;
 
 import com.jdkshen.aijspro.autojs.key.GlobalKeyObserver;
+import com.stardust.autojs.core.pref.MultiProcessPrefs;
 import com.jdkshen.aijspro.theme.ThemeColorManagerCompat;
 
 import java.io.File;
+import java.io.IOException;
+import com.jdkshen.aijspro.storage.file.ScriptDirectory;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -33,6 +36,7 @@ public class Pref {
     private static final String KEY_OVERLAY_REVOKED_PROMPTED = "poc_overlay_revoked_prompted";
     private static final String KEY_EDITOR_THEME = "editor.theme";
     private static final String KEY_EDITOR_TEXT_SIZE = "editor.textSize";
+    private static final String KEY_SCRIPT_DIR_ABSOLUTE = "scriptDirectory.absolutePath";
     /** `$settings.setEnabled('not_show_console', …)` 的落盘键（文档原名）。 */
     private static final String KEY_NOT_SHOW_CONSOLE = "not_show_console";
     /** APK 内置示例最后一次同步时的 versionCode，见 BundledSampleSync。 */
@@ -81,6 +85,8 @@ public class Pref {
 
     public static void setStableModeEnabled(boolean enabled) {
         def().edit().putBoolean(getString(R.string.key_stable_mode), enabled).apply();
+        // task-66：稳定模式是「主进程写、:script（引擎）读」的 key → 同时写跨进程 store（双写，XML 不变）。
+        MultiProcessPrefs.putBoolean(GlobalAppContext.get(), getString(R.string.key_stable_mode), enabled);
     }
 
     public static void setEnableAccessibilityServiceByRoot(boolean enabled) {
@@ -191,7 +197,8 @@ public class Pref {
     }
 
     public static boolean isStableModeEnabled() {
-        return def().getBoolean(getString(R.string.key_stable_mode), false);
+        // task-66：先问跨进程 store（:script 刚写过的值立刻可见），再回退 XML。
+        return MultiProcessPrefs.getBoolean(GlobalAppContext.get(), getString(R.string.key_stable_mode), false);
     }
 
     public static String getDocumentationUrl() {
@@ -241,9 +248,46 @@ public class Pref {
     }
 
     public static String getScriptDirPath() {
-        String dir = def().getString(getString(R.string.key_script_dir_path),
+        // task-66：脚本目录这两个 key 是「主进程写、:script 读」→ 先问跨进程 store，再回退 XML。
+        String storedPath = MultiProcessPrefs.getString(GlobalAppContext.get(),
+                getString(R.string.key_script_dir_path), null);
+        boolean storedAbsolute = MultiProcessPrefs.getBoolean(GlobalAppContext.get(), KEY_SCRIPT_DIR_ABSOLUTE, false);
+        if (storedPath != null && storedAbsolute) {
+            try {
+                return ScriptDirectory.resolvePreference(storedPath, Environment.getExternalStorageDirectory(),
+                        true).getPath();
+            } catch (IOException error) {
+                // 落回下面的 XML 路径（新机制出问题时不能让「脚本目录」读不出来）。
+            }
+        }
+        SharedPreferences prefs = scriptDirectoryPreferences();
+        String dir = prefs.getString(getString(R.string.key_script_dir_path),
                 getString(R.string.default_value_script_dir_path));
-        return new File(Environment.getExternalStorageDirectory(), dir).getPath();
+        try {
+            return ScriptDirectory.resolvePreference(dir, Environment.getExternalStorageDirectory(),
+                    prefs.getBoolean(KEY_SCRIPT_DIR_ABSOLUTE, false)).getPath();
+        } catch (IOException error) {
+            return new File(Environment.getExternalStorageDirectory(),
+                    getString(R.string.default_value_script_dir_path)).getPath();
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static SharedPreferences scriptDirectoryPreferences() {
+        Context context = GlobalAppContext.get();
+        // task-66：这里原来用 Context.MODE_MULTI_PROCESS（API 23 起废弃、官方明说不可靠，且不提供变更通知）。
+        // 跨进程一致改由 MultiProcessPrefs（文件锁 + 原子写 + 指纹重载）负责；本方法只作为 XML 回退路径。
+        return context.getSharedPreferences(context.getPackageName() + "_preferences",
+                Context.MODE_PRIVATE);
+    }
+
+    public static void setScriptDirPath(String canonicalPath) throws IOException {
+        if (!scriptDirectoryPreferences().edit().putString(getString(R.string.key_script_dir_path), canonicalPath)
+                .putBoolean(KEY_SCRIPT_DIR_ABSOLUTE, true).commit())
+            throw new IOException("脚本目录保存失败，请重试");
+        // task-66：双写跨进程 store（:script/编辑器进程下一次读就能看到，不用重启进程）。
+        MultiProcessPrefs.putString(GlobalAppContext.get(), getString(R.string.key_script_dir_path), canonicalPath);
+        MultiProcessPrefs.putBoolean(GlobalAppContext.get(), KEY_SCRIPT_DIR_ABSOLUTE, true);
     }
 
     public static boolean isForegroundServiceEnabled() {

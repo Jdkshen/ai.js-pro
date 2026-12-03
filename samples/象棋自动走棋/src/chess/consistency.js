@@ -39,7 +39,7 @@ const DEFAULTS = {
 function boardOf(cells) {
     const board = new Array(90);
     for (let i = 0; i < 90; i++) {
-        const cell = cells[i];
+        let cell = cells[i];
         board[i] = cell && cell.state === STATE_PIECE && cell.piece ? cell.piece : null;
     }
     return board;
@@ -152,11 +152,11 @@ function tryFlipColour(cells, ch, validation, opts) {
     }
     let target = null;
     for (let i = 0; i < 90; i++) {
-        const cell = cells[i];
+        let cell = cells[i];
         if (!cell || cell.state !== STATE_PIECE || cell.piece !== ch) {
             continue;
         }
-        const score = cell.score == null ? 0 : cell.score;
+        let score = cell.score == null ? 0 : cell.score;
         if (target === null || score < target.score) {
             target = { index: i, score: score };
         }
@@ -179,18 +179,18 @@ function repair(cells, options) {
     let rounds = 0;
     let validation = null;
     for (let round = 0; round < opts.maxRounds; round++) {
-        const board = boardOf(cells);
-        validation = fen.validateBoard(board);
-        const violations = validation.violations || [];
+        let roundBoard = boardOf(cells);
+        validation = fen.validateBoard(roundBoard);
+        let violations = validation.violations || [];
         if (violations.length === 0) {
             break;
         }
         // 1. 先处理格子级违规（九宫 / 过河 / 兵卒后退）—— 这类"这个格子本身就不合法"证据最硬
-        const hard = violations.filter(function (item) {
+        let hard = violations.filter(function (item) {
             return item.kind === "palace" || item.kind === "river" || item.kind === "pawn-back";
         });
         if (hard.length > 0) {
-            const target = opts.preferLowScore
+            let target = opts.preferLowScore
                 ? hard.reduce(function (worst, item) {
                     const score = cells[item.index] ? (cells[item.index].score || 0) : 0;
                     return (worst === null || score < worst.score) ? { index: item.index, score: score, message: item.message } : worst;
@@ -198,7 +198,7 @@ function repair(cells, options) {
                 : { index: hard[0].index, score: 0, message: hard[0].message };
             // 1a. 先想「是不是红黑判错了」：翻一色就能合法的话不要丢子
             if (opts.allowColourFlip !== false) {
-                const flipResult = tryFlipCell(cells, target.index, validation, opts,
+                let flipResult = tryFlipCell(cells, target.index, validation, opts,
                     "硬违规优先改阵营（" + target.message + "）");
                 if (flipResult) {
                     flipped.push(flipResult);
@@ -213,19 +213,19 @@ function repair(cells, options) {
         // 2. 再处理数量超限：这类拿不出"哪个是假的"。
         //    2a) 先试「改阵营」：红黑分错时这样能**保住棋子**（而且数量正好对得上）；
         //    2b) 改不了（另一色也满）才按分数最低的降级。
-        const count = violations[0];
-        const flipResult = tryFlipColour(cells, count.char, validation, opts);
-        if (flipResult) {
-            flipped.push(flipResult);
+        let count = violations[0];
+        let countFlipResult = tryFlipColour(cells, count.char, validation, opts);
+        if (countFlipResult) {
+            flipped.push(countFlipResult);
             rounds++;
             continue;
         }
-        const sameChar = violations.filter(function (item) { return item.char === count.char; });
-        const target = sameChar.reduce(function (worst, item) {
+        let sameChar = violations.filter(function (item) { return item.char === count.char; });
+        let countTarget = sameChar.reduce(function (worst, item) {
             const score = cells[item.index] ? (cells[item.index].score || 0) : 0;
             return (worst === null || score < worst.score) ? { index: item.index, score: score, message: item.message } : worst;
         }, null);
-        demote(cells, target.index, target.message, demoted);
+        demote(cells, countTarget.index, countTarget.message, demoted);
         rounds++;
     }
     const board = boardOf(cells);
@@ -240,7 +240,7 @@ function repair(cells, options) {
     if ((final.errors || []).length > 0) {
         const counts = {};
         for (let i = 0; i < 90; i++) {
-            const ch = board[i];
+            let ch = board[i];
             if (ch) {
                 counts[ch] = (counts[ch] || 0) + 1;
             }
@@ -249,7 +249,7 @@ function repair(cells, options) {
             const out = [];
             for (let row = rowFrom; row <= rowTo; row++) {
                 for (let col = 3; col <= 5; col++) {
-                    const index = row * 9 + col;
+                    let index = row * 9 + col;
                     if (!board[index]) {
                         out.push(index);
                     }
@@ -264,7 +264,7 @@ function repair(cells, options) {
             missing.push({ side: "黑将", char: "k", slots: palaceEmpty(0, 2, "k") });
         }
         for (let m = 0; m < missing.length; m++) {
-            const slots = missing[m].slots;
+            let slots = missing[m].slots;
             for (let s = 0; s < slots.length; s++) {
                 demote(cells, slots[s], missing[m].side + "缺失（应该是漏检）：九宫内该格标为未知", demoted);
             }
@@ -290,7 +290,7 @@ function repair(cells, options) {
 function charsOf(cells) {
     const chars = new Array(90);
     for (let i = 0; i < 90; i++) {
-        const cell = cells[i];
+        let cell = cells[i];
         if (!cell) {
             chars[i] = null;
         } else if (cell.state === STATE_PIECE) {

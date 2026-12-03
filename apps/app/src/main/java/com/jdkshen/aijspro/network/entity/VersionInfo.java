@@ -25,6 +25,22 @@ public class VersionInfo {
     public int deprecated;
     public String downloadUrl;
     public String downloadDigest;
+    public String updateSource;
+    public List<String> updateSources = new ArrayList<>();
+    public List<String> sourceWarnings = new ArrayList<>();
+    /** Only mirrors with the same version and SHA may enter this list. */
+    public List<String> fallbackDownloadUrls = new ArrayList<>();
+
+    public List<String> downloadCandidates() {
+        java.util.LinkedHashSet<String> urls = new java.util.LinkedHashSet<>();
+        if (downloadUrl != null && !downloadUrl.trim().isEmpty()) urls.add(downloadUrl);
+        if (fallbackDownloadUrls != null) {
+            for (String url : fallbackDownloadUrls) {
+                if (url != null && !url.trim().isEmpty()) urls.add(url);
+            }
+        }
+        return new ArrayList<>(urls);
+    }
 
     public boolean isValid() {
         return downloads != null && !downloads.isEmpty() && versionCode > 0

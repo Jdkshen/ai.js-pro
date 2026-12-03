@@ -32,7 +32,7 @@ class _TaskLogFile {
 final _logPattern =
     RegExp(r'^(\d+)-(\d+)-(\d+) (\d+):(\d+):(\d+).(\d+)/([A-Z]+): (.*)$');
 
-/// AI.js Pro 引擎自己写的运行日志（ScriptRunLog）格式：
+/// FusionIDE 引擎自己写的运行日志（ScriptRunLog）格式：
 /// `15:30:12.123 [I] 正文` —— 没有年月日、级别是 [短写]。
 ///
 /// 之前 Flutter 日志页只认上面的 Pro log4j 格式，:script 进程写出的每一行都匹配不上，
@@ -795,7 +795,7 @@ class _LogPageState extends State<LogPage>
         liveVersion = 0;
         liveText = '';
         liveShowingFile = false;
-        return readLiveStream(epoch, fresh: true, force: force);
+        return await readLiveStream(epoch, fresh: true, force: force);
       }
       liveVersion = version;
       if (value['more'] == true) liveReread = true;
@@ -1600,8 +1600,8 @@ class GuidePage extends StatelessWidget {
             '顶部 <> 打开工作区，文件树可打开多个文档。切换标签保留各自草稿、光标和撤销记录，可全部保存。运行前保存当前脚本；保存失败会保留内容并显示错误。搜索定位代码，底部符号栏在光标处插入字符。Rhino、QuickJS 和 Node.js 使用本机脚本引擎。',
           ),
           _GuideEntry(
-            '资源和插件',
-            '资源来自本机目录，可搜索、分类、导入脚本或 ZIP；点击保存按钮解包到脚本目录。“我的”显示本机导入记录。同名内容保留，可换名后导入。插件卡片显示本机已安装的 SDK 插件；安装本地 APK 后需完成系统安装确认。',
+            '资源和组件',
+            '资源来自本机目录，可搜索、分类、导入脚本或 ZIP；点击保存按钮解包到脚本目录。“我的”显示本机导入记录。同名内容保留，可换名后导入。组件卡片显示本机已安装的 SDK 组件；安装本地 APK 后需完成系统安装确认。',
           ),
           _GuideEntry(
             '设备权限',
@@ -1609,11 +1609,11 @@ class GuidePage extends StatelessWidget {
           ),
           _GuideEntry(
             'MCP 服务',
-            '侧栏“开发”里的 MCP 开关控制本应用的自建服务。点击“MCP 服务”打开管理页，可查看真实运行状态、实际端口、心跳和错误，并复制本机/局域网地址与客户端配置。默认端口 8765，被占用时自动顺延到 8795，实际端口以管理页为准；服务开启后监听 0.0.0.0，完全免令牌，请只在可信 WiFi 使用。客户端填写 http://…/mcp 即可；可用工具以服务返回的工具目录为准。脚本执行和语法检查使用本机引擎，读取控件和截屏需要无障碍服务。',
+            '在侧栏“开发”打开 MCP 服务管理页。连接时可选轻量地址 /mcp/core 或完整地址 /mcp，地址和客户端配置会随切换更新。实际端口以管理页为准，默认从 8765 开始。服务免令牌，请在可信网络中使用。读取控件和截屏需要无障碍服务。',
           ),
           _GuideEntry(
             '连接电脑',
-            '电脑连接使用 AI.js Pro 自家的 VS Code 扩展：电脑端扩展监听 8327，手机端服务器使用 9317。两端需网络互通，电脑防火墙要放行对应端口；连接状态以设备连接页显示为准。',
+            '电脑连接使用 AI.js Pro 的 VS Code 扩展：电脑端扩展监听 8327，手机端服务器使用 9317。两端需网络互通，电脑防火墙要放行对应端口；连接状态以设备连接页显示为准。',
           ),
           _GuideEntry(
             '任务管理',

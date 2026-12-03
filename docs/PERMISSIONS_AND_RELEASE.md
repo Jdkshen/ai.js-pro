@@ -38,7 +38,7 @@ https://api.github.com/repos/Jdkshen/ai.js-pro/releases?per_page=30
 
 “直接下载”会把 APK 放进应用私有缓存 `cache/updates`，随后校验 GitHub 返回的 SHA-256（新 Release 有 digest 时）、APK 格式、包名、版本号及与已安装版本相同的签名。校验通过后才交给系统安装器；Android 8 及以上若尚未允许“安装未知应用”，应用会打开本应用的授权页，用户授权返回后自动继续安装。正式通道应保持同一正式签名，开发通道应保持同一开发签名；不同签名的包会在系统安装前被拒绝。
 
-当前公开开发版为 [dev-783](https://github.com/Jdkshen/ai.js-pro/releases/tag/dev-783)，含三个 Compat ABI、普通及加速清单、SHA-256 文件。默认加速与真机证据见 [发布记录](reports/2026-10-04_GitHub加速内置_dev783.md)。dev-783 更新源留空使用 GitHub 加速；清单失败回退 GitHub API，APK 网络失败回退直连。自定义局域网、自托管源仍按设置读取。
+当前公开开发版为 [dev-783](https://github.com/Jdkshen/ai.js-pro/releases/tag/dev-783)，含三个 Compat ABI、普通及加速清单、SHA-256 文件。默认加速与真机证据见 [发布记录](archive/reports-release//2026-10-04_GitHub加速内置_dev783.md)。dev-783 更新源留空使用 GitHub 加速；清单失败回退 GitHub API，APK 网络失败回退直连。自定义局域网、自托管源仍按设置读取。
 
 ### GitHub 下载加速（GH-Proxy）
 
@@ -173,7 +173,9 @@ Java 侧只递「包名 + 盐 + 指纹 + 密文」，密钥不落到 Java 堆里
 - **两种引擎都支持**：Rhino → class 字节（运行端用 `AndroidClassLoader`（dx → DexClassLoader）加载执行）；
   QuickJS → 字节码（运行端 `JS_ReadObject` + `JS_EvalFunction`，原生层新增 `compileToBytecode` / `evaluateBytecode`）。
   打包端按产物的 `engine` 字段自动选择，无需手工切换。
-- **两端必须同源**：Rhino 编译端与运行端用同一份 `modules/rhino-language/libs/rhino-1.7.7.2.jar`；
+- **两端必须同源**：Rhino 编译端与运行端用同一份 `modules/rhino-language/libs/rhino-1.7.15.1.jar`；
+  （2026-11-06 校正：实际使用的是 1.7.15.1；1.7.14.1 在 Android 上撞 `javax.lang.model.SourceVersion` 已弃用并删除，
+  `rhino-1.7.7.2.jar` 仅作为注释里的回退版本保留。）
   QuickJS 字节码与 quickjs 版本严格绑定（`JS_ReadObject` 自校验），打包端与模板必须来自同一份仓库构建。
 - 编译时都关掉了源码信息：Rhino 侧 `setGeneratingSource(false)`，QuickJS 侧字节码本身不带源码文本。
   产物里搜不到脚本源码（字符串常量仍会在，因为脚本运行时要用）。

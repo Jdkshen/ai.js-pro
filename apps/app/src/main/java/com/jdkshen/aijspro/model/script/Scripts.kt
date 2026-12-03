@@ -27,6 +27,7 @@ import org.mozilla.javascript.RhinoException
 
 import java.io.File
 import java.io.FileFilter
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Created by Stardust on 2017/5/3.
@@ -35,6 +36,7 @@ import java.io.FileFilter
 object Scripts {
 
     const val ACTION_ON_EXECUTION_FINISHED = "ACTION_ON_EXECUTION_FINISHED"
+    const val EXTRA_EXECUTION_ID = "executionId"
     const val EXTRA_EXCEPTION_MESSAGE = "message"
     const val EXTRA_EXCEPTION_LINE_NUMBER = "lineNumber"
     const val EXTRA_EXCEPTION_COLUMN_NUMBER = "columnNumber"
@@ -43,14 +45,15 @@ object Scripts {
         file.isDirectory || ScriptRepository.isScriptFile(file.name)
     }
 
-    private fun executionFinishedIntent(): Intent =
+    private fun executionFinishedIntent(execution: ScriptExecution): Intent =
             Intent(ACTION_ON_EXECUTION_FINISHED)
                     .setPackage(GlobalAppContext.get().packageName)
+                    .putExtra(EXTRA_EXECUTION_ID, execution.id)
 
     private val BROADCAST_SENDER_SCRIPT_EXECUTION_LISTENER = object : SimpleScriptExecutionListener() {
 
         override fun onSuccess(execution: ScriptExecution, result: Any?) {
-            GlobalAppContext.get().sendBroadcast(executionFinishedIntent())
+            GlobalAppContext.get().sendBroadcast(executionFinishedIntent(execution))
         }
 
         override fun onException(execution: ScriptExecution, e: Throwable) {
@@ -62,11 +65,11 @@ object Scripts {
                 col = rhinoException.columnNumber()
             }
             if (ScriptInterruptedException.causedByInterrupted(e)) {
-                GlobalAppContext.get().sendBroadcast(executionFinishedIntent()
+                GlobalAppContext.get().sendBroadcast(executionFinishedIntent(execution)
                         .putExtra(EXTRA_EXCEPTION_LINE_NUMBER, line)
                         .putExtra(EXTRA_EXCEPTION_COLUMN_NUMBER, col))
             } else {
-                GlobalAppContext.get().sendBroadcast(executionFinishedIntent()
+                GlobalAppContext.get().sendBroadcast(executionFinishedIntent(execution)
                         .putExtra(EXTRA_EXCEPTION_MESSAGE, e.message)
                         .putExtra(EXTRA_EXCEPTION_LINE_NUMBER, line)
                         .putExtra(EXTRA_EXCEPTION_COLUMN_NUMBER, col))
@@ -102,7 +105,7 @@ object Scripts {
 
 
     fun edit(context: Context, file: ScriptFile) {
-        // Unified editor entry: open the Auto.js Pro-style editor (file tree + tabs + log panel)
+        // Unified editor entry: open the AI.js Pro-style editor (file tree + tabs + log panel)
         // for all "open script for editing" paths (file list, new-file, external edits).
         context.startActivity(ProCodeEditorActivity.intent(context, File(file.path)))
     }
@@ -135,8 +138,16 @@ object Scripts {
 
     }
 
-    fun runWithBroadcastSender(file: File): ScriptExecution {
-        return AutoJs.getInstance().scriptEngineService.execute(ScriptFile(file).toSource(), BROADCAST_SENDER_SCRIPT_EXECUTION_LISTENER,
+    fun runWithBroadcastSender(file: File): ScriptExecution = runWithBroadcastSender(file, null)
+
+    fun runWithBroadcastSender(file: File, stopRequested: AtomicBoolean?): ScriptExecution {
+        val listener = if (stopRequested == null) BROADCAST_SENDER_SCRIPT_EXECUTION_LISTENER else
+            object : ScriptExecutionListener by BROADCAST_SENDER_SCRIPT_EXECUTION_LISTENER {
+                override fun onStart(execution: ScriptExecution) {
+                    if (stopRequested.get()) throw ScriptInterruptedException()
+                }
+            }
+        return AutoJs.getInstance().scriptEngineService.execute(ScriptFile(file).toSource(), listener,
                 ExecutionConfig(workingDirectory = workingDirectory(file)))
     }
 

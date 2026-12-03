@@ -12,7 +12,6 @@ import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
 
 import com.stardust.app.OnActivityResultDelegate;
-import com.stardust.util.IntentExtras;
 
 /**
  * Created by Stardust on 2017/5/22.
@@ -29,7 +28,7 @@ public class ScreenCaptureRequestActivity extends Activity {
 
     public static void request(Context context, ScreenCaptureRequester.Callback callback) {
         Intent intent = new Intent(context, ScreenCaptureRequestActivity.class)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                .addFlags(ScreenCaptureIntents.requestActivityFlags());
         // IntentExtras references are process-local; carry the reply endpoint over Binder.
         intent.putExtra(EXTRA_RESULT, new ResultReceiver(new Handler(Looper.getMainLooper())) {
             @Override protected void onReceiveResult(int resultCode, Bundle resultData) {
@@ -72,6 +71,18 @@ public class ScreenCaptureRequestActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         mOnActivityResultDelegateMediator.onActivityResult(requestCode, resultCode, data);
         finish();
+    }
+
+    @Override
+    public void finish() {
+        Intent intent = getIntent();
+        if (ScreenCaptureIntents.shouldRemoveRequestTask(isTaskRoot(), intent == null ? 0 : intent.getFlags())) {
+            // This task contains only the transparent request host (and its system dialog).
+            // Removing it returns to the previous task without moving the app UI task.
+            finishAndRemoveTask();
+        } else {
+            super.finish();
+        }
     }
 
 }

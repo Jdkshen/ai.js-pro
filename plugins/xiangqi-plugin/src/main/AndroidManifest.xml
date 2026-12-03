@@ -12,7 +12,7 @@
         android:allowBackup="false"
         android:extractNativeLibs="true"
         android:icon="@drawable/ic_xiangqi"
-        android:label="象棋引擎插件"
+        android:label="象棋引擎组件"
         android:hasCode="true">
 
         <meta-data
@@ -22,7 +22,7 @@
         <activity
             android:name=".UsageActivity"
             android:exported="true"
-            android:label="象棋引擎插件 · 使用教程"
+            android:label="象棋引擎组件 · 使用教程"
             android:theme="@android:style/Theme.Material.Light.NoActionBar">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

@@ -1,20 +1,16 @@
 "quickjs";
 // 图色 API 自动回归
-// 用途：截图 → 取色 / 找色 / 多点找色 / 范围查找 → 释放的完整自动回归
-// 前置：截图授权（首帧会弹窗）
-// 覆盖：images / colors / files / 手势/输入
+// 使用应用内置图片自动检查读图、找色、图像处理和模板匹配。
+// 实时截图见同目录「02-截图找色与多点找色」。
 
 function assert(condition, message) {
     if (!condition) throw new Error('断言失败: ' + message);
 }
 
-if (!requestScreenCapture('portrait')) {
-    throw new Error('用户取消了屏幕捕获授权');
-}
-
 const resources = [];
 const timings = {};
 function keep(frame) {
+    assert(frame, '创建图像');
     resources.push(frame);
     return frame;
 }
@@ -27,25 +23,21 @@ function measured(name, action) {
 }
 
 try {
-    // API 回归固定使用当前最新的全分辨率缓存帧，保证测试快且坐标精确。
-    const screen = keep(measured('captureScreenMs', function () {
-        return captureScreen({ mode: 'full', fresh: false });
+    const assetRoot = 'asset://sample/Rhino 引擎/图片与图色处理/找图/';
+    const source = keep(measured('readBundledImageMs', function () {
+        return images.read(assetRoot + 'super_mario.jpg');
     }));
-    const bundledSource = keep(measured('readBundledImageMs', function () {
-        return images.read('asset://sample/Rhino 引擎/图片与图色处理/找图/super_mario.jpg');
-    }));
-    const bundledTemplate = keep(images.read(
-        'asset://sample/Rhino 引擎/图片与图色处理/找图/block.png'));
-    const bundledPoint = images.findImage(bundledSource, bundledTemplate, { threshold: 0.8 });
+    const bundledTemplate = keep(images.read(assetRoot + 'block.png'));
+    const bundledPoint = images.findImage(source, bundledTemplate, { threshold: 0.8 });
     assert(bundledPoint && bundledPoint.x === 221 && bundledPoint.y === 130,
         '读取 APK 内置图片并找图');
-    const x = Math.floor(screen.width / 2);
-    const y = Math.floor(screen.height / 2);
+    const x = Math.floor(source.width / 2);
+    const y = Math.floor(source.height / 2);
     const sampled = measured('pixel3TotalMs', function () {
         return [
-            images.pixel(screen, x, y),
-            images.pixel(screen, Math.min(screen.width - 1, x + 1), y),
-            images.pixel(screen, x, Math.min(screen.height - 1, y + 1))
+            images.pixel(source, x, y),
+            images.pixel(source, x + 1, y),
+            images.pixel(source, x, y + 1)
         ];
     });
     const center = sampled[0];
@@ -54,17 +46,17 @@ try {
 
     assert(colors.alpha(center) >= 0, 'colors 通道解析');
     const detected = measured('detectsColorMs', function () {
-        return images.detectsColor(screen, center, x, y, 0);
+        return images.detectsColor(source, center, x, y, 0);
     });
     assert(detected, 'detectsColor 精确匹配');
 
     const single = measured('findColorInRegionMs', function () {
-        return images.findColorInRegion(screen, center, x, y, 1, 1, 0);
+        return images.findColorInRegion(source, center, x, y, 1, 1, 0);
     });
     assert(single && single.x === x && single.y === y, 'findColorInRegion');
 
     const multiStartedAt = performance.now();
-    const multi = images.findMultiColors(screen, center, [
+    const multi = images.findMultiColors(source, center, [
         [1, 0, right],
         [0, 1, bottom]
     ], { region: [x, y, 1, 1], threshold: 0 });
@@ -73,30 +65,28 @@ try {
     console.log('[耗时] findMultiColorsMs: ' + multiElapsedMs.toFixed(3) + ' ms');
     assert(multi && multi.x === x && multi.y === y, 'findMultiColors');
 
-    // 偏移量到屏幕外，保证没有匹配，用于测量全屏最坏扫描耗时。
+    // 使用实际不存在的锚点颜色和合法偏移，使搜索真正遍历图像。
+    const absentColor = '#ff00fe';
+    assert(images.countColor(source, absentColor, { threshold: 0 }) === 0, '未命中测试色未出现在样本中');
     const benchmarkRuns = 3;
-    const worstCaseStartedAt = performance.now();
+    const noMatchStartedAt = performance.now();
     for (let run = 0; run < benchmarkRuns; run++) {
-        const impossible = images.findMultiColors(screen, center, [
-            [screen.width, 0, center]
+        const match = images.findMultiColors(source, absentColor, [
+            [1, 0, center]
         ], {
-            region: [0, 0, screen.width, screen.height],
             threshold: 0
         });
-        assert(impossible === null, '全屏无命中基准');
+        assert(match === null, '全图多点找色未命中');
     }
-    const worstCaseElapsedMs = performance.now() - worstCaseStartedAt;
-    timings.fullScreenMultiNoMatchTotalMs = worstCaseElapsedMs;
-    timings.fullScreenMultiNoMatchAverageMs = worstCaseElapsedMs / benchmarkRuns;
-    console.log('[耗时] fullScreenMultiNoMatchTotalMs: ' +
-        worstCaseElapsedMs.toFixed(3) + ' ms');
-    console.log('[耗时] fullScreenMultiNoMatchAverageMs: ' +
-        timings.fullScreenMultiNoMatchAverageMs.toFixed(3) + ' ms');
+    timings.fullImageMultiNoMatchTotalMs = performance.now() - noMatchStartedAt;
+    timings.fullImageMultiNoMatchAverageMs = timings.fullImageMultiNoMatchTotalMs / benchmarkRuns;
+    console.log('[耗时] 全图未命中 ' + benchmarkRuns + ' 次，平均 ' +
+        timings.fullImageMultiNoMatchAverageMs.toFixed(3) + ' ms');
 
     const cropX = Math.max(0, x - 16);
     const cropY = Math.max(0, y - 16);
     const clipped = keep(measured('clipMs', function () {
-        return images.clip(screen, cropX, cropY, 32, 32);
+        return images.clip(source, cropX, cropY, 32, 32);
     }));
     const copied = keep(measured('copyMs', function () { return images.copy(clipped); }));
     const resized = keep(measured('resizeMs', function () {
@@ -138,14 +128,14 @@ try {
     assert(files.exists(output), '保存文件存在');
 
     const found = measured('findImageMs', function () {
-        return images.findImage(screen, clipped, {
+        return images.findImage(source, clipped, {
             region: [cropX, cropY, 32, 32], threshold: 0.99
         });
     });
     assert(found && found.x === cropX && found.y === cropY, 'findImage');
 
     const matched = measured('matchTemplateMs', function () {
-        return images.matchTemplate(screen, clipped, {
+        return images.matchTemplate(source, clipped, {
             region: [Math.max(0, cropX - 8), Math.max(0, cropY - 8), 48, 48],
             threshold: 0.99,
             max: 3
@@ -155,7 +145,7 @@ try {
 
     let invalidThresholdRejected = false;
     try {
-        images.findImage(screen, clipped, { threshold: NaN });
+        images.findImage(source, clipped, { threshold: NaN });
     } catch (error) {
         invalidThresholdRejected = String(error.message || error).indexOf('finite number') >= 0;
     }
@@ -164,7 +154,7 @@ try {
     const oversized = keep(images.resize(clipped, [64, 64], 'NEAREST'));
     let oversizedRejected = false;
     try {
-        images.findImage(screen, oversized, {
+        images.findImage(source, oversized, {
             region: [cropX, cropY, 32, 32], threshold: 0.8
         });
     } catch (error) {
@@ -173,12 +163,12 @@ try {
     assert(oversizedRejected, 'findImage 报告模板大于搜索区域');
 
     console.log('QUICKJS_IMAGE_API_OK', {
-        screen: screen.width + 'x' + screen.height,
+        image: source.width + 'x' + source.height,
         centerColor: colors.toString(center),
         pngBytes: png.length,
         jpgBytes: jpg.length,
         matches: matched.matches.length,
-        fullScreenNoMatchRuns: benchmarkRuns,
+        fullImageNoMatchRuns: benchmarkRuns,
         timings: timings,
         savedTo: output
     });

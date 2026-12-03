@@ -22,6 +22,14 @@ public class Plugins {
 
     public Plugin load(String packageName) {
         try {
+            if (com.stardust.autojs.components.ComponentPluginAliases.idForPackage(packageName) != null) {
+                com.stardust.autojs.components.ComponentPluginBridge.Loaded loaded =
+                        com.stardust.autojs.components.ComponentPluginBridge.load(mContext, packageName,
+                                mRuntime, mRuntime.getTopLevelScope());
+                Plugin plugin = new Plugin(loaded.instance);
+                plugin.setMainScriptPath(loaded.mainScript.getAbsolutePath());
+                return plugin;
+            }
             Context packageContext = mContext.createPackageContext(packageName, Context.CONTEXT_INCLUDE_CODE | Context.CONTEXT_IGNORE_SECURITY);
             Plugin plugin = Plugin.load(mContext, packageContext, mRuntime, mRuntime.getTopLevelScope());
             if (plugin == null) {

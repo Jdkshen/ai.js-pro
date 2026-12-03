@@ -112,6 +112,12 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       search = '';
       searching = createExpanded = restoreOffset = false;
       files = null;
+      request++;
+      loading = false;
+      selected.clear();
+      selecting = false;
+      clipboardPaths.clear();
+      clipboardMode = '';
       sampleUnits = const [];
       sampleLibraryLoaded = false;
       error = null;
@@ -319,6 +325,11 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       navigate(file['path']);
       return;
     }
+    // AJ sample rows run; the edit action opens source. AUTO is binary input.
+    if (runnable(file) && (widget.readOnly || !editable(file))) {
+      await run(file);
+      return;
+    }
     if (!editable(file)) {
       await mutation(() =>
           LocalBridge.call('openWith', {'path': file['path']}).then((_) {}));
@@ -379,29 +390,14 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     }
   }
 
-  /// 示例库按需下载（task-122）：大示例不在 APK 里，点下载后落到 files/sample。
+  /// 示例下载**已废弃**（task-129：大示例不再从网络下载，sampleLibrary 恒返回空清单、界面不出下载行）。
+  ///
+  /// 原生侧本来就没有 sampleDownload 这个方法，原来的调用是**死调用**
+  /// （F1 契约核对 --strict 会 FAIL：Dart 调了、原生没 case）。
+  /// 这里改成明确提示、不再发起不存在的桥调用；进度条/按钮沿用现状（列表为空时根本不渲染，布局不变）。
   Future<void> downloadSample(Map<String, dynamic> file) async {
-    final id = file['sampleId']?.toString() ?? '';
-    if (id.isEmpty || downloading.containsKey(id)) return;
-    setState(() => downloading[id] = {
-          'received': 0,
-          'total': file['size'] ?? 0,
-          'phase': 'downloading'
-        });
-    final timer = Timer.periodic(
-        const Duration(milliseconds: 400), (_) => pollDownload(id));
-    try {
-      await LocalBridge.call('sampleDownload', {'id': id});
-      if (mounted) message(context, '示例已下载，可直接打开运行');
-    } catch (e) {
-      if (mounted) message(context, '示例下载失败：$e');
-    } finally {
-      timer.cancel();
-      if (mounted) {
-        setState(() => downloading.remove(id));
-        await load();
-      }
-    }
+    if (!mounted) return;
+    message(context, '示例下载已禁用：示例库改为内置示例，请直接打开运行');
   }
 
   Future<void> pollDownload(String id) async {
@@ -1067,7 +1063,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                                 ? '运行示例'
                                 : '运行脚本'),
                         onTap: () => Navigator.pop(sheet, 'run')),
-                  if (runnable(file))
+                  if (floatable(file))
                     ListTile(
                         leading:
                             const Icon(Icons.picture_in_picture_alt_rounded),
@@ -1089,6 +1085,8 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                         leading: const Icon(Icons.android_rounded),
                         title: const Text('项目配置与打包'),
                         onTap: () => Navigator.pop(sheet, 'project')),
+                  // R3-1：项目组 / 文件组 分隔
+                  const Divider(height: 1),
                   if (!widget.readOnly) ...[
                     ListTile(
                         leading: const Icon(Icons.copy_rounded),
@@ -1108,10 +1106,6 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                             const Icon(Icons.drive_file_rename_outline_rounded),
                         title: const Text('重命名'),
                         onTap: () => Navigator.pop(sheet, 'rename')),
-                    ListTile(
-                        leading: const Icon(Icons.delete_outline_rounded),
-                        title: const Text('删除'),
-                        onTap: () => Navigator.pop(sheet, 'delete')),
                   ],
                   if (!widget.readOnly)
                     ListTile(
@@ -1119,8 +1113,8 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                         title: Text(
                             file['directory'] == true ? '压缩并发送文件夹' : '发送文件'),
                         onTap: () => Navigator.pop(sheet, 'share')),
-                  if (file['directory'] != true && !widget.readOnly) ...[
-                    ListTile(
+                  if (file['directory'] != true) ...[
+                    if (packable(file) && !widget.readOnly) ListTile(
                         leading: const Icon(Icons.add_to_home_screen_rounded),
                         title: const Text('快捷方式'),
                         onTap: () => Navigator.pop(sheet, 'shortcut')),
@@ -1129,7 +1123,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                         title: const Text('其他应用打开'),
                         onTap: () => Navigator.pop(sheet, 'openWith')),
                   ],
-                  if (runnable(file) && !widget.readOnly) ...[
+                  if (packable(file) && !widget.readOnly) ...[
                     ListTile(
                         leading: const Icon(Icons.schedule_rounded),
                         title: const Text('设置任务'),
@@ -1140,7 +1134,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                         onTap: () => Navigator.pop(sheet, 'singleFileBuild')),
                   ],
                   if (widget.readOnly) ...[
-                    if (file['directory'] != true)
+                    if (packable(file))
                       ListTile(
                           leading: const Icon(Icons.android_rounded),
                           title: const Text('打包'),
@@ -1167,6 +1161,8 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                           title: const Text('重置所有示例'),
                           onTap: () => Navigator.pop(sheet, 'sampleResetAll')),
                   ],
+                  // R3-1：详情组分隔
+                  const Divider(height: 1),
                   if (!widget.readOnly) ...[
                     ListTile(
                         leading: const Icon(Icons.link_rounded),
@@ -1177,10 +1173,27 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                         title: const Text('文件详情'),
                         onTap: () => Navigator.pop(sheet, 'details')),
                   ],
+                  // R3-1：危险操作单独一组、放最后、危险色（二次确认在动作处理里）
+                  if (!widget.readOnly) ...[
+                    const Divider(height: 1),
+                    ListTile(
+                        leading: Icon(Icons.delete_outline_rounded,
+                            color: Theme.of(context).colorScheme.error),
+                        title: Text('删除',
+                            style: TextStyle(
+                                color: Theme.of(context).colorScheme.error)),
+                        onTap: () => Navigator.pop(sheet, 'delete')),
+                  ],
+                  // R3-2：底部留白（长菜单不被系统栏压住）
+                  const SizedBox(height: 12),
                 ])))));
     if (!mounted || action == null) return;
     if (action == 'open') {
-      await open(file);
+      if (file['directory'] == true) {
+        navigate(file['path']);
+      } else {
+        await openNativeEditor(file);
+      }
       return;
     }
     if (action == 'run') {
@@ -1287,9 +1300,9 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     final relative = path == widget.root
         ? <String>[]
         : path.substring(widget.root.length + 1).split('/');
-    // 对齐 AI.js Pro MiuixScriptListHost.kt:481-487 ——
+    // 对齐 FusionIDE MiuixScriptListHost.kt:481-487 ——
     // 分隔符用**文本** `›`（原为 chevron 图标），字号 14sp（原为 13）；
-    // 水平内边距 8（原为 4/段），与 AI.js Pro 的 padding(horizontal = 8.dp) 一致。
+    // 水平内边距 8（原为 4/段），与 FusionIDE 的 padding(horizontal = 8.dp) 一致。
     const crumbStyle = TextStyle(fontSize: 14, fontWeight: FontWeight.w500);
     const crumbPadding = EdgeInsets.symmetric(vertical: 14, horizontal: 8);
     return SingleChildScrollView(
@@ -1301,13 +1314,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
               onLongPress: () => copyBreadcrumb(widget.root),
               child: Padding(
                   padding: crumbPadding,
-                  child: Text(
-                      relative.isEmpty
-                          ? widget.title
-                          : widget.readOnly
-                              ? '示例'
-                              : '脚本',
-                      style: crumbStyle))),
+                  child: Text(widget.title, style: crumbStyle))),
           for (var i = 0; i < relative.length; i++) ...[
             const Padding(
                 padding: EdgeInsets.symmetric(vertical: 14),
@@ -1354,7 +1361,9 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                             Column(mainAxisSize: MainAxisSize.min, children: [
                       SwitchListTile(
                           contentPadding: EdgeInsets.zero,
-                          title: const Text('只看项目'),
+                          title: const Text('只看项目（隐藏其它所有文件）'),
+                          subtitle: const Text('开启后所有脚本（.js/.auto）都不会显示',
+                              style: TextStyle(fontSize: 12)),
                           value: onlyProjects,
                           onChanged: (value) => update(() {
                                 onlyProjects = value;
@@ -1386,7 +1395,12 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                           title: const Text('显示隐藏文件'),
                           value: showHidden,
                           onChanged: (value) =>
-                              update(() => showHidden = value))
+                              update(() => showHidden = value)),
+                      if (selected.isEmpty)
+                        const Padding(
+                            padding: EdgeInsets.only(top: 4),
+                            child: Text('至少保留一个分类，否则页面不会显示任何文件',
+                                style: TextStyle(fontSize: 12, color: Colors.red)))
                     ])),
                     actions: [
                       TextButton(
@@ -1401,7 +1415,9 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                           onPressed: () => Navigator.pop(dialog, false),
                           child: const Text('取消')),
                       TextButton(
-                          onPressed: () => Navigator.pop(dialog, true),
+                          // 全不勾时「应用」会得到什么都不显示的页面，且被持久化 ✗
+                          onPressed:
+                              selected.isEmpty ? null : () => Navigator.pop(dialog, true),
                           child: const Text('应用'))
                     ])));
     if (!mounted || result != true) return;
@@ -1414,7 +1430,10 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
   String sampleDescription(Map<String, dynamic> file) {
     final name = (file['name'] ?? '').toString().toLowerCase();
     if (file['directory'] == true) return '文件夹';
+    if (name.endsWith('.node.js') || name.endsWith('.mjs')) return 'Node.js 示例';
     if (name.endsWith('.js')) return 'JavaScript 示例';
+    if (name.endsWith('.auto')) return '录制脚本 · 需要 Root';
+    if (name.endsWith('.xml')) return 'XML 布局 · 可预览';
     if (name.endsWith('.md')) return 'Markdown 文档';
     if (name.endsWith('.json')) return 'JSON 文件';
     if (name.endsWith('.apk')) return '安装包';
@@ -1422,185 +1441,100 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
   }
 
   Widget fileRow(Map<String, dynamic> file) {
-    final directory = file['directory'] == true,
-        project = file['project'] == true;
-    // 示例页在 AI.js Pro 里是**独立一套行组件**，比文件页大一号：
-    //   文件页 MiuixScriptListHost.kt:642/647/656/667/568·573·598·604/692
-    //          → 行 60dp、圆标 44dp(内 24)、名称 16·15sp、次级 12·11sp、缩进 74dp
-    //   示例页 MiuixSampleFragment.kt:277/290/294/299/300/312
-    //          → 行 74dp、圆标 50dp(内 28)、名称 18sp、次级 14sp、缩进 82dp
-    // FileBrowser 只被两处实例化（main.dart:489 脚本页 / :495 示例页），
-    // readOnly 就是示例页的标识（全工程仅 main.dart:499 传 true）。
-    final sample = widget.readOnly;
-    final rowMinHeight = sample ? 74.0 : 60.0;
-    final circleSize = sample ? 50.0 : 44.0;
-    final circleIconSize = sample ? 28.0 : 24.0;
-    final nameFontSize = sample ? 18.0 : 15.0;
-    final infoFontSize = sample ? 14.0 : 11.0;
-    final dividerIndent = sample ? 82.0 : 74.0;
-    final rowPadding = sample
-        ? const EdgeInsets.fromLTRB(18, 6, 8, 6)
-        : const EdgeInsets.fromLTRB(16, 5, 6, 5);
-    // 图标体系对齐高级版文件管理（com.boyai.auma 截图）：
-    //   文件夹 = 实心蓝色圆底 + 白色实心文件夹；项目 = 同一个文件夹底 + 右下角星标角标；
-    //   .js/.mjs 脚本 = code 图标（<>），可运行=绿色圆底、普通文件=近黑圆底；
-    //   其余文件 = 黑色圆底 + 文档图标（白）。
+    final scheme = Theme.of(context).colorScheme;
+    final directory = file['directory'] == true;
+    final project = file['project'] == true;
     final pending = file['pendingSample'] == true;
-    final runnableFile = runnable(file);
-    final color = pending
-        ? const Color(0xff607d8b)
-        : directory
-            ? const Color(0xff2196f3)
-            : runnableFile
-                ? const Color(0xff2e9e5b)
-                : const Color(0xff24272b);
-    final date = modifiedDate(file['modified']);
+    final extension = fileExtension(file);
     final full = file['path']?.toString() ?? '';
+    final date = modifiedDate(file['modified']);
+    final day = date.isEmpty ? '' : date.substring(0, 10);
     final parentPath = full.isEmpty ? '' : File(full).parent.path;
     final relativeParent = parentPath.startsWith('$path/')
-        ? parentPath.substring(path.length + 1)
-        : '';
-    final muted = Theme.of(context).colorScheme.onSurface.withOpacity(.55);
-    final choosing = selecting;
+        ? parentPath.substring(path.length + 1) : '';
     final chosen = selected.contains(full);
-    return Material(
-        color: choosing
-            ? Theme.of(context).colorScheme.primary.withValues(alpha: .10)
-            : Colors.transparent,
-        child: Column(children: [
-          InkWell(
-              onTap: () => selecting ? toggleSelection(file) : open(file),
-              onLongPress: () => selecting
-                  ? toggleSelection(file)
-                  : (widget.readOnly ? itemMenu(file) : startSelection(file)),
-              child: ConstrainedBox(
-                  constraints: BoxConstraints(minHeight: rowMinHeight),
-                  child: Padding(
-                      padding: rowPadding,
-                      child: Row(children: [
-                        SizedBox(
-                            width: circleSize,
-                            height: circleSize,
-                            child: Stack(clipBehavior: Clip.none, children: [
-                              Container(
-                                  width: circleSize,
-                                  height: circleSize,
-                                  decoration: BoxDecoration(
-                                      color: color, shape: BoxShape.circle),
-                                  child: Icon(
-                                      pending
-                                          ? Icons.cloud_download_outlined
-                                          : directory
-                                              ? Icons.folder_rounded
-                                              : runnableFile
-                                                  ? Icons.code_rounded
-                                                  : Icons.description_outlined,
-                                      color: Colors.white,
-                                      size: circleIconSize)),
-                              if (project)
-                                Positioned(
-                                    right: -1,
-                                    bottom: -1,
-                                    child: Container(
-                                        padding: const EdgeInsets.all(1),
-                                        decoration: BoxDecoration(
-                                            color: Theme.of(context)
-                                                .colorScheme
-                                                .surface,
-                                            shape: BoxShape.circle),
-                                        child: const Icon(Icons.star_rounded,
-                                            size: 15,
-                                            color: Color(0xffffb300)))),
-                            ])),
-                        const SizedBox(width: 14),
-                        Expanded(
-                            child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                              Text(file['name'],
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(fontSize: nameFontSize)),
-                              if (search.isNotEmpty &&
-                                  relativeParent.isNotEmpty)
-                                Text(relativeParent,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                        fontSize: infoFontSize, color: muted)),
-                              // 对齐 AI.js Pro 的 res/values/strings.xml：
-                              //   text_file_modified = "%1$s\n修改于 %2$s"  → 第 2 行是**大小**
-                              //   text_directory_modified = "文件夹\n修改于 %1$s"
-                              // 原实现第 2 行放的是类型名（fileType），且文件行会丢掉大小语义。
-                              // 类型名改由左侧圆标图标表达（与原实现一致）。
-                              if (pending) ...[
-                                Text(pendingSampleText(file),
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                        fontSize: infoFontSize, color: muted)),
-                                if (downloadFraction(file) != null)
-                                  Padding(
-                                      padding: const EdgeInsets.only(
-                                          top: 5, right: 16),
-                                      child: LinearProgressIndicator(
-                                          value: downloadFraction(file),
-                                          minHeight: 3))
-                              ] else if (sample)
-                                Text(sampleDescription(file),
-                                    style: TextStyle(
-                                        fontSize: infoFontSize, color: muted))
-                              else ...[
-                                Text(
-                                    directory
-                                        ? '文件夹'
-                                        : formatSize(file['size']),
-                                    style: TextStyle(
-                                        fontSize: infoFontSize, color: muted)),
-                                if (date.isNotEmpty)
-                                  Text('修改于 $date',
-                                      style: TextStyle(
-                                          fontSize: infoFontSize, color: muted))
-                              ]
-                            ])),
-                        if (selecting)
-                          Padding(
-                              padding: const EdgeInsets.only(right: 12),
-                              child: Icon(
-                                  chosen
-                                      ? Icons.check_circle
-                                      : Icons.radio_button_unchecked,
-                                  size: 22,
-                                  color: choosing
-                                      ? Theme.of(context).colorScheme.primary
-                                      : Theme.of(context).colorScheme.outline))
-                        else if (pending)
-                          pendingSampleAction(file)
-                        else ...[
-                          if (runnable(file) || project)
+    final subtitle = pending ? pendingSampleText(file)
+        : widget.readOnly ? sampleDescription(file)
+        : directory ? (day.isEmpty ? '文件夹' : '更新于 $day')
+        : [fileType(file), formatSize(file['size']), if (day.isNotEmpty) day].join(' · ');
+    final shape = BorderRadius.circular(15);
+    return Padding(
+        padding: EdgeInsets.symmetric(horizontal: project ? 12 : 6, vertical: project ? 4 : 0),
+        child: Material(
+            color: chosen ? scheme.primary.withValues(alpha: .10)
+                : project ? scheme.primary.withValues(alpha: .035) : Colors.transparent,
+            shape: RoundedRectangleBorder(borderRadius: shape,
+                side: project ? BorderSide(color: scheme.primary.withValues(alpha: .15)) : BorderSide.none),
+            child: InkWell(
+                borderRadius: shape,
+                onTap: () => selecting ? toggleSelection(file) : open(file),
+                onLongPress: () => selecting ? toggleSelection(file)
+                    : (widget.readOnly ? itemMenu(file) : startSelection(file)),
+                child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 76),
+                    child: Padding(
+                        padding: EdgeInsets.fromLTRB(project ? 12 : 10, 12, 2, 12),
+                        child: Row(children: [
+                          WorkspaceFileIcon(file: file),
+                          const SizedBox(width: 12),
+                          Expanded(child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Row(children: [
+                                  Expanded(child: Text(browserFileName(file),
+                                      maxLines: 1, overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(fontSize: 15, height: 1.3,
+                                          fontWeight: project ? FontWeight.w600 : FontWeight.w500,
+                                          color: scheme.onSurface))),
+                                  if (project) ...[
+                                    const SizedBox(width: 6),
+                                    const WorkspaceTag('项目')
+                                  ]
+                                ]),
+                                const SizedBox(height: 5),
+                                Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(fontSize: 11, height: 1.35,
+                                        color: scheme.onSurfaceVariant)),
+                                if (search.isNotEmpty && relativeParent.isNotEmpty)
+                                  Padding(padding: const EdgeInsets.only(top: 3),
+                                      child: Text(relativeParent, maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(fontSize: 10, color: scheme.onSurfaceVariant))),
+                                if (pending && downloadFraction(file) != null)
+                                  Padding(padding: const EdgeInsets.only(top: 7, right: 10),
+                                      child: LinearProgressIndicator(value: downloadFraction(file), minHeight: 3))
+                              ])),
+                          const SizedBox(width: 4),
+                          if (selecting)
+                            Padding(padding: const EdgeInsets.symmetric(horizontal: 12),
+                                child: Icon(chosen ? Icons.check_circle : Icons.radio_button_unchecked,
+                                    size: 22, color: scheme.primary))
+                          else if (pending) pendingSampleAction(file)
+                          else ...[
+                            if (editable(file))
+                              ActionIcon(
+                                  tooltip: '${widget.readOnly ? '查看源码' : '编辑'}：${file['name']}',
+                                  width: 40, height: 48,
+                                  icon: Icon(Icons.edit_outlined, size: 19, color: scheme.onSurfaceVariant),
+                                  onPressed: () => openNativeEditor(file)),
+                            if (runnable(file) || project)
+                              ActionIcon(
+                                  tooltip: '${project ? '运行项目' : extension == 'xml' ? '预览布局' : '运行'}：${file['name']}',
+                                  width: 44, height: 48,
+                                  icon: Container(width: 32, height: 32,
+                                      decoration: BoxDecoration(
+                                          color: scheme.primary.withValues(alpha: .10),
+                                          borderRadius: BorderRadius.circular(10)),
+                                      child: Icon(extension == 'xml' ? Icons.visibility_outlined : Icons.play_arrow_rounded,
+                                          size: 21, color: scheme.primary)),
+                                  onPressed: running.contains(file['path']) ? null : () => run(file)),
                             ActionIcon(
-                                tooltip:
-                                    '${project ? '运行项目' : '运行'}：${file['name']}',
-                                height: 48,
-                                icon: const Icon(Icons.play_arrow_rounded,
-                                    size: 27),
-                                onPressed: running.contains(file['path'])
-                                    ? null
-                                    : () => run(file)),
-                          ActionIcon(
-                              tooltip: '更多操作：${file['name']}',
-                              height: 48,
-                              icon:
-                                  const Icon(Icons.more_vert_rounded, size: 24),
-                              onPressed: () => itemMenu(file))
-                        ]
-                      ])))),
-          Divider(
-              height: 1,
-              thickness: .5,
-              // 示例页缩进 82dp（MiuixSampleFragment.kt:312），文件页 74dp
-              indent: dividerIndent)
-        ]));
+                                tooltip: '更多操作：${file['name']}', width: 36, height: 48,
+                                icon: Icon(Icons.more_vert_rounded, size: 21, color: scheme.onSurfaceVariant),
+                                onPressed: () => itemMenu(file))
+                          ]
+                        ]))))));
   }
 
   Widget selectionBar() => Padding(
@@ -1752,6 +1686,28 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                           setOptions(options.copyWith(regex: value)))
                 ])
               ])),
+        // 分类筛选生效时给一条常驻、可点的提示（用户反馈：筛掉 .js 后页面上毫无线索 ✗）
+        if (!options.allCategories)
+          Container(
+            width: double.infinity,
+            color: Theme.of(context).colorScheme.surfaceContainerHighest,
+            padding: const EdgeInsets.fromLTRB(12, 2, 4, 2),
+            child: Row(children: [
+              Expanded(
+                  child: Text(
+                      '已按分类筛选：当前 ' +
+                          visible.length.toString() +
+                          ' / ' +
+                          (files ?? []).length.toString() +
+                          ' 项（点右侧可恢复）',
+                      style: const TextStyle(fontSize: 12))),
+              TextButton(
+                  onPressed: () => setOptions(options.copyWith(
+                      filter: 'all',
+                      categories:
+                          BrowserOptions.categoryNames.keys.toList())),
+                  child: const Text('显示全部'))
+            ])),
         Expanded(
             child: error != null
                 ? Center(
@@ -1774,7 +1730,8 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                             key: ValueKey('directory-$path'),
                             controller: scroll,
                             physics: const AlwaysScrollableScrollPhysics(),
-                            padding: const EdgeInsets.only(bottom: 88),
+                            // task-151：底部要留出 FAB + 16（原 88 会让最后一行被 FAB 压住 ✗）
+                  padding: const EdgeInsets.only(bottom: 120),
                             itemCount: visible.isEmpty ? 1 : visible.length,
                             itemBuilder: (_, index) => visible.isEmpty
                                 ? Padding(
@@ -1793,7 +1750,11 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
             child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 onTap: () => setState(() => createExpanded = false),
-                child: Container(color: Colors.black.withOpacity(.04)))),
+                child: Container(
+                    // C2（task-154）：深色主题下「黑 4% 叠在深色上」≈ 看不见 ✗ ⇒ 按主题取色
+                    color: Theme.of(context).brightness == Brightness.dark
+                        ? Colors.white.withValues(alpha: .08)
+                        : Colors.black.withValues(alpha: .04)))),
       if (createExpanded)
         Positioned(
             right: 16,
@@ -1934,7 +1895,10 @@ class _WorkspaceNameDialogState extends State<_WorkspaceNameDialog> {
                       style: TextStyle(fontSize: 12))),
             if (widget.chooseEngine)
               DropdownButtonFormField<String>(
-                  value: engine,
+                  // task-151：`value:` 已废弃；用 initialValue + 按引擎换 key ⇒ 引擎变化时重建，
+                  // 行为与原来的受控 value 等价（analyze 归零）。
+                  key: ValueKey('script-engine-$engine'),
+                  initialValue: engine,
                   decoration: const InputDecoration(labelText: '脚本引擎'),
                   items: const [
                     DropdownMenuItem(value: 'rhino', child: Text('Rhino')),

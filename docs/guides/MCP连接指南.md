@@ -2,13 +2,15 @@
 
 <a id="rik"></a>
 
-本文对应 **dev-1251+**。
+本文对应 **dev-1251+**；文件/APK 工具一节对应 **dev-1326**，验证和发布状态见[本轮验收](../reports/2026-11-03_MCP对齐实现进度.md)。
 
 **dev-1257 起**：MCP 新增 `search_api_docs` / `read_api_doc`，与 App「API 文档」共用离线索引。更新后在客户端重新连接/刷新工具列表，即可让 AI 先查接口、参数和示例再写代码。
 
-**dev-1294 起**：Node 节点 API 增加快照完整性/分页与跨布局身份（`accessibility.snapshotInfo()`、`accessibility.treePage(limit[,cursor][,{signal}])`、`select(...).findPage(...)`、`node.token/generation/isStale()`），Java 反射 varargs 与 QuickJS `ui.inflate` 亦有变化。这些是脚本侧 API，**没有新增 MCP 工具**；`ui_find` / `ui_node_action` / `ui_input` 仍是固定定位子集，要分页/身份请用 `run_script`（engine=nodejs）。详见 [Node24 控件选择器 API](Node24控件选择器API.md)「dev-1294 新增」、[API 参考](API_REFERENCE.md) §9.1 与 App 内 `learn_autojs_skill` 返回的 MCP 使用说明「dev-1294 后的节点 API 变化」。
+**dev-1294 起**：Node 节点 API 增加快照完整性/分页与跨布局身份（`accessibility.snapshotInfo()`、`accessibility.treePage(limit[,cursor][,{signal}])`、`select(...).findPage(...)`、`node.token/generation/isStale()`），Java 反射 varargs 与 QuickJS `ui.inflate` 亦有变化。这些是脚本侧 API，**没有新增 MCP 工具**；`ui_find` / `ui_node_action` / `ui_input` 仍是固定定位子集，要分页/身份请用 `run_script`（engine=nodejs）。详见 [Node24 控件选择器 API](Node24控件选择器API.md)「dev-1294 新增」、[API 参考](API_REFERENCE.md) §9.1 与 App 内 `learn_aijspro_skill` 返回的 MCP 使用说明「dev-1294 后的节点 API 变化」。
 
-> 2026-10-31 在设备 dev-1294 上实测 `tools/list`：共 **69 个名称**（60 个规范工具 + 9 个高级版别名），与 dev-1257 记录的 68（59+9）不同；**数量以客户端实际 `tools/list` 为准**，本文只作参考。附带说明：dev-1294 后 Node UI 仍有多项已知问题未修（如 `setOnClickListener` 不回调），见 [API 参考的 Node UI 已知问题表](API_REFERENCE.md)。
+> **2026-11-02 在设备 dev-1314 上实测 `tools/list`：共 128 个名称（119 个规范工具 + 9 个高级版别名）**，新增「文件与 APK 工具」60 个（`toolkit_status`、`file_*`、`zip_*`、`apk_*`），全部由 AI.js Pro 本地实现、不依赖 MT；早先 dev-1294 记录为 69（60+9）。**数量以客户端实际 `tools/list` 为准**。工具进程与主/脚本进程隔离；ELF 指令分析在原生库可用时用 Capstone 5.0.6 覆盖 AArch64/ARM/Thumb/x86/x86-64，原生库不可用时只回退有界 AArch64 子集。附带说明：Node UI 仍有多项已知边界，见 [API 参考的 Node UI 已知问题表](API_REFERENCE.md)。
+>
+> **2026-11-03 dev-1326验收及LAN发布**：Java有界正则、AES/ZipCrypto、签名元数据、资源逐项预算、四架构补丁、工作流及分页已更新。597项App回归、双端57方法各80调用、20项扩展、80MiB流程及拒绝/原子性真机通过；实际工具仍128名称。小米8已装1326，同SHA原包已发局域网，PC/MI8完整下载通过；细节以验收报告为准。
 
 > 同一台手机上用 Rikkahub / Rikk 连接：直接用本机地址 `http://127.0.0.1:8765/mcp`，见下文 [Rikkahub 配置示例](#rik)。目标：让电脑上的 MCP 客户端连接到手机的 AI.js Pro，在电脑上列脚本、跑脚本、读日志、控制手机界面。
 
@@ -38,7 +40,7 @@
 | 局域网地址 `http://<手机IP>:8765/mcp` | 电脑和手机在同一 WiFi，推荐 |
 | 本机地址 `http://127.0.0.1:8765/mcp` | USB 连接，先执行 `adb forward tcp:8765 tcp:8765` |
 
-MCP 服务当前**免访问令牌**；端点固定为 `POST /mcp`，JSON-RPC 2.0。
+MCP 使用 Streamable HTTP 和 JSON-RPC 2.0。`/mcp` 是全量地址。日常用脚本、日志和 API 文档时，将原地址末尾改成 `/mcp/core` 即可，IP、端口和服务权限一致。切换后重连并刷新工具列表，同一个会话只启用其中一个地址。 [轻量连接与分段读取](MCP_COMPACT_DISCOVERY.md)
 
 ![MCP 地址页](images/mcp-guide-2-url.png)
 
@@ -107,7 +109,7 @@ http://127.0.0.1:8765/mcp
 2. 名称填 `aijspro`，传输类型选 **Streamable HTTP**。
 3. 服务器地址填 `http://127.0.0.1:8765/mcp`（端口以 AI.js Pro 页面实际显示为准）。
 4. 打开 **启用**，点 **保存**。
-5. 回到 MCP 列表，看到 `aijspro`、**Connected** 且工具已加载即连接成功；dev-1257 记录为 **68 个名称**，2026-10-31 在 dev-1294 实测为 **69 个名称**（60 规范 + 9 别名），以 `tools/list` 为准。
+5. 回到 MCP 列表，看到 `aijspro`、**Connected** 且工具已加载即连接成功；2026-11-02 在 dev-1314 实测为 **128 个名称**（119 规范 + 9 别名，含新增的 60 个文件与 APK 工具），以 `tools/list` 为准。
 
 ![Rikkahub 新建 aijspro（红色备注）](images/rik-settings-red.jpg)
 
@@ -127,14 +129,14 @@ http://127.0.0.1:8765/mcp
 
 ### 使用链接
 
-- 在 Rikkahub 中调用 `learn_autojs_skill` 获取完整工具说明；
+- 在 Rikkahub 中调用 `learn_aijspro_skill` 获取工具说明目录（**旧名 `learn_autojs_skill` / `learnAutoJsSkill` 仍兼容**；默认只回目录，见下一节）；其末尾附带「MCP 实战要点」（冷进程/dlopen 粘住、terminal 大输出轮询、借目标 App 解密函数的外部进程流程、坑表），逆向/解密类任务先读这一节；
 - 调 `get_status` / `list_engines` 检查手机端状态；
 - 用 `run_script` 时加 `wait: true` 获取真实输出和错误；
 - 设备工具（`get_ui_layout` / `capture_screen` / `ui_*` / `app_*`）需要 AI.js Pro 无障碍服务。
 
 ## 六、确认连接成功
 
-客户端连接后，先调用 `learn_autojs_skill`，再调用：
+客户端连接后，先调用 `learn_aijspro_skill`，再调用：
 
 - `get_status`：确认 `scriptRoot`、MCP 服务、当前任务状态；
 - `list_engines`：确认 Rhino / QuickJS / Node24 可用；
@@ -143,8 +145,17 @@ http://127.0.0.1:8765/mcp
 - `run_script`（`wait:true`）：运行脚本并拿真实输出；
 - `get_mcp_log` / `read_apk_logs`：查日志。
 
-连接正常时 `tools/list` 会返回当前公开工具（dev-1257 记录为 59 个规范工具 + 9 别名 = 68 个名称；2026-10-31 在 dev-1294 实测为 60 + 9 = 69 个名称，实际以客户端显示为准），分为：状态与诊断、脚本与执行、工作区、引擎与 API、设备与无障碍、终端与构建、悬浮窗、示例与帮助。
+连接正常时 `tools/list` 会返回当前公开工具（2026-11-02 在 dev-1314 实测为 119 个规范工具 + 9 别名 = 128 个名称，实际以客户端显示为准；本轮未重新计数），分为：状态与诊断、脚本与执行、工作区、引擎与 API、设备与无障碍、终端与构建、悬浮窗、示例与帮助、文件与 APK 工具。文件/APK 工具在独立 `:tools` 进程执行，APK 采用不可变快照 + 编辑会话；ELF 指令分析和补丁的当前源码行为见下文第九节，完整说明见 App 内 MCP 指南「文件与 APK 工具」一节。
 
+### 指南按章节读取
+
+`learn_aijspro_skill` 默认返回章节目录和摘要。按任务选一节，需要离线保存完整指南时再读全文。
+
+- **取单节**：传 `section=<标题关键词>`（例：`section=截屏` / `section=权限` / `section=终端`）⇒ 只回该节全文，**单节 ≤12KB**；
+- **取全文**：确实需要时才 `section=all`（**慎用**）；
+- 文档正文从 `structuredContent.data.text` 读取；使用旧连接地址的客户端也可按原方式读取 `content[0].text`。
+- 逆向任务走另一条同源入口：`reverse_guide({topic:"index"})` 取章节清单 → `topic=<section-id>` 逐节读（分页用 `nextOffset`）；
+- **旧名兼容**：`learn_autojs_skill` 与 `learnAutoJsSkill` **仍可用**（服务端按别名映射到 `learn_aijspro_skill`），新连接请用新名。
 ## 七、常见问题
 
 ### 电脑打不开地址
@@ -178,12 +189,26 @@ MCP 当前免令牌，任何能访问该端口的设备都能控制脚本和部�
 | 脚本与执行 | `list_scripts`、`read_script`、`search_scripts`、`continue_result`、`run_script`、`check_syntax`、`list_executions`、`get_execution`、`wait_execution`、`stop_script`、`stop_all_scripts` |
 | 工作区 | `workspace_*`（open/list/read/write/delete/diff/request_apply/mkdir/cancel/cleanup） |
 | 引擎与 API | `list_engines`、`list_engine_api`、`probe_engine_api`、`engine_api_diff`、`call_engine_api` |
-| 设备与无障碍 | `get_ui_layout`、`capture_screen`、`ui_*`、`app_*`、`apk_*` |
-| 终端与构建 | `terminal_exec/read/write/stop/list`、`get_build_tools` |
+| 设备与无障碍 | `get_ui_layout`、`capture_screen`、`ui_*`、`app_*`、`apk_install`、`apk_uninstall` |
+| 终端与构建 | `terminal_exec/read/write/stop/list`、`shell_rish`、`get_build_tools` |
 | 悬浮窗 | `list_overlays`、`close_overlays` |
-| 示例与帮助 | `search_api_docs`、`read_api_doc`、`list_samples`、`read_sample`、`learn_autojs_skill` |
+| 示例与帮助 | `search_api_docs`、`read_api_doc`、`list_samples`、`read_sample`、`learn_aijspro_skill`（旧名 `learn_autojs_skill`/`learnAutoJsSkill` 兼容） |
+| 文件与 APK 工具 | `toolkit_status`、`file_*`、`zip_*`、APK 快照/会话/读取/编辑/搜索/DEX/资源/ELF/构建/签名元数据（`apk_workspace_*` 等；`apk_install/uninstall` 属设备类） |
 
-## 九、相关文档
+## 九、文件与 APK 工具（dev-1326）
+
+> 参数以当前设备 `tools/list` 的 inputSchema 和工具返回为准；不同版本可能有差异。验收覆盖场景和能力上限见报告。
+
+- **工作流**：`toolkit_status` → `apk_list_available_apks` → `apk_workspace_open`（已有 APK 上下文用 `aijs://current-apk` 取回，没有上下文先按实际路径打开；已保存工作区用 `aijs://workspace/<id>` 且 `temporary=false`）→ `apk_session_create` → 读取/搜索 → 修改 → `apk_session_check(runBuildChecks=true)` → `apk_build`。会话只改写时复制副本，源 APK 不变；构建默认不签名，`sign=true` 用本机 AI.js Pro 身份重签并移除原签名。
+- **分页/陈旧**：列表、搜索、DEX、native、资源 xref 按类型分页（APK列表/DEX大纲最多1000、native列表500，其余列表200），返回 `nextCursor` 后用 `apk_continue` 续页；游标 5 分钟过期并绑定会话 revision，编辑后必须重查。例外：`apk_dex_list_classes`/`apk_dex_list_methods` 的 `nextCursor` 是原工具 cursor，回传原工具的 `cursor`（同过滤条件、同 workspace/session/revision），不能传给 `apk_continue`；`apk_job_list` 的 `jobs1-` cursor 也只属于它自己。语义编辑用 `targetVersion`；`apk_edit_text` 新建目标用 `targetVersion="missing"` + 单个 `write_target`；字节/原生补丁用 `expectedHex`/`expectedText` 防旧写。
+- **搜索/正则**：`apk_search` 覆盖 ZIP/AXML/资源/DEX（类、字段、方法、字符串）/Smali/native。`queryType=regex` 是 Java `java.util.regex`（支持环视/反向引用），每个 matcher 默认 750ms、最多 8,000,000 次字符访问；文件搜索总预算 3 秒、APK 搜索 8 秒，搜索超预算会标记部分结果/跳过范围；不能返回部分结果的操作报 `REGEX_BUDGET_EXCEEDED`。`includeMatchOffsets` 为 Java UTF-16 偏移，`snippetMaxChars=0` 关闭预览。
+- **ZIP**：读取支持 ZipCrypto/AES，写入只生成 AES-256 或明文，加密条目密码必填。`zip_test` 才做完整 CRC/HMAC 校验，`zip_read_*` 只是预览。预算为 50,000 条目/512MiB 校验或解压、250:1 压缩比（256KiB 阈值）、2GiB 创建/更新；`zip_list` 游标 30 分钟过期。
+- **签名**：`apk_read_signature` 与构建结果的 `signatureSummary` 只读取 V1/V2/V3/V3.1 证书与方案元数据，`verified` 始终为 false；工作区打开摘要只给 present/schemes/certificateCount。不做密码学验签、证书链信任或内容摘要核对，不保证可安装、可升级或未被篡改。解析失败时 `available=false`，详情见 `warnings`。
+- **资源**：`apk_resource_read` 每批 1..200 项，`variant` 默认 `default`；`maxValueChars` 默认 4096、`maxValueXmlChars` 默认 32768、`maxItemsPerValue` 默认 50、`resolveDepth` 0..1。单项错误不丢其他结果；`valueXml` 超预算返回 null，不能写回半截 XML；`resolveDepth=1` 只解析一级直接引用。
+- **原生**：Capstone 5.0.6 原生库可用时解码 AArch64/ARM/Thumb/x86/x86-64，不可用时回退有界 AArch64 子集；未知指令标 `decoded=false`。指令补丁支持四架构小端等长补丁，内置汇编器仅覆盖 AArch64 常见子集，其余/复杂形式需可选 clang（应用终端 `aijs-toolchain install cpp`）；字符串增长只利用已有 NUL/空格 padding，不改长度/指针/重定位。
+- **上限**：APK 快照 512MiB/总量 1GiB、16 个工作区、每工作区 8 会话、2000 变更条目/512MiB、单条分析 64MiB、文本 10MiB、响应 24MiB。旧 `mt_*` 名称只是 dispatch 别名，规范名是 `apk_*`；公开 URI 使用 `aijs://`。
+
+## 十、相关文档
 
 - [MCP 手机终端与编译入口](../reports/2026-10-25_MCP手机终端与编译入口.md)
 - [MCP 无障碍 UI 自动化](../reports/2026-10-25_MCP无障碍UI自动化.md)

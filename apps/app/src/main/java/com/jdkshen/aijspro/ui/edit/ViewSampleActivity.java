@@ -23,6 +23,8 @@ import com.stardust.autojs.execution.ScriptExecution;
 import com.jdkshen.aijspro.R;
 import com.jdkshen.aijspro.autojs.AutoJs;
 import com.jdkshen.aijspro.model.sample.SampleFile;
+import com.jdkshen.aijspro.model.sample.SampleFiles;
+import com.jdkshen.aijspro.model.script.ScriptFile;
 import com.jdkshen.aijspro.model.script.Scripts;
 import com.jdkshen.aijspro.ui.BaseActivity;
 import com.jdkshen.aijspro.ui.common.ScriptOperations;
@@ -40,6 +42,8 @@ import io.reactivex.annotations.NonNull;
 import io.reactivex.functions.Consumer;
 
 import com.stardust.pio.PFiles;
+
+import java.io.File;
 
 import static com.jdkshen.aijspro.model.script.Scripts.ACTION_ON_EXECUTION_FINISHED;
 import static com.jdkshen.aijspro.model.script.Scripts.EXTRA_EXCEPTION_MESSAGE;
@@ -114,8 +118,13 @@ public class ViewSampleActivity extends AppCompatActivity implements OnActivityR
     }
 
     void run() {
+        File file = SampleFiles.materialize(this, mSample.getPath());
+        if (file == null) {
+            Snackbar.make(mView, R.string.text_file_not_exists, Snackbar.LENGTH_LONG).show();
+            return;
+        }
         Snackbar.make(mView, R.string.text_start_running, Snackbar.LENGTH_SHORT).show();
-        mScriptExecution = Scripts.INSTANCE.run(mSample.toSource());
+        mScriptExecution = Scripts.INSTANCE.run(new ScriptFile(file));
     }
 
     void edit() {

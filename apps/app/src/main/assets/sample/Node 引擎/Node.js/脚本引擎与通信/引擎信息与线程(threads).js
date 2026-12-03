@@ -2,9 +2,8 @@
 // 引擎信息与线程(threads)
 // engines.myEngine()/all() 读引擎信息；threads.start 在独立 Worker 堆计算并通过 join 取回结果。
 const files = require('files');
-const OUT = '/sdcard/脚本/_nodeapi_probe_/09_engines_threads.json';
+const OUT = require('path').join(__dirname, '09_engines_threads.json');
 function writeResult(value) {
-    try { files.mkdir('/sdcard/脚本/_nodeapi_probe_'); } catch (ignored) { }
     try { files.write(OUT, JSON.stringify(value)); } catch (error) { console.error('写结果失败：', error); }
     console.log(JSON.stringify(value));
 }

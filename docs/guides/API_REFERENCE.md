@@ -97,7 +97,7 @@ const shell = require('shell');
 const n = await shell.exec('echo ok', {timeout: 5000});
 console.log(n.code, n.result, n.error);
 ```
-- Node 当前 `shell.checkAccess()`/`isRootAvailable()` 直接返回 `false`，`shell.Tap`/`KeyEvent` 兼容入口没有真正 root 通道（`Tap.tap`/`KeyEvent.keyCode` 会抛“需要 root”），root/adb 分支尚未接通；内置示例里这些分支不能当作已验证。Rhino/QuickJS 的 root/Shizuku 能力按各自宿主实现，QuickJS 支持 `shizuku`。shell 以应用 UID 运行，超时只保证终止同组进程，不是完整沙箱。
+- Node 的 `shell.checkAccess()`/`isRootAvailable()` 仍返回false，Tap/KeyEvent及root_automator的root/adb边界未因本次改变；新增的是三引擎统一Shizuku命令通道。普通shell默认应用UID，显式`shizuku.shell()`或`{shizuku:true}`走已授权后端；root与shizuku不能同时开启。
 
 ### 3.4 threads / timers
 ```js
@@ -197,6 +197,7 @@ img.recycle(); tpl.recycle(); cap.stop();
 - Node `media_projection` 一次 job 只能成功建立一次投影会话（`Session.mUsed` 对齐）；拒绝/超时可重试，`stop()` 后 `nextImage()` 会 reject。`accessibility.takeScreenshot({maxWidth,maxHeight})` 是另一条无障碍截图路径，不占用录屏会话。
 - Node `Image` 是句柄：`id/width/height/pixel()/recycle()/close()/isRecycled()`；回收后访问抛错，重复回收返回 true。`findImageSync`/`findColorSync` 等同步版会阻塞，优先用异步版。`readImage`/`writeImage` 相对路径按脚本目录，`files` 相对路径按工程工作目录。
 - OCR：Node `createOCR`/`detect` 是 Promise，`release()` 是同步 boolean；Rhino/QuickJS 的 `$ocr.create`/`detect`/`release` 全部同步。MLKit 是内置离线中文；`ppocr` 参数只在 ppocr 后端生效，PP-OCR 资源受 ABI/打包约束。
+- **OCR 后端怎么选（2026-11-22 同帧实测，K40）**：同一帧上 `mlkit` 比 `ppocr` 快 **1.5–2.5x**（quickjs 268 vs 675 ms、rhino 499 vs 764 ms、nodejs 593 vs 880 ms），且返回更多行/字符；但两者**文字粒度不同**（mlkit 行更细），要吃逐行 bbox 的旧逻辑先对拍。`mlkit` 上把输入缩到 0.5 再识别约再省 32%（字符数不降、行数约 86%），`ppocr` 对输入尺寸不敏感（压尺寸收益 <15%）。ROI 裁剪在两个后端都会丢内容，除非目标区域已知。实测细节见 [落地报告](../reports/2026-11-22_架构建议落地_引擎对拍与组件一致性.md)。
 - YOLO：当前只支持 `backend:'opencv'`；Node `load({model|modelPath|modelAsset, labels, inputSize, threads})`，Rhino/QuickJS 主要用 `model`（也支持 `asset://`）；`detector.detect(image,{confidence,nms,region})` 返回含 `classId/label/score/bounds`（可选 `keypoints`）的数组。Node 用完 `release()/close()`，Rhino/QuickJS 用 `close()`；Node `yolo` 是同步宿主调用，`region` 会 clamp 到帧内。
 - 权限：MediaProjection 需系统录屏授权（每次会话），无障碍截图需无障碍服务，模型/模板读取需文件权限；不要把“有 API”当成“已拿到授权”。
 
@@ -302,7 +303,7 @@ const loader = host.runtime.getAndroidClassLoader();
 
 ### 9.1 Node UI 已知问题状态（dev-1297 真机复测，2026-10-31）
 
-来源：设备 `192.168.10.4` 上 `chess-auto/docs/已知问题.md` 第 2 章 / 第 2.15 节与 `chess-auto/node-port/ui/README.md` 第 6 章（Redmi 2602BRT18C / Android 16 / 宿主 dev-1294 实测）。**dev-1297 已完成代码修复并在 MI8 真机复测**；详见 [Node UI 事件与视图树修复](2026-10-31_NodeUI事件与视图树修复dev-1297.md)。
+来源：设备 `192.168.10.4` 上 `chess-auto/docs/已知问题.md` 第 2 章 / 第 2.15 节与 `chess-auto/node-port/ui/README.md` 第 6 章（Redmi 2602BRT18C / Android 16 / 宿主 dev-1294 实测）。**dev-1297 已完成代码修复并在 MI8 真机复测**；详见 [Node UI 事件与视图树修复](../reports/2026-10-31_NodeUI事件与视图树修复dev-1297.md)。
 
 | 编号 | 现象 | dev-1294 实测状态 | 依据 |
 | --- | --- | --- | --- |
@@ -327,7 +328,7 @@ const loader = host.runtime.getAndroidClassLoader();
 
 **MCP 侧独立待办**（与本表不是同一实现）：`ui_input` 曾把待写入文本混进节点查找条件，代码未改，仍按“待修/待验”记录；见 [听海 Node UI 兼容修复](../reports/2026-10-26_听海NodeUI兼容修复.md)。
 
-> dev-1297 的 MI8 复测结论见 [修复报告](2026-10-31_NodeUI事件与视图树修复dev-1297.md)；chess-auto 设备（192.168.10.4）尚未安装 dev-1297，需要用户侧复测。
+> dev-1297 的 MI8 复测结论见 [修复报告](../reports/2026-10-31_NodeUI事件与视图树修复dev-1297.md)；chess-auto 设备（192.168.10.4）尚未安装 dev-1297，需要用户侧复测。
 
 **源码依据**
 - 引擎选择：`modules/engine/src/main/java/com/stardust/autojs/script/JavaScriptSource.java`（指令与优先级）；`Node24JavaScriptEngine.java`（60s/10min、feature 推断）。
@@ -337,9 +338,142 @@ const loader = host.runtime.getAndroidClassLoader();
 - Node 图像/OCR/YOLO：`node24/prelude.js`（image 2520–4036、accessibility 4472–4496、projection 4502–4665）；`node24/modules/ocr.js`；`node24/modules/floating_window.js`；`node24/modules/plugins.js`。
 - 三引擎公共层：`modules/common-api.js`、`common-lang.js`、`__http__.js`、`__threads__.js`、`__events__.js`、`__engines__.js`、`__images__.js`、`__ocr__.js`、`__yolo__.js`、`__touch__.js`、`__selector__.js`、`__ui__.js`。
 - MCP：`apps/app/src/main/assets/mcp/AIjs-MCP-Guide.md`、`docs/guides/MCP连接指南.md`、`docs/reports/2026-10-25_MCP手机终端与编译入口.md`。
-- 类型声明（仅作对照，不等于运行时实现）：`flutter-payload-base/assets/flutter_assets/assets/project_templates/nodejs/node_modules/@autojs/types-pro9/libautojs9.d.ts`。
+- 类型声明（仅作对照，不等于运行时实现）：`@autojs/types-pro9` 的 `libautojs9.d.ts`；
+  旧副本 `flutter-payload-base/assets/flutter_assets/assets/project_templates/…` 已于 2026-11-06 清理（新 Flutter 管线不消费该目录，需要时从上游包取）。
 
 **未确认/未验证项**
 - QuickJS 的 HTTP/continuation 细节、部分高级模块的 Promise/回调差异未逐项实测；本文只写能从当前源码确认的形状。
 - Node 的 `$java.loadDex` 只存在于类型声明，运行时请用 `host.runtime.loadDex`，等待后续版本是否补齐。
 - Rhino/QuickJS 的 `threads`/`shell` 在 inrt/独立打包 APK 中的行为未逐项验证；Node `ui.Activity` 的完整 Pro 控件/自定义 View/多窗口/系统栏等价性也未全部验收。
+
+## Shizuku 三引擎与内置命令
+
+需要运行中的Shizuku/Sui，并为当前实际包名授权。独立APK是单独应用，不能继承主App授权。主进程、脚本进程和Node池各自通过官方多进程接口取得Binder；`isAvailable()`表示连接，不能替代权限检查。
+
+| 接口 | 参数 / 返回 |
+| --- | --- |
+| `shizuku.isAvailable()` | boolean；是否已连接。在工作线程首次调用可短暂等待连接，主线程不等待 |
+| `shizuku.hasPermission()` | boolean；当前进程是否可使用授权后端 |
+| `shizuku.getState()` | `{sdkSupported,binderAlive,permissionGranted,backendUid,serverVersion,processName,lastError}`；未知为null，backendUid通常2000或0，serverVersion是协议版本 |
+| `shizuku.requestPermission(timeout?)` | 超时毫秒，默认60000，范围1000..120000；Node返回Promise<boolean>，Rhino/QuickJS脚本线程返回boolean；主线程不阻塞等待授权 |
+| `shizuku.shell(command, options?)` | command字符串；timeout毫秒默认10000、范围1..3600000；maxOutput每条stdout/stderr上限字节默认1048576、范围0..16777216 |
+| 命令结果 | `{code,result,error}`；非零命令仍保留stdout；超时code=-1且error包含timeout。Node返回Promise，Rhino/QuickJS同步 |
+
+```js
+// Rhino / QuickJS：在普通脚本线程运行
+if (shizuku.isAvailable() && shizuku.hasPermission()) {
+  const result = shizuku.shell('id', {timeout:5000,maxOutput:4096});
+  console.log(result.code, result.result, result.error);
+}
+```
+
+```js
+// Node：全局对象与require模块是同一对象
+const shizuku = require('shizuku');
+shizuku.shell('printf ok; exit 7').then(function(result) {
+  console.log(result.code, result.result); // 7 / ok
+});
+```
+
+`shell(command,{shizuku:true,...})`在Rhino/QuickJS可用；Node为`require('shell').exec(command,{shizuku:true,...})`。Node使用后台Java桥，脚本结束时中断并回收所属命令。普通命令和Shizuku任务分别保留原权限含义，不自动提权。
+
+App终端与MCP共用任务底层，支持app/shizuku后端选择。MCP：`terminal_exec({command:'id',backend:'shizuku'})`或`shell_rish`均返回jobId，使用terminal_read/write/stop管理，非同步code/result/error。app后端另有内置函数：
+
+```sh
+rish -c 'id'
+rish "id"
+i "/storage/emulated/0/Download/有 空格.apk"
+i base.apk split_config.apk
+```
+
+`rish`为命令模式兼容入口，读取已安装APK代码，通过同UID本地通道管理远端命令；不含官方PTY、不解压外置DEX、不内置ADB、不自动启动Shizuku。`i`支持私有APK和split，通过会话流式写入；默认-r及应用所在用户，-g/--user须显式传入。仅在App终端/MCP app后端自动提供这两个函数，不能假设Node原生child_process或普通脚本shell已有这些终端函数。
+
+Android 17及以上使用兼容引导：由已授权Shizuku启动只读APK中的执行进程，直接创建执行类，避开系统创建Application的兼容问题。受权限保护的Provider用一次性令牌交接Binder并核对后端UID；命令继续使用原有文件描述符和所有者Binder，停止或所有者死亡时清理所属进程组。此路径由终端、MCP、三引擎共用，不改变上述调用写法，不新增TCP端口，不自动降级为普通应用身份。
+
+停止/超时只处理该命令的远端进程组；命令自行setsid脱离组的守护进程不在保证内。普通4KB手机的验证不能替代真实16KB内核或其他系统版本的验收。
+
+## 多点找色：批量结果与低开销调用
+
+三个引擎的同步 `images` 模块提供以下接口，坐标、颜色容差和回收规则沿用各引擎已有找色接口。
+
+| API | 结果 |
+| --- | --- |
+| `images.findMultiColorsAll(img, firstColor, paths, options?)` | 按从上到下、从左到右排序的点数组，未找到为 `[]` |
+| `images.findMultiColorsAllPacked(img, firstColor, paths, options?)` | 同样结果的扁平数组 `[x0,y0,x1,y1,...]`，减少大量点对象开销 |
+
+`paths` 为 `[[dx,dy,color], ...]`；允许负偏移，偏移点可以超出搜索区域，但必须在图片内。空数组表示只匹配首色。`options.region` 是 `[x,y,width,height]`，`threshold` 为各 RGB 通道最大误差（默认 4，忽略 alpha），`max` 默认 20000，范围 1～1000000，达到上限停止扫描。返回的是首色基点，内部选择筛选色不会改变输出坐标。旧的首个结果 API 返回点或 `null`，仍可直接使用。
+
+```js
+// Rhino/QuickJS 已有全局 images；Node 可 const images = require('images');
+var points = images.findMultiColorsAll(img, '#112233', [
+  [-2, 0, '#445566'], [0, 3, '#778899']
+], {region: [10, 20, 100, 80], threshold: 4, max: 100});
+var flat = images.findMultiColorsAllPacked(img, '#112233', [], {max: 100});
+```
+
+优先缩小 region、只取所需 max，并复用一次截图做多次分析；用完图片在 finally 中 recycle。原生批量扫描减少逐像素 JNI 开销，实际耗时仍包含截图、Bitmap 复制与引擎桥接。Node 原有 `require('image')` 提供异步同名 API 与 `*Sync` 同步变体，不能把 Promise 当点数组。
+
+## MCP 精简目录、节点读取与文档编辑
+
+这些是 App 的 MCP 工具，不是三引擎脚本函数。标准 `tools/list` 默认仍返回全量工具和完整 schema；显式传 `params:{detail:"summary",category:"device"}` 可只读分类短目录，调用前用 `tool_schema({tool:"get_ui_layout"})` 取真实参数。summary 的空 object schema 仅用于发现，不能代替参数说明。aliasOf 标记别名，sinceBuild 未知时为 null，get_status.toolCatalog 同时统计 canonical 与别名。
+
+`get_ui_layout({maxNodes:100,attrs:["class","text","content-desc","bounds"]})` 默认只输出紧凑 nodes，完整结果在 structuredContent，text 是简短摘要。旧客户端可以传 `includeXml:true,fullAttributes:true` 恢复 XML、完整属性与 JSON text。classes 数组使用完整类名，保留祖先且用 classMatch 区分；scannedNodeCount 表示过滤前读取量。省略的属性不是 false；truncated=true 时不能推断已读完整树。attrs 只筛选 nodes，XML 保持完整。
+
+`file_edit_text/file_write_bytes` 对已存在的目标保持原路径，版本检查与提交共用目标锁。新产出仍默认归置，可传 organize:false 禁用。成功的 resolvedPath 及失败的 error.details.resolvedPath/organized 可用于确认实际写入位置。terminal_exec 新增 waitMillis=0..10000，默认0兼容旧行为；短等候返回已有输出与 processActive，后续从 nextOffset 调 terminal_read。是否成功仍看任务终态与 exitCode。
+
+录屏授权弹窗由用户手动确认；引擎不再自动点击、轮询点击或使用固定坐标确认。取消后可再次请求，普通脚本点击 API 保留。
+
+## 文件组件管理（MCP）
+
+以下工具管理 OCR、APK 打包模板等文件形态组件；它们不属于脚本全局 API，也不是逆向工具链的 `apk_component_*`。先 `tools/list` 读取当前版本实际 schema。
+
+| 工具 | 参数与完成条件 |
+| --- | --- |
+| `file_component_list` | `{}`，只读；返回 active、各版本及跨进程下载状态，包括首次失败尚无目录的组件 |
+| `file_component_auto_status` | `{id}`，只读，不触发下载；读取 state、stage、进度、code/error/hint、重试时间和 ownerPid |
+| `file_component_install` | `{path,id?,replaceExisting?,background?,timeoutSeconds?}`；path 必须在 MCP 操作目录内，默认后台，返回 jobId 后轮询 `apk_job_status`，终态后读完 `apk_job_result` |
+| `file_component_download` | `{id,retry?}`；从配置目录源下载，返回当前状态；轮询 auto_status 到 ready 或 failed，返回本身不表示安装成功；retry=true 显式修复或重试终态失败 |
+| `file_component_deactivate` | `{id}`，取消激活且清除旧 ready；不终止其它脚本；已加载 native 需结束相应进程后才能释放 |
+| `file_component_remove` | `{id}`，同步删除本机版本文件和身份确认的下载缓存；成功须 `installed=false`，返回 `removedVersions/removedBytes/cacheRetainedCount/warnings`。不删除源 ZIP、脚本和工程；占用返回 `COMPONENT_IN_USE`，下载或安装冲突返回 `COMPONENT_BUSY`，不可把失败当已删除 |
+
+```json
+{"name":"file_component_download","arguments":{"id":"ocr"}}
+{"name":"file_component_auto_status","arguments":{"id":"ocr"}}
+{"name":"file_component_list","arguments":{}}
+```
+
+安装校验清单、包和文件摘要后原子激活；失败保留旧版。取消后台安装用 `apk_job_cancel`，提交前响应取消，提交后以真实安装结果为准。共享进程寿命锁会阻止回收仍在使用的版本；停用不会强行卸载已加载的库。终态错误需要读取原因再显式重试，不应无限轮询触发下载。编译器工具链仍使用下面的 `aijs-toolchain`，不要把 jdk17/python3 等任意名称传给 `apk_component_install`。
+
+组件页的“停用”保留本机文件，“删除”需要确认后才释放组件载荷；内建 D8、Smali、apksig 属于主 APK，不提供单独删除。删除可选 MCP 工具使用 `apk_component_remove {component}`，组件 ID 先从 `apk_component_status` 获取；APK 工具任务、终端命令或常驻分析会话未结束时会拒绝删除。文件组件保护采用跨进程全局租约，任意文件组件已加载也可能要求先重启应用。身份不明的下载断点会保留并通过 warnings 说明；锁文件和少量管理状态保留，供跨进程安全复装。系统 DEX 优化缓存交由系统管理。
+
+## C/C++ 可选编译组件（终端/MCP）
+
+此接口属于 App 终端和 MCP app 后端，不是三引擎脚本全局函数。主 APK 只提供管理入口，编译器、链接器、头文件和标准库通过组件 ZIP 按需下载；没有使用需求时不下载。当前组件只支持 ARM64 Android9/API28+ 主机，生成 Android API26+ ARM64 的可执行文件、`.so` 和静态库。C++ 默认静态链接 libc++，不需要额外配置 libc++_shared.so 搜索路径。
+
+| 命令/接口 | 含义 |
+| --- | --- |
+| `aijs-toolchain status` | 查询组件安装状态，不运行编译器 |
+| `aijs-toolchain install cpp` | dev-1307+默认公网加速下载，网络失败尝试备用加速源和GitHub直连；不需要与开发电脑同一局域网 |
+| `aijs-toolchain install cpp --manifest URL` | 显式使用公网、LAN或自托管清单，不自动替换用户指定源；验证ZIP后切换版本，失败保留旧版本 |
+| `aijs-toolchain path` | 激活组件所在私有目录，未安装时为空 |
+| `aijs-toolchain remove cpp` | 取消激活并删除组件；先结束使用它的编译任务，项目目录独立保存 |
+| `get_build_tools` | MCP 返回 PATH 工具和 optionalComponents 状态；found 不等于已经通过试编译 |
+
+```sh
+aijs-toolchain install cpp
+# dev-1306也可显式使用公网地址：
+# aijs-toolchain install cpp --manifest https://gh-proxy.org/https://github.com/Jdkshen/ai.js-pro/releases/download/toolchains-cpp-r29-v1/cpp-arm64-v1.json
+mkdir -p "$HOME/cpp-work"
+cd "$HOME/cpp-work"
+printf '#include <stdio.h>\nint main(){puts("Hello C");return 0;}\n' > main.c
+clang main.c -O2 -o hello
+./hello
+# C++：clang++ main.cpp -std=c++17 -O2 -o hello-cxx
+# .so：clang -shared -fPIC main.c -Wl,-z,max-page-size=16384 -o libdemo.so
+```
+
+MCP 通过 `terminal_exec({backend:'app',command:'aijs-toolchain ...',timeoutSeconds:1800})` 创建异步任务，再用 terminal_read/write/stop；processActive=false 且 status=SUCCEEDED/exitCode=0 才表示任务完成。get_build_tools.optionalComponents的installCommand/publicManifests提供默认命令和公网地址。公网加速清单为`https://gh-proxy.org/https://github.com/Jdkshen/ai.js-pro/releases/download/toolchains-cpp-r29-v1/cpp-arm64-v1.json`，直连为`https://github.com/Jdkshen/ai.js-pro/releases/download/toolchains-cpp-r29-v1/cpp-arm64-v1.json`。备用加速清单为`https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/toolchains-cpp-r29-v1/cpp-arm64-v1.json`。需要局域网时显式传`--manifest http://192.168.10.7:8080/toolchains/cpp-arm64-v1.json`。
+
+安装后新命令自动配置 PATH/CC/CXX，同一任务的 install 成功后也刷新 PATH。编译无需 Shizuku，产物放 `$HOME` 等应用私有目录；共享存储通常不能执行 ELF。组件位于 no_backup 目录，不包含项目源码，也不进入主 APK/系统备份。
+
+未包含完整 Android APK 工程构建、JDK/Gradle、CMake/Ninja、其他 ABI 和调试器。当前 target28 应用的实测不能代替 target29+ 私有目录执行限制的适配；入口检测到不支持时报告原因。来源、版本、下载大小及摘要以具体组件清单为准。

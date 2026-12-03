@@ -10,11 +10,18 @@ import 'bridge.dart';
 import 'glass.dart';
 import 'glass_navigation.dart';
 import 'workspace_models.dart';
+import 'plugin_logic.dart';
+import 'bridge_call.dart';
+import 'reason_codes.dart';
+import 'workspace_visuals.dart';
 import 'code_editing.dart';
 import 'mono_font.dart';
 import 'app_theme.dart';
 import 'engine_diagnostics.dart';
+// task-145（T2「组件管理」页）：纯逻辑与页面分开，逻辑可被 test/ 直接断言。
+import 'components_logic.dart';
 part 'browser.dart';
+part 'degraded.dart';
 part 'utility_pages.dart';
 part 'task_page.dart';
 part 'catalog_page.dart';
@@ -22,8 +29,14 @@ part 'computer_connection.dart';
 part 'service_drawer.dart';
 part 'settings_page.dart';
 part 'device_page.dart';
+part 'privilege_page.dart';
 part 'permission_guide.dart';
 part 'project_page.dart';
+part 'toolkit_page.dart';
+// task-145（T2）：新增「组件管理」页（只读列举 + 一键裁剪，不做下载）。
+part 'components_page.dart';
+
+const _appDisplayName = 'AI.js Pro';
 
 /// 单实例页面导航：按 [RouteSettings.name] 登记导航栈里的页面。
 ///
@@ -106,7 +119,7 @@ class NativeEditorGate {
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   LicenseRegistry.addLicense(() async* {
-    yield LicenseEntryWithLineBreaks(['AI.js Pro 编辑器参考'],
+    yield LicenseEntryWithLineBreaks(['$_appDisplayName 编辑器参考'],
         await rootBundle.loadString('third_party/aijs-editor/LICENSE.md'));
     yield LicenseEntryWithLineBreaks(['Shizuku API'],
         await rootBundle.loadString('third_party/shizuku-sdk/LICENSE'));
@@ -252,7 +265,7 @@ class _GlassAppState extends State<GlassApp> {
           dark ? Brightness.light : Brightness.dark,
     ));
     return MaterialApp(
-        title: 'AI.js Pro',
+        title: _appDisplayName,
         // Material 组件中文化：关于对话框按钮（查看许可/关闭）、日期选择等。
         localizationsDelegates: const [
           GlobalMaterialLocalizations.delegate,
@@ -304,7 +317,7 @@ class ThemePreferenceScope extends InheritedWidget {
 }
 
 /// Launch brand screen, laid out like the original `res/layout/activity_splash.xml`:
-/// the logo and the "AI.js Pro" wordmark form one centred row 80 dp above the
+/// the logo and the app name form one centred row 80 dp above the
 /// bottom, and a small progress row sits 24 dp above the bottom. Both bitmaps are
 /// the original APK's own drawables (`icon_autojs_logo`, `autojs`) and keep their
 /// alpha channel, so they composite on either theme's background.
@@ -331,8 +344,7 @@ class BrandSplash extends StatelessWidget {
                     Image.asset('assets/brand/icon_ai_js_pro.png',
                         width: 56, height: 56),
                     const SizedBox(width: 12),
-                    // 品牌字标：从 Auto.js Pro 换成 AI.js Pro（不再依赖旧字标图片）。
-                    Text('AI.js Pro',
+                    Text(_appDisplayName,
                         style: TextStyle(
                             fontSize: 26,
                             fontWeight: FontWeight.w500,
@@ -443,7 +455,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     Icons.extension,
     Icons.desktop_windows_outlined
   ];
-  final labels = const ['脚本', '示例', '资源', '插件', '管理'];
+  final labels = const ['脚本', '示例', '资源', '组件', '管理'];
   @override
   void initState() {
     super.initState();
@@ -667,7 +679,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         state['granted'] != false ||
         state['prompted'] != false) return;
     try {
-      if (await LocalBridge.call('storageIntroduce') != true || !mounted)
+      // task-49：原生方法名是 storagePermission（storageIntroduce 是历史名、原生从来没有这个 case，
+      // Dart 调它会拿到 ok=false → StateError）。这里改用现行名；动作与返回值语义完全一致
+      // （拉起存储/所有文件访问授权并回 true，随后由本方法弹自己的说明框）。
+      if (await LocalBridge.call('storagePermission') != true || !mounted)
         return;
       final accepted = await showDialog<bool>(
           context: context,
@@ -730,12 +745,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 SizedBox(
                     height: 56,
                     child: Padding(
-                        // 对齐 AI.js Pro MiuixMainNavigationHost.kt:49 —— 水平 12（原为 8）
+                        // 对齐 FusionIDE MiuixMainNavigationHost.kt:49 —— 水平 12（原为 8）
                         padding: const EdgeInsets.symmetric(horizontal: 12),
                         child: Row(children: [
                           ActionIcon(
                               tooltip: '打开菜单',
-                              // 对齐 AI.js Pro MiuixMainNavigationHost.kt:88 —— 命中区 48×48（原为 56×56）
+                              // 对齐 FusionIDE MiuixMainNavigationHost.kt:88 —— 命中区 48×48（原为 56×56）
                               width: 48,
                               height: 48,
                               icon: const Icon(Icons.menu_rounded),
@@ -746,9 +761,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                               child: FittedBox(
                                   fit: BoxFit.scaleDown,
                                   alignment: Alignment.centerLeft,
-                                  child: Text('AI.js Pro',
+                                  child: Text(_appDisplayName,
                                       style: TextStyle(
-                                          // 对齐 AI.js Pro MiuixMainNavigationHost.kt:55 —— 22sp（原为 20）
+                                          // 对齐 FusionIDE MiuixMainNavigationHost.kt:55 —— 22sp（原为 20）
                                           fontSize: 22,
                                           fontWeight: FontWeight.w400)))),
                           ActionIcon(
@@ -808,7 +823,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                                     child: FileBrowser(
                                         key: scriptBrowser,
                                         root: boot!['scripts'],
-                                        title: '内部存储 · 脚本',
+                                        title: scriptDirectoryTitle(boot!['scripts']),
                                         active: activeTab == 0 && !drawerOpen,
                                         revision: revision)),
                                 _WorkspacePage(
@@ -832,6 +847,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                                     child: CatalogPage(
                                         key: plugins,
                                         plugin: true,
+                                        unifiedComponents: true,
                                         active: activeTab == 3 && !drawerOpen,
                                         revision: revision)),
                                 _WorkspacePage(

@@ -8,8 +8,10 @@ import com.stardust.autojs.engine.module.PathAwareRequire
 import com.stardust.autojs.engine.module.TemplateLiteralModuleSourceProvider
 import com.stardust.autojs.execution.ExecutionConfig
 import com.stardust.autojs.project.ScriptConfig
+import com.stardust.autojs.rhino.AijsNativeJavaClass
 import com.stardust.autojs.rhino.AndroidClassLoader
 import com.stardust.autojs.rhino.PreferIntJavaObject
+import com.stardust.autojs.rhino.ReflectiveMethodObject
 import com.stardust.autojs.rhino.RhinoAndroidHelper
 import com.stardust.autojs.rhino.TopLevelScope
 import com.stardust.autojs.overlay.OverlayRegistry
@@ -77,6 +79,9 @@ open class RhinoJavaScriptEngine(private val mAndroidContext: android.content.Co
     public override fun doExecution(source: JavaScriptSource): Any? {
         // 打包加密等级 ≥ 2 的产物是编译好的 class（没有源码），这里换成加载类再执行。
         if (source is CompiledJavaScriptSource) {
+            // 编译型（受保护产物）入口同样要刷新 require 根：它没有文本源码，但
+            // EncryptedScripts.toSource(file) 会把原始路径带进来（`.4` 的加密产物实测）。
+            applyRequireRootFor(source)
             return executeCompiledScript(source)
         }
         var reader = source.nonNullScriptReader
@@ -95,6 +100,7 @@ open class RhinoJavaScriptEngine(private val mAndroidContext: android.content.Co
             } catch (e: RhinoException) {
                 throw EngineSyntaxHint.decorate(e, text)
             }
+            applyRequireRootFor(source)
             return runScript(script)
         } catch (e: IOException) {
             throw UncheckedIOException(e)
@@ -102,7 +108,37 @@ open class RhinoJavaScriptEngine(private val mAndroidContext: android.content.Co
 
     }
 
-    /**
+    /**
+     * 入口脚本 = 顶层裸脚本（没有 CommonJS 的 module 包装），jvm-npm 只能用 `Require.root` 解析相对路径；
+     * 而那个值在加载 jvm-npm 时就固定成当时的 `files.cwd()`。打包版里 cwd 常与脚本目录不同 →
+     * `require("./脚本.js")` 直接报 "Can't resolve relative module ID … outside of a module"（`.4` 实测）。
+     * 这里每次执行前按**脚本自身目录**刷新（拿不到路径时退回引擎 cwd，与旧行为一致）。
+     */
+    private fun applyRequireRootFor(source: JavaScriptSource) {
+        val dir = when (source) {
+            is com.stardust.autojs.script.JavaScriptFileSource -> source.file?.parentFile?.absolutePath
+            // 编译型（受保护产物）入口没有文本源码，但 EncryptedScripts.toSource(file) 带上了原始路径。
+            is com.stardust.autojs.script.StringScriptSource ->
+                source.scriptPath?.let { java.io.File(it).parentFile?.absolutePath }
+            is com.stardust.autojs.script.CompiledJavaScriptSource ->
+                source.scriptPath?.let { java.io.File(it).parentFile?.absolutePath }
+            else -> null
+        } ?: cwd()
+        if (dir.isNullOrEmpty()) return
+        // 第二道网：原生 require 的相对 ID 兜底（只有 jvm-npm 解析不到时才会走到）。
+        installedRequire?.setBaseDir(dir)
+
+        val setter = ScriptableObject.getProperty(mScriptable, "__ajsSetRequireRoot")
+        if (setter is org.mozilla.javascript.Function) {   // kotlin.Function 会遮蔽 mozilla 的
+            try {
+                setter.call(context, mScriptable, mScriptable, arrayOf<Any>(dir))
+            } catch (e: Exception) {
+                Log.w(LOG_TAG, "applyRequireRootFor failed: $dir", e)
+            }
+        }
+    }
+
+    /**
      * continuation 只决定脚本入口用哪套 API 执行：Rhino 在解释器模式下天然支持挂起/恢复，
      * 不需要 project.json 里配置 features —— 否则普通脚本里 continuation.await 会报
      * "Cannot capture continuation from JavaScript code not called directly by executeScriptWithContinuations"。
@@ -198,16 +234,25 @@ open class RhinoJavaScriptEngine(private val mAndroidContext: android.content.Co
         val provider = TemplateLiteralModuleSourceProvider(
                 AssetAndUrlModuleSourceProvider(mAndroidContext, MODULES_PATH,
                         listOf<URI>(File("/").toURI())))
-        PathAwareRequire(context, scope, SoftCachingModuleScriptProvider(provider))
-                .install(scope)
-
+        // 留住实例：作用域不是 ModuleScope 时 Rhino 原生 require 不解析相对 ID，
+        // 需要我们在每次执行前把「脚本自身目录」写进去（`.4` 报错的最后一层兜底）。
+        installedRequire = PathAwareRequire(context, scope, SoftCachingModuleScriptProvider(provider))
+                .also { it.install(scope) }
     }
+
+    /** initRequireBuilder 安装的原生 require；用于刷新相对 ID 的 baseDir。 */
+    private var installedRequire: PathAwareRequire? = null
 
     protected fun createScope(context: Context): TopLevelScope {
         val topLevelScope = TopLevelScope()
         topLevelScope.initStandardObjects(context, false)
         return topLevelScope
     }
+
+    // 说明：dev-1377 曾把 Packages/java/org/com/... 换成自定义的 AijsJavaPackage（为 `.class` 与任意类静态方法），
+    // 结果 Rhino 在**任何**脚本上都报 `Can't find top level scope for ClassCache.get` —— ClassCache 需要 Rhino
+    // 自己的 top-level package。该改动已回退（K40 dev-1377 实测复现）。需要 `.class` 时用
+    // `java.lang.Class.forName("全限定名")`；静态方法直接用 Rhino 原生的 `Packages.<类>.<方法>`。
 
     fun enterContext(): Context {
         val context = RhinoAndroidHelper(mAndroidContext).enterContext()
@@ -236,15 +281,24 @@ open class RhinoJavaScriptEngine(private val mAndroidContext: android.content.Co
 
         override fun wrap(cx: Context, scope: Scriptable, obj: Any?, staticType: Class<*>?): Any? {
             return when {
+                obj is Class<*> -> AijsNativeJavaClass(scope, obj)
                 obj is String -> runtime.bridges.toString(obj.toString())
                 staticType == UiObjectCollection::class.java -> runtime.bridges.asArray(obj)
                 else -> super.wrap(cx, scope, obj, staticType)
             }
         }
 
+        override fun wrapJavaClass(cx: Context, scope: Scriptable, clazz: Class<*>): Scriptable =
+            AijsNativeJavaClass(scope, clazz)
+
         override fun wrapAsJavaObject(cx: Context?, scope: Scriptable, javaObject: Any?, staticType: Class<*>?): Scriptable? {
             //Log.d(LOG_TAG, "wrapAsJavaObject: java = " + javaObject + ", result = " + result + ", scope = " + scope);
             return when {
+                // Method.invoke(Object,Object...) 的桥接形参会把 JS 5 变成 Double；
+                // 用目标 Method 的真实形参类型收窄（三引擎共用 JavaReflectiveInvocation）。
+                javaObject is Class<*> -> AijsNativeJavaClass(scope, javaObject)
+                javaObject is java.lang.reflect.Method ->
+                    ReflectiveMethodObject(scope, javaObject, staticType)
                 javaObject is View -> ViewExtras.getNativeView(scope, javaObject, staticType, runtime)
                 // Paint 这类同时有 int/long 重载的类：让 JS 的数字参数优先走 int 版本
                 PreferIntJavaObject.supports(javaObject) ->

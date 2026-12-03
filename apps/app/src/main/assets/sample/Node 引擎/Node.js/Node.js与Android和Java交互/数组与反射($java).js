@@ -2,7 +2,7 @@
 // Java Class / primitive TYPE、反射数组和真实数组修改。
 const assert = require('assert');
 const files = require('files');
-const OUT = '/sdcard/脚本/_nodeapi_probe_/12_java_array.json';
+const OUT = require('path').join(__dirname, '12_java_array.json');
 const out = {ok: false, api: '$java 数组/反射'};
 try {
     const A = $java.findClass('java.lang.reflect.Array');
@@ -19,10 +19,10 @@ try {
     assert.strictEqual(method.invoke(null, [$java.boxInt(56)]), '56');
     const List = $java.findClass('java.util.ArrayList');
     const list = new List();
-    list.add('Auto.js');
+    list.add('AI.js Pro');
     list.add('Node24');
     assert.strictEqual(list.size(), 2);
-    assert.strictEqual(list.get(0), 'Auto.js');
+    assert.strictEqual(list.get(0), 'AI.js Pro');
     out.arrayNewInstance = {supported: true, length: array.length,
         className: array.getClass().getName(), values: Array.from(array)};
     out.arrayList = {size: list.size(), first: list.get(0)};
@@ -32,7 +32,6 @@ try {
     console.error(error);
     process.exitCode = 1;
 } finally {
-    files.mkdir('/sdcard/脚本/_nodeapi_probe_');
     files.write(OUT, JSON.stringify(out));
     console.log(JSON.stringify(out));
 }

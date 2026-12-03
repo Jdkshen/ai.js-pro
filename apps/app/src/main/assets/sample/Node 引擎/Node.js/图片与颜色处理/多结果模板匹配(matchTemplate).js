@@ -2,9 +2,8 @@
 // 多结果模板匹配(matchTemplate)
 // threshold 放宽后一次返回多个匹配点，按相似度降序取前 N 个。
 const files = require('files');
-const OUT = '/sdcard/脚本/_nodeapi_probe_/02_matchTemplate.json';
+const OUT = require('path').join(__dirname, '02_matchTemplate.json');
 function writeResult(value) {
-    try { files.mkdir('/sdcard/脚本/_nodeapi_probe_'); } catch (ignored) { }
     try { files.write(OUT, JSON.stringify(value)); } catch (error) { console.error('写结果失败：', error); }
     console.log(JSON.stringify(value));
 }

@@ -117,16 +117,24 @@ public class ForegroundService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        // P0（接力文档 §4.12）：startForegroundService() 之后系统只给 **5 秒**。
+        // 原来这里直接 startForeground()（内部 buildNotification 做 RemoteViews / PendingIntent /
+        // 通知渠道等重活），一旦抛异常就只 stopSelf()、**从未成功 startForeground**，
+        // 系统 5 秒后判 ForegroundServiceDidNotStartInTime ⇒ 直接杀进程（crash buffer 那条 FATAL）。
+        // 现在：先用**不碰 RemoteViews 的极简通知**占位，保证 5 秒内一定合法；
+        // 正式通知失败只影响「通知好不好看」，服务照常跑，**绝不再 stopSelf()**。
         try {
-            startForeground();
+            startForeground(NOTIFICATION_ID, minimalNotification());
+        } catch (Throwable error) {
+            Log.w(TAG, "minimal startForeground failed", error);
+        }
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification());
             runningNotifications=new RunningScriptNotifications(this);
             runningNotifications.start();
         } catch (Throwable error) {
-            // A failing startForeground() (e.g. notification permission on MIUI)
-            // triggers ForegroundServiceDidNotStartInTimeException and kills the
-            // process after 5s. Stop immediately instead so script work survives.
-            Log.w(TAG, "startForeground failed, stopping service", error);
-            stopSelf();
+            // 已经在前台（极简通知），这里失败只是通知不够好看，服务继续跑。
+            Log.w(TAG, "rich notification failed (already in foreground, continue)", error);
         }
     }
 
@@ -177,6 +185,34 @@ public class ForegroundService extends Service {
         startForeground(NOTIFICATION_ID, buildNotification());
     }
 
+    /**
+     * 极简通知：只建渠道 + 标题/正文/小图标，**不碰 RemoteViews / PendingIntent / Action**（那些是重活，也是抛异常源）。
+     * 用于 onCreate 里 5 秒内先占位保证合法，之后再换成正式通知。
+     */
+    private Notification minimalNotification() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatchingChannel();
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return new Notification.Builder(this, CHANEL_ID)
+                    .setContentTitle(getText(R.string.app_name))
+                    .setContentText("后台服务已开启")
+                    .setSmallIcon(R.drawable.ic_ai_js_pro_notification)
+                    .setWhen(System.currentTimeMillis())
+                    .build();
+        }
+        return new NotificationCompat.Builder(this, CHANEL_ID)
+                .setContentTitle(getText(R.string.app_name))
+                .setContentText("后台服务已开启")
+                .setSmallIcon(R.drawable.ic_ai_js_pro_notification)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .build();
+    }
+
+    private void runCatchingChannel() {
+        try { createNotificationChannel(); } catch (Throwable error) { Log.w(TAG, "channel failed: " + error); }
+    }
+
     Notification buildNotification() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             createNotificationChannel();
@@ -192,12 +228,12 @@ public class ForegroundService extends Service {
         // 因此再给通知加一个自定义 RemoteViews，把「停止脚本」按钮画进通知内容区；
         // Action 仍然保留，AOSP/其它 ROM 走原生按钮。
         RemoteViews contentView = new RemoteViews(getPackageName(), R.layout.notification_running_script);
-        contentView.setTextViewText(R.id.notif_title, "AI.js Pro");
+        contentView.setTextViewText(R.id.notif_title, getText(R.string.app_name));
         contentView.setTextViewText(R.id.notif_text, "后台服务已开启 · 点击查看运行任务");
         contentView.setOnClickPendingIntent(R.id.notif_root, contentIntent);
         contentView.setOnClickPendingIntent(R.id.notif_stop, stopAllIntent);
         return new NotificationCompat.Builder(this, CHANEL_ID)
-                .setContentTitle("AI.js Pro")
+                .setContentTitle(getText(R.string.app_name))
                 .setContentText("后台服务已开启 · 点击查看运行任务")
                 .setSmallIcon(R.drawable.ic_ai_js_pro_notification)
                 .setWhen(System.currentTimeMillis())

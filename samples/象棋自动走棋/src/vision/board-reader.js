@@ -13,10 +13,16 @@ const locator = require("./locate-board.js");
 const geometry = require("./geometry.js");
 const circleCheck = require("./circle-grid-check.js");
 
-function create(glyphSource) {
+function create(glyphSource, dependencies) {
     if (!glyphSource || typeof glyphSource.recognize !== "function") {
         throw new Error("board-reader 需要字形识别源");
     }
+    // Component entrypoints can be loaded by both absolute and relative CommonJS
+    // names. Rhino keeps those module instances apart, so share the configured
+    // locator explicitly instead of relying on a global require-cache identity.
+    const deps = dependencies || {};
+    const imageAdapter = deps.adapter || adapter;
+    const boardLocator = deps.locator || locator;
 
     function run(image, located, options) {
         if (!image || !located || !located.ok || !located.grid) {
@@ -29,10 +35,10 @@ function create(glyphSource) {
     /** SIFT 的模板带已校准交点；完整盘面及圆心都通过时直接采用，省去重复候选识别。 */
     function confirmSiftGrid(image, located, options) {
         if (!located || !located.ok || located.method !== "sift" || !located.grid) return null;
-        const started = adapter.nowMono(), grid = located.grid;
+        const started = imageAdapter.nowMono(), grid = located.grid;
         const result = run(image, located, options || {});
         if (!result || !result.ok || result.unknownCells !== 0 || !result.validation || !result.validation.ok) return null;
-        const circles = adapter.detectXiangqiCircles(image, grid);
+        const circles = imageAdapter.detectXiangqiCircles(image, grid);
         const verdict = circleCheck.evaluate(circles, grid);
         const pieces = result.chars.filter(function (p) { return !!p; }).length;
         if (!verdict.conclusive || !verdict.ok || verdict.matched < pieces || verdict.matched < Math.ceil(verdict.total * 0.9)) return null;
@@ -44,22 +50,22 @@ function create(glyphSource) {
             inlierCount: residuals.length, maxResidual: residuals[residuals.length - 1],
             meanResidual: residuals.reduce(function (a, b) { return a + b; }, 0) / residuals.length };
         return { ok: true, method: "sift-verified", grid: grid, unknown: 0, dx: 0, dy: 0,
-            tried: 1, layout: result.layout, ms: adapter.nowMono() - started };
+            tried: 1, layout: result.layout, ms: imageAdapter.nowMono() - started };
     }
     function calibrateGrid(image, located, options) {
         return confirmSiftGrid(image, located, options) || gridCalibration.calibrateGrid(image, located, options);
     }
     function recognizeImage(path, options) {
-        const image = adapter.readImage(path);
+        const image = imageAdapter.readImage(path);
         try {
-            const located = locator.locateBoardInImage(image, options || {});
+            const located = boardLocator.locateBoardInImage(image, options || {});
             const result = run(image, located, options);
             if (result && result.validation && !result.validation.ok) {
                 return Object.assign({}, result, { ok: false, reason: "字形规则校验未通过" });
             }
             return result;
         } finally {
-            adapter.releaseFrame(image);
+            imageAdapter.releaseFrame(image);
         }
     }
     function describeResult(result) {

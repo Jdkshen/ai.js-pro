@@ -1,4 +1,5 @@
 #include "native_frame_store.h"
+#include "color_scan.h"
 
 #include <algorithm>
 #include <cctype>
@@ -42,15 +43,6 @@ cv::Mat toRgba(const cv::Mat &input) {
             break;
     }
     return rgba;
-}
-
-bool colorMatches(const cv::Vec4b &rgba, uint32_t argb, int threshold) {
-    const int red = static_cast<int>((argb >> 16U) & 0xffU);
-    const int green = static_cast<int>((argb >> 8U) & 0xffU);
-    const int blue = static_cast<int>(argb & 0xffU);
-    return std::abs(static_cast<int>(rgba[0]) - red) <= threshold &&
-           std::abs(static_cast<int>(rgba[1]) - green) <= threshold &&
-           std::abs(static_cast<int>(rgba[2]) - blue) <= threshold;
 }
 
 std::string normalizedFormat(std::string format) {
@@ -103,6 +95,47 @@ bool encodeFrame(const cv::Mat &rgba, const std::string &requestedFormat, int qu
         }
         return false;
     }
+    return true;
+}
+
+// An explicit pyramid level trades an exhaustive ranking for a candidate scored at full resolution.
+// A weak or missing refined candidate leaves the caller's existing full-resolution search in place.
+bool matchPyramidCandidate(const cv::Mat &source, const cv::Mat &templ, const cv::Mat &mask,
+                           int level, double threshold, NativeFramePoint *point) {
+    if (level == 0) return false;
+    const int maxLevels = level < 0 ? 6 : level;
+    const int minDimension = std::min(templ.cols, templ.rows);
+    int scale = 1;
+    for (int i = 0; i < maxLevels && minDimension / (scale * 2) >= 16; ++i) scale *= 2;
+    if (scale == 1) return false;
+
+    const cv::Size coarseSize((source.cols - 1) / scale + 1, (source.rows - 1) / scale + 1);
+    const cv::Size coarseTemplateSize((templ.cols - 1) / scale + 1, (templ.rows - 1) / scale + 1);
+    cv::Mat coarseSource, coarseTemplate, coarseMask, scores;
+    cv::resize(source, coarseSource, coarseSize, 0, 0, cv::INTER_AREA);
+    cv::resize(templ, coarseTemplate, coarseTemplateSize, 0, 0, cv::INTER_AREA);
+    const int method = mask.empty() ? cv::TM_CCOEFF_NORMED : cv::TM_CCORR_NORMED;
+    if (!mask.empty()) cv::resize(mask, coarseMask, coarseTemplateSize, 0, 0, cv::INTER_NEAREST);
+    cv::matchTemplate(coarseSource, coarseTemplate, scores, method, coarseMask);
+    double score;
+    cv::Point position;
+    cv::minMaxLoc(scores, nullptr, &score, nullptr, &position);
+    if (!std::isfinite(score)) return false;
+
+    const int predictedX = static_cast<int>(std::lround(position.x * double(source.cols) / coarseSize.width));
+    const int predictedY = static_cast<int>(std::lround(position.y * double(source.rows) / coarseSize.height));
+    const int margin = scale * 2;
+    const int maxX = source.cols - templ.cols;
+    const int maxY = source.rows - templ.rows;
+    const int x = std::clamp(predictedX - margin, 0, maxX);
+    const int y = std::clamp(predictedY - margin, 0, maxY);
+    const int right = std::clamp(predictedX + margin, x, maxX);
+    const int bottom = std::clamp(predictedY + margin, y, maxY);
+    const cv::Rect refineRegion(x, y, right - x + templ.cols, bottom - y + templ.rows);
+    cv::matchTemplate(source(refineRegion), templ, scores, method, mask);
+    cv::minMaxLoc(scores, nullptr, &score, nullptr, &position);
+    if (!std::isfinite(score) || score < threshold) return false;
+    *point = {x + position.x, y + position.y, score};
     return true;
 }
 
@@ -458,6 +491,8 @@ bool NativeFrameStore::release(int64_t handle) {
     }
     frames_.erase(it);
     frameInfo_.erase(handle);
+    if (matchingSource_.handle == handle) matchingSource_ = {};
+    if (matchingTemplate_.handle == handle) matchingTemplate_ = {};
     return true;
 }
 
@@ -482,6 +517,8 @@ void NativeFrameStore::clear() {
     frameInfo_.clear();
     reusableFrames_.clear();
     poolBytes_ = 0;
+    matchingSource_ = {};
+    matchingTemplate_ = {};
 }
 
 NativeFrameStore::Stats NativeFrameStore::stats() const {
@@ -513,51 +550,15 @@ bool NativeFrameStore::pixel(int64_t handle, int x, int y, uint32_t *argb) const
 bool NativeFrameStore::findColor(int64_t handle, uint32_t argb, int threshold,
                                  int x, int y, int width, int height,
                                  NativeFramePoint *point) const {
-    const auto frame = get(handle);
-    if (frame == nullptr || !normalizeRegion(*frame, &x, &y, &width, &height)) {
-        return false;
-    }
-    threshold = std::max(0, std::min(255, threshold));
-    for (int row = y; row < y + height; ++row) {
-        const cv::Vec4b *pixels = frame->ptr<cv::Vec4b>(row);
-        for (int col = x; col < x + width; ++col) {
-            const cv::Vec4b &rgba = pixels[col];
-            if (colorMatches(rgba, argb, threshold)) {
-                point->x = col;
-                point->y = row;
-                point->similarity = 1.0;
-                return true;
-            }
-        }
-    }
-    return false;
+    return findMultiColors(handle, argb, {}, threshold, x, y, width, height, point);
 }
 
 bool NativeFrameStore::findAllPointsForColor(int64_t handle, uint32_t argb, int threshold,
                                              int x, int y, int width, int height,
                                              size_t maxPoints,
                                              std::vector<NativeFramePoint> *points) const {
-    if (points == nullptr) {
-        return false;
-    }
-    points->clear();
-    const auto frame = get(handle);
-    if (frame == nullptr || !normalizeRegion(*frame, &x, &y, &width, &height)) {
-        return false;
-    }
-    threshold = std::max(0, std::min(255, threshold));
-    for (int row = y; row < y + height && points->size() < maxPoints; ++row) {
-        const cv::Vec4b *pixels = frame->ptr<cv::Vec4b>(row);
-        for (int col = x; col < x + width && points->size() < maxPoints; ++col) {
-            if (!colorMatches(pixels[col], argb, threshold)) continue;
-            NativeFramePoint point;
-            point.x = col;
-            point.y = row;
-            point.similarity = 1.0;
-            points->push_back(point);
-        }
-    }
-    return true;
+    if (points != nullptr) points->clear();
+    return findMultiColorsAll(handle, argb, {}, threshold, x, y, width, height, maxPoints, points);
 }
 
 bool NativeFrameStore::countColor(int64_t handle, uint32_t argb, int threshold,
@@ -570,17 +571,7 @@ bool NativeFrameStore::countColor(int64_t handle, uint32_t argb, int threshold,
     if (frame == nullptr || !normalizeRegion(*frame, &x, &y, &width, &height)) {
         return false;
     }
-    threshold = std::max(0, std::min(255, threshold));
-    size_t total = 0;
-    for (int row = y; row < y + height; ++row) {
-        const cv::Vec4b *pixels = frame->ptr<cv::Vec4b>(row);
-        for (int col = x; col < x + width; ++col) {
-            if (colorMatches(pixels[col], argb, threshold)) {
-                ++total;
-            }
-        }
-    }
-    *count = total;
+    *count = aijs_color::countRgba(frame->data, frame->step[0], argb, threshold, x, y, width, height);
     return true;
 }
 
@@ -592,37 +583,73 @@ bool NativeFrameStore::findMultiColors(
     if (frame == nullptr || !normalizeRegion(*frame, &x, &y, &width, &height)) {
         return false;
     }
-    threshold = std::max(0, std::min(255, threshold));
-    for (int row = y; row < y + height; ++row) {
-        const cv::Vec4b *pixels = frame->ptr<cv::Vec4b>(row);
-        for (int col = x; col < x + width; ++col) {
-            if (!colorMatches(pixels[col], firstColor, threshold)) continue;
-            bool matched = true;
-            for (const auto &offset : offsets) {
-                const int targetX = col + offset.x;
-                const int targetY = row + offset.y;
-                if (targetX < 0 || targetY < 0 ||
-                    targetX >= frame->cols || targetY >= frame->rows ||
-                    !colorMatches(frame->at<cv::Vec4b>(targetY, targetX),
-                                  offset.argb, threshold)) {
-                    matched = false;
-                    break;
-                }
-            }
-            if (matched) {
-                point->x = col;
-                point->y = row;
-                point->similarity = 1.0;
-                return true;
-            }
+    std::vector<aijs_color::Offset> pattern;
+    pattern.reserve(offsets.size());
+    for (const auto &p : offsets) pattern.push_back({p.x, p.y, p.argb});
+    bool found = false;
+    aijs_color::scan(frame->data, frame->cols, frame->rows, frame->step[0], 4, 0, 2,
+            firstColor, pattern, threshold, x, y, width, height, [&](int px, int py) {
+                point->x = px; point->y = py; point->similarity = 1.0; found = true; return false;
+            });
+    return found;
+}
+
+bool NativeFrameStore::findMultiColorsAll(int64_t handle, uint32_t firstColor,
+        const std::vector<NativeFrameColorOffset> &offsets, int threshold,
+        int x, int y, int width, int height, size_t maxPoints,
+        std::vector<NativeFramePoint> *points) const {
+    const auto frame = get(handle);
+    if (!points || !frame || !normalizeRegion(*frame, &x, &y, &width, &height)) return false;
+    points->clear();
+    if (!maxPoints) return true;
+    std::vector<aijs_color::Offset> pattern;
+    pattern.reserve(offsets.size());
+    for (const auto &p : offsets) pattern.push_back({p.x, p.y, p.argb});
+    aijs_color::scan(frame->data, frame->cols, frame->rows, frame->step[0], 4, 0, 2,
+            firstColor, pattern, threshold, x, y, width, height, [&](int px, int py) {
+                points->push_back({px, py, 1.0}); return points->size() < maxPoints;
+            });
+    return true;
+}
+
+cv::Mat NativeFrameStore::matchingRgb(int64_t handle, const cv::Mat& frame,
+                                     const cv::Rect& region, bool isTemplate) const {
+    auto& cache = isTemplate ? matchingTemplate_ : matchingSource_;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (cache.handle == handle && cache.region == region) return cache.rgb;
+    }
+    cv::Mat rgb;
+    cv::cvtColor(frame(region), rgb, cv::COLOR_RGBA2RGB);
+    if (rgb.total() <= (isTemplate ? 256 * 1024u : 2304 * 1024u)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (frames_.find(handle) != frames_.end() && (cache.handle != handle || cache.region != region)) {
+            cache = {handle, region, rgb, {}};
         }
     }
-    return false;
+    return rgb;
+}
+
+cv::Mat NativeFrameStore::matchingMask(int64_t handle, const cv::Mat& frame) const {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (matchingTemplate_.handle == handle && !matchingTemplate_.mask.empty()) {
+            return matchingTemplate_.mask;
+        }
+    }
+    cv::Mat mask;
+    cv::extractChannel(frame, mask, 3);
+    cv::threshold(mask, mask, 127, 1.0, cv::THRESH_BINARY);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (matchingTemplate_.handle == handle) matchingTemplate_.mask = mask;
+    }
+    return mask;
 }
 
 bool NativeFrameStore::findImage(int64_t sourceHandle, int64_t templateHandle, double threshold,
                                  int x, int y, int width, int height,
-                                 NativeFramePoint *point, std::string *error) const {
+                                 NativeFramePoint *point, std::string *error, int level) const {
     const auto source = get(sourceHandle);
     const auto templ = get(templateHandle);
     if (source == nullptr || templ == nullptr) {
@@ -649,10 +676,14 @@ bool NativeFrameStore::findImage(int64_t sourceHandle, int64_t templateHandle, d
     }
 
     try {
-        cv::Mat sourceRgb;
-        cv::Mat templateRgb;
-        cv::cvtColor((*source)(cv::Rect(x, y, width, height)), sourceRgb, cv::COLOR_RGBA2RGB);
-        cv::cvtColor(*templ, templateRgb, cv::COLOR_RGBA2RGB);
+        const cv::Mat sourceRgb = matchingRgb(sourceHandle, *source, cv::Rect(x, y, width, height), false);
+        const cv::Mat templateRgb = matchingRgb(templateHandle, *templ, cv::Rect(0, 0, templ->cols, templ->rows), true);
+        threshold = std::clamp(threshold, 0.0, 1.0);
+        if (matchPyramidCandidate(sourceRgb, templateRgb, {}, level, threshold, point)) {
+            point->x += x;
+            point->y += y;
+            return true;
+        }
         cv::Mat scores;
         cv::matchTemplate(sourceRgb, templateRgb, scores, cv::TM_CCOEFF_NORMED);
         double maxScore = 0.0;
@@ -661,8 +692,7 @@ bool NativeFrameStore::findImage(int64_t sourceHandle, int64_t templateHandle, d
         point->x = x + maxLocation.x;
         point->y = y + maxLocation.y;
         point->similarity = maxScore;
-        return std::isfinite(maxScore) &&
-               maxScore >= std::max(0.0, std::min(1.0, threshold));
+        return std::isfinite(maxScore) && maxScore >= threshold;
     } catch (const cv::Exception &exception) {
         if (error != nullptr) *error = std::string("Template matching failed: ") + exception.what();
         return false;
@@ -673,7 +703,7 @@ bool NativeFrameStore::matchTemplate(
         int64_t sourceHandle, int64_t templateHandle, double threshold, int maxMatches,
         int x, int y, int width, int height, bool useTransparentMask,
         std::vector<NativeFramePoint> *matches,
-        std::string *error) const {
+        std::string *error, int level) const {
     const auto source = get(sourceHandle);
     const auto templ = get(templateHandle);
     if (source == nullptr || templ == nullptr) {
@@ -696,28 +726,30 @@ bool NativeFrameStore::matchTemplate(
     try {
         threshold = std::max(0.0, std::min(1.0, threshold));
         maxMatches = std::max(1, std::min(1000, maxMatches));
-        cv::Mat sourceRgb;
-        cv::Mat templateRgb;
-        cv::cvtColor((*source)(cv::Rect(x, y, width, height)), sourceRgb, cv::COLOR_RGBA2RGB);
-        cv::cvtColor(*templ, templateRgb, cv::COLOR_RGBA2RGB);
-        cv::Mat scores;
+        const cv::Mat sourceRgb = matchingRgb(sourceHandle, *source, cv::Rect(x, y, width, height), false);
+        const cv::Mat templateRgb = matchingRgb(templateHandle, *templ, cv::Rect(0, 0, templ->cols, templ->rows), true);
+        cv::Mat mask;
         if (useTransparentMask && templ->channels() >= 4) {
-            // 与 Pro 的 createTransparentMask 同语义：alpha 通道阈值 127 二值化成 0/1 掩膜；
-            // 开启掩膜时默认算法切换为 OpenCV 支持掩膜的 TM_CCORR_NORMED
-            cv::Mat alpha;
-            cv::extractChannel(*templ, alpha, 3);
-            cv::Mat mask;
-            cv::threshold(alpha, mask, 127, 1.0, cv::THRESH_BINARY);
-            cv::matchTemplate(sourceRgb, templateRgb, scores, cv::TM_CCORR_NORMED, mask);
-        } else {
-            cv::matchTemplate(sourceRgb, templateRgb, scores, cv::TM_CCOEFF_NORMED);
+            // OpenCV may normalize an 8-bit mask in-place. Keep the cached mask read-only.
+            mask = matchingMask(templateHandle, *templ).clone();
         }
+        NativeFramePoint point;
+        if (maxMatches == 1 && matchPyramidCandidate(sourceRgb, templateRgb, mask, level, threshold, &point)) {
+            point.x += x;
+            point.y += y;
+            matches->push_back(point);
+            return true;
+        }
+        cv::Mat scores;
+        const int method = mask.empty() ? cv::TM_CCOEFF_NORMED : cv::TM_CCORR_NORMED;
+        cv::matchTemplate(sourceRgb, templateRgb, scores, method, mask);
         for (int index = 0; index < maxMatches; ++index) {
             double maxScore = 0.0;
             cv::Point maxLocation;
             cv::minMaxLoc(scores, nullptr, &maxScore, nullptr, &maxLocation);
             if (!std::isfinite(maxScore) || maxScore < threshold) break;
             matches->push_back({x + maxLocation.x, y + maxLocation.y, maxScore});
+            if (index + 1 == maxMatches) break;
             const int left = std::max(0, maxLocation.x - templ->cols / 2);
             const int top = std::max(0, maxLocation.y - templ->rows / 2);
             const int right = std::min(scores.cols, maxLocation.x + (templ->cols + 1) / 2);

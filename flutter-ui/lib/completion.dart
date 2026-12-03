@@ -1,4 +1,4 @@
-// Port of the native AutoCompletion dictionary model (AI.js Pro / Auto.js,
+// Port of the native AutoCompletion dictionary model (FusionIDE / Auto.js,
 // Stardust 2018, MPL-2.0 with the upstream non-commercial condition; see
 // third_party/aijs-editor/LICENSE.md). The index data itself stays in the
 // original APK asset `indices/all.json` and is read through the bridge.

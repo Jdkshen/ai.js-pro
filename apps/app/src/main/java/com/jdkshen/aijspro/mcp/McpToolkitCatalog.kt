@@ -1,0 +1,187 @@
+package com.jdkshen.aijspro.mcp
+
+/** Native toolkit contract; MT spellings are accepted as dispatch aliases only. */
+internal object McpToolkitCatalog {
+    val names = listOf(
+        "toolkit_status",
+        "project_folder",
+        "apk_workspace_open",
+        "apk_list_available_apks",
+        "apk_workspace_list",
+        "apk_list",
+        "apk_search",
+        "apk_read_text",
+        "apk_read_bytes",
+        "apk_dex_read_class_outline",
+        "apk_dex_xref",
+        "apk_resource_read",
+        "apk_resource_xref",
+        "apk_native_inspect",
+        "apk_native_list_items",
+        "apk_native_map_address",
+        "apk_native_xref",
+        "apk_native_disassemble",
+        "apk_native_analyze_control_flow",
+        "apk_continue",
+        "apk_session_create",
+        "apk_edit_text",
+        "apk_delete_target",
+        "apk_resource_edit",
+        "apk_resource_add",
+        "apk_patch_bytes",
+        "apk_native_patch_instructions",
+        "apk_native_patch_string",
+        "apk_session_check",
+        "apk_build",
+        "apk_workspace_delete",
+        "apk_read_signature",
+        "file_get_access_policy",
+        "file_list",
+        "file_stat",
+        "file_read_text",
+        "file_read_bytes",
+        "file_edit_text",
+        "file_write_bytes",
+        "file_patch_bytes",
+        "file_copy",
+        "file_move",
+        "file_delete",
+        "file_create_directory",
+        "file_delete_directory",
+        "file_search",
+        "file_replace_text",
+        "file_truncate_bytes",
+        "file_append_bytes",
+        "file_append_text",
+        "file_search_text",
+        "apk_copy_entry",
+        "zip_list",
+        "zip_read_text",
+        "zip_read_bytes",
+        "zip_test",
+        "zip_extract",
+        "zip_create",
+        "zip_update",
+    ) + listOf(
+        "apk_verify",
+        "apk_dex_search_members",
+        "apk_dex_call_graph",
+        "apk_dex_hierarchy",
+        "apk_dex_interface_table",
+        "apk_dex_list_classes",
+        "apk_dex_list_methods",
+        "apk_decompile_class",
+        "apk_decompile_method",
+        "android_resources_compile",
+        "apk_component_status",
+        "apk_component_install",
+        "apk_component_remove",
+        "apk_job_start",
+        "apk_job_list",
+        "apk_job_status",
+        "apk_job_result",
+        "apk_job_export",
+        "apk_job_cancel",
+        "apk_session_diff",
+        "apk_session_checkpoint",
+        "apk_session_checkpoints",
+        "apk_session_rollback",
+        "artifact_open",
+        "artifact_export",
+        "apk_set_members",
+        "apk_set_open_member"
+    ) + ToolkitReverseTools.names + ToolkitFileComponents.names + listOf(
+        // P0：工作区配额透明度与受控 GC（docs/plans/2026-11-04 MCP 逆向能力优化建议 §3）。
+        // 追加在列表末尾，保持 names.take(58) 的 mt_* 兼容别名映射不变。
+        "apk_workspace_inventory",
+        "apk_workspace_gc",
+        // P0-B：文件发现（非标准扩展名）与路径访问诊断（§5.1/§5.2）。
+        "file_discover_apk",
+        "file_access_diagnose",
+        // §11/§12：可验证二进制变换与统一证据导出。
+        "binary_transform",
+        "evidence_export",
+        // Bug 2：释放编辑会话，让配额 GC 能真正回收（用户实测 gc 删不动）。
+        "apk_session_release",
+        // §11.2 第一刀：dispatch 壳静态调查（严格追加在列表末尾；mt_ 别名是显式名单，不受序位影响）。
+        "vm_survey",
+        // 范围提案 §3：现场加解密（hash/HMAC/AES-GCM/RSA 签验；密钥只显式给）。
+        "crypto_",
+        // 交接单 ⑥⑦：checkpoint → 回编 → 对齐/签名 → 验签 的编排链。
+        "chain_resume"
+    )
+    /**
+     * MT 兼容别名（`mt_<tool>`）的**显式名单**（W4 task-21）。
+     *
+     * 以前是 `names.take(58).filter { it != "toolkit_status" }` —— 依赖 names 的**下标窗口**：
+     * 任何人在前 58 项里插入工具都会**静默**改变 mt_ 别名集合（还可能把别名指到新工具上）。
+     * 现在与 names 的顺序解耦：新增/改名工具必须在这里显式加一行。集合与改造前逐字相同（57 个），
+     * 由 `McpToolSurfaceInvariantTest.toolkitCatalogNamesAndAliasesAreConsistent` 钉住。
+     */
+    private val mtAliasTargets = listOf(
+        "project_folder",
+        "apk_workspace_open",
+        "apk_list_available_apks",
+        "apk_workspace_list",
+        "apk_list",
+        "apk_search",
+        "apk_read_text",
+        "apk_read_bytes",
+        "apk_dex_read_class_outline",
+        "apk_dex_xref",
+        "apk_resource_read",
+        "apk_resource_xref",
+        "apk_native_inspect",
+        "apk_native_list_items",
+        "apk_native_map_address",
+        "apk_native_xref",
+        "apk_native_disassemble",
+        "apk_native_analyze_control_flow",
+        "apk_continue",
+        "apk_session_create",
+        "apk_edit_text",
+        "apk_delete_target",
+        "apk_resource_edit",
+        "apk_resource_add",
+        "apk_patch_bytes",
+        "apk_native_patch_instructions",
+        "apk_native_patch_string",
+        "apk_session_check",
+        "apk_build",
+        "apk_workspace_delete",
+        "apk_read_signature",
+        "file_get_access_policy",
+        "file_list",
+        "file_stat",
+        "file_read_text",
+        "file_read_bytes",
+        "file_edit_text",
+        "file_write_bytes",
+        "file_patch_bytes",
+        "file_copy",
+        "file_move",
+        "file_delete",
+        "file_create_directory",
+        "file_delete_directory",
+        "file_search",
+        "file_replace_text",
+        "file_truncate_bytes",
+        "file_append_bytes",
+        "file_append_text",
+        "file_search_text",
+        "apk_copy_entry",
+        "zip_list",
+        "zip_read_text",
+        "zip_read_bytes",
+        "zip_test",
+        "zip_extract",
+        "zip_create",
+    )
+
+    val aliases = mtAliasTargets.associateBy { "mt_" + it }
+
+    init {
+        check(mtAliasTargets.size == mtAliasTargets.toSet().size) { "mt_ 别名目标有重复" }
+        check(mtAliasTargets.all { it in names }) { "mt_ 别名目标不在 names 里：" + mtAliasTargets.filterNot { it in names } }
+    }
+}

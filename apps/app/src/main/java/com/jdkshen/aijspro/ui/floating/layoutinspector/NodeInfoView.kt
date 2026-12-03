@@ -19,6 +19,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.jdkshen.aijspro.R
 import com.jdkshen.aijspro.theme.AppThemePalette
 import com.jdkshen.aijspro.theme.AppThemeRepository
+import com.jdkshen.aijspro.ui.floating.FloatingUiStyle
 import com.stardust.util.ClipboardUtil
 import com.stardust.view.accessibility.NodeInfo
 import java.util.concurrent.Future
@@ -30,7 +31,7 @@ import java.util.concurrent.TimeUnit
 
 /** Select properties to compose a selector; long press a row to copy its raw value. */
 class NodeInfoView : RecyclerView {
-    private val palette: AppThemePalette = AppThemeRepository.get(context).getPalette()
+    private val palette: AppThemePalette = FloatingUiStyle.palette(context)
     private val main = Handler(Looper.getMainLooper())
     private val divider = DividerItemDecoration(context, DividerItemDecoration.VERTICAL)
     private var values: Map<String, Any?> = emptyMap()
@@ -57,6 +58,9 @@ class NodeInfoView : RecyclerView {
         // In light mode the inspector host paints a light card behind this list; in dark
         // mode paint our own popup surface so the themed text stays readable.
         setBackgroundColor(palette.popupBackground)
+        setPadding(0, 0, 0, (resources.displayMetrics.density * 8).toInt())
+        clipToPadding = false
+        itemAnimator = null
         adapter = PropertyAdapter()
     }
 
@@ -85,6 +89,9 @@ class NodeInfoView : RecyclerView {
         ensureValuesReady()
         return NodeSelectorCode.generate(values, selected)
     }
+
+    /** Rendering a preview must not move the asynchronous accessibility read onto the UI thread. */
+    fun getSelectorPreview(): String? = if (valuesLoaded) NodeSelectorCode.generate(values, selected) else null
 
     fun getSelectedProperties(): Set<String> = selected.toSet()
 
@@ -200,18 +207,25 @@ class NodeInfoView : RecyclerView {
             val header = position == 0
             val name = if (header) "属性" else NodeProperties.NAMES[position - 1]
             holder.name.setTextColor(if (header) palette.textSecondary else palette.textPrimary)
-            holder.value.setTextColor(palette.textSecondary)
+            holder.value.setTextColor(if (header || values[name] == null) palette.textSecondary else palette.textPrimary)
             holder.name.text = name
             holder.value.text = if (header) "值（长按复制）" else values[name]?.toString() ?: "(无)"
+            fun showSelection(checked: Boolean) {
+                holder.itemView.background = FloatingUiStyle.rounded(context,
+                    if (checked) palette.accentMuted else palette.popupBackground, 8)
+            }
+            showSelection(!header && selected.contains(name))
             holder.check?.apply {
                 setOnCheckedChangeListener(null)
                 setButtonTintList(choiceColors())
                 isEnabled = NodeSelectorCode.selectable(name, values[name])
                 isChecked = selected.contains(name)
+                contentDescription = "选择定位属性：$name"
                 setOnCheckedChangeListener { _, checked ->
                     selectionTouched = true
                     pendingSelection = null
                     if (checked) selected.add(name) else selected.remove(name)
+                    showSelection(checked)
                     changeListener?.run()
                 }
             }

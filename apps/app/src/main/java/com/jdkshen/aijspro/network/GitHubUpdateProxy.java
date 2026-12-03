@@ -3,6 +3,9 @@ package com.jdkshen.aijspro.network;
 import java.io.IOException;
 import java.net.URI;
 import java.util.concurrent.CancellationException;
+import java.util.LinkedHashSet;
+import java.util.ArrayList;
+import java.util.List;
 
 import io.reactivex.Observable;
 import io.reactivex.functions.Function;
@@ -62,5 +65,31 @@ public final class GitHubUpdateProxy {
             }
             return Observable.defer(() -> downloader.apply(direct));
         });
+    }
+
+    /** Alternate sources were already bound to the same artifact SHA during the check. */
+    public static <T> Observable<T> downloadFromSources(Iterable<String> urls,
+            Function<String, Observable<T>> downloader) {
+        LinkedHashSet<String> unique = new LinkedHashSet<>();
+        for (String url : urls) {
+            if (url == null || url.trim().isEmpty()) continue;
+            unique.add(url);
+            String direct = directDownloadUrl(url);
+            if (direct != null) unique.add(direct);
+        }
+        return downloadNext(new ArrayList<>(unique), 0, downloader, null);
+    }
+
+    private static <T> Observable<T> downloadNext(List<String> urls, int index,
+            Function<String, Observable<T>> downloader, Throwable previous) {
+        if (index >= urls.size()) return Observable.error(previous == null
+                ? new IOException("没有可用的更新下载地址") : previous);
+        return Observable.defer(() -> downloader.apply(urls.get(index)))
+                .onErrorResumeNext(error -> {
+                    boolean network = error instanceof IOException || error instanceof retrofit2.HttpException
+                            || error instanceof com.jakewharton.retrofit2.adapter.rxjava2.HttpException;
+                    if (!network || error instanceof CancellationException) return Observable.error(error);
+                    return downloadNext(urls, index + 1, downloader, error);
+                });
     }
 }

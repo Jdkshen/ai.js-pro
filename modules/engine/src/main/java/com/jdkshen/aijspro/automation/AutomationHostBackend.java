@@ -143,6 +143,9 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
     private static final int MAX_JSON_CHARS = 200 * 1024;
     /** GestureDescription 最多支持的 stroke 数。 */
     private static final int MAX_GESTURE_STROKES = 10;
+
+    /** 诊断计数器站点名（dev_gesture_probe 的 bySite 用它归类；见 GestureDispatchProbe）。 */
+    private static final String GESTURE_PROBE_SITE = "AutomationHostBackend";
     /**
      * getLatestNodeDump 的结果缓存时长（spec §5 建议 150-300ms）。
      * :script 侧一次选择器操作可能连续取多份 dump，短 TTL 既省主线程遍历，又不会明显过期。
@@ -541,6 +544,7 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
                         try {
                             output.close();
                         } catch (Throwable ignored) {
+                            // 可吞：截图 finally 里的 PNG 输出流关闭失败，随进程回收，无实际后果（有意留空）。
                         }
                     }
                     bitmap.recycle();
@@ -548,6 +552,25 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
                 return target.getAbsolutePath();
             } catch (Throwable error) {
                 Log.w(TAG, "screenshot 失败", error);
+                // task-161：返回值保持 ""（可能有调用方依赖）⇒ 另给一条**用户可见**的点名提示，避免"空串当成功"。
+                final String hint = "截图失败（宿主返回空路径）：请检查屏幕捕获权限/无障碍服务是否可用。原因：" + error;
+                try {
+                    final android.content.Context ctx = getApplicationContext(); // 本类 extends ContextWrapper ⇒ 自身即 Context
+                    if (ctx != null) {
+                        final android.content.Context app = ctx.getApplicationContext();
+                        new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+                            @Override public void run() {
+                                try {
+                                    android.widget.Toast.makeText(app, hint, android.widget.Toast.LENGTH_LONG).show();
+                                } catch (Throwable toastError) {
+                                    Log.w(TAG, "screenshot hint -> toast failed", toastError);
+                                }
+                            }
+                        });
+                    }
+                } catch (Throwable postError) {
+                    Log.w(TAG, "screenshot hint -> toast post failed", postError);
+                }
                 return "";
             }
         }
@@ -650,6 +673,7 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
                             try {
                                 write.close();
                             } catch (Throwable ignored) {
+                                // 可吞：截图写线程内的 Piped 流关闭失败，随线程回收，无实际后果（有意留空）。
                             }
                         }
                     }, "n24-screenshot-writer");
@@ -662,10 +686,12 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
                     try {
                         write.close();
                     } catch (Throwable ignored) {
+                                // 可吞：截图写线程内的 Piped 流关闭失败，随线程回收，无实际后果（有意留空）。
                     }
                     try {
                         read.close();
                     } catch (Throwable ignored) {
+                                // 可吞：截图写线程内的 Piped 流关闭失败，随线程回收，无实际后果（有意留空）。
                     }
                     return null;
                 }
@@ -688,6 +714,8 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
                 try {
                     callback.onServiceStateChanged(ready);
                 } catch (Throwable ignored) {
+                    // task-163：新注册的监听者会**静默收不到「服务状态就绪」**（脚本可能一直等不到 ready）⇒ 必须留痕。
+                    Log.w(TAG, "onServiceStateChanged failed (listener may never see service-ready) ready=" + ready, ignored);
                 }
             });
             Log.i(TAG, "event listener registered count=" + mEventCallbacks.getRegisteredCallbackCount()
@@ -786,6 +814,8 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
                         try {
                             mEventCallbacks.getBroadcastItem(i).onAccessibilityEvent(json);
                         } catch (Throwable ignored) {
+                            // task-162：只影响第 i 个监听者，但它会**静默收不到后续事件**（不打 index 就查不出是谁）。
+                            Log.w(TAG, "event callback failed index=" + i + " (this listener silently stops receiving)", ignored);
                         }
                     }
                 } finally {
@@ -837,6 +867,7 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
             try {
                 json.put("windowChangeTypes", event.getWindowChanges());
             } catch (Throwable ignored) {
+                // task-162：可选字段（旧 API/异常事件上没有），语义允许缺失 ⇒ 有意留空，不加日志。
             }
         }
         return json.toString();
@@ -864,6 +895,8 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
             AccessibilityNodeInfo root = service.getRootInActiveWindow();
             if (root != null) return root;
         } catch (Throwable ignored) {
+            // task-163：拿不到活动窗口根会回退；若两条都抛，上层会当成「没有活动窗口」（与 childCount 同类）。
+            Log.w(TAG, "getRootInActiveWindow failed (fallback: no active window root)", ignored);
         }
         try {
             List<AccessibilityWindowInfo> windows = service.getWindows();
@@ -875,6 +908,8 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
                 }
             }
         } catch (Throwable ignored) {
+            // task-163：两条回退都失败 ⇒ 返回 null 会被当成「没有窗口」（不是真的没有）。
+            Log.w(TAG, "getWindows failed (activeRoot will return null = looks like no window)", ignored);
         }
         return null;
     }
@@ -887,6 +922,8 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
                     try {
                         return node.getChildCount();
                     } catch (Throwable error) {
+                        // task-161：读失败不能当成「没有子节点」（会让遍历静默少节点）⇒ 必须留痕。
+                        Log.w(TAG, "node.getChildCount failed", error);
                         return 0;
                     }
                 }
@@ -896,6 +933,8 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
                     try {
                         return node.getChild(index);
                     } catch (Throwable error) {
+                        // task-161：同 childCount —— 读失败与「没有该子节点」不可区分，必须留痕。
+                        Log.w(TAG, "node.getChild(" + index + ") failed", error);
                         return null;
                     }
                 }
@@ -1010,6 +1049,8 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
             chars[0] += text.length() + 1;
             array.put(json);
         } catch (Throwable ignored) {
+            // task-162：dump 里这个节点会**静默消失**（用户看到的树少了节点却不知为何）⇒ 必须留痕。
+            Log.w(TAG, "nodeJson failed (node dropped from dump) path=" + path + " depth=" + depth, ignored);
         }
         if (depth >= MAX_DEPTH - 1) return;
         int childCount;
@@ -1090,9 +1131,15 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
         json.put("rowCount", collection == null ? 0 : collection.getRowCount());
         json.put("columnCount", collection == null ? 0 : collection.getColumnCount());
 
+        // task-162：drawingOrder 是可选字段（旧 API 没有）⇒ 语义允许缺失，有意留空（不加日志，release 下也不会被裁掉语义）。
         try { json.put("drawingOrder", node.getDrawingOrder()); } catch (Throwable ignored) { }
         Rect boundsInParent = new Rect();
-        try { node.getBoundsInParent(boundsInParent); } catch (Throwable ignored) { }
+        try {
+            node.getBoundsInParent(boundsInParent);
+        } catch (Throwable ignored) {
+            // task-162：异常时字段会留在 (0,0,0,0) —— 看起来像真实矩形 ⇒ 依赖坐标的脚本会静默算错。
+            Log.w(TAG, "getBoundsInParent failed (boundsInParent stays 0,0,0,0 which may look like a real rect)", ignored);
+        }
         JSONArray parentJson = new JSONArray();
         parentJson.put(boundsInParent.left);
         parentJson.put(boundsInParent.top);
@@ -1165,6 +1212,7 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             // 正常不会走到（AIDL 调用都在 binder 线程）：真在主线程时不能等待主线程回调，直接派发。
             try {
+                com.stardust.automator.GestureDispatchProbe.INSTANCE.record(GESTURE_PROBE_SITE, false);
                 return service.dispatchGesture(description, null, null);
             } catch (Throwable error) {
                 Log.w(TAG, "派发手势失败（主线程直接派发）", error);
@@ -1173,6 +1221,7 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
         }
         boolean dispatched;
         try {
+            com.stardust.automator.GestureDispatchProbe.INSTANCE.record(GESTURE_PROBE_SITE, true);
             dispatched = service.dispatchGesture(description,
                     new AccessibilityService.GestureResultCallback() {
                         @Override
@@ -1317,6 +1366,7 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
         try {
             return Binder.getCallingUid() == Process.myUid();
         } catch (Throwable error) {
+            // 判定异常一律拒绝（fail-closed）——安全判定，属有意设计，不因此留日志噪音。
             return false;
         }
     }

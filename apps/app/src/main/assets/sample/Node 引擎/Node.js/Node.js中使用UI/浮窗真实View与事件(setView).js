@@ -2,9 +2,8 @@
 // 浮窗真实View与事件(setView)
 // createWindow + setViewFromXml 真实 View、enableDrag 拖动、binding.on('click') 点击更新文字，5 秒自动关闭。
 const files = require('files');
-const OUT = '/sdcard/脚本/_nodeapi_probe_/13_floating_setView.json';
+const OUT = require('path').join(__dirname, '13_floating_setView.json');
 function writeResult(value) {
-    try { files.mkdir('/sdcard/脚本/_nodeapi_probe_'); } catch (ignored) { }
     try { files.write(OUT, JSON.stringify(value)); } catch (error) { console.error('写结果失败：', error); }
     console.log(JSON.stringify(value));
 }

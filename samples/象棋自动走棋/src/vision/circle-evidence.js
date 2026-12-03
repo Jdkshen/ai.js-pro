@@ -15,7 +15,7 @@ function verify(board, circles, referenceBoard) {
     }
     const at = {};
     for (let i = 0; i < circles.length; i++) {
-        const one = circles[i];
+        let one = circles[i];
         if (one && one.col >= 0 && one.col < 9 && one.row >= 0 && one.row < 10) {
             at[one.row * 9 + one.col] = one;
         }
@@ -23,8 +23,8 @@ function verify(board, circles, referenceBoard) {
     const sides = {};
     let conflicts = 0;
     for (let i = 0; i < result.length; i++) {
-        const piece = result[i];
-        const circle = at[i];
+        let piece = result[i];
+        let circle = at[i];
         if ((circle && !piece) || (!circle && piece && piece !== "?")) {
             result[i] = "?";
             conflicts++;
@@ -34,8 +34,8 @@ function verify(board, circles, referenceBoard) {
         if (circle.redFraction >= 0.8) sides[i] = "RED";
         else if (circle.redFraction <= 0.2) sides[i] = "BLACK";
         if (!piece || piece === "?") continue;
-        const red = circle.redFraction >= 0.8;
-        const black = circle.redFraction <= 0.2;
+        let red = circle.redFraction >= 0.8;
+        let black = circle.redFraction <= 0.2;
         if ((red && piece !== piece.toUpperCase()) ||
             (black && piece !== piece.toLowerCase())) {
             result[i] = "?";

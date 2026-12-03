@@ -69,13 +69,17 @@ public:
                          const std::vector<NativeFrameColorOffset> &offsets,
                          int threshold, int x, int y, int width, int height,
                          NativeFramePoint *point) const;
+    bool findMultiColorsAll(int64_t handle, uint32_t firstColor,
+                            const std::vector<NativeFrameColorOffset> &offsets, int threshold,
+                            int x, int y, int width, int height, size_t maxPoints,
+                            std::vector<NativeFramePoint> *points) const;
     bool findImage(int64_t sourceHandle, int64_t templateHandle, double threshold,
                    int x, int y, int width, int height,
-                   NativeFramePoint *point, std::string *error) const;
+                   NativeFramePoint *point, std::string *error, int level = 0) const;
     bool matchTemplate(int64_t sourceHandle, int64_t templateHandle, double threshold,
                        int maxMatches, int x, int y, int width, int height,
                        bool useTransparentMask,
-                       std::vector<NativeFramePoint> *matches, std::string *error) const;
+                       std::vector<NativeFramePoint> *matches, std::string *error, int level = 0) const;
 
     // ---- 调试统计 ----
     struct Stats {
@@ -92,11 +96,23 @@ public:
 private:
     int64_t insert(cv::Mat frame, int logicalWidth = 0, int logicalHeight = 0);
     cv::Mat takeReusable(int width, int height, int type);
+    cv::Mat matchingRgb(int64_t handle, const cv::Mat& frame, const cv::Rect& region,
+                        bool isTemplate) const;
+    cv::Mat matchingMask(int64_t handle, const cv::Mat& frame) const;
+
+    struct MatchInput {
+        int64_t handle = 0;
+        cv::Rect region;
+        cv::Mat rgb;
+        cv::Mat mask;
+    };
 
     mutable std::mutex mutex_;
     std::unordered_map<int64_t, std::shared_ptr<cv::Mat>> frames_;
     std::unordered_map<int64_t, NativeFrameInfo> frameInfo_;
     std::vector<cv::Mat> reusableFrames_;
+    // NativeFrames are immutable. Keep at most one converted source ROI and one template.
+    mutable MatchInput matchingSource_, matchingTemplate_;
     int64_t nextHandle_ = 1;
     // 调试统计计数器
     static constexpr int MAX_POOL_COUNT = 4;

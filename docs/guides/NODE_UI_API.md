@@ -117,6 +117,16 @@ Node 的 JS 始终在 Node 线程执行。`runOnUiThread` 不再用一个阻塞�
 
 `ui.setContentView(viewOrLayout)` / `ui.layout(viewOrLayout)` 安装内容视图。复用旧 View 前需要满足 Android 的 parent 规则；已属于另一个父布局的 View 不能直接重复添加。
 
+在支持原生 Java 回调的当前宿主中，`ui.layout('<vertical>...</vertical>')` 可以直接启动内联界面，返回真实 Android 根 View。用 `root.binding.name` 取得 XML 中声明了 `id="name"` 的真实控件；不存在的名称返回 `undefined`。真实控件的 Android ID 使用 `view.getId()` 读取，不需要读取旧兼容 marker 的 `__markerState.viewId`。
+
+```js
+const ui = require('ui');
+const root = ui.layout('<vertical><button id="save" text="保存"/></vertical>');
+root.binding.save.once('click', () => console.log('只处理第一次点击'));
+```
+
+再次调用 `ui.layout` 替换内容后，应从新返回的根 View 获取新控件。保留的旧 View 引用仍指向旧实例，其监听不会自动转移到新实例。
+
 ## 7. Java 互操作入口
 
 ```js
@@ -144,6 +154,8 @@ console.log(file.exists(), String(file.getAbsolutePath()));
 | `setMaxListeners(n)` / `getMaxListeners()` | 设置 / 查询 EventEmitter 警告阈值；不限制事件次数 |
 | `click` | `(view)`；点击回调 |
 | `check` | `(checked, view)`；CheckBox、Switch 等 CompoundButton 状态变化 |
+| `item_selected`（原生导航） | BottomNavigationView / NavigationRailView：`(itemId, view)`；通知监听接受选中，处理器的返回值不否决切换 |
+| `item_selected`（原生 AdapterView） | Spinner 等：`(itemId, parent, position, child)`；position 为从 0 开始的行号，child 为本次选中行 |
 | `long_click` | `(event, view)`；`event.view` 为当前 View，`event.consumed` 默认 false |
 | `touch` / `touch_down` / `touch_up` / `touch_move` | `(event, view)`；事件可调用 `getX()`、`getY()`、`getAction()` 等 MotionEvent 方法；先触发对应阶段，再触发 touch |
 | `key` / `key_down` / `key_up` | `(keyCode, event, view)`；可调用 `event.getKeyCode()` 等 KeyEvent 方法；先阶段，再 key |
@@ -152,6 +164,16 @@ console.log(file.exists(), String(file.getAbsolutePath()));
 | `view.extras` | 当前 View 的 JS 附加状态字典；同一个原生 View 多次查找共享字典 |
 | `view.clearViewBindingCache()` | 修改子树后清除绑定缓存；已保存的 `binding` 引用也会重新查找控件 |
 | `ui.Widget.of(view)` | 获取自定义 Widget；也可读取 `view.extras['autojs.widget']`；普通控件返回 undefined（dev-1287 曾返回 null） |
+
+事件注册采用 EventEmitter 语义：同一函数注册两次会执行两次，`off(event, handler)` 每次移除最后注册的一份；`once` 在调用处理器前即移除，所以回调里再次触发原生事件也不会重复执行。`off` 可以直接传给 `once` 的原函数。`emit` 和 Android 回调共享同一组监听与一次性状态，查询数量、顺序和移除操作也一致。原生事件派发会记录单个处理器的异常并继续调用其他处理器；直接调用 `view.emit` 的异常仍按 EventEmitter 语义抛给调用者。
+
+旧 JSON 协议句柄也支持 `prependListener`、`prependOnceListener`、事件查询和同样的注册/移除语义。宿主监听安装失败会抛异常并取消本次注册；不要忽略错误后假定监听已成功。界面使用兼容渲染进程时，句柄命令与事件由对应界面会话处理，同一控件再次查找返回同一门面，`binding.name` 与协议查找共享监听。
+
+宿主没有 check/text_change/item_selected 事件通道时，仍可按状态变化轮询；移除最后一个监听或一次性监听消费后会停止该项状态读取。已有事件通道不同时启用轮询。旧协议 click 的回调参数保留事件对象 `{type, viewId}`，原生 Java View 的 click 仍为 `(view)`；注册方式一致不代表两个传输路径的全部参数形状相同。
+
+旧 JSON 协议的 `item_selected` 回调只提供 itemId；原生 AdapterView 的 parent、position、child 参数不经该通道传递。`view.on('item_selected', fn)` 是选中通知；需要主动否决原生导航切换时，使用 Android 的 `setOnItemSelectedListener` 并按其 boolean 返回契约处理。
+
+dev-1302 补齐兼容界面进程的五项菜单命令：`getSelectedItemId()`、`setSelectedItemId(id)`、`getMenuSize()`、`getMenuItemId(index)`、`menuItems()`。导航支持底部栏和侧边栏；Toolbar 支持菜单读取，不能当作导航栏设置选中项。索引越界返回 -1；`menuItems()` 返回 `{size, itemIds, selectedItemId}`。该范围不包括任意菜单增删、标题/图标编辑和完整旧协议视图树操作。
 
 ```js
 "ui"; "nodejs";

@@ -28,6 +28,16 @@ function runMode(name, options, count) {
         } finally {
             frame.recycle();
         }
+        if (i === 0) {
+            let rejected = false;
+            try {
+                images.pixel(frame, 0, 0);
+            } catch (error) {
+                if (!String(error).includes('recycled')) throw error;
+                rejected = true;
+            }
+            if (!rejected) throw new Error(name + ' 已回收帧仍能读取');
+        }
     }
     const elapsed = performance.now() - startedAt;
     console.log('NATIVE_FRAME_MODE_OK', {
@@ -38,7 +48,11 @@ function runMode(name, options, count) {
     });
 }
 
-runMode('full', { mode: 'full' }, 10);
-runMode('fast720', { mode: 'fast', size: 720 }, 10);
-runMode('fast640', { mode: 'fast', size: 640 }, 10);
-console.log('NATIVE_FRAME_LOOP_OK');
+try {
+    runMode('full', { mode: 'full' }, 10);
+    runMode('fast720', { mode: 'fast', size: 720 }, 10);
+    runMode('fast640', { mode: 'fast', size: 640 }, 10);
+    console.log('NATIVE_FRAME_LOOP_OK');
+} finally {
+    images.stopScreenCapture();
+}

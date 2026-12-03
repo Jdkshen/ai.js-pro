@@ -440,6 +440,35 @@ class _ServiceDrawerState extends State<ServiceDrawer>
 
   void page(Widget value) => navigate(() => widget.openPage(value));
 
+  /// task-155：创建桌面快捷方式。**如实**：返回的 `requested` 只表示「已请求」（系统弹窗还得用户确认 ✓），
+  /// 不代表已创建；不支持/失败/异常都给可读提示（不静默 ✓）。
+  Future<void> createShortcut() async {
+    try {
+      final reply = await LocalBridge.call('createLauncherShortcut', const {});
+      if (!mounted) return;
+      final map = reply is Map ? Map<String, dynamic>.from(reply) : <String, dynamic>{};
+      final data = map['data'] is Map
+          ? Map<String, dynamic>.from(map['data'] as Map)
+          : <String, dynamic>{};
+      if (map['ok'] != true) {
+        final reason = (map['error'] ?? map['message'] ?? '').toString().trim();
+        message(context, reason.isEmpty ? '创建桌面快捷方式失败（原因未提供）' : reason);
+        return;
+      }
+      if (data['supported'] == false) {
+        message(context, '当前系统/桌面不支持快捷方式');
+        return;
+      }
+      if (data['requested'] == true) {
+        message(context, '已请求添加到主屏幕：请在系统弹窗中确认');
+        return;
+      }
+      message(context, '已请求创建快捷方式（结果以系统桌面为准）');
+    } catch (error) {
+      if (mounted) message(context, '创建桌面快捷方式失败：$error');
+    }
+  }
+
   Future<void> terminal() async {
     Navigator.of(context).pop();
     try {
@@ -449,7 +478,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
     }
   }
 
-  // 字号对齐 AI.js Pro：MiuixDrawerHost 的行组件全部走库默认
+  // 字号对齐 FusionIDE：MiuixDrawerHost 的行组件全部走库默认
   // （SuperSwitch/SuperArrow/BasicComponent：标题 17.sp Medium、摘要 14.sp；
   //  SmallTitle：padding 28/8、14.sp Medium）。原为 14 / 10 / 11。
   Widget heading(String value) => Padding(
@@ -459,13 +488,19 @@ class _ServiceDrawerState extends State<ServiceDrawer>
               fontSize: 14,
               fontWeight: FontWeight.w500,
               color:
-                  Theme.of(context).colorScheme.onSurface.withOpacity(.55))));
+                  Theme.of(context).colorScheme.onSurface.withValues(alpha: .55))));
 
-  Widget link(IconData icon, String title, VoidCallback action) => ListTile(
+  Widget link(IconData icon, String title, VoidCallback action, {Key? key}) =>
+      ListTile(
+      key: key,
       dense: true,
       minVerticalPadding: 8,
       leading: Icon(icon, size: 22),
-      title: Text(title, style: const TextStyle(fontSize: 17)),
+      // task-152：标题单行 + ellipsis（避免换行不整齐 ✗）
+      title: Text(title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 17)),
       onTap: action);
 
   Widget groupTile(
@@ -478,10 +513,16 @@ class _ServiceDrawerState extends State<ServiceDrawer>
           dense: true,
           minVerticalPadding: 5,
           leading: Icon(icon, size: 22),
-          title: Text(title, style: const TextStyle(fontSize: 17)),
+          title: Text(title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 17)),
           subtitle: subtitle == null
               ? null
-              : Text(subtitle, style: const TextStyle(fontSize: 14)),
+              : Text(subtitle,
+                  maxLines: 2, // task-152：副标题最多两行，超出省略
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 14)),
           trailing: Icon(expanded ? Icons.expand_less : Icons.expand_more),
           onTap: onTap);
 
@@ -516,8 +557,14 @@ class _ServiceDrawerState extends State<ServiceDrawer>
         dense: true,
         minVerticalPadding: 5,
         leading: Icon(icon, size: 22),
-        title: Text(label, style: const TextStyle(fontSize: 17)),
-        subtitle: Text(status, style: const TextStyle(fontSize: 14)),
+        title: Text(label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 17)),
+        subtitle: Text(status,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 14)),
         trailing: known
             ? Semantics(
                 label: '$label开关',
@@ -551,9 +598,9 @@ class _ServiceDrawerState extends State<ServiceDrawer>
     final client = computerClientStateLabel(debugClientKnown
         ? (debugClientState ?? ComputerClientState.unknown)
         : ComputerClientState.unknown);
-    final protocol = debugProtocol;
-    return '服务器$server · 电脑$client'
-        '${protocol == null ? '' : ' · ${computerProtocolDescription(protocol)}'}';
+    // task-152：抽屉副标题只留**短状态**（原来把协议描述也拼进来 ⇒ 真机三行 ✗）；
+    // 协议/端口这些细节在展开后的「允许远程调试」里已经显示 ✓。
+    return '服务器$server · 电脑$client';
   }
 
   @override
@@ -573,27 +620,31 @@ class _ServiceDrawerState extends State<ServiceDrawer>
             ? const Color(0xff252c2e)
             : const Color(0xfff4f8f8),
         child: SafeArea(
-            child: ListView(padding: EdgeInsets.zero, children: [
+            // task-152：底部留白（原来最后一项「设置」被抽屉下边缘切掉 ✗）
+            child: ListView(
+                padding: const EdgeInsets.only(bottom: 28), children: [
           Container(
               padding: const EdgeInsets.fromLTRB(20, 28, 20, 22),
               decoration: const BoxDecoration(
                   gradient: LinearGradient(
                       begin: Alignment.topLeft,
                       end: Alignment.bottomRight,
-                      colors: [Color(0xff56b9b1), Color(0xff008f91)])),
+                      // task-154：白字要 ≥4.5:1 ⇒ 渐变整体加深（#2e6f6a 上白字 ≈6:1，见 contrast_test）
+                      colors: [Color(0xff2e6f6a), Color(0xff12514c)])),
               child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: const [
                     Icon(Icons.code, color: Colors.white, size: 30),
                     SizedBox(height: 18),
-                    Text('AI.js Pro',
+                    Text(_appDisplayName,
                         style: TextStyle(
                             color: Colors.white,
                             fontSize: 21,
                             fontWeight: FontWeight.w500)),
                     SizedBox(height: 5),
                     Text('脚本工作区',
-                        style: TextStyle(color: Colors.white70, fontSize: 14)),
+                        // task-154：white70 在青绿底上 ≈2:1 ✗ ⇒ 改用不透明白（渐变已加深）
+                    style: const TextStyle(color: Colors.white, fontSize: 14)),
                   ])),
           heading('服务'),
           service('无障碍服务', 'accessibilityEnabled', 'accessibilitySettings',
@@ -722,7 +773,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
                           color: Theme.of(context)
                               .colorScheme
                               .onSurface
-                              .withOpacity(.55)))),
+                              .withValues(alpha: .55)))),
             ListTile(
                 dense: true,
                 minVerticalPadding: 5,
@@ -742,8 +793,8 @@ class _ServiceDrawerState extends State<ServiceDrawer>
                             context: context,
                             builder: (_) => ComputerPluginSheet(
                                 activeConnectOnly: true,
-                                // 电脑端插件未安装/未就绪时，对话框里“打开插件页”
-                                // 直接切到底部的本机插件页（同样的安装/管理入口）。
+                                // 电脑端插件未安装/未就绪时，对话框里“打开组件页”
+                                // 直接切到底部的本机组件页（同样的安装/管理入口）。
                                 openPluginPage: () => widget.onTab(3)));
                       }
                     : null),
@@ -757,6 +808,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
                 () => page(const GuidePage())),
           ],
           link(Icons.terminal, '终端', terminal),
+          link(Icons.construction_outlined, '文件与 APK 工具', () => page(const ToolkitPage())),
           heading('其他'),
           SwitchListTile(
               dense: true,
@@ -772,6 +824,10 @@ class _ServiceDrawerState extends State<ServiceDrawer>
                         message(context, e.toString());
                       }
                     }),
+          // task-155：桌面快捷方式入口（W2 的 createLauncherShortcut 桥；pin 只是**请求** ✓）
+          link(Icons.add_to_home_screen_outlined, '创建桌面快捷方式',
+              createShortcut,
+              key: const ValueKey('drawer-create-shortcut')),
           link(
               Icons.settings_outlined,
               '设置',

@@ -2,9 +2,8 @@
 // SIFT快速匹配(matchSiftFast)
 // 半分辨率优先匹配，未命中自动回退全分辨率；与 matchSift 结果/耗时对照。
 const files = require('files');
-const OUT = '/sdcard/脚本/_nodeapi_probe_/06_matchSiftFast.json';
+const OUT = require('path').join(__dirname, '06_matchSiftFast.json');
 function writeResult(value) {
-    try { files.mkdir('/sdcard/脚本/_nodeapi_probe_'); } catch (ignored) { }
     try { files.write(OUT, JSON.stringify(value)); } catch (error) { console.error('写结果失败：', error); }
     console.log(JSON.stringify(value));
 }

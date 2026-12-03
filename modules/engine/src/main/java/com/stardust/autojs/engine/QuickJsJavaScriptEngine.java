@@ -14,7 +14,7 @@ import java.util.Map;
 
 /**
  * QuickJS-backed engine for opt-in scripts. Rhino remains the compatibility
- * engine and continues to own the complete legacy Auto.js API surface.
+ * engine and continues to own the complete legacy AI.js Pro API surface.
  */
 public class QuickJsJavaScriptEngine extends JavaScriptEngine {
 
@@ -91,12 +91,29 @@ public class QuickJsJavaScriptEngine extends JavaScriptEngine {
                 throw new com.stardust.autojs.runtime.exception.ScriptInterruptedException();
             }
             hostBridge.attachEngine(handle);
+            // task-90：注册要用**有效**的引擎 id —— 构造期 getId() 可能还是 0（id 由 ScriptEngineManager 后分配），
+            // 那时 setOwnerEngineId 会跳过注册（只登记 >0），于是 JS 侧 forEngine(id)/兜底都拿不到 bridge。
+            hostBridge.setOwnerEngineId(getId());
             hostBridge.setUiHostActivity(mHostActivity);
             mNativeHandle = handle;
             for (Map.Entry<String, Object> entry : mPendingGlobals.entrySet()) {
                 QuickJsNativeBridge.setGlobal(handle, entry.getKey(), entry.getValue());
             }
             mPendingGlobals.clear();
+        }
+    }
+
+    /**
+     * task-90：引擎 id 是 `ScriptEngineManager` **后分配**的（`ScriptEngineManager.java:115 engine.setId(id)`），
+     * 而 bridge 注册需要有效 id（`QuickJsHostBridge.setOwnerEngineId` 只登记 >0）⇒ 这里在 id 落定后**补登记**。
+     */
+    @Override
+    public void setId(int id) {
+        super.setId(id);
+        QuickJsHostBridge bridge = mHostBridge;
+        if (bridge != null && id > 0) {
+            bridge.setOwnerEngineId(id);
+            android.util.Log.i("QuickJsEngine", "quickjs bridge registered for engine id=" + id);
         }
     }
 
@@ -116,7 +133,7 @@ public class QuickJsJavaScriptEngine extends JavaScriptEngine {
                         ((QuickJsBytecodeSource) scriptSource).getBytecode(),
                         scriptSource.toString());
             }
-            // QuickJS 没有 E4X：Auto.js 那套 ui.layout(<xml>) 写法在它这里是语法错
+            // QuickJS 没有 E4X：AI.js Pro 那套 ui.layout(<xml>) 写法在它这里是语法错
             // （unexpected token in expression: '<'）。交给引擎之前先把 XML 字面量包成
             // 模板字符串 —— 改写保留换行，所以行号、报错位置都不变。
             return QuickJsNativeBridge.evaluate(handle,

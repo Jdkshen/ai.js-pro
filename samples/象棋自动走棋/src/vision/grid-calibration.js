@@ -67,7 +67,7 @@ function create(run) {
             }
             let count = 0;
             for (let i = 0; i < layout.length; i++) {
-                const ch = layout.charAt(i);
+                let ch = layout.charAt(i);
                 if ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z")) {
                     count += 1;
                 }
@@ -92,7 +92,7 @@ function create(run) {
             for (let attempt = 0; attempt < 2 && result == null; attempt++) {
                 if (shouldAbort()) return null;
                 try {
-                    const current = run(frame, candidate, runOpts, null);
+                    let current = run(frame, candidate, runOpts, null);
                     if (current && current.ok) {
                         result = current;
                     }
@@ -138,7 +138,7 @@ function create(run) {
             });
             for (let i = 0; i < offsets.length && i < cap; i++) {
                 if (shouldAbort()) break;
-                const item = evaluate(centerX + offsets[i][0], centerY + offsets[i][1]);
+                let item = evaluate(centerX + offsets[i][0], centerY + offsets[i][1]);
                 if (item) {
                     results.push(item);
                 }
@@ -160,8 +160,8 @@ function create(run) {
             }
             let best = null;
             for (let i = 0; i < list.length; i++) {
-                const item = list[i];
-                const cost = costOf(item, maxPieces);
+                let item = list[i];
+                let cost = costOf(item, maxPieces);
                 if (
                     best == null ||
                     cost < best.cost ||
@@ -369,19 +369,19 @@ function create(run) {
                 // 对照路径：每候选完整识别（保留下来做性能对比）
                 let best = null;
                 for (let s = 0; s < seeds.length; s++) {
-                    const seed = seeds[s];
-                    const radius = opts.radius == null ? 30 : opts.radius;
-                    const step = opts.step == null ? 6 : opts.step;
+                    let seed = seeds[s];
+                    let radius = opts.radius == null ? 30 : opts.radius;
+                    let step = opts.step == null ? 6 : opts.step;
                     for (let dx = -radius; dx <= radius; dx += step) {
                         for (let dy = -radius; dy <= radius; dy += step) {
-                            const grid = geometry.createGrid({
+                            let grid = geometry.createGrid({
                                 originX: seed.originX + dx,
                                 originY: seed.originY + dy,
                                 stepX: seed.stepX,
                                 stepY: seed.stepY,
                                 orientation: seed.orientation || orientation
                             });
-                            const scored = scoreGrid(image, grid, runOpts);
+                            let scored = scoreGrid(image, grid, runOpts);
                             report.tried += 1;
                             if (scored && (!best || scored.cost < best.cost)) {
                                 best = scored;

@@ -60,8 +60,8 @@ console.log('主脚本收到的事件数 = ' + hits.length + '（worker 的事�
 
 // ---------------- 4) 独立引擎：真并行跑另一个脚本文件 ----------------
 if (engines.myEngine().execArgv && engines.myEngine().execArgv.parallelDemo) {
-    var child = engines.execScript('toast("子引擎在另一个线程里运行"); sleep(500);', {name: '并发子脚本'});
-    console.log('子引擎 id = ' + child.getEngine().getId());
+    var child = engines.execScript('并发子脚本', 'console.log("子引擎在另一个线程里运行"); sleep(500);');
+    console.log('子引擎句柄 = ' + child.handle);
 }
 
 console.log('全部结束，总耗时 ' + (Date.now() - startedAt) + 'ms');

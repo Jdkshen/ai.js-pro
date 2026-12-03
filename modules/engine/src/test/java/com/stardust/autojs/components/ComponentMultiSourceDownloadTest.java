@@ -1,0 +1,188 @@
+package com.stardust.autojs.components;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.zip.*;
+import static org.junit.Assert.*;
+
+/** Loopback only: real HTTP, partial files, hashes and installer, without Android or public network. */
+public class ComponentMultiSourceDownloadTest {
+    @Rule public TemporaryFolder temporary=new TemporaryFolder();
+    private static final class Request { String path,range; }
+    private static final class Reply {
+        int status=200;byte[] body;int declared;String contentRange;
+        Reply(byte[] body) {this.body=body;declared=body.length;}
+    }
+    private static final class Server implements AutoCloseable {
+        final ServerSocket socket=new ServerSocket(0,20,InetAddress.getByName("127.0.0.1"));
+        final ExecutorService workers=Executors.newCachedThreadPool(r -> {Thread t=new Thread(r);t.setDaemon(true);return t;});
+        final AtomicReference<Function<Request,Reply>> handler=new AtomicReference<>();
+        Server() throws Exception {workers.execute(() -> {while(!socket.isClosed())try {Socket client=socket.accept();workers.execute(() -> serve(client));}catch(IOException ignored){break;}});}
+        String url(String path) {return "http://127.0.0.1:"+socket.getLocalPort()+path;}
+        void serve(Socket client) {
+            try(Socket connection=client) {
+                BufferedReader input=new BufferedReader(new InputStreamReader(connection.getInputStream(),StandardCharsets.US_ASCII));
+                Request request=new Request();String first=input.readLine();if(first==null)return;
+                request.path=first.split(" ")[1];String line;
+                while((line=input.readLine())!=null&&!line.isEmpty()) if(line.toLowerCase(Locale.ROOT).startsWith("range:"))request.range=line.substring(6).trim();
+                Reply reply=handler.get().apply(request);OutputStream output=connection.getOutputStream();
+                output.write(("HTTP/1.1 "+reply.status+" Result\r\nContent-Length: "+reply.declared+"\r\n"
+                        +(reply.contentRange==null?"":"Content-Range: "+reply.contentRange+"\r\n")+"Connection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                output.write(reply.body);output.flush();
+            }catch(Exception ignored){ }
+        }
+        @Override public void close() throws Exception {socket.close();workers.shutdownNow();}
+    }
+    private static String sha(byte[] bytes) throws Exception {
+        StringBuilder result=new StringBuilder();for(byte b:MessageDigest.getInstance("SHA-256").digest(bytes))result.append(String.format("%02x",b&255));return result.toString();
+    }
+    private static byte[] component(String version,int code,int seed) throws Exception {
+        byte[] dex=new byte[16384];new Random(seed).nextBytes(dex);
+        JSONObject manifest=new JSONObject().put("schema",1).put("id","ocr").put("version",version).put("versionCode",code)
+                .put("entry",new JSONObject().put("dex","dex/classes.dex").put("class","fixture.Registry").put("method","loadDefault"))
+                .put("native",new JSONObject().put("load","none"))
+                .put("files",new JSONObject().put("dex/classes.dex",sha(dex)));
+        ByteArrayOutputStream bytes=new ByteArrayOutputStream();
+        try(ZipOutputStream zip=new ZipOutputStream(bytes)) {
+            zip.putNextEntry(new ZipEntry("component.json"));zip.write(manifest.toString().getBytes(StandardCharsets.UTF_8));zip.closeEntry();
+            zip.putNextEntry(new ZipEntry("dex/classes.dex"));zip.write(dex);zip.closeEntry();
+        }
+        return bytes.toByteArray();
+    }
+    private static byte[] catalog(String version,int code,byte[] zip,String path) throws Exception {
+        JSONObject entry=new JSONObject().put("id","ocr").put("version",version).put("versionCode",code).put("minAppVersion",1)
+                .put("url",path).put("sha256",sha(zip)).put("sizeBytes",zip.length);
+        return new JSONObject().put("schema",1).put("components",new JSONArray().put(entry)).toString().getBytes(StandardCharsets.UTF_8);
+    }
+    private static byte[] withMirror(byte[] catalog,String mirror) throws Exception {
+        JSONObject json=new JSONObject(new String(catalog,StandardCharsets.UTF_8));
+        json.getJSONArray("components").getJSONObject(0).put("mirrors",new JSONArray().put(mirror));
+        return json.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    @Test public void failedCustomPartialCannotPolluteDefaultWithDifferentDigest() throws Exception {
+        byte[] custom=component("1.0.7",8,1),ordinary=component("1.0.7",8,2);
+        byte[] customCatalog=catalog("1.0.7",8,custom,"component.zip"),defaultCatalog=catalog("1.0.7",8,ordinary,"component.zip");
+        AtomicReference<String> defaultRange=new AtomicReference<>("not-requested");
+        try(Server preferred=new Server();Server fallback=new Server()) {
+            preferred.handler.set(request -> {
+                if(request.path.equals("/components.json"))return new Reply(customCatalog);
+                Reply reply=new Reply(Arrays.copyOf(custom,custom.length/2));reply.declared=custom.length;return reply;
+            });
+            fallback.handler.set(request -> {
+                if(request.path.equals("/components.json"))return new Reply(defaultCatalog);
+                defaultRange.set(request.range);return new Reply(ordinary);
+            });
+            ComponentDownloader.setDefaultCatalogUrlForTests(fallback.url("/components.json"));
+            try {
+                File root=temporary.newFolder("partial-components");
+                ComponentDownloader.Result result=ComponentDownloader.downloadFromCatalog(root,preferred.url("/components.json"),"ocr","arm64-v8a",1620,null,false);
+                assertTrue(result.summary()+result.warnings,result.ok);assertNull("different digest must start clean",defaultRange.get());
+                assertEquals(fallback.url("/components.json"),result.selectedSource);assertEquals("1.0.7",result.version);assertEquals(8,result.versionCode);
+                assertTrue(result.warnings.toString().contains("禁止拼接"));assertTrue(result.warnings.toString().contains("回退"));
+                assertEquals(sha(ordinary),ComponentArchive.readText(new File(result.dir,ComponentInstaller.ARCHIVE_SHA_MARKER)).trim());
+                ComponentIntegrity.verify(result.dir);
+            }finally{ComponentDownloader.setDefaultCatalogUrlForTests(null);}
+        }
+    }
+
+    @Test public void anUnavailableNewerAttachmentFallsBackWithTheActualCompatibleVersion() throws Exception {
+        byte[] newer=component("1.0.9",10,3),ordinary=component("1.0.7",8,4);
+        byte[] customCatalog=catalog("1.0.9",10,newer,"missing.zip"),defaultCatalog=catalog("1.0.7",8,ordinary,"component.zip");
+        try(Server preferred=new Server();Server fallback=new Server()) {
+            preferred.handler.set(request -> {if(request.path.equals("/components.json"))return new Reply(customCatalog);Reply reply=new Reply(new byte[0]);reply.status=404;return reply;});
+            fallback.handler.set(request -> new Reply(request.path.equals("/components.json")?defaultCatalog:ordinary));
+            ComponentDownloader.setDefaultCatalogUrlForTests(fallback.url("/components.json"));
+            try {
+                ComponentDownloader.Result result=ComponentDownloader.downloadFromCatalog(temporary.newFolder("older-fallback"),preferred.url("/components.json"),"ocr","arm64-v8a",1620,null,false);
+                assertTrue(result.summary(),result.ok);assertEquals("1.0.7",result.version);assertEquals(8,result.versionCode);
+                assertTrue(result.warnings.toString().contains("回退实际可用组件：1.0.7"));
+                assertEquals(fallback.url("/components.json"),result.selectedSource);
+            }finally{ComponentDownloader.setDefaultCatalogUrlForTests(null);}
+        }
+    }
+
+    @Test public void mirrorsWithTheSameDigestReuseTheVerifiedPartialIdentity() throws Exception {
+        byte[] zip=component("1.0.7",8,5),catalog=catalog("1.0.7",8,zip,"component.zip");
+        AtomicReference<String> range=new AtomicReference<>();
+        try(Server preferred=new Server();Server fallback=new Server()) {
+            preferred.handler.set(request -> {if(request.path.equals("/components.json"))return new Reply(catalog);
+                Reply reply=new Reply(Arrays.copyOf(zip,zip.length/2));reply.declared=zip.length;return reply;});
+            fallback.handler.set(request -> {if(request.path.equals("/components.json"))return new Reply(catalog);
+                range.set(request.range);int offset=Integer.parseInt(request.range.substring(6,request.range.length()-1));
+                Reply reply=new Reply(Arrays.copyOfRange(zip,offset,zip.length));reply.status=206;
+                reply.contentRange="bytes "+offset+"-"+(zip.length-1)+"/"+zip.length;return reply;});
+            ComponentDownloader.setDefaultCatalogUrlForTests(fallback.url("/components.json"));
+            try {
+                ComponentDownloader.Result result=ComponentDownloader.downloadFromCatalog(temporary.newFolder("shared-partial"),preferred.url("/components.json"),"ocr","arm64-v8a",1620,null,false);
+                assertTrue(result.summary()+result.warnings,result.ok);assertEquals("bytes="+(zip.length/2)+"-",range.get());
+                assertEquals(zip.length-zip.length/2,result.bytes);assertEquals(fallback.url("/components.json"),result.selectedSource);
+            }finally{ComponentDownloader.setDefaultCatalogUrlForTests(null);}
+        }
+    }
+
+    @Test public void badPrimaryUsesItsDeclaredMirrorWithTheOriginalOfficialDigest() throws Exception {
+        byte[] zip=component("1.0.7",8,6),metadata=withMirror(catalog("1.0.7",8,zip,"proxy.zip"),"mirror.zip");
+        AtomicReference<String> downloaded=new AtomicReference<>();
+        try(Server official=new Server()) {
+            official.handler.set(request -> {
+                if(request.path.equals("/components.json"))return new Reply(metadata);
+                if(request.path.equals("/mirror.zip")){downloaded.set(request.path);return new Reply(zip);}
+                Reply bad=new Reply(new byte[0]);bad.status=502;return bad;
+            });
+            ComponentDownloader.setDefaultCatalogUrlForTests(official.url("/components.json"));
+            try {
+                ComponentDownloader.Result result=ComponentDownloader.downloadFromCatalog(temporary.newFolder("declared-mirror"),null,"ocr","arm64-v8a",1620,null,false);
+                assertTrue(result.summary()+result.warnings,result.ok);assertEquals("/mirror.zip",downloaded.get());
+                assertEquals(official.url("/components.json"),result.selectedSource);assertTrue(result.warnings.toString().contains("附件镜像"));
+                assertEquals(sha(zip),ComponentArchive.readText(new File(result.dir,ComponentInstaller.ARCHIVE_SHA_MARKER)).trim());
+                ComponentIntegrity.verify(result.dir);
+            }finally{ComponentDownloader.setDefaultCatalogUrlForTests(null);}
+        }
+    }
+
+    @Test public void aMirrorWithAnotherDigestIsRejectedAndKeepsThePreviousActiveRelease() throws Exception {
+        byte[] old=component("1.0.6",7,7),wanted=component("1.0.7",8,8),wrong=wanted.clone();wrong[wrong.length/2]^=1;
+        byte[] metadata=withMirror(catalog("1.0.7",8,wanted,"proxy.zip"),"mirror.zip");
+        File root=temporary.newFolder("reject-mirror"),archive=temporary.newFile("previous.zip");Files.write(archive.toPath(),old);
+        ComponentInstaller.install(root,archive,"ocr",false,"arm64-v8a");
+        try(Server official=new Server()) {
+            official.handler.set(request -> new Reply(request.path.equals("/components.json")?metadata:wrong));
+            ComponentDownloader.setDefaultCatalogUrlForTests(official.url("/components.json"));
+            try {
+                ComponentDownloader.Result result=ComponentDownloader.downloadFromCatalog(root,null,"ocr","arm64-v8a",1620,null,false);
+                assertFalse(result.ok);assertEquals(ComponentDownloader.CODE_SHA_MISMATCH,result.error);
+                assertEquals("1.0.6",ComponentStore.requireActive(root,"ocr").version());
+                assertFalse(new File(root,"ocr/1.0.7").exists());
+            }finally{ComponentDownloader.setDefaultCatalogUrlForTests(null);}
+        }
+    }
+
+    @Test public void aRateLimitedCatalogIsAFailureAndCannotReplaceAnInstalledComponent() throws Exception {
+        byte[] previous=component("1.0.6",7,9);
+        File root=temporary.newFolder("catalog-rate-limited"),archive=temporary.newFile("installed-before-limit.zip");
+        Files.write(archive.toPath(),previous);ComponentInstaller.install(root,archive,"ocr",false,"arm64-v8a");
+        try(Server official=new Server()) {
+            official.handler.set(request -> {Reply reply=new Reply("{\"message\":\"API rate limit exceeded\"}".getBytes(StandardCharsets.UTF_8));reply.status=403;return reply;});
+            ComponentDownloader.setDefaultCatalogUrlForTests(official.url("/components.json"));
+            try {
+                ComponentDownloader.Result result=ComponentDownloader.downloadFromCatalog(root,null,"ocr","arm64-v8a",1620,null,false);
+                assertFalse(result.ok);assertEquals(ComponentDownloader.CODE_CATALOG_FETCH_FAILED,result.error);
+                assertTrue(result.warnings.toString().contains("HTTP 403"));
+                assertEquals("1.0.6",ComponentStore.requireActive(root,"ocr").version());
+            }finally{ComponentDownloader.setDefaultCatalogUrlForTests(null);}
+        }
+    }
+}

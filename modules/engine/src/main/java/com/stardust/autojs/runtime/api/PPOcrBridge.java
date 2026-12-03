@@ -13,7 +13,7 @@ import android.graphics.Bitmap;
  */
 public final class PPOcrBridge {
 
-    private static final boolean LOADED;
+    private static volatile boolean LOADED;
 
     static {
         boolean loaded;
@@ -31,6 +31,15 @@ public final class PPOcrBridge {
 
     /** 当前 ABI 是否有可用的 libppocr.so。 */
     public static boolean isAvailable() {
+        if (LOADED) return true;
+        // A component can be downloaded and System.load'ed after this class was initialized.
+        // Verify a real registered JNI function rather than permanently caching the first miss.
+        try {
+            String version = nativeGetVersion();
+            LOADED = version != null && !version.isEmpty();
+        } catch (LinkageError unavailable) {
+            return false;
+        }
         return LOADED;
     }
 

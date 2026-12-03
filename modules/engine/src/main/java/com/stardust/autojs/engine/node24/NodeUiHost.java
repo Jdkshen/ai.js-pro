@@ -35,6 +35,7 @@ import androidx.viewpager.widget.ViewPager;
 
 import com.google.android.material.appbar.MaterialToolbar;
 import com.google.android.material.bottomnavigation.BottomNavigationView;
+import com.google.android.material.navigation.NavigationBarView;
 import com.stardust.autojs.core.ui.inflater.DynamicLayoutInflater;
 import com.stardust.autojs.core.ui.inflater.ProjectResourceBundle;
 import com.stardust.autojs.core.ui.inflater.ProjectResources;
@@ -1155,10 +1156,10 @@ public final class NodeUiHost {
     // ------------------------------------------------------------------
 
     /**
-     * inflate Auto.js 字符串布局（{@code Activity.layoutXml}）。
+     * inflate AI.js Pro 字符串布局（{@code Activity.layoutXml}）。
      *
      * <p>入口不加载 project.json/res/project-res.apk，因此工程资源引用（@drawable/@color…）
-     * 不可用；基础框架控件、material 控件与 Auto.js 简称（column/row/text/button/input…）可用。
+     * 不可用；基础框架控件、material 控件与 AI.js Pro 简称（column/row/text/button/input…）可用。
      * grid/list/canvas 使用不依赖 ScriptRuntime 的 NodeUi* 真实控件（RecyclerView/View），
      * item 数据由 Node 侧 setItemTemplate/setDataSource 填充。
      */
@@ -1257,7 +1258,7 @@ public final class NodeUiHost {
     }
 
     /**
-     * Auto.js 简称 → XmlConverter 认识的标签。grid/list/canvas 换成 Node 的轻量真实控件
+     * AI.js Pro 简称 → XmlConverter 认识的标签。grid/list/canvas 换成 Node 的轻量真实控件
      * （NodeUiGridView/NodeUiListView/NodeUiCanvasView），不再用 Text 占位。
      */
     static String normalizeInlineLayoutXml(String xml) {
@@ -2303,9 +2304,8 @@ public final class NodeUiHost {
                                     index = Math.min(index, pager.getAdapter().getCount() - 1);
                                 }
                                 pager.setCurrentItem(index, true);
-                                // 返回 false 让 BottomNavigationView 完成真实选中态更新，
-                                // 否则 getSelectedItemId() 与真实菜单会不一致（2.7）。
-                                return false;
+                                // NavigationBarView's true accepts the selected menu item.
+                                return true;
                             } catch (Throwable error) {
                                 Log.w(TAG, "底部导航切换页失败", error);
                                 return false;
@@ -2518,6 +2518,8 @@ public final class NodeUiHost {
         try {
             return NodeUiLocalSession.isShowing() ? NodeUiLocalSession.getContentView() : null;
         } catch (Throwable ignored) {
+            // task-162：与「当前没有会话」不可区分 ⇒ 上层会当成「没有内容视图」，UI 命令静默失败。
+            android.util.Log.w("NodeUiHost", "sessionContentView failed (looks like no active session)", ignored);
             return null;
         }
     }
@@ -2550,6 +2552,10 @@ public final class NodeUiHost {
     /** op:"uiRequestView" 或 action 作为 op 时的统一入口（在主线程执行）。 */
     private static Object uiRequestView(final Context context, final String projectDir,
                                         final JSONObject request) throws Exception {
+        // Handles returned by the legacy Activity belong to :nodeui, never this registry.
+        if (sActivityMode && !NodeUiLocalSession.isShowing()) {
+            return NodeUiActivityClient.get().view(activityViewRequest(request));
+        }
         final String action = resolveViewAction(request);
         final JSONObject params = viewActionParams(request);
         final AtomicReference<JSONObject> result = new AtomicReference<>();
@@ -2570,7 +2576,7 @@ public final class NodeUiHost {
     // ---- 协议参数解析（纯逻辑，JVM 单测覆盖） ----
 
     /** uiRequestView(action, params) 的 action：优先 action 字段，其次 params.action，最后 op。 */
-    static String resolveViewAction(JSONObject request) {
+    public static String resolveViewAction(JSONObject request) {
         if (request == null) {
             return "";
         }
@@ -2590,7 +2596,7 @@ public final class NodeUiHost {
     }
 
     /** 把 request 顶层字段与 params 合并成一层（params 优先）。 */
-    static JSONObject viewActionParams(JSONObject request) {
+    public static JSONObject viewActionParams(JSONObject request) {
         JSONObject merged = new JSONObject();
         if (request == null) {
             return merged;
@@ -2620,6 +2626,13 @@ public final class NodeUiHost {
             }
         }
         return merged;
+    }
+
+    static JSONObject activityViewRequest(JSONObject request) throws Exception {
+        JSONObject forwarded = viewActionParams(request);
+        forwarded.put("action", resolveViewAction(request));
+        forwarded.put("op", "viewCommand");
+        return forwarded;
     }
 
     static boolean isViewAction(String action) {
@@ -2799,25 +2812,16 @@ public final class NodeUiHost {
                 case NodeUiProtocol.ACTION_GET_PARENT:
                     return getParent(view);
                 case NodeUiProtocol.ACTION_SET_ON_CLICK_LISTENER:
-                    installClickListener(view);
-                    view.setClickable(true);
-                    return new JSONObject().put("ok", true).put("viewId", eventViewId(view));
                 case NodeUiProtocol.ACTION_SET_ON_CHECKED_CHANGE_LISTENER:
-                    return installCheckedChangeListener(view);
                 case NodeUiProtocol.ACTION_SET_ON_TEXT_CHANGED_LISTENER:
-                    return installTextChangedListener(view);
                 case NodeUiProtocol.ACTION_SET_ON_ITEM_SELECTED_LISTENER:
-                    return installItemSelectedListener(view);
+                    return installProtocolViewListener(view, action, NodeUiHost::enqueueViewEvent);
                 case NodeUiProtocol.ACTION_GET_SELECTED_ITEM_ID:
-                    return new JSONObject().put("ok", true).put("value", selectedItemId(view));
                 case NodeUiProtocol.ACTION_SET_SELECTED_ITEM_ID:
-                    return setSelectedItemId(view, request);
                 case NodeUiProtocol.ACTION_GET_MENU_SIZE:
-                    return new JSONObject().put("ok", true).put("value", menuSize(view));
                 case NodeUiProtocol.ACTION_GET_MENU_ITEM_ID:
-                    return new JSONObject().put("ok", true).put("value", menuItemId(view, request));
                 case NodeUiProtocol.ACTION_MENU_ITEMS:
-                    return menuItems(view);
+                    return executeMenuAction(view, action, request);
                 default:
                     return viewError("viewCommand 不支持：" + action);
             }
@@ -2940,28 +2944,54 @@ public final class NodeUiHost {
                 .put(NodeUiProtocol.K_VIEW_ID, eventViewId(parentView));
     }
 
+    /** Internal bridge shared by the local renderer and the legacy :nodeui Activity. */
+    public interface ViewEventSink {
+        void emit(String type, int viewId, JSONObject payload);
+    }
+
+    public static JSONObject installProtocolViewListener(View view, String action, ViewEventSink sink) throws Exception {
+        switch (action) {
+            case NodeUiProtocol.ACTION_SET_ON_CLICK_LISTENER:
+                installClickListener(view, sink);
+                view.setClickable(true);
+                return new JSONObject().put("ok", true).put("viewId", eventViewId(view));
+            case NodeUiProtocol.ACTION_SET_ON_CHECKED_CHANGE_LISTENER:
+                return installCheckedChangeListener(view, sink);
+            case NodeUiProtocol.ACTION_SET_ON_TEXT_CHANGED_LISTENER:
+                return installTextChangedListener(view, sink);
+            case NodeUiProtocol.ACTION_SET_ON_ITEM_SELECTED_LISTENER:
+                return installItemSelectedListener(view, sink);
+            default:
+                return viewError("不支持的 View 监听器：" + action);
+        }
+    }
+
     private static void installClickListener(final View view) {
+        installClickListener(view, NodeUiHost::enqueueViewEvent);
+    }
+
+    private static void installClickListener(final View view, final ViewEventSink sink) {
         view.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                enqueueViewEvent(NodeUiProtocol.EVENT_CLICK, eventViewId(view), null);
+                sink.emit(NodeUiProtocol.EVENT_CLICK, eventViewId(view), null);
             }
         });
     }
 
     /** MaterialSwitch/SwitchCompat/CheckBox 等 CompoundButton，以及 MaterialButton。 */
-    private static JSONObject installCheckedChangeListener(final View view) throws Exception {
+    private static JSONObject installCheckedChangeListener(final View view, final ViewEventSink sink) throws Exception {
         final int viewId = eventViewId(view);
         if (view instanceof CompoundButton) {
             ((CompoundButton) view).setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(CompoundButton button, boolean checked) {
-                    enqueueViewEvent(NodeUiProtocol.EVENT_CHECK, viewId, payload("checked", checked));
+                    sink.emit(NodeUiProtocol.EVENT_CHECK, viewId, payload("checked", checked));
                 }
             });
             return new JSONObject().put("ok", true).put("viewId", viewId);
         }
-        if (installMaterialButtonCheckedListener(view, viewId)) {
+        if (installMaterialButtonCheckedListener(view, viewId, sink)) {
             return new JSONObject().put("ok", true).put("viewId", viewId);
         }
         return viewError("setOnCheckedChangeListener 只支持 CompoundButton/MaterialButton，当前="
@@ -2972,7 +3002,7 @@ public final class NodeUiHost {
      * MaterialButton 的 checkable 变化走 addOnCheckedChangeListener(MaterialButton.OnCheckedChangeListener)，
      * 与 CompoundButton 接口不同；用反射挂真实监听器（材质版本差异时安全失败）。
      */
-    private static boolean installMaterialButtonCheckedListener(final View view, final int viewId) {
+    private static boolean installMaterialButtonCheckedListener(final View view, final int viewId, final ViewEventSink sink) {
         try {
             for (final java.lang.reflect.Method method : view.getClass().getMethods()) {
                 if (!"addOnCheckedChangeListener".equals(method.getName())
@@ -2986,7 +3016,7 @@ public final class NodeUiHost {
                         (proxy, called, args) -> {
                             if ("onCheckedChanged".equals(called.getName()) && args != null && args.length >= 1) {
                                 Object checked = args[args.length - 1];
-                                enqueueViewEvent(NodeUiProtocol.EVENT_CHECK, viewId,
+                                sink.emit(NodeUiProtocol.EVENT_CHECK, viewId,
                                         payload("checked", checked instanceof Boolean
                                                 ? checked : Boolean.parseBoolean(String.valueOf(checked))));
                             }
@@ -3001,7 +3031,7 @@ public final class NodeUiHost {
         return false;
     }
 
-    private static JSONObject installTextChangedListener(final View view) throws Exception {
+    private static JSONObject installTextChangedListener(final View view, final ViewEventSink sink) throws Exception {
         if (!(view instanceof TextView)) {
             return viewError("setOnTextChangedListener 只支持 TextView，当前=" + view.getClass().getName());
         }
@@ -3019,22 +3049,21 @@ public final class NodeUiHost {
             @Override
             public void afterTextChanged(Editable s) {
                 String text = s == null ? textView.getText().toString() : s.toString();
-                enqueueViewEvent(NodeUiProtocol.EVENT_TEXT_CHANGE, viewId, payload("text", text));
+                sink.emit(NodeUiProtocol.EVENT_TEXT_CHANGE, viewId, payload("text", text));
             }
         });
         return new JSONObject().put("ok", true).put("viewId", viewId);
     }
 
-    private static JSONObject installItemSelectedListener(final View view) throws Exception {
+    private static JSONObject installItemSelectedListener(final View view, final ViewEventSink sink) throws Exception {
         final int viewId = eventViewId(view);
-        if (view instanceof BottomNavigationView) {
-            ((BottomNavigationView) view).setOnItemSelectedListener(
-                    new BottomNavigationView.OnItemSelectedListener() {
+        if (view instanceof NavigationBarView) {
+            ((NavigationBarView) view).setOnItemSelectedListener(
+                    new NavigationBarView.OnItemSelectedListener() {
                         @Override
                         public boolean onNavigationItemSelected(android.view.MenuItem item) {
-                            // 不消费事件：让 BottomNavigationView 完成真实选中态更新（2.7 getSelectedItemId 一致）。
-                            enqueueViewEvent(NodeUiProtocol.EVENT_ITEM_SELECTED, viewId, itemPayload(item));
-                            return false;
+                            sink.emit(NodeUiProtocol.EVENT_ITEM_SELECTED, viewId, itemPayload(item));
+                            return true;
                         }
                     });
             return new JSONObject().put("ok", true).put("viewId", viewId);
@@ -3049,7 +3078,7 @@ public final class NodeUiHost {
                     } catch (Throwable ignored) {
                         // position 一定可序列化
                     }
-                    enqueueViewEvent(NodeUiProtocol.EVENT_ITEM_SELECTED, viewId, payload);
+                    sink.emit(NodeUiProtocol.EVENT_ITEM_SELECTED, viewId, payload);
                 }
 
                 @Override
@@ -3058,7 +3087,7 @@ public final class NodeUiHost {
             });
             return new JSONObject().put("ok", true).put("viewId", viewId);
         }
-        if (installReflectiveItemSelectedListener(view, viewId)) {
+        if (installReflectiveItemSelectedListener(view, viewId, sink)) {
             return new JSONObject().put("ok", true).put("viewId", viewId);
         }
         return viewError("setOnItemSelectedListener 只支持 BottomNavigationView/AdapterView，当前="
@@ -3066,7 +3095,7 @@ public final class NodeUiHost {
     }
 
     /** Material NavigationBarView（material>=1.4）的 setOnItemSelectedListener(OnItemSelectedListener)。 */
-    private static boolean installReflectiveItemSelectedListener(final View view, final int viewId) {
+    private static boolean installReflectiveItemSelectedListener(final View view, final int viewId, final ViewEventSink sink) {
         try {
             for (final java.lang.reflect.Method method : view.getClass().getMethods()) {
                 if (!"setOnItemSelectedListener".equals(method.getName())
@@ -3077,13 +3106,7 @@ public final class NodeUiHost {
                 Class<?> listenerType = method.getParameterTypes()[0];
                 Object listener = java.lang.reflect.Proxy.newProxyInstance(
                         listenerType.getClassLoader(), new Class<?>[]{listenerType},
-                        (proxy, called, args) -> {
-                            if ("onItemSelected".equals(called.getName()) && args != null && args.length >= 1) {
-                                enqueueViewEvent(NodeUiProtocol.EVENT_ITEM_SELECTED, viewId,
-                                        itemPayload(args[0]));
-                            }
-                            return null;
-                        });
+                        selectionListenerHandler(viewId, sink));
                 method.invoke(view, listener);
                 return true;
             }
@@ -3093,9 +3116,45 @@ public final class NodeUiHost {
         return false;
     }
 
+    static java.lang.reflect.InvocationHandler selectionListenerHandler(int viewId, ViewEventSink sink) {
+        return (proxy, method, args) -> {
+            if (method.getDeclaringClass() == Object.class) {
+                switch (method.getName()) {
+                    case "hashCode": return System.identityHashCode(proxy);
+                    case "equals": return args != null && args.length == 1 && proxy == args[0];
+                    case "toString": return "NodeUiItemSelectedListener(" + viewId + ")";
+                }
+            }
+            if (("onNavigationItemSelected".equals(method.getName()) || "onItemSelected".equals(method.getName()))
+                    && args != null && args.length > 0) {
+                sink.emit(NodeUiProtocol.EVENT_ITEM_SELECTED, viewId, itemPayload(args[0]));
+                return method.getReturnType() == boolean.class ? Boolean.TRUE : null;
+            }
+            return method.getReturnType() == boolean.class ? Boolean.FALSE : null;
+        };
+    }
+
+    /** Internal shared menu commands for both local Views and :nodeui handles. */
+    public static JSONObject executeMenuAction(View view, String action, JSONObject request) throws Exception {
+        switch (action) {
+            case NodeUiProtocol.ACTION_GET_SELECTED_ITEM_ID:
+                return new JSONObject().put("ok", true).put("value", selectedItemId(view));
+            case NodeUiProtocol.ACTION_SET_SELECTED_ITEM_ID:
+                return setSelectedItemId(view, request);
+            case NodeUiProtocol.ACTION_GET_MENU_SIZE:
+                return new JSONObject().put("ok", true).put("value", menuSize(view));
+            case NodeUiProtocol.ACTION_GET_MENU_ITEM_ID:
+                return new JSONObject().put("ok", true).put("value", menuItemId(view, request));
+            case NodeUiProtocol.ACTION_MENU_ITEMS:
+                return menuItems(view);
+            default:
+                return viewError("不支持的菜单命令：" + action);
+        }
+    }
+
     private static int selectedItemId(View view) {
-        if (view instanceof BottomNavigationView) {
-            return ((BottomNavigationView) view).getSelectedItemId();
+        if (view instanceof NavigationBarView) {
+            return ((NavigationBarView) view).getSelectedItemId();
         }
         if (view instanceof AdapterView) {
             return (int) ((AdapterView<?>) view).getSelectedItemId();
@@ -3114,9 +3173,9 @@ public final class NodeUiHost {
 
     private static JSONObject setSelectedItemId(View view, JSONObject request) throws Exception {
         int id = intValue(request.opt(NodeUiProtocol.K_VALUE));
-        if (view instanceof BottomNavigationView) {
-            ((BottomNavigationView) view).setSelectedItemId(id);
-            return new JSONObject().put("ok", true).put("value", ((BottomNavigationView) view).getSelectedItemId());
+        if (view instanceof NavigationBarView) {
+            ((NavigationBarView) view).setSelectedItemId(id);
+            return new JSONObject().put("ok", true).put("value", ((NavigationBarView) view).getSelectedItemId());
         }
         try {
             java.lang.reflect.Method method = view.getClass().getMethod("setSelectedItemId", int.class);
@@ -3128,17 +3187,15 @@ public final class NodeUiHost {
     }
 
     private static int menuSize(View view) {
-        if (view instanceof BottomNavigationView) {
-            return ((BottomNavigationView) view).getMenu().size();
-        }
-        return -1;
+        android.view.Menu menu = menuOf(view);
+        return menu == null ? -1 : menu.size();
     }
 
     private static int menuItemId(View view, JSONObject request) {
-        if (!(view instanceof BottomNavigationView)) {
+        android.view.Menu menu = menuOf(view);
+        if (menu == null) {
             return -1;
         }
-        android.view.Menu menu = ((BottomNavigationView) view).getMenu();
         int index = intValue(request.opt(NodeUiProtocol.K_VALUE));
         if (index < 0 || index >= menu.size()) {
             return -1;
@@ -3147,8 +3204,7 @@ public final class NodeUiHost {
     }
 
     private static JSONObject menuItems(View view) throws Exception {
-        android.view.Menu menu = view instanceof BottomNavigationView
-                ? ((BottomNavigationView) view).getMenu() : null;
+        android.view.Menu menu = menuOf(view);
         JSONArray ids = new JSONArray();
         if (menu != null) {
             for (int i = 0; i < menu.size(); i++) {
@@ -3166,6 +3222,18 @@ public final class NodeUiHost {
         return new JSONObject().put("ok", true).put("value", value);
     }
 
+    private static android.view.Menu menuOf(View view) {
+        if (view instanceof NavigationBarView) return ((NavigationBarView) view).getMenu();
+        try {
+            Object menu = view.getClass().getMethod("getMenu").invoke(view);
+            return menu instanceof android.view.Menu ? (android.view.Menu) menu : null;
+        } catch (ReflectiveOperationException ignored) {
+            // task-163：反射取菜单失败与「这个 View 没有菜单」在返回值上**不可区分** ⇒ 菜单命令会静默无效，必须留痕。
+            android.util.Log.w("NodeUiHost", "menuOf failed (indistinguishable from no menu): " + view.getClass().getName(), ignored);
+            return null;
+        }
+    }
+
     private static boolean isChecked(View view) {
         if (view instanceof CompoundButton) {
             return ((CompoundButton) view).isChecked();
@@ -3175,6 +3243,8 @@ public final class NodeUiHost {
             Object value = method.invoke(view);
             return value instanceof Boolean && (Boolean) value;
         } catch (Throwable ignored) {
+            // task-162：与「未勾选」不可区分 ⇒ 脚本读到恒 false。
+            android.util.Log.w("NodeUiHost", "isChecked failed (indistinguishable from unchecked)", ignored);
             return false;
         }
     }
@@ -3296,6 +3366,8 @@ public final class NodeUiHost {
         try {
             return Integer.parseInt(String.valueOf(value));
         } catch (Throwable ignored) {
+            // task-162：非数字入参被**静默当成 0**（可能命中 id=0 的语义）⇒ 必须留痕。
+            android.util.Log.w("NodeUiHost", "intValue failed (non-numeric input silently becomes 0): " + value, ignored);
             return 0;
         }
     }
@@ -3616,13 +3688,13 @@ public final class NodeUiHost {
      * {@code root.addView(child)} 之后 {@code child.getParent()} 拿回的父句柄就是 root 的句柄，
      * JS 侧 facade 缓存命中，身份一致。纯 Java（只依赖 Object），JVM 单测可直接回归。
      */
-    static final class ViewHandleRegistry {
+    public static final class ViewHandleRegistry {
         private static final int MAX_HANDLES = 4096;
         private final Map<String, Object> byId = new LinkedHashMap<>();
         private final java.util.IdentityHashMap<Object, String> byView = new java.util.IdentityHashMap<>();
         private int sequence = 1;
 
-        synchronized String handleFor(Object view) {
+        public synchronized String handleFor(Object view) {
             if (view == null) {
                 throw new IllegalArgumentException("View 不能为空");
             }
@@ -3645,7 +3717,7 @@ public final class NodeUiHost {
             return handle;
         }
 
-        synchronized Object get(String handle) {
+        public synchronized Object get(String handle) {
             return handle == null || handle.isEmpty() ? null : byId.get(handle);
         }
 
@@ -3653,11 +3725,11 @@ public final class NodeUiHost {
             return view == null ? null : byView.get(view);
         }
 
-        synchronized int size() {
+        public synchronized int size() {
             return byId.size();
         }
 
-        synchronized void clear() {
+        public synchronized void clear() {
             byId.clear();
             byView.clear();
             sequence = 1;

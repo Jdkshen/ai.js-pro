@@ -31,6 +31,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Lead 2026-11-10：gradlew 会把「注: …使用了已过时的 API」/ JAVA_TOOL_OPTIONS 这类提示写到 stderr,
+# PowerShell 5.1 会当成 NativeCommandError（配合上面 Stop）⇒ 整个脚本中止。这一行让原生命令的 stderr
+# 不再升级为终止性错误；真失败仍由 $LASTEXITCODE 判定。
+$PSNativeCommandUseErrorActionPreference = $false
 $repoRoot = Split-Path (Split-Path $MyInvocation.MyCommand.Path -Parent) -Parent
 Push-Location $repoRoot
 try {
@@ -45,7 +49,11 @@ try {
     if (-not $NoBuild) {
         Write-Host '[C-SLIM] :inrt:packageRelease 构建中（不会触碰插件模板）...'
         . (Join-Path $repoRoot 'tools/jdk17.ps1') | Out-Null
-        & (Join-Path $repoRoot 'gradlew.bat') ':inrt:packageRelease' '--console=plain' *> $buildLog
+        # Windows PowerShell 5.1 下 gradlew 往 stderr 打的「注: …过时 API」会被当成 NativeCommandError，配合 Stop 直接中止整脚本（Lead 2026-11-10 撞了三次）⇒ 这两处临时降到 Continue，失败仍看 LASTEXITCODE。
+        $__eap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+& (Join-Path $repoRoot 'gradlew.bat') ':inrt:packageRelease' '--console=plain' *> $buildLog
+        $ErrorActionPreference = $__eap
         if ($LASTEXITCODE -ne 0) {
             throw " :inrt:packageRelease 失败（exit=$LASTEXITCODE），日志：$buildLog"
         }
@@ -139,14 +147,16 @@ try {
         Move-Item -Force $tmpTemplate $templateApk
         $shaAfter = (Get-FileHash $templateApk -Algorithm SHA256).Hash
 
-        $json = [ordered]@{
-            general = @($general.ToArray())
-            opencv = @($opencv.ToArray())
-            v8 = @($v8.ToArray())
+        # task-135 (root cause): the buckets above are recomputed from the :inrt release APK lib/* only
+        # (arm64 today), so every rebuild used to overwrite and lose the v7a group plus the arm64
+        # mlkit/ppocr entries -- the real reason TemplateLibCompletionTest stayed red for so long.
+        # Fix: union with a PERSISTENT extra list and assert those entries survive (throw if not).
+        $extraJson = Join-Path $repoRoot 'tools/excluded-zip-files.extra.json'
+        $libsCsv = ($libNames -join ',')
+        node (Join-Path $repoRoot 'tools/lib/excluded-zip-files.mjs') --libs $libsCsv --extra $extraJson --out $excludedJson
+        if ($LASTEXITCODE -ne 0) {
+            throw 'excluded-zip-files merge failed: extra entries may be lost after a rebuild (see tools/lib/excluded-zip-files.mjs)'
         }
-        $jsonText = ($json | ConvertTo-Json -Depth 3)
-        [System.IO.File]::WriteAllText($excludedJson, $jsonText,
-            (New-Object System.Text.UTF8Encoding($false)))
 
         # 产物自检（与 :app:verifySlimPackagingTemplate 的硬条件保持一致）。
         $checkZip = [System.IO.Compression.ZipFile]::OpenRead($templateApk)
@@ -178,7 +188,11 @@ try {
 
         if (-not $NoVerify) {
             Write-Host '[C-SLIM] :app:verifySlimPackagingTemplate 校验中...'
-            & (Join-Path $repoRoot 'gradlew.bat') ':app:verifySlimPackagingTemplate' '--console=plain' *> $verifyLog
+            # Windows PowerShell 5.1 下 gradlew 往 stderr 打的「注: …过时 API」会被当成 NativeCommandError，配合 Stop 直接中止整脚本（Lead 2026-11-10 撞了三次）⇒ 这两处临时降到 Continue，失败仍看 LASTEXITCODE。
+            $__eap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+& (Join-Path $repoRoot 'gradlew.bat') ':app:verifySlimPackagingTemplate' '--console=plain' *> $verifyLog
+            $ErrorActionPreference = $__eap
             if ($LASTEXITCODE -ne 0) {
                 throw ":app:verifySlimPackagingTemplate 失败（exit=$LASTEXITCODE），日志：$verifyLog"
             }

@@ -34,8 +34,7 @@ $buildDirectory = Join-Path $moduleDirectory ".cxx\engine-r27\$abi"
 $jniDirectory = Join-Path $moduleDirectory "src\main\jniLibs\$abi"
 New-Item -ItemType Directory -Force -Path $buildDirectory, $jniDirectory | Out-Null
 
-$dotProdValue = 'OFF'
-if ($DotProd) { $dotProdValue = 'ON' }
+if ($DotProd) { Write-Warning 'Both JNI variants are now built; -DotProd is no longer required.' }
 
 & $CMakePath -S $cppDirectory -B $buildDirectory -G Ninja `
     "-DCMAKE_MAKE_PROGRAM=$NinjaPath" `
@@ -44,7 +43,6 @@ if ($DotProd) { $dotProdValue = 'ON' }
     '-DANDROID_PLATFORM=android-21' `
     '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON' `
     '-DANDROID_STL=c++_static' `
-    "-DPIKAFISH_DOTPROD=$dotProdValue" `
     "-DCMAKE_BUILD_TYPE=$Configuration" 2>$null
 if ($LASTEXITCODE -ne 0) {
     throw 'Plugin engine CMake configuration failed'
@@ -72,4 +70,9 @@ if (-not (Test-Path -LiteralPath $optimizedPath -PathType Leaf)) {
     throw "Plugin optimized UCI executable was not produced: $optimizedPath"
 }
 Copy-Item -LiteralPath $optimizedPath -Destination (Join-Path $jniDirectory 'libxiangqi_uci_dotprod.so') -Force
+foreach ($extraLibrary in @('libxiangqi_engine_dotprod.so', 'libxiangqi_cpu.so')) {
+    $extraPath = Join-Path $buildDirectory $extraLibrary
+    if (-not (Test-Path -LiteralPath $extraPath -PathType Leaf)) { throw "Missing $extraPath" }
+    Copy-Item -LiteralPath $extraPath -Destination (Join-Path $jniDirectory $extraLibrary) -Force
+}
 Get-Item -LiteralPath $targetPath | Select-Object FullName, Length, LastWriteTime

@@ -5,19 +5,132 @@ import com.google.gson.JsonObject
 
 /** Parameter types shared by the public MCP tool definitions. */
 internal object McpToolSchema {
-    private val integerParams = setOf(
-        "offset", "limit", "maxBytes", "afterId", "timeoutSeconds",
-        "olderThanHours", "keepAppliedHours", "maxNodes", "maxDepth", "windowId", "timeoutMillis",
-        "quality", "maxWidth", "maxChars", "waitMillis", "x", "y", "x1", "y1", "x2", "y2", "durationMillis", "index", "intervalMillis", "maxResults"
-    )
-    private val booleanParams = setOf("wait", "create", "recursive", "applied", "dataUri", "includeInherited", "eof", "includeSystem", "exact")
+    fun viewhostControlSchema(): JsonObject = McpViewHostProtocol.schema()
+    fun privilegeControlSchema(): JsonObject = objectSchema("action", "host", "port", "provider").apply {
+        val p = getAsJsonObject("properties")
+        p.add("action", ToolkitIo.json("type" to "string", "default" to "state",
+            "enum" to listOf("state", "install", "discover", "activate", "stop", "select")))
+        p.add("host", ToolkitIo.json("type" to "string", "default" to "127.0.0.1",
+            "description" to "只支持本机数字 IP 地址"))
+        p.add("port", ToolkitIo.json("type" to "integer", "minimum" to 1, "maximum" to 65535,
+            "description" to "activate 必填无线调试主页的连接端口；不是配对端口"))
+        p.add("provider", ToolkitIo.json("type" to "string", "enum" to listOf("internal-adb", "shizuku")))
+    }
+    fun shellCapabilitiesSchema(): JsonObject = shellHelperSchema()
 
-    fun terminalSchema(): JsonObject = objectSchema("command", "workingDirectory", "timeoutSeconds",
-        required = arrayOf("command")).apply {
-        getAsJsonObject("properties").add("env", JsonObject().apply {
-            addProperty("type", "object")
-            add("additionalProperties", JsonObject().apply { addProperty("type", "string") })
-        })
+    fun shellClassifyFailureSchema(): JsonObject =
+        shellHelperSchema("command", "output", required = arrayOf("command", "output"))
+
+    private fun shellHelperSchema(vararg names: String, required: Array<String> = emptyArray()): JsonObject =
+        objectSchema(*names, "backend", required = required).apply {
+            getAsJsonObject("properties").getAsJsonObject("backend").apply {
+                add("enum", JsonArray().apply { add("app"); add("shizuku"); add("adb") })
+                addProperty("default", "app")
+                addProperty("description", "探测所选终端后端的 PATH；Shizuku 不可用时返回 unknown，不回退 app")
+            }
+        }
+
+    fun nodeScriptCommandSchema(): JsonObject =
+        shellHelperSchema("scriptPath", "args", required = arrayOf("scriptPath")).apply {
+            getAsJsonObject("properties").add("args", ToolkitIo.json("anyOf" to listOf(
+                ToolkitIo.json("type" to "array", "items" to ToolkitIo.json("type" to "string")),
+                ToolkitIo.json("type" to "string"), ToolkitIo.json("type" to "null")
+            )))
+        }
+
+    /** 数组型参数（元素为数字）：坐标点/矩形。 */
+    private val numberArrayParams = setOf("point", "rect", "windowPoint1", "screenshotPoint1", "windowPoint2", "screenshotPoint2")
+
+    private val integerParams = setOf(
+        "offset", "limit", "maxItems", "maxBytes", "afterId", "afterLogId", "logLimit", "maxLogChars", "timeoutSeconds",
+        "olderThanHours", "keepAppliedHours", "maxNodes", "maxDepth", "windowId", "timeoutMillis",
+        "quality", "maxWidth", "port", "maxChars", "waitMillis", "x", "y", "x1", "y1", "x2", "y2", "durationMillis", "index", "intervalMillis", "maxResults",
+        // task-26：dev_screen_diff 的容差与缩小上限都是整数（否则会被 objSchema 声明成 string）。
+        "tolerance", "maxDims",
+        // 同类漏网（本次审计发现）：pid 是整数、keepLatest 是整数，之前都落进 string。
+        "pid", "keepLatest"
+    )
+    private val booleanParams = setOf("wait", "create", "recursive", "applied", "dataUri", "includeInherited", "eof", "includeSystem", "exact", "details",
+        "measureScreenshot", "includeLogs",
+        // 反馈 bug#1：withLogs 之前不在本表里 → 被默认声明成 string，客户端传布尔直接被拒，整个功能不可用。
+        "withLogs",
+        // 同类漏网（本次审计发现）：workspace_cleanup 的两个开关。
+        "dryRun", "protectApplied",
+        // task-37：get_baseline{refresh} 是布尔开关。
+        "refresh")
+
+    fun terminalSchema(): JsonObject = terminalCommandSchema(includeBackend = true).apply {
+        getAsJsonObject("properties").add("waitMillis", ToolkitIo.json("type" to "integer", "minimum" to 0,
+            "maximum" to 10000, "default" to 0, "description" to "可选短等候；返回已有输出与processActive，后续从nextOffset读取。不是任务执行超时。"))
+    }
+
+    fun uiLayoutSchema(): JsonObject = objectSchema("windowId", "maxNodes", "maxDepth", "timeoutMillis").apply {
+        val fields = getAsJsonObject("properties")
+        fields.add("maxBytes", ToolkitIo.json("type" to "integer", "minimum" to 1024, "maximum" to 262144,
+            "description" to "JSON nodes 数组的 UTF-8 字节预算。超限时保留预算内的节点前缀，原始 XML 单独返回。"))
+        listOf("includeXml", "fullAttributes").forEach { fields.add(it, ToolkitIo.json("type" to "boolean", "default" to false)) }
+        listOf("attrs", "classes").forEach { fields.add(it, ToolkitIo.json("type" to "array", "maxItems" to 64,
+            "items" to ToolkitIo.json("type" to "string", "minLength" to 1,"maxLength" to 256))) }
+    }
+
+    fun gestureProbeSchema():JsonObject=objectSchema("action","count","timeoutSeconds","withCallback","intervalMs","reset").apply {
+        val p=getAsJsonObject("properties")
+        p.add("action",ToolkitIo.json("type" to "string","enum" to listOf("report","stress"),"default" to "report"))
+        p.add("count",ToolkitIo.json("type" to "integer","minimum" to 1,"maximum" to 10000,"default" to 100))
+        p.add("timeoutSeconds",ToolkitIo.json("type" to "integer","minimum" to 1,"maximum" to 600,"default" to 30))
+        p.add("intervalMs",ToolkitIo.json("type" to "integer","minimum" to 0,"maximum" to 2000,"default" to 0))
+        p.add("withCallback",ToolkitIo.json("type" to "boolean","default" to true))
+        p.add("reset",ToolkitIo.json("type" to "boolean","default" to false))
+    }
+
+    fun vdControlSchema():JsonObject=objectSchema("op","package","component","user","display","action","forceStop",
+        "filter","outPath","port","maxWidth","quality","x","y","x1","y1","x2","y2","ms","key","text",required=arrayOf("op")).apply {
+        val p=getAsJsonObject("properties")
+        p.add("user",ToolkitIo.json("type" to "integer","minimum" to 0,"default" to 999,
+            "description" to "op=vdmulti：Android 用户 ID"))
+        p.add("display",ToolkitIo.json("type" to "integer","minimum" to 0,
+            "description" to "op=vdmulti：从 vdstatus 读取的目标显示 ID"))
+        p.add("ms",ToolkitIo.json("type" to "integer","description" to "滑动或长按时长，单位毫秒"))
+        p.add("forceStop",ToolkitIo.json("type" to "boolean","default" to false,
+            "description" to "op=vdmulti：启动前停止明确指定 package 的应用实例"))
+        p.add("port",ToolkitIo.json("type" to "integer","minimum" to 1,"maximum" to 65535,"default" to 17801,
+            "description" to "外部虚拟屏服务的本机端口，vd2 通常为 17802"))
+        p.add("on",ToolkitIo.json("type" to "boolean","default" to true,"description" to "op=pip：打开或请求关闭窗口。"))
+        p.add("fullscreen",ToolkitIo.json("type" to "boolean","default" to false,"description" to "op=pip：新建窗口时以全屏显示；已有PiP窗口保持原模式和尺寸。"))
+        for((key,value)in listOf("w" to McpVdPipOptions.DEFAULT_WIDTH,"h" to McpVdPipOptions.DEFAULT_HEIGHT,"dpi" to McpVdPipOptions.DEFAULT_DPI))
+            p.add(key,ToolkitIo.json("type" to "integer","minimum" to 1,"maximum" to if(key=="dpi")McpVdPipOptions.MAX_DPI else McpVdPipOptions.MAX_SIDE,
+                "default" to value,"description" to "op=pip新建窗口配置；w*h总量不超过${McpVdPipOptions.MAX_PIXELS}像素，实际可用尺寸受设备限制。"))
+    }
+    fun shellRishSchema(): JsonObject = terminalCommandSchema(includeBackend = false)
+
+    private fun terminalCommandSchema(includeBackend: Boolean): JsonObject {
+        val names = if (includeBackend) {
+            arrayOf("command", "workingDirectory", "timeoutSeconds", "backend", "autoRoute")
+        } else {
+            arrayOf("command", "workingDirectory", "timeoutSeconds")
+        }
+        return objectSchema(*names, required = arrayOf("command")).apply {
+            val fields = getAsJsonObject("properties")
+            fields.add("env", JsonObject().apply {
+                addProperty("type", "object")
+                add("additionalProperties", JsonObject().apply { addProperty("type", "string") })
+            })
+            fields.getAsJsonObject("timeoutSeconds").apply {
+                addProperty("minimum", 1)
+                addProperty("maximum", 3600)
+                addProperty("default", 300)
+            }
+            if (includeBackend) fields.getAsJsonObject("backend").apply {
+                addProperty("description", "app = 应用 UID（默认）；shizuku = 外部 Shizuku；adb = 已激活的内置 ADB（UID 2000），均不回退")
+                add("enum", JsonArray().apply { add("app"); add("shizuku"); add("adb") })
+                addProperty("default", "app")
+            }
+            if (includeBackend) fields.getAsJsonObject("autoRoute").apply {
+                addProperty("description", "默认 false：用错后端时在输出首行给出「该命令需要 X 后端」提示并保留原输出；" +
+                    "true 时仅对只读白名单（logcat -d / pm list / dumpsys 等）自动切换后端，并在首行标注 routedFrom/routedTo")
+                addProperty("default", false)
+            }
+        }
     }
     fun callApiSchema(): JsonObject = objectSchema("engine", "module", "name", "timeoutSeconds",
         required = arrayOf("engine", "name")).apply {
@@ -49,8 +162,15 @@ internal object McpToolSchema {
     }
 
     fun runSchema(): JsonObject = objectSchema(
-        "path", "file", "source", "engine", "wait", "timeoutSeconds", "name", "workingDirectory"
+        "path", "file", "source", "engine", "wait", "timeoutSeconds", "name", "workingDirectory",
+        "includeLogs", "afterLogId", "logLimit", "maxLogChars"
     ).apply {
+        getAsJsonObject("properties").getAsJsonObject("timeoutSeconds").apply {
+            addProperty("minimum", McpRunInput.WAIT_TIMEOUT_MIN_SECONDS)
+            addProperty("maximum", McpRunInput.WAIT_TIMEOUT_MAX_SECONDS)
+            addProperty("default", 60)
+            addProperty("description", McpRunInput.WAIT_TIMEOUT_DESCRIPTION)
+        }
         add("oneOf", JsonArray().apply {
             listOf("path", "file", "source").forEach { key ->
                 add(JsonObject().apply { add("required", JsonArray().apply { add(key) }) })
@@ -80,8 +200,8 @@ internal object McpToolSchema {
         })
     }
 
-    fun uiFindSchema(): JsonObject = objectSchema("text", "resourceId", "contentDesc", "className", "bounds",
-        "limit", "timeoutMillis", "exact")
+    fun uiFindSchema(): JsonObject = uiSelectorSchema("text", "resourceId", "contentDesc", "className", "bounds",
+        "x", "y", "limit", "timeoutMillis", "exact")
     fun uiClickSchema(): JsonObject = uiSelectorSchema("text", "resourceId", "contentDesc", "className", "bounds",
         "x", "y", "index", "timeoutMillis", "exact")
     fun uiLongClickSchema(): JsonObject = uiSelectorSchema("text", "resourceId", "contentDesc", "className", "bounds",
@@ -103,6 +223,35 @@ internal object McpToolSchema {
     fun appInfoSchema(): JsonObject = objectSchema("packageName", required = arrayOf("packageName"))
     fun appLaunchSchema(): JsonObject = objectSchema("packageName", "activity",
         required = arrayOf("packageName"))
+    fun appFreeformSchema(): JsonObject = objectSchema(
+        "packageName", "activity", "bounds", "boundsUnit", "preset", "animation",
+        required = arrayOf("packageName"),
+    ).apply {
+        val properties = getAsJsonObject("properties")
+        properties.getAsJsonObject("activity").addProperty("description", "可选。同包的 .MainActivity、完整类名或扁平组件名。")
+        properties.add("bounds", ToolkitIo.json(
+            "type" to "array", "minItems" to 4, "maxItems" to 4,
+            "items" to ToolkitIo.json("type" to "number"),
+            "description" to "按 [left, top, right, bottom] 指定边界。ratio 取 0 到 1，px 使用主显示器内的整数像素。",
+        ))
+        properties.add("boundsUnit", ToolkitIo.json("type" to "string", "enum" to McpFreeformRequest.unitNames,
+            "default" to "ratio", "description" to "使用 px 时必须提供 bounds。"))
+        properties.add("preset", ToolkitIo.json("type" to "string", "enum" to McpFreeformRequest.presetNames,
+            "description" to "与 bounds 互斥。两者都不传时使用 portrait。"))
+        properties.add("animation", ToolkitIo.json("type" to "string", "enum" to McpFreeformRequest.animationNames,
+            "default" to "system", "description" to "动画请求由系统决定是否采用。"))
+        add("allOf", JsonArray().apply {
+            add(ToolkitIo.json("not" to ToolkitIo.json("required" to listOf("bounds", "preset"))))
+            add(ToolkitIo.json(
+                "if" to ToolkitIo.json("required" to listOf("boundsUnit"),
+                    "properties" to ToolkitIo.json("boundsUnit" to ToolkitIo.json("const" to "px"))),
+                "then" to ToolkitIo.json("required" to listOf("bounds"), "properties" to ToolkitIo.json(
+                    "bounds" to ToolkitIo.json("items" to ToolkitIo.json("type" to "integer", "minimum" to 0)))),
+                "else" to ToolkitIo.json("properties" to ToolkitIo.json(
+                    "bounds" to ToolkitIo.json("items" to ToolkitIo.json("minimum" to 0, "maximum" to 1)))),
+            ))
+        })
+    }
     fun appSettingsSchema(): JsonObject = objectSchema("packageName")
     fun appUrlSchema(): JsonObject = objectSchema("url", required = arrayOf("url"))
     fun apkInstallSchema(): JsonObject = objectSchema("path", required = arrayOf("path"))
@@ -131,11 +280,18 @@ internal object McpToolSchema {
         add("properties", JsonObject().apply {
             names.forEach { name ->
                 add(name, JsonObject().apply {
-                    addProperty("type", when (name) {
-                        in integerParams -> "integer"
-                        in booleanParams -> "boolean"
-                        else -> "string"
-                    })
+                    if (name in numberArrayParams) {
+                        // 坐标点/矩形：[x,y] 或 [l,t,r,b]
+                        addProperty("type", "array")
+                        add("items", JsonObject().apply { addProperty("type", "number") })
+                        addProperty("minItems", 2); addProperty("maxItems", 4)
+                    } else {
+                        addProperty("type", when (name) {
+                            in integerParams -> "integer"
+                            in booleanParams -> "boolean"
+                            else -> "string"
+                        })
+                    }
                 })
             }
         })

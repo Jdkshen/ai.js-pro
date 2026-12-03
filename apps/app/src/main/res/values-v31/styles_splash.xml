@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- Android 12+ 系统启动页使用与应用启动页相同的 AI 图标。 -->
     <style name="AppTheme.Splash" parent="AppTheme.Splash.Base">
-        <item name="android:windowSplashScreenBackground">@color/host_surface</item>
-        <item name="android:windowSplashScreenIconBackgroundColor">@color/host_surface</item>
+        <item name="android:windowSplashScreenBackground">@color/splash_background</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">@color/splash_icon_background</item>
         <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_brand_icon</item>
     </style>
 </resources>

@@ -11,7 +11,7 @@ import java.io.IOException;
 
 /**
  * {@code :script} 进程的暂存策略：<b>项目脚本</b>执行前复制到应用私有目录，<b>普通单文件脚本</b>
- * 直接在原路径执行（保持 Auto.js 的 cwd=脚本父目录语义）。
+ * 直接在原路径执行（保持 AI.js Pro 的 cwd=脚本父目录语义）。
  *
  * <p>为什么项目要暂存：从 {@code /sdcard/...} 直接执行项目会有两类问题 ——
  * <ul>
@@ -27,8 +27,9 @@ import java.io.IOException;
  * 执行即可；真正需要原生库的目录会被主进程判为 native 项目（走本项目判定 / :native 回退）。
  *
  * <p>本类只做「策略」：判定是否项目、解析项目根、把入口脚本映射到暂存副本；真正的文件复制
- * 复用 {@link NativeProjectStaging}（跳过 {@code build}/{@code .git} 目录与 {@code *.apk}，
- * 单文件 64MB / 整树 256MB 上限，失败抛中文 {@link IOException}）。
+ * 复用 {@link NativeProjectStaging}（跳过普通构建产物、{@code .git} 与 {@code *.apk}，
+ * 保留 {@code build/project-res.apk} 及其资源 sidecar），
+ * 单文件 64MB / 整树 256MB 上限，失败抛中文 {@link IOException}。
  *
  * <p>与 {@code :native} 的关键区别：暂存根目录用 {@code <filesDir>/script-staging/}，
  * Phase0 的 {@code :native} 用 {@code <filesDir>/native-staging/} —— 两个进程同跑同一个项目时，
@@ -41,8 +42,9 @@ import java.io.IOException;
  *       到 {@code :native}（那里会暂存）；后续也可以按「脚本声明依赖清单」再补；</li>
  *   <li>项目判定是启发式（见 {@link #isProjectExecution}）：没有 project.json、入口也不叫 main.js
  *       的工程会被当单文件脚本、不复制；</li>
- *   <li>暂存副本每次 RUN 前重建（见 {@link NativeProjectStaging}），脚本运行中的写操作落在
- *       私有副本里，不会回写原项目目录。</li>
+ *   <li>暂存副本按清单化合并维护（见 {@link NativeProjectStaging}）：只删「上次拷过、这次源里
+ *       已没有」的文件，脚本自己下载/写进运行目录的依赖会跨 RUN 保留；脚本运行中的写操作都
+ *       落在私有副本里，不会回写原项目目录。</li>
  * </ul>
  */
 public final class ScriptHostStaging {
@@ -120,7 +122,7 @@ public final class ScriptHostStaging {
         File projectDir = resolveProjectDir(script, workDir);
         if (!isProjectExecution(script, workDir, projectDir)) {
             // 普通单文件脚本：不复制（避免把 /sdcard/脚本 这种超大目录整棵搬进私有目录），
-            // cwd 保持 Auto.js 语义 = 脚本父目录。
+            // cwd 保持 AI.js Pro 语义 = 脚本父目录。
             File parent = script.getParentFile();
             File workingDirectory = parent == null ? projectDir : parent.getCanonicalFile();
             Log.i(TAG, "单文件脚本不暂存，按原路径执行：" + script.getPath()

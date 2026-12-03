@@ -133,12 +133,12 @@ function fit(samples, options) {
     const version = opts.version == null ? 1 : opts.version;
     const usable = [];
     for (let i = 0; i < (samples ? samples.length : 0); i++) {
-        const s = samples[i];
+        let s = samples[i];
         if (!s || !isFinite(s.x) || !isFinite(s.y)) {
             continue;
         }
-        const screenCol = orientation === ORIENTATION_RED_TOP ? COLS - 1 - s.col : s.col;
-        const screenRow = orientation === ORIENTATION_RED_TOP ? ROWS - 1 - s.row : s.row;
+        let screenCol = orientation === ORIENTATION_RED_TOP ? COLS - 1 - s.col : s.col;
+        let screenRow = orientation === ORIENTATION_RED_TOP ? ROWS - 1 - s.row : s.row;
         usable.push({ screenCol: screenCol, screenRow: screenRow, x: s.x, y: s.y });
     }
     if (usable.length < 2) {
@@ -168,8 +168,8 @@ function fitOnce(usable, orientation, version) {
     const stepYValues = [];
     for (let i = 0; i < usable.length; i++) {
         for (let j = i + 1; j < usable.length; j++) {
-            const a = usable[i];
-            const b = usable[j];
+            let a = usable[i];
+            let b = usable[j];
             if (a.screenRow === b.screenRow && a.screenCol !== b.screenCol) {
                 stepXValues.push((b.x - a.x) / (b.screenCol - a.screenCol));
             }
@@ -196,7 +196,7 @@ function fitOnce(usable, orientation, version) {
     let maxResidual = 0;
     let sumResidual = 0;
     for (let i = 0; i < usable.length; i++) {
-        const r = normalizedResidual(grid, usable[i].x, usable[i].y);
+        let r = normalizedResidual(grid, usable[i].x, usable[i].y);
         maxResidual = Math.max(maxResidual, r);
         sumResidual += r;
     }

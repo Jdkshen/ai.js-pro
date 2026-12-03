@@ -1,13 +1,13 @@
 /*
  * Node24 color 模块兼容契约测试（真实 asset，不是镜像实现）。
  *
- * 回归背景：modules/color.js 覆盖 prelude 的 colorModule 后，曾丢失
+ * 回归背景：共享颜色模块覆盖 prelude 的 colorModule 后，曾丢失
  * parseColor/argb/rgb/alpha/red/green/blue/isSimilar 与 Color.prototype.toInt，
  * 且 Color.parse 只接受字符串，导致 docs/guides/Node24基础自动化API.md 的示例不可用。
  *
  * 本测试按 Node24Prelude.wrap(...) 的真实顺序执行：
- *   prelude.js -> ui.js -> modules/color.js -> modules/floating_window.js
- *   -> modules/accessibility_extra.js
+ *   prelude.js -> ui.js -> modules/common-color.js
+ *   -> node24/modules/floating_window.js -> node24/modules/accessibility_extra.js
  * 然后只通过 require('color') / require('image') 断言公开契约，不复制模块代码。
  *
  * 运行：node tools/test-node24-color-compat.cjs
@@ -23,7 +23,7 @@ const ROOT = path.resolve(__dirname, '..');
 const ASSET_DIR = path.join(ROOT, 'modules', 'engine', 'src', 'main', 'assets', 'node24');
 const PRELUDE = path.join(ASSET_DIR, 'prelude.js');
 const UI = path.join(ASSET_DIR, 'ui.js');
-const COLOR = path.join(ASSET_DIR, 'modules', 'color.js');
+const COLOR = path.join(ASSET_DIR, '..', 'modules', 'common-color.js');
 const FLOATING_WINDOW = path.join(ASSET_DIR, 'modules', 'floating_window.js');
 const ACCESSIBILITY_EXTRA = path.join(ASSET_DIR, 'modules', 'accessibility_extra.js');
 const SCRIPT_FILE = path.join(ROOT, 'tmp-node24-color-contract', 'src', 'main.js');
@@ -84,10 +84,10 @@ fs.mkdirSync(globalThis.__ajsProjectDir, {recursive: true});
 globalThis.__autojsHost = mockHost;
 
 // 与 Node24Prelude.wrap(...) 完全一致：prelude（带 require）-> ui -> 三个模块。
-// 这里逐项执行真实源码；顺序变化会让 color.js 的覆盖/别名测试失去意义。
+// 保持共享颜色模块在 prelude 之后加载，以验证覆盖和别名行为。
 new Function('require', readAsset(PRELUDE))(require);
 new Function(readAsset(UI))();
-// 先通过 require 拿到 prelude 旧 color，验证 color.js 注册时确实清掉模块缓存。
+// 先通过 require 拿到 prelude 旧 color，验证共享颜色模块注册时确实清掉模块缓存。
 const legacyColorModule = require('color');
 assert.equal(legacyColorModule, globalThis.__ajsBuiltinModules.color);
 const legacyColor = legacyColorModule.Color;
@@ -117,7 +117,7 @@ function test(name, fn) { tests.push({name, fn}); }
 // ---------------------------------------------------------------------------
 test('真实加载顺序：prelude + ui + color + floating_window + accessibility_extra', () => {
   assert.equal(typeof globalThis.__ajsModuleFactories.ui, 'function', 'ui.js 未注册 ui');
-  assert.equal(typeof globalThis.__ajsModuleFactories.color, 'function', 'color.js 未注册 color');
+  assert.equal(typeof globalThis.__ajsModuleFactories.color, 'function', 'common-color.js 未注册 color');
   assert.equal(typeof globalThis.__ajsModuleFactories.floating_window, 'function',
     'floating_window.js 未注册 floating_window');
   assert.equal(typeof globalThis.__ajsModuleFactories.ui_selector, 'function',
@@ -158,6 +158,21 @@ test('legacy/prelude Color（如 Image.pixel）可按 toInt 转成新 Color', ()
   assert.equal(strict instanceof legacyColor, false);
   assert.equal(strict.toInt(), (0x80010203 | 0));
   assert.equal(color.isSimilar(oldAlpha, 0x00010203, 0), true);
+});
+
+test('legacy colors 比色保留各算法的阈值和忽略 alpha 的语义', () => {
+  const legacy = globalThis.colors;
+  assert.equal(legacy.parseColor('#9A0123'), 0xff9a0123 | 0);
+  assert.equal(legacy.alpha('#80ffCC00'), 128);
+  assert.equal(legacy.green('#80ffCC00'), 204);
+  assert.equal(legacy.isSimilar('#110203', '#00110203', 0, 'equal'), true);
+  assert.equal(legacy.isSimilar('#110203', '#121203', 255, 'equal'), false);
+  assert.equal(legacy.isSimilar('#000000', '#090000', 4, 'diff'), true);
+  assert.equal(legacy.isSimilar('#000000', '#090000', 4, 'rgb'), false);
+  assert.equal(legacy.isSimilar('#000000', '#000600', 4, 'rgb'), true);
+  assert.equal(legacy.isSimilar('#000000', '#000600', 4, 'rgb+'), false);
+  assert.equal(legacy.isSimilar('#000000', '#070000', 4, 'rgb+'), true);
+  assert.equal(legacy.isSimilar('#000000', '#000007', 4, 'rgb+'), false);
 });
 
 // ---------------------------------------------------------------------------

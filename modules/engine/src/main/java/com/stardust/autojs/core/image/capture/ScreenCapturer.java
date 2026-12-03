@@ -41,7 +41,7 @@ public class ScreenCapturer {
     public static final int ORIENTATION_LANDSCAPE = Configuration.ORIENTATION_LANDSCAPE ;
     public static final int ORIENTATION_PORTRAIT = Configuration.ORIENTATION_PORTRAIT ;
 
-    /** The requested capture configuration, matching Auto.js Pro's Options. */
+    /** The requested capture configuration, matching AI.js Pro's Options. */
     public static final class Options {
         public final int width;
         public final int height;
@@ -178,7 +178,8 @@ public class ScreenCapturer {
                     try {
                         refreshVirtualDisplay(orientation);
                     }catch (Exception e){
-                        e.printStackTrace();
+                        // task-134：裸 printStackTrace 在 release 里只进 stdout ⇒ 改 Log.w，保留异常链（不改控制流）。
+                        android.util.Log.w("ScreenCapturer", "public void onOrientationChanged(int o) failed", e);
                         mException = e;
                     }
                 }

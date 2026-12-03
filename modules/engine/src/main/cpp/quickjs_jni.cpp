@@ -3852,6 +3852,47 @@ JSValue nativeFramePixel(JSContext *context, JSValueConst, int argc, JSValueCons
     return JS_NewUint32(context, color);
 }
 
+JSValue nativeReadBitmapPixels(JSContext *context, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_ThrowTypeError(context, "images.readPixels(path) requires a path");
+    auto *state = static_cast<EngineState *>(JS_GetContextOpaque(context));
+    JNIEnv *env = currentEnv(state);
+    const std::string path = jsString(context, argv[0]);
+    jclass hostClass = env->GetObjectClass(state->host);
+    jmethodID method = env->GetMethodID(hostClass, "readBitmapPixels", "(Ljava/lang/String;)[I");
+    env->DeleteLocalRef(hostClass);
+    if (method == nullptr) return throwJavaException(context, env);
+    jstring javaPath = toJavaString(env, path);
+    if (javaPath == nullptr) return throwJavaException(context, env);
+    auto pixels = static_cast<jintArray>(env->CallObjectMethod(state->host, method, javaPath));
+    env->DeleteLocalRef(javaPath);
+    if (env->ExceptionCheck()) return throwJavaException(context, env);
+    if (pixels == nullptr) return JS_ThrowInternalError(context, "Image pixels are unavailable");
+
+    const jsize length = env->GetArrayLength(pixels);
+    jint *values = env->GetIntArrayElements(pixels, nullptr);
+    if (values == nullptr) {
+        env->DeleteLocalRef(pixels);
+        return throwJavaException(context, env);
+    }
+    const jint width = values[0], height = values[1];
+    JSValue data = JS_NewArrayFromInt32(context, length - 2, values + 2);
+    env->ReleaseIntArrayElements(pixels, values, JNI_ABORT);
+    env->DeleteLocalRef(pixels);
+    if (JS_IsException(data)) return data;
+    JSValue result = JS_NewObject(context);
+    if (JS_IsException(result)) {
+        JS_FreeValue(context, data);
+        return result;
+    }
+    if (JS_SetPropertyStr(context, result, "data", data) < 0 ||
+        JS_SetPropertyStr(context, result, "width", JS_NewInt32(context, width)) < 0 ||
+        JS_SetPropertyStr(context, result, "height", JS_NewInt32(context, height)) < 0) {
+        JS_FreeValue(context, result);
+        return JS_EXCEPTION;
+    }
+    return result;
+}
+
 JSValue nativeAnalyzeXiangqiBoard(JSContext *context, JSValueConst, int argc, JSValueConst *argv) {
     int64_t handle = 0;
     if (argc < 1 || JS_ToInt64(context, &handle, argv[0]) < 0) {
@@ -4064,6 +4105,18 @@ JSValue nativeFindMultiColors(JSContext *context, JSValueConst, int argc, JSValu
     }
     auto *state = static_cast<EngineState *>(JS_GetContextOpaque(context));
     NativeFramePoint point;
+    if (argc > 8) {
+        int32_t max = 20000;
+        if (JS_ToInt32(context, &max, argv[8]) < 0 || max < 1 || max > 1000000)
+            return JS_ThrowRangeError(context, "max must be 1..1000000");
+        std::vector<NativeFramePoint> points;
+        state->frames.findMultiColorsAll(handle, static_cast<uint32_t>(firstColor), offsets,
+                threshold, x, y, width, height, static_cast<size_t>(max), &points);
+        std::vector<int32_t> flat;
+        flat.reserve(points.size() * 2);
+        for (const auto& p : points) { flat.push_back(p.x); flat.push_back(p.y); }
+        return JS_NewArrayBufferCopy(context, reinterpret_cast<const uint8_t*>(flat.data()), flat.size() * sizeof(int32_t));
+    }
     if (!state->frames.findMultiColors(handle, static_cast<uint32_t>(firstColor), offsets,
                                        threshold, x, y, width, height, &point)) {
         return JS_NULL;
@@ -4079,12 +4132,15 @@ JSValue nativeFindImage(JSContext *context, JSValueConst, int argc, JSValueConst
     int32_t y = 0;
     int32_t width = 0;
     int32_t height = 0;
+    int32_t level = 0;
     if (argc < 7 || JS_ToInt64(context, &source, argv[0]) < 0 ||
         JS_ToInt64(context, &templ, argv[1]) < 0 || JS_ToFloat64(context, &threshold, argv[2]) < 0 ||
         JS_ToInt32(context, &x, argv[3]) < 0 || JS_ToInt32(context, &y, argv[4]) < 0 ||
         JS_ToInt32(context, &width, argv[5]) < 0 || JS_ToInt32(context, &height, argv[6]) < 0) {
         return JS_ThrowTypeError(context, "Invalid images.findImage arguments");
     }
+    if (argc > 7 && JS_ToInt32(context, &level, argv[7]) < 0) return JS_EXCEPTION;
+    if (level < -1 || level > 8) return JS_ThrowRangeError(context, "level must be between -1 and 8");
     if (!std::isfinite(threshold)) {
         return JS_ThrowTypeError(context, "threshold must be a finite number");
     }
@@ -4094,7 +4150,7 @@ JSValue nativeFindImage(JSContext *context, JSValueConst, int argc, JSValueConst
     auto *state = static_cast<EngineState *>(JS_GetContextOpaque(context));
     NativeFramePoint point;
     std::string error;
-    if (!state->frames.findImage(source, templ, threshold, x, y, width, height, &point, &error)) {
+    if (!state->frames.findImage(source, templ, threshold, x, y, width, height, &point, &error, level)) {
         if (!error.empty()) {
             return JS_ThrowRangeError(context, "%s", error.c_str());
         }
@@ -4107,6 +4163,7 @@ JSValue nativeMatchTemplate(JSContext *context, JSValueConst, int argc, JSValueC
     int64_t source = 0, templ = 0;
     double threshold = 0.9;
     int32_t maxMatches = 5, x = 0, y = 0, width = 0, height = 0;
+    int32_t level = 0;
     if (argc < 8 || JS_ToInt64(context, &source, argv[0]) < 0 ||
         JS_ToInt64(context, &templ, argv[1]) < 0 ||
         JS_ToFloat64(context, &threshold, argv[2]) < 0 ||
@@ -4116,6 +4173,8 @@ JSValue nativeMatchTemplate(JSContext *context, JSValueConst, int argc, JSValueC
         return JS_ThrowTypeError(context, "images.matchTemplate has invalid arguments");
     }
     const bool useTransparentMask = argc > 8 && JS_ToBool(context, argv[8]) > 0;
+    if (argc > 9 && JS_ToInt32(context, &level, argv[9]) < 0) return JS_EXCEPTION;
+    if (level < -1 || level > 8) return JS_ThrowRangeError(context, "level must be between -1 and 8");
     if (!std::isfinite(threshold)) {
         return JS_ThrowTypeError(context, "threshold must be a finite number");
     }
@@ -4129,7 +4188,7 @@ JSValue nativeMatchTemplate(JSContext *context, JSValueConst, int argc, JSValueC
     std::vector<NativeFramePoint> matches;
     std::string error;
     if (!state->frames.matchTemplate(source, templ, threshold, maxMatches,
-                                     x, y, width, height, useTransparentMask, &matches, &error)) {
+                                     x, y, width, height, useTransparentMask, &matches, &error, level)) {
         return JS_ThrowRangeError(context, "%s", error.c_str());
     }
     JSValue values = JS_NewArray(context);
@@ -5593,6 +5652,14 @@ const char kBootstrapScript[] = R"JS(
         if (value < 0 || value > 1) throw new RangeError('threshold must be between 0 and 1');
         return value;
     }
+    function templatePyramidLevel(options) {
+        const level = options == null ? undefined : options.level;
+        if (level == null) return 0;
+        if (!Number.isInteger(level) || level < -1 || level > 8) {
+            throw new RangeError('level must be an integer between -1 and 8');
+        }
+        return level;
+    }
     function interpolationOf(value) {
         if (value === undefined || value === null) return 1;
         if (typeof value === 'number') return Math.max(0, Math.min(4, Math.trunc(value)));
@@ -6005,14 +6072,43 @@ const char kBootstrapScript[] = R"JS(
                     normalized, colorThreshold(options, 4),
                     region[0], region[1], region[2], region[3]));
         },
+        findMultiColorsAllPacked: function (frame, firstColor, paths, options) {
+            if (!Array.isArray(paths) || paths.length > 4096) throw new TypeError('paths must be [[dx,dy,color],...] (max 4096)');
+            const state = requireFrame(frame);
+            options = options || {};
+            const max = options.max == null ? 20000 : options.max;
+            if (!Number.isInteger(max) || max < 1 || max > 1000000) throw new RangeError('max must be 1..1000000');
+            if (options.threshold != null && (typeof options.threshold !== 'number' || !Number.isFinite(options.threshold)))
+                throw new TypeError('threshold must be finite');
+            const normalized = paths.map(function (entry) {
+                if (!Array.isArray(entry) || entry.length < 3 || !Number.isInteger(entry[0]) || !Number.isInteger(entry[1])
+                    || entry[0] < -2147483648 || entry[0] > 2147483647 || entry[1] < -2147483648 || entry[1] > 2147483647)
+                    throw new TypeError('offsets must be signed 32-bit integers');
+                return [Math.round(entry[0] * state.scaleX), Math.round(entry[1] * state.scaleY), parseColor(entry[2])];
+            });
+            const region = pixelRegionOf(frame, regionOf(frame, options));
+            const flat = new Int32Array(__aiNativeFindMultiColors(state.id, parseColor(firstColor), normalized,
+                colorThreshold(options, 4), region[0], region[1], region[2], region[3], max));
+            const out = [];
+            for (let i = 0; i < flat.length; i += 2) {
+                out.push(Math.round(flat[i] / state.scaleX), Math.round(flat[i + 1] / state.scaleY));
+            }
+            return out;
+        },
+        findMultiColorsAll: function (frame, firstColor, paths, options) {
+            const flat = images.findMultiColorsAllPacked(frame, firstColor, paths, options), points = [];
+            for (let i = 0; i < flat.length; i += 2) points.push(attachPointToString({x: flat[i], y: flat[i + 1]}));
+            return points;
+        },
         findImage: function (frame, template, options) {
             const region = pixelRegionOf(frame, regionOf(frame, options));
             const threshold = templateThreshold(options, 0.9);
+            const level = templatePyramidLevel(options);
             const prepared = prepareTemplate(frame, template);
             try {
                 return logicalPointOf(frame,
                     __aiNativeFindImage(requireFrame(frame).id, requireFrame(prepared.frame).id, threshold,
-                        region[0], region[1], region[2], region[3]));
+                        region[0], region[1], region[2], region[3], level));
             } finally {
                 if (prepared.owned) prepared.frame.recycle();
             }
@@ -6021,6 +6117,7 @@ const char kBootstrapScript[] = R"JS(
             options = options || {};
             const region = pixelRegionOf(frame, regionOf(frame, options));
             const threshold = templateThreshold(options, 0.9);
+            const level = templatePyramidLevel(options);
             const max = options.max === undefined ? 5 : Number(options.max);
             if (max !== max || max === Infinity || max === -Infinity || max < 1 || max > 1000) {
                 throw new RangeError('max must be between 1 and 1000');
@@ -6030,7 +6127,7 @@ const char kBootstrapScript[] = R"JS(
             try {
                 raw = __aiNativeMatchTemplate(requireFrame(frame).id, requireFrame(prepared.frame).id,
                     threshold, max, region[0], region[1], region[2], region[3],
-                    !!options.transparentMask);
+                    !!options.transparentMask, level);
             } finally {
                 if (prepared.owned) prepared.frame.recycle();
             }
@@ -6341,22 +6438,9 @@ const char kBootstrapScript[] = R"JS(
         }
         return images.fromBase64(text);
     };
-    /** 逐像素读取图片文件（{data,width,height}，data 为 ARGB int 数组）。 */
+    /** 读取图片文件（{data,width,height}，data 为 ARGB int 数组）。 */
     images.readPixels = function (path) {
-        var opencv = opencvClassesOf();
-        if (!opencv.BitmapFactory) throw new Error('BitmapFactory 不可用');
-        var bitmap = opencv.BitmapFactory.decodeFile(String(path));
-        if (bitmap === null || bitmap === undefined) throw new Error('无法读取图片：' + path);
-        var width = Number(bitmap.getWidth());
-        var height = Number(bitmap.getHeight());
-        var data = [];
-        for (var y = 0; y < height; y++) {
-            for (var x = 0; x < width; x++) {
-                data.push(Number(bitmap.getPixel(x, y)));
-            }
-        }
-        try { bitmap.recycle(); } catch (e) { }
-        return { data: data, width: width, height: height };
+        return __aiNativeReadBitmapPixels(String(path));
     };
 
     global.NativeFrame = NativeFrame;
@@ -11007,6 +11091,7 @@ Java_com_stardust_autojs_engine_QuickJsNativeBridge_create(
     installNativeFunction(state->context, global, "__aiNativeReleaseFrame", nativeReleaseFrame, 1);
     installNativeFunction(state->context, global, "__aiNativeFrameStats", nativeFrameStats, 0);
     installNativeFunction(state->context, global, "__aiNativeFramePixel", nativeFramePixel, 3);
+    installNativeFunction(state->context, global, "__aiNativeReadBitmapPixels", nativeReadBitmapPixels, 1);
     installNativeFunction(state->context, global, "__aiNativeAnalyzeXiangqiBoard", nativeAnalyzeXiangqiBoard, 1);
     installNativeFunction(state->context, global, "__aiNativeDetectXiangqiCircles", nativeDetectXiangqiCircles, 5);
     installNativeFunction(state->context, global, "__aiNativeFindColor", nativeFindColor, 7);

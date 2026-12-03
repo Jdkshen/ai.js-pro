@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 package org.autojs.source.engine.android;
 
+import com.stardust.autojs.engine.JavaReflectiveInvocation;
 import android.content.Context;
 import android.content.Intent;
 import android.view.View;
@@ -228,6 +229,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
     private android.media.MediaPlayer mMusicPlayer;
     private String mMusicPath;
     private static final String[] KNOWN_PLUGIN_PACKAGES = {
+            "org.autojs.autojspro.plugin.ocr",
             "com.jdkshen.apkbuilder.plugin",
             "com.jdkshen.xiangqi.plugin",
             "com.jdkshen.xiangqi.quickjs"
@@ -626,10 +628,23 @@ public final class Node24HostBridge implements Node24Engine.Host {
                             + "（支持 create/detect/release/liveCount）");
             }
         } catch (Throwable failure) {
+            // task-99：OCR 库被按 optimization.removeOcr 剔除时，给**点名**错误（而不是 UnsatisfiedLinkError/NoClassDefFoundError）。
+            if (isOcrAbilityMissing(failure)) {
+                Log.w(TAG, "ocr " + action + " unavailable: OCR 能力未随包（未内建 OCR / 未装 OCR 插件）");
+                return error(com.stardust.autojs.runtime.api.OcrAvailability.NOT_PACKAGED_MESSAGE);
+            }
             Log.w(TAG, "ocr " + action + " failed: " + request, failure);
             return error("OCR " + (action.isEmpty() ? "操作" : action) + " 失败："
                     + ocrFailureMessage(failure));
         }
+    }
+
+    /**
+     * task-99：判断失败是不是「OCR 能力没随包」——只看类/库缺失这一类，其它失败保持原样文本（默认逐字不变）。
+     */
+    static boolean isOcrAbilityMissing(Throwable failure) {
+        // task-105：判据与文案都收敛到 OcrAvailability（三引擎同源）。
+        return com.stardust.autojs.runtime.api.OcrAvailability.isAbilityMissing(failure);
     }
 
     private JSONObject createOcr(JSONObject request) throws Exception {
@@ -637,40 +652,14 @@ public final class Node24HostBridge implements Node24Engine.Host {
         OcrSession session;
         if ("ppocr".equals(backend) || "paddle".equals(backend) || "paddleocr".equals(backend)) {
             backend = "ppocr";
-            if (!PPOcr.isAvailable()) {
-                throw new IllegalStateException("默认 PP-OCR 后端在当前 ABI 不可用（只随包 arm64-v8a）；"
-                        + "请使用 createOCR({backend:'mlkit'}) 走内置 ML Kit");
-            }
-            // PPOcr 默认模型目录走 ScriptRuntime.getApplicationContext()；
-            // :node24 进程没有 ScriptEngineService 去设置它，这里补一次（只保存弱引用）。
-            try {
-                ScriptRuntime.setApplicationContext(mContext);
-            } catch (Throwable error) {
-                throw new IllegalStateException("无法准备 PP-OCR 的 Application Context："
-                        + ocrFailureMessage(error), error);
-            }
-            session = new PPOcr(null, null,
-                    request.optInt("cpuPower", 0),
-                    request.optInt("threads", 0),
-                    (float) request.optDouble("minScore", 0),
-                    request.optInt("targetSize", 0),
-                    request.optBoolean("useFp16", false),
-                    request.optInt("recMaxWidth", 0));
-        } else if ("mlkit".equals(backend)) {
-            // The ML Kit InitProvider runs in the main process. Node's isolated
-            // :node24 process must initialize its own ML Kit component registry.
-            synchronized (Node24HostBridge.class) {
-                try {
-                    com.google.mlkit.common.sdkinternal.MlKitContext.getInstance();
-                } catch (IllegalStateException notInitialized) {
-                    com.google.mlkit.common.MlKit.initialize(mContext);
-                }
-            }
-            session = new Ocr(null);
-        } else {
+        } else if (!"mlkit".equals(backend)) {
             throw new IllegalArgumentException("不支持的 OCR backend：" + backend
                     + "（支持 ppocr/mlkit）");
         }
+        session = (OcrSession) com.stardust.autojs.components.ComponentOcrBridge.createOcrSession(
+                null, mContext, "ocr", backend, null, request.optInt("cpuPower", 0),
+                request.optInt("threads", 0), (float) request.optDouble("minScore", 0),
+                request.optInt("targetSize", 0), request.optBoolean("useFp16", false), request.optInt("recMaxWidth", 0));
         int handle = mNextOcrHandle.getAndIncrement();
         mOcrSessions.put(handle, session);
         return new JSONObject()
@@ -1615,10 +1604,46 @@ public final class Node24HostBridge implements Node24Engine.Host {
     }
 
     private Object invokeMethod(Method method, Object target, Object[] args) throws Exception {
+        // lambda（onUi）只能捕获 effectively-final 变量；下面 Array.set/get 分支曾直接给 args 重新赋值，
+        // 会让 lambda 编译失败（Node24HostBridge.java:1654）。这里用 final 副本承载，行为不变。
+        final Object[] callArgs = args == null ? new Object[0] : args;
+        final Method callMethod = method;
+        final Object callTarget = target;
+        if (method.getDeclaringClass() == java.lang.reflect.Array.class
+                && ("set".equals(method.getName()) || "get".equals(method.getName()))) {
+            if ("set".equals(method.getName()) && callArgs.length == 3) {
+                return JavaReflectiveInvocation.arraySet(callArgs[0], callArgs[1], callArgs[2]);
+            }
+            if ("get".equals(method.getName()) && callArgs.length == 2) {
+                return JavaReflectiveInvocation.arrayGet(callArgs[0], callArgs[1]);
+            }
+            throw new IllegalArgumentException("java.lang.reflect.Array." + method.getName()
+                    + " 参数个数不匹配（set 需要 array,index,value；get 需要 array,index）");
+        }
+        // Java 反射 Method.invoke(Object,Object...) 的形参是 Object/Object[]；普通桥接会把
+        // JS 5 变成 Double，目标 int 形参随即报 "got java.lang.Double"。这里按目标方法
+        // 的真实形参类型收窄，三引擎共用 JavaReflectiveInvocation。
+        if (target instanceof Method && "invoke".equals(method.getName())) {
+            Object invokeTarget = args != null && args.length > 0 ? args[0] : null;
+            Object[] invokeArgs;
+            if (args == null || args.length <= 1) {
+                invokeArgs = new Object[0];
+            } else {
+                invokeArgs = new Object[args.length - 1];
+                System.arraycopy(args, 1, invokeArgs, 0, args.length - 1);
+            }
+            try {
+                return JavaReflectiveInvocation.invoke((Method) target, invokeTarget, invokeArgs);
+            } catch (InvocationTargetException error) {
+                throw new RuntimeException("反射目标方法抛出异常：" + describeCause(error), error.getCause());
+            } catch (IllegalArgumentException error) {
+                throw new IllegalArgumentException(error.getMessage(), error);
+            }
+        }
         // Parameterless cached JSON calls skip handleJava; keep their UI scope.
         if (Looper.myLooper() != Looper.getMainLooper()
                 && (mUiThreadScope.isActive() || needsUiThread(target, method, args))) {
-            return onUi(() -> invokeMethod(method, target, args));
+            return onUi(() -> invokeMethod(callMethod, callTarget, callArgs));
         }
         try {
             method.setAccessible(true);
@@ -2517,7 +2542,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
                     android.content.ClipboardManager manager = (android.content.ClipboardManager)
                             mContext.getSystemService(Context.CLIPBOARD_SERVICE);
                     if (manager != null) manager.setPrimaryClip(
-                            android.content.ClipData.newPlainText("Auto.js", text));
+                            android.content.ClipData.newPlainText("AI.js Pro", text));
                 });
                 return true;
             }
@@ -3224,7 +3249,9 @@ public final class Node24HostBridge implements Node24Engine.Host {
                     player.prepare();
                     player.start();
                 } catch (Throwable error) {
-                    try { player.release(); } catch (Throwable ignored) { }
+                    try { player.release(); } catch (Throwable ignored) {
+                        android.util.Log.w(TAG, "创建 MediaPlayer 失败后的释放也失败", ignored);
+                    }
                     throw new IllegalStateException("创建 MediaPlayer 失败（" + mediaPath + "）："
                             + (error.getMessage() == null ? error.toString() : error.getMessage()), error);
                 }
@@ -3256,8 +3283,12 @@ public final class Node24HostBridge implements Node24Engine.Host {
         mMusicPlayer = null;
         mMusicPath = null;
         if (player != null) {
-            try { player.stop(); } catch (Throwable ignored) { }
-            try { player.release(); } catch (Throwable ignored) { }
+            try { player.stop(); } catch (Throwable ignored) {
+                android.util.Log.w(TAG, "audio stop failed", ignored);
+            }
+            try { player.release(); } catch (Throwable ignored) {
+                android.util.Log.w(TAG, "audio release failed", ignored);
+            }
         }
     }
 
@@ -3316,7 +3347,9 @@ public final class Node24HostBridge implements Node24Engine.Host {
         mMediaThread = null;
         mMediaHandler = null;
         if (thread != null) {
-            try { thread.quitSafely(); } catch (Throwable ignored) { }
+            try { thread.quitSafely(); } catch (Throwable ignored) {
+                android.util.Log.w(TAG, "media thread quitSafely failed", ignored);
+            }
         }
     }
 
@@ -3533,6 +3566,9 @@ public final class Node24HostBridge implements Node24Engine.Host {
         if (packageName == null || packageName.isEmpty()) {
             throw new IllegalArgumentException("plugins 需要 packageName");
         }
+        if (com.stardust.autojs.components.ComponentPluginAliases.idForPackage(packageName) != null) {
+            return com.stardust.autojs.components.ComponentPluginBridge.infoOrNull(mContext, packageName, requireInstalled);
+        }
         android.content.pm.PackageInfo packageInfo;
         try {
             packageInfo = pm.getPackageInfo(packageName,
@@ -3580,6 +3616,10 @@ public final class Node24HostBridge implements Node24Engine.Host {
 
     private boolean launchPlugin(android.content.pm.PackageManager pm, String packageName)
             throws Exception {
+        if (com.stardust.autojs.components.ComponentPluginAliases.idForPackage(packageName) != null) {
+            throw new IllegalStateException("文件组件没有独立应用界面：" + packageName
+                    + "；请通过脚本 API 调用，在“组件”页管理组件包");
+        }
         pluginInfo(pm, packageName, true);
         android.content.Intent intent = pm.getLaunchIntentForPackage(packageName);
         if (intent == null) {

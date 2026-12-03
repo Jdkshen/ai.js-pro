@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "id": "privilege-adb",
+  "version": "1.0.1",
+  "versionCode": 2,
+  "minAppVersion": 1627,
+  "displayName": "内置 ADB 组件",
+  "name": "内置无线 ADB",
+  "description": "Android 11+ 手动配对、TLS 连接及应用内 shell broker 启动；无需 Root 或 Shizuku APK",
+  "entry": {
+    "dex": "dex/classes.dex",
+    "class": "com.jdkshen.aijspro.privilege.component.AdbComponent",
+    "method": "loadDefault",
+    "ping": "ping",
+    "nativePing": "nativePing"
+  },
+  "native": { "load": "component", "abi": "arm64-v8a", "libraries": ["libadb.so"] },
+  "minSdk": 30,
+  "capabilities": ["adb.pair", "adb.tls.shell-v2"],
+  "upstream": {
+    "repository": "https://github.com/RikkaApps/Shizuku",
+    "commit": "b844bc491f1790c72328e1a8e5b2349f8978f0ea"
+  }
+}

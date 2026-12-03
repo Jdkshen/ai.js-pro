@@ -208,17 +208,22 @@ final class PocRuntime {
      * @param context 任意 Context（Activity/Application 均可；内部只用于绑定宿主进程与提示）
      * @param path    脚本路径（可为相对路径，内部转 canonical）
      */
-    static void runScript(Context context, String path) throws IOException {
+    static String runScript(Context context, String path) throws IOException {
         File file = new File(path).getCanonicalFile();
         if (!file.isFile()) {
             throw new IOException("脚本文件不存在：" + file.getName());
         }
-        if (!file.getName().toLowerCase(java.util.Locale.ROOT).matches(".+\\.(js|mjs)")) {
-            throw new IOException("请选择 JavaScript 脚本");
+        if (!com.jdkshen.aijspro.model.script.WorkspaceScriptSource.runnable(file)) {
+            throw new IOException("请选择 JavaScript、录制脚本或 XML 布局");
         }
         File parent = file.getParentFile();
+        String extension = com.jdkshen.aijspro.model.script.WorkspaceScriptSource.extension(file);
+        if ("auto".equals(extension) || "xml".equals(extension)) {
+            acquireForegroundLease(context);
+            return PocScriptHost.run(context, file, parent);
+        }
         // 单文件脚本只有「main.js + 同目录 project.json」才按项目路由；其它一律不做 native 递归检测。
-        runFile(context, file, parent, isProjectEntry(file, parent));
+        return runFile(context, file, parent, isProjectEntry(file, parent));
     }
 
     /**
@@ -263,23 +268,21 @@ final class PocRuntime {
      * @param projectMode true 表示「项目运行」（runProject / main.js+project.json），只有这种才允许
      *                    NativeProjectDetector 递归判定
      */
-    private static void runFile(Context context, File file, File workDir, boolean projectMode) throws IOException {
+    private static String runFile(Context context, File file, File workDir, boolean projectMode) throws IOException {
         // task-165：Flutter/悬浮条/宿主链路触发的运行统一拉前台通知（带停止脚本入口）。
         // 路由失败/脚本秒退时由 scheduleForegroundLeaseCheck 在 3s 内收掉。
         acquireForegroundLease(context);
         // UI source, execution registry and Activity must be created together in :script.
         // A binding/staging failure is reported instead of loading a native UI into the host.
         if (isUiModeScript(file)) {
-            PocScriptHost.run(context, file, workDir);
-            return;
+            return PocScriptHost.run(context, file, workDir);
         }
         // native 项目继续保留原有隔离边界，不因入口中的截图调用加载进主进程。
         if (projectMode && NativeProjectDetector.isNativeProject(workDir)) {
-            PocNativeRunner.run(context, file, workDir);
-            return;
+            return PocNativeRunner.run(context, file, workDir);
         }
         // Accessibility and MediaProjection now belong to the isolated execution process.
-        PocScriptHost.run(context, file, workDir);
+        return PocScriptHost.run(context, file, workDir);
     }
 
     /** 非致命提示：Toast 失败不能影响脚本执行主流程。 */
@@ -457,6 +460,12 @@ final class PocRuntime {
 
     static boolean stopRunningTaskForNotification(String token) throws Exception {
         if (token == null || token.isEmpty() || token.startsWith("timed:") || token.startsWith("intent:")) return false;
+        if (token.startsWith(PocScriptHost.TOKEN_PREFIX)) {
+            return PocScriptHost.stop(token.substring(PocScriptHost.TOKEN_PREFIX.length()));
+        }
+        if (token.startsWith(PocNativeRunner.TOKEN_PREFIX)) {
+            return PocNativeRunner.stop(token.substring(PocNativeRunner.TOKEN_PREFIX.length()));
+        }
         stopTasks(new JSONArray().put(token));
         return true;
     }

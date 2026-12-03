@@ -48,17 +48,17 @@ function evaluate(circles, grid) {
     let total = 0;
     let matched = 0;
     for (let i = 0; i < circles.length; i++) {
-        const c = circles[i];
-        const fx = (c.x - grid.originX) / grid.stepX;
-        const fy = (c.y - grid.originY) / grid.stepY;
-        const col = Math.round(fx);
-        const row = Math.round(fy);
+        let c = circles[i];
+        let fx = (c.x - grid.originX) / grid.stepX;
+        let fy = (c.y - grid.originY) / grid.stepY;
+        let col = Math.round(fx);
+        let row = Math.round(fy);
         if (col < 0 || col > 8 || row < 0 || row > 9 ||
             Math.abs(fx - col) > 0.7 || Math.abs(fy - row) > 0.7) {
             continue;
         }
         total += 1;
-        const key = row * 9 + col;
+        let key = row * 9 + col;
         if (!used[key] && Math.abs(fx - col) <= 0.27 && Math.abs(fy - row) <= 0.27) {
             used[key] = true;
             matched += 1;

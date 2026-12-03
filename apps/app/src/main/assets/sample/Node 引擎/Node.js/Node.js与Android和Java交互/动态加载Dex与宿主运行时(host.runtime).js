@@ -2,9 +2,8 @@
 // 动态加载Dex与宿主运行时(host.runtime)
 // 演示 Pro 兼容 host.runtime / host.java.Class.forName / Packages / host.context；无 dex 时只打印用法。
 const files = require('files');
-const OUT = '/sdcard/脚本/_nodeapi_probe_/11_host_runtime.json';
+const OUT = require('path').join(__dirname, '11_host_runtime.json');
 function writeResult(value) {
-    try { files.mkdir('/sdcard/脚本/_nodeapi_probe_'); } catch (ignored) { }
     try { files.write(OUT, JSON.stringify(value)); } catch (error) { console.error('写结果失败：', error); }
     console.log(JSON.stringify(value));
 }
@@ -35,21 +34,13 @@ try {
     try { out.contextPackage = host.context.getPackageName(); }
     catch (error) { out.contextPackageError = String(error && error.message || error); }
 
-    // loadDex 可选：/sdcard/脚本/_probe 下放 dex 才真正加载；没有就只打印用法，保证示例可独立结束。
-    const dexDir = '/sdcard/脚本/_probe';
-    let dexFiles = [];
-    try {
-        if (files.isDir(dexDir)) {
-            dexFiles = files.list(dexDir)
-                .filter(function (name) { return /\.dex$/i.test(String(name)); })
-                .map(function (name) { return require('path').join(dexDir, String(name)); });
-        }
-    } catch (ignored) { }
-    if (dexFiles.length > 0) {
-        try { out.loadDex = { path: dexFiles[0], ok: host.runtime.loadDex(dexFiles[0]) }; }
-        catch (error) { out.loadDex = { path: dexFiles[0], ok: false, error: String(error && error.message || error) }; }
+    // 只加载显式指定的自定义 DEX，例如 require('path').join(__dirname, 'demo.dex')。
+    const dexPath = null;
+    if (dexPath) {
+        try { out.loadDex = { path: dexPath, ok: host.runtime.loadDex(dexPath) }; }
+        catch (error) { out.loadDex = { path: dexPath, ok: false, error: String(error && error.message || error) }; }
     } else {
-        out.loadDex = { skipped: true, usage: '把自定义 dex 放到 ' + dexDir + '/ 后重跑本示例，会调用 host.runtime.loadDex(path)' };
+        out.loadDex = { skipped: true, usage: '把 dexPath 改成要加载的自定义 DEX 的路径后重跑示例' };
     }
 
     writeResult(out);

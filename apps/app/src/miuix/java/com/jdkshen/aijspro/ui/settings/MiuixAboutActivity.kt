@@ -112,7 +112,7 @@ class MiuixAboutActivity : ComponentActivity() {
                             }
                         }, contentAlignment = Alignment.Center) {
                             Image(
-                                painter = painterResource(R.drawable.ai_js_pro_logo),
+                                painter = painterResource(R.drawable.fusionide_logo),
                                 contentDescription = getString(R.string.app_name),
                                 modifier = Modifier.size(88.dp)
                             )

@@ -30,7 +30,7 @@ import java.util.Map;
  * 主进程侧的「:native 隔离进程」客户端：把自带 .so/.dex 的脚本项目交给独立进程执行。
  *
  * <p>Phase0 的安全目标：需要加载原生库的脚本放进 {@code :native} 进程跑，脚本把原生库跑崩时
- * 只死脚本进程，主界面（以及 AutoJs 引擎本身）不受影响；主进程通过 binder death 感知到崩溃，
+ * 只死脚本进程，主界面（以及 AI.js Pro 引擎本身）不受影响；主进程通过 binder death 感知到崩溃，
  * 清掉任务列表、提示一次，然后重新绑定，下一次运行照常可用。
  *
  * <p>协议（与 {@code NativeScriptService} 逐字一致，服务在 AndroidManifest 里声明为
@@ -167,9 +167,9 @@ public final class PocNativeRunner {
      * @param scriptFile 入口脚本文件（绝对路径）；为 null 时忽略
      * @param workDir    工作目录；为 null 时退回脚本所在目录
      */
-    public static void run(Context context, File scriptFile, File workDir) {
+    public static String run(Context context, File scriptFile, File workDir) {
         if (scriptFile == null) {
-            return;
+            return null;
         }
         // 有新运行：取消上一次任务结束后的空闲释放。
         MAIN.removeCallbacks(IDLE_RELEASE);
@@ -191,6 +191,7 @@ public final class PocNativeRunner {
         message.setData(data);
         message.replyTo = CLIENT;
         dispatch(message);
+        return TOKEN_PREFIX + token;
     }
 
     /**
@@ -198,37 +199,32 @@ public final class PocNativeRunner {
      *
      * @param id 协议 token（任务列表 token 去掉 {@link #TOKEN_PREFIX} 前缀后的部分）
      */
-    public static void stop(String id) {
+    public static boolean stop(String id) {
         if (id == null || id.isEmpty()) {
-            return;
-        }
-        // 先乐观移出列表：任务页/「停止全部」不必等服务的 FINISHED 回执。
-        boolean idle;
-        synchronized (LOCK) {
-            TASKS.remove(id);
-            idle = TASKS.isEmpty();
-        }
-        if (idle && !binding && bound) {
-            // 服务端对 STOP 可能只打日志不回执（execution 还没赋值等）：同样安排空闲释放。
-            scheduleIdleRelease();
+            return false;
         }
         Message message = Message.obtain(null, WHAT_STOP);
         Bundle data = new Bundle();
         data.putString("token", id);
         message.setData(data);
+        boolean cancelledPending;
+        boolean releaseOnIdle;
         Messenger target;
         synchronized (LOCK) {
+            if (TASKS.remove(id) == null) return false;
+            cancelledPending = PENDING.removeIf(queued ->
+                    queued.what == WHAT_RUN && id.equals(queued.getData().getString("token")));
+            releaseOnIdle = TASKS.isEmpty() && !binding && bound;
             target = service;
-            if (target == null && (binding || bound)) {
-                // 正在连接：排队，连上后立刻补发，避免 STOP 丢失。
+            if (!cancelledPending && target == null && (binding || bound)) {
                 PENDING.add(message);
-                return;
             }
         }
-        if (target != null) {
+        if (releaseOnIdle) scheduleIdleRelease();
+        if (!cancelledPending && target != null) {
             send(target, message);
         }
-        // 完全没有连接：隔离进程本就不存在，没有可停的脚本，直接忽略。
+        return true;
     }
 
     public static void stopAll() {

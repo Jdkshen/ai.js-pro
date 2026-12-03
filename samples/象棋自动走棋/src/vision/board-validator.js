@@ -37,7 +37,7 @@ function countSide(board, side) {
         out.byClass[CLASSES[i]] = 0;
     }
     for (let i = 0; i < 90; i++) {
-        const ch = board[i];
+        let ch = board[i];
         if (ch === "?") {
             out.unknown += 1;
             continue;
@@ -46,12 +46,12 @@ function countSide(board, side) {
             out.empty += 1;
             continue;
         }
-        const red = (ch === ch.toUpperCase());
+        let red = (ch === ch.toUpperCase());
         if (red !== wantRed) {
             continue;
         }
         out.total += 1;
-        const cls = ch.toUpperCase();
+        let cls = ch.toUpperCase();
         if (out.byClass[cls] != null) {
             out.byClass[cls] += 1;
         }

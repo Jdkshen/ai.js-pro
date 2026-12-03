@@ -1,26 +1,15 @@
 "rhino";
-//启动一个线程
-threads.start(function() {
-    //在线程中每隔1秒打印"线程1"
-    while (true) {
-        log("线程1");
-        sleep(1000);
+// 三个线程以不同间隔输出，可以从日志看到它们交替执行。
+function printThreeTimes(name, interval) {
+    for (var i = 1; i <= 3; i++) {
+        log(name + " 第 " + i + " 次");
+        if (i < 3) sleep(interval);
     }
-});
-
-//启动另一个线程
-threads.start(function() {
-    //在线程中每隔2秒打印"线程1"
-    while (true) {
-        log("线程2");
-        sleep(2000);
-    }
-});
-
-//在主线程中每隔3秒打印"主线程"
-for (var i = 0; i < 10; i++) {
-    log("主线程");
-    sleep(3000);
 }
-//打印100次后退出所有线程
-threads.shutDownAll();
+
+var first = threads.start(function () { printThreeTimes("线程 1", 300); });
+var second = threads.start(function () { printThreeTimes("线程 2", 450); });
+printThreeTimes("主线程", 600);
+first.join();
+second.join();
+log("三个线程都已结束");

@@ -1,44 +1,31 @@
 "rhino";
-// 读取小图
-let hellokitty = $images.read('./hellokitty.jpg');
-// 计算小图特征
-let objectFeatures = $images.detectAndComputeFeatures(hellokitty);
-// 请求截图权限
-requestScreenCapture();
+// 将本地模板绘入较大的场景，演示在全分辨率图像中定位目标。
+var template = images.read("./hellokitty.jpg");
+if (!template) throw new Error("缺少 hellokitty.jpg，请从找图示例目录运行");
 
-// 打开HelloKitty图片
-$app.openUrl('https://m.duitang.com/blog/?id=692391581')
+var scene = null;
+var objectFeatures = null;
+var sceneFeatures = null;
+try {
+    var bitmap = template.getBitmap();
+    var canvas = new Canvas(template.width + 160, template.height + 120);
+    canvas.setDensity(bitmap.getDensity());
+    canvas.drawColor(colors.parseColor("#eef2f7"));
+    canvas.drawBitmap(bitmap, 80, 60, null);
+    scene = canvas.toImage();
+    var startedAt = Date.now();
+    objectFeatures = images.detectAndComputeFeatures(template, {scale: 1});
+    sceneFeatures = images.detectAndComputeFeatures(scene, {scale: 1});
 
-let n = 3;
-for (let i = 0; i < n; i++) {
-    sleep(3000);
-    let capture = captureScreen();
-
-    // 特征匹配。比普通的模板匹配更兼容不同分辨率或旋转形变，但效率更低。
-    // 若要提高效率，可以在计算大图特征时调整scale参数，默认为0.5，
-    // 越小越快，但可以放缩过度导致匹配错误
-
-    let start = Date.now();
-    // 计算大图的特征。若在特征匹配时无法搜索到正确结果，可以调整这里的参数，比如{scale: 1}
-    // 也可以在这里指定{region: [...]}参数只计算这个区域的特征提高效率
-    let sceneFeatures = $images.detectAndComputeFeatures(capture);
-    // 特征匹配
-    // 最后一次匹配时，我们将特征和匹配绘制出来，在调试时更容易看出匹配效果，但会增加耗时
-    let drawMatches = (i == n - 1 ? './matches.jpg' : undefined);
-    let result = $images.matchFeatures(sceneFeatures, objectFeatures, { drawMatches });
-    let end = Date.now();
-    // 打印结果和中心点
-    console.log(result, result ? result.center : null);
-
-    // 回收特征对象
-    sceneFeatures.recycle();
-
-    toastLog(`第${i + 1}次检测: ${end - start}ms`);
-    if (drawMatches) {
-        // 可以在当前目录查看matches.jpg图片，会绘制详细匹配详情
-        app.viewFile('./matches.jpg');
-    }
+    var output = files.path("./matches.jpg");
+    var result = images.matchFeatures(sceneFeatures, objectFeatures, {drawMatches: output});
+    if (!result || !result.center) throw new Error("示例场景没有匹配到模板");
+    toastLog("特征匹配完成，耗时 " + (Date.now() - startedAt) + " ms");
+    log("中心点 (" + result.center.x + ", " + result.center.y + ")");
+    log("匹配图已输出到 " + output);
+} finally {
+    if (sceneFeatures) sceneFeatures.recycle();
+    if (objectFeatures) objectFeatures.recycle();
+    if (scene) scene.recycle();
+    template.recycle();
 }
-// 回收小图特征对象
-objectFeatures.recycle();
-hellokitty.recycle();

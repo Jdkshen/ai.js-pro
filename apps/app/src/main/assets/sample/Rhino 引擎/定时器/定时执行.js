@@ -1,14 +1,6 @@
 "rhino";
-toast("静等20秒，你会看到想看的...");
-
-var i = 0;
-
-setTimeout(function() {
-    app.openUrl("http://music.163.com/#/song?id=109628&autoplay=true&market=baiduhd");
-    exit();
-}, 20 * 1000);
-
-setInterval(function() {
-    i++;
-    toast(i * 5 + "秒");
-}, 5000);
+// setTimeout 只执行一次，回调运行完毕后脚本可以自然结束。
+toastLog("已安排两秒后的定时任务");
+setTimeout(function () {
+    toastLog("定时任务已执行");
+}, 2000);

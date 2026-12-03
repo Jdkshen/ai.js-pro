@@ -3,13 +3,15 @@
     xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
-    android:layout_height="38dp"
-    android:padding="3dp">
+    android:layout_height="wrap_content"
+    android:minHeight="60dp"
+    android:paddingVertical="8dp"
+    android:paddingHorizontal="4dp">
 
     <com.jdkshen.aijspro.ui.widget.LevelBeamView
         android:id="@+id/dataItemLevelBeam"
         android:layout_width="wrap_content"
-        android:layout_height="30dp"
+        android:layout_height="44dp"
         android:layout_centerVertical="true"/>
 
     <LinearLayout
@@ -29,8 +31,8 @@
             android:layout_height="wrap_content"
             android:maxLines="1"
             android:ellipsize="end"
-            android:textColor="@android:color/black"
-            android:textSize="12sp"
+            android:textColor="?android:attr/textColorPrimary"
+            android:textSize="14sp"
             tools:text="TextView"/>
 
         <TextView
@@ -39,15 +41,15 @@
             android:layout_height="wrap_content"
             android:maxLines="1"
             android:ellipsize="end"
-            android:textColor="@android:color/black"
-            android:textSize="10sp"
+            android:textColor="?android:attr/textColorSecondary"
+            android:textSize="12sp"
             android:visibility="visible"/>
     </LinearLayout>
 
     <ImageView
         android:id="@+id/dataItemArrow"
-        android:layout_width="10dp"
-        android:layout_height="10dp"
+        android:layout_width="20dp"
+        android:layout_height="20dp"
         android:layout_alignParentRight="true"
         android:layout_centerVertical="true"
         android:layout_marginRight="10dp"

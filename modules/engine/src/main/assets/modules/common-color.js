@@ -277,11 +277,23 @@
   var colors = g.colors ? Object.create(g.colors) : {};
   function own(name, value) { Object.defineProperty(colors, name, {value: value, configurable: true, enumerable: true, writable: true}); }
   function add(name, fn) { if (typeof colors[name] === 'undefined') own(name, fn); }
+  var detectors = {equal: 'EqualityDetector', diff: 'DifferenceDetector', rgb: 'RGBDistanceDetector',
+    'rgb+': 'WeightedRGBDistanceDetector', hs: 'HSDistanceDetector'};
+  var hexColor = /^#(?:[\da-f]{6}|[\da-f]{8})$/i;
   function colorInt(value) {
-    if (typeof value === 'string') return Number(javaType('android.graphics.Color').parseColor(value));
+    if (typeof value === 'string') {
+      if ((value.length === 7 || value.length === 9) && hexColor.test(value)) {
+        var parsed = parseInt(value.slice(1), 16);
+        return value.length === 7 ? parsed | 0xff000000 : parsed | 0;
+      }
+      return Number(javaType('android.graphics.Color').parseColor(value));
+    }
     return value instanceof Color ? value.value : Number(value) | 0;
   }
-  ['alpha', 'red', 'green', 'blue'].forEach(function (name) { own(name, function (value) { return new Color(colorInt(value))[name]; }); });
+  ['alpha', 'red', 'green', 'blue'].forEach(function (name, index) {
+    var shift = (3 - index) * 8;
+    own(name, function (value) { return (colorInt(value) >>> shift) & 255; });
+  });
   own('parseColor', colorInt);
   own('argb', function (a, r, green, b) { return Color.fromARGB(a, r, green, b).value; });
   own('rgb', function (r, green, b) { return Color.fromRGB(r, green, b).value; });
@@ -306,11 +318,23 @@
     return 0.2126 * linear(rgb.red) + 0.7152 * linear(rgb.green) + 0.0722 * linear(rgb.blue);
   });
   add('isSimilar', function (first, second, threshold, algorithm) {
-    var names = {equal: 'EqualityDetector', diff: 'DifferenceDetector', rgb: 'RGBDistanceDetector', 'rgb+': 'WeightedRGBDistanceDetector', hs: 'HSDistanceDetector'};
     algorithm = algorithm === undefined ? 'diff' : algorithm;
-    if (!Object.prototype.hasOwnProperty.call(names, algorithm)) throw new TypeError('Unknown color algorithm: ' + algorithm);
-    var Detector = javaType('com.stardust.autojs.core.image.ColorDetector$' + names[algorithm]);
-    var detector = algorithm === 'equal' ? new Detector(colorInt(first)) : new Detector(colorInt(first), threshold === undefined ? 4 : threshold);
+    if (!Object.prototype.hasOwnProperty.call(detectors, algorithm)) throw new TypeError('Unknown color algorithm: ' + algorithm);
+    threshold = threshold === undefined ? 4 : threshold;
+    if (algorithm === 'equal') return ((colorInt(first) ^ colorInt(second)) & 0xffffff) === 0;
+    if (typeof algorithm === 'string' && algorithm !== 'hs'
+        && Number.isInteger(threshold) && threshold >= 0 && threshold <= 255) {
+      var a = colorInt(first), b = colorInt(second);
+      var ar = (a >>> 16) & 255, br = (b >>> 16) & 255;
+      var r = br - ar, gr = ((b >>> 8) & 255) - ((a >>> 8) & 255), bl = (b & 255) - (a & 255);
+      if (algorithm === 'diff') return Math.abs(r) + Math.abs(gr) + Math.abs(bl) <= threshold * 3;
+      if (algorithm === 'rgb') return r * r + gr * gr + bl * bl <= threshold * threshold * 3;
+      var meanR = (ar + br) >> 1;
+      return (2 + meanR / 256) * r * r + 4 * gr * gr + (2 + (255 - meanR) / 256) * bl * bl
+        <= threshold * threshold * 8;
+    }
+    var Detector = javaType('com.stardust.autojs.core.image.ColorDetector$' + detectors[algorithm]);
+    var detector = new Detector(colorInt(first), threshold);
     var color = new Color(colorInt(second));
     return Boolean(detector.detectsColor(color.red, color.green, color.blue));
   });

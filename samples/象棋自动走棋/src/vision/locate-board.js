@@ -160,10 +160,13 @@ function getSift() {
     if (!siftOptions || siftTried) return siftSession;
     siftTried = true;
     try {
-        const api = siftOptions.images || images;
+        const api = siftOptions.images || adapter.imageApi();
+        const fileApi = siftOptions.files || adapter.filesApi();
+        if (!api || typeof api.createSiftMatcher !== "function") throw new Error("缺少能力：images.createSiftMatcher/matchSiftSync");
+        if (!fileApi || typeof fileApi.read !== "function") throw new Error("缺少能力：files.read");
         const dir = siftOptions.baseDir + "/assets/board-sift/";
         siftSession = require("./sift-board-locator.js").create({ images: api,
-            template: dir + "board.png", calibration: JSON.parse(files.read(dir + "calibration.json")),
+            template: dir + "board.png", calibration: JSON.parse(fileApi.read(dir + "calibration.json")),
             host: siftOptions.host || { sizeOf: adapter.sizeOf, nowMono: adapter.nowMono,
                 clip: function (i, x, y, w, h) { return api.clip(i, x, y, w, h); },
                 matchTemplate: function (i, t, o) { return api.matchTemplate(i, t, o); } } });

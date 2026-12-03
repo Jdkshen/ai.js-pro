@@ -28,6 +28,7 @@ internal object McpUiActions {
     private const val MAX_FIND_RESULTS = 200
     private const val MAX_ANCESTOR_DEPTH = 6
     private const val GESTURE_CALLBACK_TIMEOUT_MS = 2000L
+    private const val WINDOW_ROOT_UNAVAILABLE = "WINDOW_ROOT_UNAVAILABLE"
 
     fun find(selectorArg: JsonObject?, maxResults: Int = 20): JsonObject {
         val selector = try {
@@ -38,11 +39,16 @@ internal object McpUiActions {
         if (selector.isEmpty) {
             return fail("find 需要至少一个选择器条件（text/resourceId/contentDesc/className/bounds 或 x,y）")
         }
+        return findMatches(selector, maxResults)
+    }
+
+    private fun findMatches(selector: McpUiSelector, maxResults: Int): JsonObject {
         val service = AccessibilityService.instance
             ?: return fail("需要开启 AI.js Pro 无障碍服务")
         return try {
             val root = service.rootInActiveWindow
                 ?: return fail("当前没有可读的窗口根节点（目标页面可能未打开或无无障碍节点）")
+                    .apply { addProperty("code", WINDOW_ROOT_UNAVAILABLE) }
             val limit = maxResults.coerceIn(1, MAX_FIND_RESULTS)
             val matches = collectMatches(root, selector, limit)
             JsonObject().apply {
@@ -375,25 +381,30 @@ internal object McpUiActions {
         if (selector.isEmpty) return fail("waitFor 需要至少一个选择器条件")
         val timeout = timeoutMillis.coerceIn(0, 15_000)
         val interval = intervalMillis.coerceIn(20, 1000)
-        val startedAt = System.currentTimeMillis()
+        val startedAt = System.nanoTime()
+        fun elapsedMs() = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
         while (true) {
-            val result = find(selectorArg, 20)
+            val result = findMatches(selector, 20)
             if (result.get("success")?.asBoolean == true && (result.get("count")?.asInt ?: 0) > 0) {
-                result.addProperty("waitedMs", System.currentTimeMillis() - startedAt)
+                result.addProperty("waitedMs", elapsedMs())
                 return result
             }
-            if (result.get("success")?.asBoolean != true) {
-                result.addProperty("waitedMs", System.currentTimeMillis() - startedAt)
+            if (result.get("success")?.asBoolean != true && result.get("code")?.asString != WINDOW_ROOT_UNAVAILABLE) {
+                result.addProperty("waitedMs", elapsedMs())
                 return result
             }
-            if (System.currentTimeMillis() - startedAt >= timeout) {
+            val elapsed = elapsedMs()
+            if (elapsed >= timeout) {
                 val timedOut = fail("等待选择器超时（" + timeout + "ms，" + selector.describe() + "）")
-                timedOut.addProperty("waitedMs", System.currentTimeMillis() - startedAt)
+                timedOut.addProperty("waitedMs", elapsed)
+                if (result.get("code")?.asString == WINDOW_ROOT_UNAVAILABLE) {
+                    timedOut.addProperty("lastErrorCode", WINDOW_ROOT_UNAVAILABLE)
+                }
                 timedOut.addProperty("count", 0)
                 return timedOut
             }
             try {
-                Thread.sleep(interval.toLong())
+                Thread.sleep(minOf(interval.toLong(), timeout - elapsed))
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 return fail("等待被中断（" + selector.describe() + "）")
@@ -615,10 +626,27 @@ internal object McpUiActions {
     private fun snapshot(node: AccessibilityNodeInfo): UiNodeSnapshot {
         val rect = Rect()
         node.getBoundsInScreen(rect)
-        val left = minOf(rect.left, rect.right)
-        val top = minOf(rect.top, rect.bottom)
-        val right = maxOf(rect.left, rect.right)
-        val bottom = maxOf(rect.top, rect.bottom)
+        // 归一化（有的节点 right<left、bottom<top）
+        var left = minOf(rect.left, rect.right)
+        var top = minOf(rect.top, rect.bottom)
+        var right = maxOf(rect.left, rect.right)
+        var bottom = maxOf(rect.top, rect.bottom)
+        // .4 实测问题 4：滚动列表里节点可能被滚出屏幕，bounds 越界（如 top=-1163）⇒
+        // 中心点落在屏幕外，坐标注入点不到。这里与屏幕求交；完全不可见时压成零面积，
+        // 让调用方按 area==0 判「不可点」并明确失败，而不是盲点屏幕外。
+        val dm = android.content.res.Resources.getSystem().displayMetrics
+        val sw = dm.widthPixels
+        val sh = dm.heightPixels
+        if (sw > 0 && sh > 0) {
+            val cl = left.coerceIn(0, sw); val ct = top.coerceIn(0, sh)
+            val cr = right.coerceIn(0, sw); val cb = bottom.coerceIn(0, sh)
+            if (cr > cl && cb > ct) {
+                left = cl; top = ct; right = cr; bottom = cb
+            } else {
+                left = left.coerceIn(0, sw); top = top.coerceIn(0, sh)
+                right = left; bottom = top
+            }
+        }
         return UiNodeSnapshot(
             text = if (node.isPassword) "" else node.text?.toString().orEmpty().take(2048),
             resourceId = node.viewIdResourceName.orEmpty(),

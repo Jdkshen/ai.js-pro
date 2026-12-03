@@ -99,3 +99,4 @@ try {
     if (uiOpened) ui.close();
     floaty.closeAll();
 }
+exit();

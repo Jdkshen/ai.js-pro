@@ -6,7 +6,6 @@ import android.content.DialogInterface;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.os.Handler;
@@ -23,6 +22,7 @@ import androidx.core.view.accessibility.AccessibilityNodeInfoCompat;
 import com.jdkshen.aijspro.R;
 import com.jdkshen.aijspro.theme.AppThemePalette;
 import com.jdkshen.aijspro.theme.AppThemeRepository;
+import com.jdkshen.aijspro.ui.floating.FloatingUiStyle;
 import com.stardust.autojs.codegeneration.CodeGenerator;
 import com.stardust.util.ClipboardUtil;
 import com.stardust.view.accessibility.NodeInfo;
@@ -39,7 +39,7 @@ public final class CodeGenerateDialog {
     private final AppThemePalette palette;
     private final NodeInfo root, target;
     private final OwnedDialog dialog;
-    private final LinearLayout panel, options, actions;
+    private final LinearLayout panel, options, actions, scrollBody;
     private final ScrollView scroll;
     private final TextView title, hint, primary, secondary, preview;
     private final CheckBox usingId, usingText, usingDesc;
@@ -56,29 +56,31 @@ public final class CodeGenerateDialog {
     private Future<?> generationTask;
     private String code;
 
-    public CodeGenerateDialog(Context context, NodeInfo root, NodeInfo target) {
-        this.context = context;
+    public CodeGenerateDialog(Context source, NodeInfo root, NodeInfo target) {
+        this.context = FloatingUiStyle.context(source);
         this.root = root;
         this.target = target;
-        this.palette = AppThemeRepository.get(context).getPalette();
+        this.palette = FloatingUiStyle.palette(context);
         dialog = new OwnedDialog(context, this::cleanup);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         panel = column();
-        panel.setPadding(dp(14), dp(8), dp(14), dp(10));
-        panel.setBackground(shape(palette.popupBackground, 12));
+        panel.setPadding(dp(16), dp(12), dp(16), dp(16));
+        panel.setBackground(shape(palette.popupBackground, FloatingUiStyle.PANEL_RADIUS_DP));
         LinearLayout heading = row();
-        title = text(context.getString(R.string.text_generate_code), 14, palette.textPrimary);
+        title = text(context.getString(R.string.text_generate_code), 16, palette.textPrimary);
         title.setTypeface(null, Typeface.BOLD);
         heading.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-        heading.addView(button("×", palette.textSecondary, Color.TRANSPARENT, palette.rowPressed, 20, dialog::dismiss),
-                new LinearLayout.LayoutParams(dp(40), dp(40)));
+        heading.addView(button("×", palette.textSecondary, Color.TRANSPARENT, palette.rowPressed, 12, dialog::dismiss),
+                new LinearLayout.LayoutParams(dp(48), dp(48)));
         panel.addView(heading);
-        hint = text(nodeSummary(), 11, palette.textSecondary);
+        hint = text(nodeSummary(), 12, palette.textSecondary);
         hint.setMaxLines(2);
+        hint.setEllipsize(android.text.TextUtils.TruncateAt.END);
         hint.setPadding(0, dp(2), 0, dp(8));
-        panel.addView(hint);
         scroll = new ScrollView(context);
         scroll.setFillViewport(false);
+        scrollBody = column();
+        scrollBody.addView(hint);
         options = column();
         LinearLayout conditions = column();
         usingId = check(context.getString(R.string.text_using_id_selector));
@@ -108,34 +110,36 @@ public final class CodeGenerateDialog {
         action.check(actionId(-1));
         actions.addView(action);
         actionText = new EditText(context);
-        actionText.setTextSize(12);
+        actionText.setTextSize(14);
+        actionText.setMinHeight(dp(48));
         actionText.setTextColor(palette.textPrimary);
         actionText.setHint("要设置的文本（可留空）");
         actionText.setHintTextColor(palette.textSecondary);
         actionText.setMinLines(1);
         actionText.setMaxLines(3);
         actionText.setPadding(dp(12), dp(8), dp(12), dp(8));
-        actionText.setBackground(shape(palette.surfaceSecondary, 8));
+        actionText.setBackground(shape(palette.surfaceSecondary, 12));
         actionText.setVisibility(View.GONE);
         actions.addView(actionText, new LinearLayout.LayoutParams(-1, -2));
         section("动作", actions, true);
         action.setOnCheckedChangeListener((group, id) -> updateActionState());
         searchMode.setOnCheckedChangeListener((group, id) -> updateActionState());
-        scroll.addView(options);
+        scrollBody.addView(options);
+        scroll.addView(scrollBody);
         panel.addView(scroll);
-        preview = text("", 12, palette.textPrimary);
+        preview = text("", 14, palette.textPrimary);
         preview.setTypeface(Typeface.MONOSPACE);
         preview.setTextIsSelectable(true);
         preview.setPadding(dp(12), dp(12), dp(12), dp(12));
-        preview.setBackground(shape(palette.surfaceSecondary, 8));
+        preview.setBackground(shape(palette.surfaceSecondary, 12));
         LinearLayout footer = row();
         footer.setPadding(0, dp(10), 0, 0);
-        secondary = button("返回", palette.accent, Color.TRANSPARENT, palette.rowPressed, 19, () -> {
+        secondary = button("返回", palette.accent, Color.TRANSPARENT, palette.rowPressed, 12, () -> {
             if (showingPreview) showOptions();
             else dialog.dismiss();
         });
-        footer.addView(secondary, new LinearLayout.LayoutParams(0, dp(38), 1));
-        primary = button("生成代码", palette.fabForeground, palette.accent, palette.accentPressed, 19, () -> {
+        footer.addView(secondary, new LinearLayout.LayoutParams(0, dp(48), 1));
+        primary = button("生成代码", FloatingUiStyle.onColor(palette.accent), palette.accent, palette.accentPressed, 12, () -> {
             if (showingPreview) {
                 if (code == null || code.isEmpty()) {
                     toast("代码尚未生成");
@@ -147,7 +151,9 @@ public final class CodeGenerateDialog {
                 generatePreview();
             }
         });
-        footer.addView(primary, new LinearLayout.LayoutParams(dp(108), dp(38)));
+        LinearLayout.LayoutParams primaryParams = new LinearLayout.LayoutParams(dp(128), dp(48));
+        primaryParams.setMarginStart(dp(8));
+        footer.addView(primary, primaryParams);
         panel.addView(footer);
         dialog.setContentView(panel);
         dialog.setOnKeyListener((d, key, event) -> {
@@ -160,9 +166,8 @@ public final class CodeGenerateDialog {
         dialog.setOnShowListener(d -> {
             Window window = dialog.getWindow();
             if (window == null) return;
-            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-            window.setLayout(Math.min(dp(340), context.getResources().getDisplayMetrics().widthPixels - dp(24)), -2);
+            FloatingUiStyle.applyDialog(dialog);
             panel.getViewTreeObserver().addOnGlobalLayoutListener(layoutListener);
             fitBody();
         });
@@ -233,8 +238,8 @@ public final class CodeGenerateDialog {
         actionText.clearFocus();
         optionsScroll = scroll.getScrollY();
         showingPreview = true;
-        scroll.removeAllViews();
-        scroll.addView(preview);
+        scrollBody.removeView(options);
+        scrollBody.addView(preview);
         preview.setText(code);
         title.setText("生成结果");
         hint.setTextColor(palette.textSecondary);
@@ -266,12 +271,13 @@ public final class CodeGenerateDialog {
         if (cleanedUp) return;
         hint.setTextColor(palette.danger);
         hint.setText(message);
+        scroll.smoothScrollTo(0, 0);
     }
 
     private void showOptions() {
         showingPreview = false;
-        scroll.removeAllViews();
-        scroll.addView(options);
+        scrollBody.removeView(preview);
+        scrollBody.addView(options);
         title.setText(R.string.text_generate_code);
         hint.setTextColor(palette.textSecondary);
         hint.setText(nodeSummary());
@@ -298,7 +304,8 @@ public final class CodeGenerateDialog {
 
     private void fitBody() {
         Window window = dialog.getWindow();
-        if (window == null) return;
+        if (cleanedUp || window == null || !dialog.isShowing() || scroll.getWidth() <= 0
+                || scrollBody.getMeasuredWidth() <= 0 || scrollBody.isLayoutRequested()) return;
         int available = context.getResources().getDisplayMetrics().heightPixels;
         int chrome = panel.getPaddingTop() + panel.getPaddingBottom();
         for (int i = 0; i < panel.getChildCount(); i++) {
@@ -308,19 +315,20 @@ public final class CodeGenerateDialog {
         android.graphics.Rect frame = new android.graphics.Rect();
         window.getDecorView().getWindowVisibleDisplayFrame(frame);
         if (frame.height() > 0) available = frame.height();
-        int max = Math.max(dp(72), Math.min(dp(440), available - chrome - dp(36)));
-        View body = showingPreview ? preview : options;
-        body.measure(View.MeasureSpec.makeMeasureSpec(Math.max(1, scroll.getWidth()), View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        int height = Math.min(max, body.getMeasuredHeight());
+        int max = Math.max(0, Math.min(dp(440), available - chrome - dp(32)));
+        // With fillViewport=false the ScrollView already measures its child at
+        // its natural height. Reuse that result instead of measuring the entire text tree again
+        // for every global-layout/IME event. Width, font and content changes request layout;
+        // the dirty guard above waits for the framework's new measurement before using it.
+        int height = Math.min(max, scrollBody.getMeasuredHeight());
         if (scroll.getLayoutParams().height != height) scroll.setLayoutParams(new LinearLayout.LayoutParams(-1, height));
     }
 
     private void section(String label, View content, boolean expanded) {
-        TextView heading = text(label + (expanded ? "  ▾" : "  ▸"), 12, palette.accent);
+        TextView heading = text(label + (expanded ? "  ▾" : "  ▸"), 14, palette.accent);
         heading.setTypeface(null, Typeface.BOLD);
         heading.setGravity(Gravity.CENTER_VERTICAL);
-        heading.setMinHeight(dp(36));
+        heading.setMinHeight(dp(48));
         heading.setPadding(dp(4), 0, 0, 0);
         content.setVisibility(expanded ? View.VISIBLE : View.GONE);
         heading.setOnClickListener(v -> {
@@ -359,9 +367,9 @@ public final class CodeGenerateDialog {
 
     private void styleChoice(CompoundButton button, String label) {
         button.setText(label);
-        button.setTextSize(12);
+        button.setTextSize(14);
         button.setTextColor(palette.textPrimary);
-        button.setMinHeight(dp(40));
+        button.setMinHeight(dp(48));
         button.setPadding(dp(2), dp(4), dp(2), dp(4));
         button.setButtonTintList(choiceColors());
     }
@@ -403,8 +411,11 @@ public final class CodeGenerateDialog {
     }
 
     private TextView button(String label, int color, int normal, int pressed, int radius, Runnable callback) {
-        TextView view = text(label, 12, color);
+        TextView view = text(label, 14, color);
         view.setGravity(Gravity.CENTER);
+        view.setMinHeight(dp(48));
+        view.setMinWidth(dp(48));
+        if ("×".equals(label)) view.setContentDescription("关闭生成代码");
         view.setBackground(stateBackground(normal, pressed, radius));
         view.setOnClickListener(v -> callback.run());
         return view;
@@ -418,10 +429,7 @@ public final class CodeGenerateDialog {
     }
 
     private GradientDrawable shape(int color, int radius) {
-        GradientDrawable drawable = new GradientDrawable();
-        drawable.setColor(color);
-        drawable.setCornerRadius(dp(radius));
-        return drawable;
+        return FloatingUiStyle.rounded(context, color, radius);
     }
 
     private int dp(int value) { return Math.round(context.getResources().getDisplayMetrics().density * value); }

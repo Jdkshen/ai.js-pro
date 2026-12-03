@@ -20,8 +20,98 @@ const globals = (function () {
     }
 })();
 
+// Node exposes advanced synchronous image operations through require('image'),
+// while its images global contains only the smaller Auto.js compatibility facade.
+// Keep this mapping local: QuickJS/Rhino globals and their native methods stay intact.
+var nodeModules = {};
+var nodeImages = null;
+function isNodeHost() {
+    return typeof globals.__ajsHostValue === "function" || !!globals.__ajsBuiltinModules;
+}
+function nodeModule(name) {
+    if (!isNodeHost() || typeof require !== "function") return null;
+    if (Object.prototype.hasOwnProperty.call(nodeModules, name)) return nodeModules[name];
+    var value = null;
+    try { value = require(name); }
+    catch (error) { value = null; }
+    nodeModules[name] = value;
+    return value;
+}
+function forwardSync(target, name, source, key) {
+    target[name] = function () { return source[key].apply(source, arguments); };
+}
+function imageApi() {
+    if (!isNodeHost()) return globals.images;
+    if (nodeImages) return nodeImages;
+    var basic = nodeModule("images") || globals.images;
+    var native = nodeModule("image");
+    if (!basic && !native) return null;
+    var api = {};
+    var key;
+    if (basic) for (key in basic) api[key] = basic[key];
+    if (native) {
+        for (key in native) {
+            if (key.length > 4 && key.slice(-4) === "Sync" && typeof native[key] === "function") {
+                forwardSync(api, key.slice(0, -4), native, key);
+            }
+        }
+        if (typeof native.readImageSync === "function") forwardSync(api, "read", native, "readImageSync");
+        if (typeof native.matchTemplateSync === "function") {
+            api.matchTemplate = function (image, template, options) {
+                var request = {}, field;
+                if (options) for (field in options) {
+                    if (Object.prototype.hasOwnProperty.call(options, field)) request[field] = options[field];
+                }
+                if (request.limit == null && request.max != null) request.limit = request.max;
+                var matches = native.matchTemplateSync(image, template, request);
+                // Node's image API returns the match array directly. The shared
+                // glyph pipeline uses the Rhino/QuickJS {matches:[...]} facade.
+                return Array.isArray(matches) ? { matches: matches } : matches;
+            };
+        }
+    }
+    // A session-shaped adapter over the real synchronous SIFT API. It owns only
+    // the decoded template; native feature handles remain owned by matchSiftSync.
+    if (typeof api.createSiftMatcher !== "function" && typeof api.matchSift === "function" && typeof api.read === "function") {
+        api.createSiftMatcher = function (template, options) {
+            var owned = typeof template === "string";
+            var image = owned ? api.read(template) : template;
+            if (!image) throw new Error("读不到 SIFT 模板：" + template);
+            var closed = false;
+            return {
+                match: function (scene) {
+                    if (closed) throw new Error("SIFT 会话已释放");
+                    var found = api.matchSift(scene, image, options || {});
+                    return found && found.matched === true ? found : null;
+                },
+                close: function () {
+                    if (closed) return;
+                    closed = true;
+                    if (owned && typeof image.recycle === "function") image.recycle();
+                },
+                recycle: function () { return this.close(); }
+            };
+        };
+    }
+    nodeImages = api;
+    return api;
+}
+function colorApi() { return globals.colors || nodeModule("color"); }
+function filesApi() { return globals.files || nodeModule("files"); }
+function hostModule(name) {
+    if (name === "images") return imageApi();
+    if (name === "colors") return colorApi();
+    if (name === "files") return filesApi();
+    if ((name === "captureScreen" || name === "requestScreenCapture") && !globals[name]) {
+        var api = imageApi();
+        return api && api[name];
+    }
+    return globals[name];
+}
+
 function has(name) {
-    return typeof globals[name] !== "undefined" && globals[name] !== null;
+    var value = hostModule(name);
+    return typeof value !== "undefined" && value !== null;
 }
 
 /**
@@ -105,8 +195,8 @@ function captureChannel() {
 
 function typeOf(path) {
     const parts = String(path).split(".");
-    let current = globals;
-    for (let i = 0; i < parts.length; i++) {
+    let current = hostModule(parts[0]);
+    for (let i = 1; i < parts.length; i++) {
         if (current == null) {
             return "undefined";
         }
@@ -121,7 +211,7 @@ function capabilities() {
         requestScreenCapture: has("requestScreenCapture"),
         captureScreen: has("captureScreen"),
         captureWindow: typeOf("images.captureWindow") === "function" &&
-            typeOf("images.isWindowCaptureAvailable") === "function" && globals.images.isWindowCaptureAvailable() === true,
+            typeOf("images.isWindowCaptureAvailable") === "function" && imageApi().isWindowCaptureAvailable() === true,
         // shell 截图（Shizuku/root 跑 screencap）：MediaProjection 会话被系统移除后的救生通道
         captureShell: shellCaptureBackend() !== null,
         captureShellBackend: shellCaptureBackend(),
@@ -187,9 +277,9 @@ function nowMono() {
 }
 
 function projectPath(relative) {
-    if (typeof globals.files !== "undefined" && globals.files && typeof globals.files.path === "function") {
+    if (filesApi() && typeof filesApi().path === "function") {
         try {
-            return globals.files.path(relative);
+            return filesApi().path(relative);
         } catch (error) {
             return relative;
         }
@@ -214,7 +304,7 @@ function requestCapture(orientation) {
         throw new Error("缺少能力：requestScreenCapture");
     }
     // 已知语义：返回 false 表示用户拒绝授权；真正的新帧语义要等平台补齐（见任务书 21.3）。
-    const granted = globals.requestScreenCapture(orientation || "portrait");
+    const granted = hostModule("requestScreenCapture")(orientation || "portrait");
     if (granted === false && captureBackendKey === "auto" && shellCaptureBackend() !== null) {
         // 授权被拒/系统不给（MIUI 上常见）：auto 模式还能退到 shell 通道，
         // 所以不要在这里让整条链路提前失败。
@@ -270,12 +360,12 @@ function looksBlank(frame, options) {
             // 传进来的不是真帧（比如离线自检里的普通对象）时宿主会抛错，
             // 这时应该老实说「判不了」，而不是把异常抛给调用方。
             try {
-                const pixel = globals.images.pixel(target, x, y);
+                const pixel = imageApi().pixel(target, x, y);
                 if (pixel === undefined || pixel === null) {
                     return null;
                 }
-                return Math.max(globals.colors.red(pixel), globals.colors.green(pixel),
-                    globals.colors.blue(pixel));
+                return Math.max(colorApi().red(pixel), colorApi().green(pixel),
+                    colorApi().blue(pixel));
             } catch (error) {
                 return null;
             }
@@ -286,7 +376,7 @@ function looksBlank(frame, options) {
     const ys = [Math.round(height * 0.02), Math.round(height * 0.5), Math.round(height * 0.98)];
     for (let i = 0; i < xs.length; i++) {
         for (let j = 0; j < ys.length; j++) {
-            const value = read(frame, xs[i], ys[j]);
+            let value = read(frame, xs[i], ys[j]);
             if (value === null || value === undefined) {
                 return false; // 取不到像素就没法判，不要凭空说它是黑的
             }
@@ -340,7 +430,7 @@ function captureViaShellRaw(backend, shellOptions) {
         shellRawNote = "screencap（raw）失败：exit " + (result ? result.code : "无结果");
         return null;
     }
-    const frame = globals.images.readRaw(path, size.width, size.height);
+    const frame = imageApi().readRaw(path, size.width, size.height);
     if (!frame) {
         shellRawSupported = false;
         shellRawNote = "images.readRaw 没读回帧";
@@ -417,7 +507,7 @@ function captureViaShell(options) {
         throw new Error("shell 截图失败：exit " + (result ? result.code : "无结果") + " " +
             String((result && result.error) || "").trim().slice(0, 80));
     }
-    const frame = globals.images.read(path);
+    const frame = imageApi().read(path);
     if (!frame) {
         throw new Error("shell 截图读不回来：" + path);
     }
@@ -450,7 +540,7 @@ function capture(mode, timeoutMs, options) {
     if (backend === "window") {
         const captureStarted = Date.now();
         if (!capabilities().captureWindow) throw new Error("窗口截图不可用：需要 Android 14+ 和无障碍服务");
-        const captured = globals.images.captureWindow({ packageName: opts.packageName || windowCapturePackage || "",
+        const captured = imageApi().captureWindow({ packageName: opts.packageName || windowCapturePackage || "",
             windowId: opts.windowId, screenCoordinates: true, timeout: timeoutMs == null ? 2000 : timeoutMs });
         if (!captured || !captured.image || captured.isolated !== true || captured.coordinateSpace !== "screen") {
             if (captured && captured.image) releaseFrame(captured.image);
@@ -491,9 +581,9 @@ function capture(mode, timeoutMs, options) {
         if (wantScreen) {
             throw new Error("缺少能力：captureScreen");
         }
-        const fallback = captureViaShell(opts);
+        const missingScreenFallback = captureViaShell(opts);
         autoScreenRetryAt = nowMono() + retryMs;
-        return fallback;
+        return missingScreenFallback;
     }
 
     // 退到 shell 后的恢复探测只试一帧，免得每 15 秒再卡住好几秒。
@@ -505,9 +595,9 @@ function capture(mode, timeoutMs, options) {
     let frame = null;
     let lastError = null;
     for (let i = 0; i < attempts; i++) {
-        const limit = ladder[Math.min(i, ladder.length - 1)];
+        let limit = ladder[Math.min(i, ladder.length - 1)];
         try {
-            frame = globals.captureScreen({
+            frame = hostModule("captureScreen")({
                 mode: mode || "full",
                 fresh: true,
                 timeout: limit
@@ -537,13 +627,13 @@ function capture(mode, timeoutMs, options) {
         // 而不是把这个错误抛给上层（上层只会当成「这一轮没看清」，永远恢复不了）。
         if (auto && opts.allowShellFallback !== false && shellCaptureBackend() !== null) {
             try {
-                const fallback = captureViaShell(opts);
-                if (fallback) {
+                const failedScreenFallback = captureViaShell(opts);
+                if (failedScreenFallback) {
                     autoScreenRetryAt = nowMono() + retryMs;
                     if (!recoveryProbe) {
                         log("capture", "系统截屏失败，已自动改用 " + lastCaptureChannel + " 通道；稍后探测恢复");
                     }
-                    return fallback;
+                    return failedScreenFallback;
                 }
             } catch (error) {
                 throw new Error(message + "；改用 shell 截图也失败：" +
@@ -605,13 +695,13 @@ function loadDetector(options) {
 /** 统一的检测结果形态：只保留业务需要的字段，坐标系说明见任务书 8.2。 */function normalizeDetections(raw) {
     const list = [];
     for (let i = 0; i < (raw ? raw.length : 0); i++) {
-        const item = raw[i];
+        let item = raw[i];
         if (!item) {
             continue;
         }
-        const bounds = item.bounds || {};
-        const x = bounds.centerX == null ? item.x : bounds.centerX;
-        const y = bounds.centerY == null ? item.y : bounds.centerY;
+        let bounds = item.bounds || {};
+        let x = bounds.centerX == null ? item.x : bounds.centerX;
+        let y = bounds.centerY == null ? item.y : bounds.centerY;
         if (!isFinite(x) || !isFinite(y)) {
             continue;
         }
@@ -642,10 +732,10 @@ function brightnessAt(frame, x, y) {
         return NaN;
     }
     try {
-        const pixel = globals.images.pixel(frame, Math.round(x), Math.round(y));
-        return (0.299 * globals.colors.red(pixel) +
-            0.587 * globals.colors.green(pixel) +
-            0.114 * globals.colors.blue(pixel)) / 255;
+        const pixel = imageApi().pixel(frame, Math.round(x), Math.round(y));
+        return (0.299 * colorApi().red(pixel) +
+            0.587 * colorApi().green(pixel) +
+            0.114 * colorApi().blue(pixel)) / 255;
     } catch (error) {
         return NaN;
     }
@@ -668,7 +758,7 @@ function readImage(source) {
     if (typeOf("images.read") !== "function") {
         throw new Error("缺少能力：images.read");
     }
-    const image = globals.images.read(source);
+    const image = imageApi().read(source);
     if (!image) {
         throw new Error("读不到图片：" + source);
     }
@@ -696,7 +786,7 @@ function sizeOf(imageOrFrame) {
 function analyzeXiangqiBoard(frame) {
     if (!frame || typeOf("images.analyzeXiangqiBoard") !== "function") return null;
     try {
-        return globals.images.analyzeXiangqiBoard(frame);
+        return imageApi().analyzeXiangqiBoard(frame);
     } catch (error) {
         return { ok: false, reason: String(error) };
     }
@@ -705,7 +795,7 @@ function analyzeXiangqiBoard(frame) {
 function detectXiangqiCircles(frame, grid) {
     if (!frame || !grid || typeOf("images.detectXiangqiCircles") !== "function") return null;
     try {
-        return globals.images.detectXiangqiCircles(frame, grid);
+        return imageApi().detectXiangqiCircles(frame, grid);
     } catch (error) {
         return null;
     }
@@ -724,8 +814,8 @@ function rgbAt(image, x, y) {
         return null;
     }
     try {
-        const pixel = globals.images.pixel(image, Math.round(x), Math.round(y));
-        return [globals.colors.red(pixel), globals.colors.green(pixel), globals.colors.blue(pixel)];
+        const pixel = imageApi().pixel(image, Math.round(x), Math.round(y));
+        return [colorApi().red(pixel), colorApi().green(pixel), colorApi().blue(pixel)];
     } catch (error) {
         return null;
     }
@@ -763,7 +853,7 @@ function countColor(image, color, options) {
     // 建一个 JS 对象，大面积高命中数时开销远大于扫描本身（象棋字形识别的门就是被它拖到 ~60ms）。
     if (typeOf("images.countColor") === "function") {
         try {
-            const count = globals.images.countColor(image, color, request);
+            const count = imageApi().countColor(image, color, request);
             return count == null ? null : count;
         } catch (error) {
             // 落到下面的回退（旧引擎/异常）
@@ -773,7 +863,7 @@ function countColor(image, color, options) {
         return null;
     }
     try {
-        const points = globals.images.findAllPointsForColor(image, color, request);
+        const points = imageApi().findAllPointsForColor(image, color, request);
         return points ? points.length : 0;
     } catch (error) {
         return null;
@@ -814,7 +904,7 @@ function prepareRegion(image, region, mode) {
     }
     let clipped = null;
     try {
-        clipped = globals.images.clip(image, x, y, width, height);
+        clipped = imageApi().clip(image, x, y, width, height);
     } catch (error) {
         return null;      // 区域越界（棋盘边上的格子很常见）⇒ 让调用方走原来的「整帧 + region」
     }
@@ -827,7 +917,7 @@ function prepareRegion(image, region, mode) {
     }
     let gray = null;
     try {
-        gray = globals.images.grayscale(clipped);
+        gray = imageApi().grayscale(clipped);
     } catch (error) {
         gray = null;
     }
@@ -852,7 +942,7 @@ function clip(image, box) {
     if (typeOf("images.clip") !== "function") {
         throw new Error("缺少能力：images.clip");
     }
-    return globals.images.clip(image, box.x, box.y, box.width, box.height);
+    return imageApi().clip(image, box.x, box.y, box.width, box.height);
 }
 
 /**
@@ -903,17 +993,17 @@ function resolveProjectFile(relative) {
     // 也要能按「工程内相对路径」找到 assets/models/…，否则会解析成 …/tools/assets/… 而失败。
     let base = String(dir).replace(/\/+$/, "");
     for (let level = 0; level < 4 && base; level++) {
-        const joined = base + "/" + clean;
+        let joined = base + "/" + clean;
         if (typeOf("files.isFile") === "function") {
             try {
-                if (globals.files.isFile(joined)) {
+                if (filesApi().isFile(joined)) {
                     return joined;
                 }
             } catch (error) {
                 // 忽略：继续往上或落到 asset 分支
             }
         }
-        const slash = base.lastIndexOf("/");
+        let slash = base.lastIndexOf("/");
         if (slash <= 0) {
             break;
         }
@@ -980,8 +1070,8 @@ function windowsAt(x, y) {
     const all = [];
     let current = null;
     for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        const head = line.match(/Window\{[0-9a-f]+ u0 ([^ }]+)\}/);
+        let line = lines[i];
+        let head = line.match(/Window\{[0-9a-f]+ u0 ([^ }]+)\}/);
         if (head) {
             if (current) {
                 all.push(current);
@@ -993,13 +1083,13 @@ function windowsAt(x, y) {
             continue;
         }
         if (!current.frame) {
-            const frame = line.match(/mFrame=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]/);
+            let frame = line.match(/mFrame=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]/);
             if (frame) {
                 current.frame = [Number(frame[1]), Number(frame[2]), Number(frame[3]), Number(frame[4])];
             }
         }
         if (current.visible == null) {
-            const vis = line.match(/isVisible=(\w+)/);
+            let vis = line.match(/isVisible=(\w+)/);
             if (vis) {
                 current.visible = vis[1] === "true";
             }
@@ -1010,11 +1100,11 @@ function windowsAt(x, y) {
     }
     const covering = [];
     for (let i = 0; i < all.length; i++) {
-        const win = all[i];
+        let win = all[i];
         if (!win.frame) {
             continue;
         }
-        const f = win.frame;
+        let f = win.frame;
         if (x >= f[0] && y >= f[1] && x <= f[2] && y <= f[3]) {
             covering.push({ name: win.name, frame: f, visible: win.visible });
         }
@@ -1223,7 +1313,7 @@ function createTap(options) {
         if (captureBackendKey === "window") {
             try {
                 const recent = lastWindowCapture;
-                const current = recent && globals.images.listCaptureWindows().find(function (item) {
+                const current = recent && imageApi().listCaptureWindows().find(function (item) {
                     return item.windowId === recent.windowId && item.packageName === recent.packageName && (item.foreground === true || item.active);
                 });
                 if (windowCaptureNeedsCalibration || !current || ["left","top","right","bottom"].some(function (key) {
@@ -1352,6 +1442,9 @@ function overlayHide() {
 }
 
 const AIJS_ADAPTER = {
+    imageApi: imageApi,
+    colorApi: colorApi,
+    filesApi: filesApi,
     capabilities: capabilities,
     canSamplePixels: canSamplePixels,
     brightnessAt: brightnessAt,

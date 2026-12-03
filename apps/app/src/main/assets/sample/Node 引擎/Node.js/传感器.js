@@ -1,36 +1,32 @@
 "nodejs";
 
 const sensors = require('sensors');
+const { delay } = require('lang');
 
-// 加速度传感器
-const accelerometer = sensors.getSensor("accelerometer");
-if (!accelerometer) {
-    console.error("本设备不支持加速度传感器");
-    return;
+async function main() {
+    const supported = [];
+    const readings = {};
+    try {
+        for (const name of ['accelerometer', 'orientation', 'ambient_temperature', 'relative_humidity']) {
+            const sensor = sensors.getSensor(name);
+            if (!sensor) {
+                console.log('设备未提供传感器：' + name);
+                continue;
+            }
+            supported.push(sensor);
+            sensor.enableSensorEvent(sensors.SensorDelay.Normal).on('change', (event, ...values) => {
+                const prior = readings[name];
+                readings[name] = { samples: prior ? prior.samples + 1 : 1, latest: values };
+            });
+        }
+        if (supported.length) await delay(3000);
+        console.log(JSON.stringify({ ok: true, supported: supported.length, readings }));
+    } finally {
+        for (const sensor of supported) sensor.disableSensorEvent();
+    }
 }
 
-accelerometer.enableSensorEvent(sensors.SensorDelay.Fastest).on("change", (event, ax, ay, az) => {
-    console.log("x方向加速度: %d\ny方向加速度: %d\nz方向加速度: %d", ax, ay, az);
+main().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
 });
-
-// 5秒后取消加速度传感器事件监听
-setTimeout(() => {
-    accelerometer.disableSensorEvent()
-}, 5000);
-
-// 方向传感器
-sensors.getSensor("orientation")?.enableSensorEvent()?.on("change", (event, dx, dy, dz) => {
-    console.log("绕x轴转过角度: %d\n绕y轴转过角度: %d\n绕z轴转过角度: %d", dx, dy, dz);
-});
-
-// 温度传感器i
-sensors.getSensor("ambient_temperature")?.enableSensorEvent()?.on("change", (event, t) => {
-    console.log("当前温度: %d", t);
-});
-// 湿度传感器
-sensors.getSensor("relative_humidity")?.enableSensorEvent()?.on("change", (event, rh) => {
-    console.log("当前相对湿度: %d", rh);
-});
-
-// 10秒后退出程序
-setTimeout(process.exit, 10 * 1000);

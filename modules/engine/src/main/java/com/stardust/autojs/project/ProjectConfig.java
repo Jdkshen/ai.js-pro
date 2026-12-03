@@ -1,14 +1,18 @@
 package com.stardust.autojs.project;
 
 import android.content.Context;
-import android.text.TextUtils;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonDeserializationContext;
+import com.google.gson.JsonDeserializer;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 import com.google.gson.annotations.SerializedName;
 import com.stardust.pio.PFiles;
 
 import java.io.File;
+import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -24,6 +28,23 @@ public class ProjectConfig {
     public static final String CONFIG_FILE_NAME = "project.json";
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+
+    /**
+     * 只用于**读**的 Gson：在 {@link ProDialect} 里对 Pro 方言做容错（A1-4）。
+     * 写路径仍然用上面的 {@link #GSON}（逐字不变；新增字段全部是 transient，不会进 toJson）。
+     */
+    private static final Gson READ_GSON = new GsonBuilder().setPrettyPrinting()
+            .registerTypeAdapter(ProjectConfig.class, new ProDialect())
+            .create();
+
+    /** Pro 的 scripts 钩子（值是字符串）——与我们的 scripts（值是对象）分开存，避免静默丢。 */
+    private final transient Map<String, String> mScriptHooks = new HashMap<>();
+
+    /** Pro 的 features 对象（例如 nodejs=disabled/enabled、activityIntentTasks）——只读兼容，不参与写。 */
+    private final transient Map<String, String> mProFeatures = new HashMap<>();
+
+    /** 读兼容过程中发现的、**不致命**的问题（未知 Pro 键、类型不认识…）：警告而非崩溃。 */
+    private final transient List<String> mWarnings = new ArrayList<>();
 
     @SerializedName("name")
     private String mName;
@@ -42,6 +63,10 @@ public class ProjectConfig {
 
     @SerializedName("assets")
     private List<String> mAssets = new ArrayList<>();
+
+    /** Optional file-component dependencies. Null means infer static references; [] means none. */
+    @SerializedName("components")
+    private List<String> mComponents;
 
     @SerializedName("launchConfig")
     private LaunchConfig mLaunchConfig;
@@ -65,7 +90,7 @@ public class ProjectConfig {
     private String mProjectType;
 
     /**
-     * Auto.js Pro 工程模式的 Android 资源声明：
+     * AI.js Pro 工程模式的 Android 资源声明：
      *
      * <pre>
      * "androidResources": { "resDir": "res", "manifest": "AndroidManifest.xml" }
@@ -78,7 +103,7 @@ public class ProjectConfig {
     private AndroidResources mAndroidResources;
 
     /**
-     * 工程声明的权限清单（Auto.js Pro 的工程字段）：
+     * 工程声明的权限清单（AI.js Pro 的工程字段）：
      *
      * <pre>
      * "permissionConfig": { "manifestPermissions": ["android.permission.INTERNET", ...] }
@@ -100,7 +125,7 @@ public class ProjectConfig {
     private PermissionConfig mPermissionConfig;
 
     /**
-     * 脚本保护等级（Auto.js / Auto.js Pro 工程格式里的 {@code encryptLevel}）。
+     * 脚本保护等级（AI.js Pro / AI.js Pro 工程格式里的 {@code encryptLevel}）。
      *
      * <p>缺省 {@link ScriptProtection#DEFAULT_LEVEL}（加密）：老工程没有这个字段时行为不变；
      * 显式写 0 才会产出明文脚本，写 2 则编译后再加密。
@@ -133,29 +158,241 @@ public class ProjectConfig {
     @SerializedName("signatureFingerprint")
     private String mSignatureFingerprint;
 
+    /**
+     * **SJBC 容器**配置（task-81）。SJBC 的 {@code .sjbc} 自带 AES-256-GCM + HKDF 双层加密，
+     * 所以用了 SJBC 的工程**推荐把 encryptLevel 选 0（不加密）**；其余等级仍是「**可选再套一层**」。
+     *
+     * <p>只描述「工程要不要带 SJBC 容器、容器目录在哪、期望的签名证书指纹是什么」；
+     * **目录收集、manifest 写入、certSha 的实际计算由打包侧（ApkBuilder/PocPackaging）负责**。</p>
+     *
+     * <p>未配置时该字段为 {@code null} → Gson **不输出**该键 ⇒ 未用 SJBC 的工程 toJson 逐字不变。</p>
+     */
+    @SerializedName("sjbc")
+    private SjbcConfig mSjbc;
+
+    public SjbcConfig getSjbc() {
+        return mSjbc;
+    }
+
+    public void setSjbc(SjbcConfig sjbc) {
+        mSjbc = sjbc;
+    }
+
+    /** 工程是否配置了 SJBC 容器（读兼容端点：只看字段在不在，不猜语义）。 */
+    public boolean usesSjbc() {
+        return mSjbc != null;
+    }
+
+    /** SJBC 容器配置（键名稳定：sjbc.assetsDir / sjbc.certSha）。 */
+    public static final class SjbcConfig {
+
+        /** 容器目录默认值（相对工程根）。 */
+        public static final String DEFAULT_ASSETS_DIR = "assets/sjbc";
+
+        @SerializedName("assetsDir")
+        private String mAssetsDir = DEFAULT_ASSETS_DIR;
+
+        /** 期望的签名证书 SHA-256（十六进制；规范化后无冒号、全小写）。**期望值**，实际值由打包侧算。 */
+        @SerializedName("certSha")
+        private String mCertSha;
+
+        public String getAssetsDir() {
+            return mAssetsDir;
+        }
+
+        public void setAssetsDir(String assetsDir) {
+            mAssetsDir = assetsDir;
+        }
+
+        public String getCertSha() {
+            return mCertSha;
+        }
+
+        public void setCertSha(String certSha) {
+            mCertSha = certSha;
+        }
+    }
+
+    /** 规范化证书指纹（去冒号/空白、转小写）；空值原样返回 null。 */
+    public static String normalizeCertSha(String value) {
+        if (value == null) return null;
+        String cleaned = value.replace(":", "").replace(" ", "").trim().toLowerCase(java.util.Locale.ROOT);
+        return cleaned.isEmpty() ? null : cleaned;
+    }
+
+
+    /** Pro 的 scripts 钩子（值为字符串的条目）；没有则为空表。**只读**，不参与写。 */
+    public Map<String, String> getScriptHooks() {
+        return Collections.unmodifiableMap(mScriptHooks);
+    }
+
+    /** Pro 的 features 对象（只读兼容）；没有则为空表。 */
+    public Map<String, String> getProFeatures() {
+        return Collections.unmodifiableMap(mProFeatures);
+    }
+
+    /** Pro 的 features.nodejs（disabled/enabled）；没有则 null。关系到引擎选择。 */
+    public String getNodeJsMode() {
+        return mProFeatures.get("nodejs");
+    }
+
+    /** 读兼容警告（非致命：未知 Pro 键、类型不认识…）。 */
+    public List<String> getWarnings() {
+        return Collections.unmodifiableList(mWarnings);
+    }
+
+    /**
+     * Pro 方言的**只读**容错反序列化（A1-4）。规则：
+     * <ul>
+     *   <li>{@code scripts}：值是对象 → 走现有 {@link ScriptConfig}（**行为逐字不变**）；
+     *       值是字符串 → Pro 钩子，进 {@link #getScriptHooks()}（**不静默丢**）；
+     *       其它类型 → 该条目记 warning、**其余键照常解析**（绝不整体崩，Gson 原本会整份抛）。</li>
+     *   <li>{@code displaySplash}：Pro 写 {@code launchConfig.displaySplash}，我们历史上叫 {@code showSplash}；
+     *       优先级 = {@code launchConfig.displaySplash} &gt; {@code launchConfig.showSplash} &gt; 顶层 {@code displaySplash}。</li>
+     *   <li>{@code features}（Pro 是对象）→ 进 {@link #getProFeatures()}；我们的 {@code useFeatures}（数组）不变。</li>
+     *   <li>{@code abis}/{@code optimization}/{@code plugins}/{@code signingConfig}：**有意不读**，只在 warnings 里列名
+     *       （真值在打包策略侧 AbiPolicy/NativeLibPolicy，避免第二份真值）。</li>
+     * </ul>
+     */
+    static final class ProDialect implements JsonDeserializer<ProjectConfig> {
+
+        private static final String[] PRO_KEYS_NOT_READ =
+                {"abis", "optimization", "plugins", "signingConfig"};
+
+        @Override
+        public ProjectConfig deserialize(JsonElement element, Type type, JsonDeserializationContext context) {
+            JsonObject json = element.getAsJsonObject();
+            // **顺序很重要**：普通 Gson 的 Map 适配器一旦看到 scripts 值不是对象就会抛（Expected BEGIN_OBJECT
+            // but was STRING/NUMBER）——所以必须先把这些键从**副本**里摘掉，再委托给普通 Gson 解析其余字段。
+            JsonObject plain = json.deepCopy();
+            JsonElement scripts = plain.remove("scripts");
+            // sjbc 同样先摘出来：Gson 对「类型不对的嵌套对象」会整份抛，这里必须手工容错。
+            JsonElement sjbc = plain.remove("sjbc");
+            JsonElement topDisplay = plain.has("displaySplash") ? plain.remove("displaySplash") : null;
+            JsonObject launch = plain.has("launchConfig") && plain.get("launchConfig").isJsonObject()
+                    ? plain.getAsJsonObject("launchConfig") : null;
+            boolean hasDisplay = launch != null && launch.has("displaySplash");
+            boolean hasShow = launch != null && launch.has("showSplash");
+            // displaySplash 优先级：launchConfig.displaySplash > launchConfig.showSplash > 顶层 displaySplash
+            if (hasDisplay) {
+                launch.add("showSplash", launch.get("displaySplash"));
+                launch.remove("displaySplash");
+            } else if (!hasShow && topDisplay != null && topDisplay.isJsonPrimitive()) {
+                if (launch == null) {
+                    launch = new JsonObject();
+                    plain.add("launchConfig", launch);
+                }
+                launch.add("showSplash", topDisplay);
+            }
+            // 正常路径：其余字段仍由普通 Gson 解析（字段级行为与改动前一致；未知键本来就会忽略）。
+            ProjectConfig config = GSON.fromJson(plain, ProjectConfig.class);
+            // 1) scripts 容错（用摘出来的那份，不再受 Gson 类型约束）
+            if (scripts != null) {
+                if (scripts.isJsonObject()) {
+                    Map<String, ScriptConfig> configs = new HashMap<>();
+                    for (Map.Entry<String, JsonElement> entry : scripts.getAsJsonObject().entrySet()) {
+                        JsonElement value = entry.getValue();
+                        if (value.isJsonObject()) {
+                            configs.put(entry.getKey(), GSON.fromJson(value, ScriptConfig.class));
+                        } else if (value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()) {
+                            config.mScriptHooks.put(entry.getKey(), value.getAsString());
+                        } else {
+                            config.mWarnings.add("scripts." + entry.getKey()
+                                    + " 类型不认识（期望对象或字符串），已忽略该条目");
+                        }
+                    }
+                    config.mScriptConfigs = configs;
+                } else {
+                    config.mWarnings.add("scripts 不是对象，已忽略");
+                }
+            }
+            // task-101：optimization.removeOcr（只读映射，transient ⇒ toJson 逐字不变）。
+            JsonElement optimization = json.get("optimization");
+            if (optimization != null && optimization.isJsonObject()
+                    && optimization.getAsJsonObject().has("removeOcr")) {
+                JsonElement flag = optimization.getAsJsonObject().get("removeOcr");
+                if (flag != null && flag.isJsonPrimitive()) {
+                    config.mRemoveOcr = flag.getAsBoolean();
+                }
+            }
+            // 2/3) displaySplash 已在委托前落到 showSplash；features（Pro 是对象）见下
+            JsonElement features = json.get("features");
+            if (features != null) {
+                if (features.isJsonObject()) {
+                    for (Map.Entry<String, JsonElement> entry : features.getAsJsonObject().entrySet()) {
+                        JsonElement value = entry.getValue();
+                        config.mProFeatures.put(entry.getKey(),
+                                value.isJsonPrimitive() ? value.getAsString() : value.toString());
+                    }
+                } else {
+                    config.mWarnings.add("features 不是对象（我们的 useFeatures 是数组），已忽略");
+                }
+            }
+            // 4) sjbc（SJBC 容器）：容错解析 + 规范化；缺目录用默认值
+            if (sjbc != null) {
+                if (sjbc.isJsonObject()) {
+                    try {
+                        config.mSjbc = GSON.fromJson(sjbc, SjbcConfig.class);
+                    } catch (RuntimeException error) {
+                        config.mWarnings.add("sjbc 配置解析失败（" + error.getClass().getSimpleName() + "），已忽略");
+                        config.mSjbc = null;
+                    }
+                    if (config.mSjbc != null) {
+                        String dir = config.mSjbc.getAssetsDir();
+                        if (dir == null || dir.trim().isEmpty()) {
+                            config.mSjbc.setAssetsDir(SjbcConfig.DEFAULT_ASSETS_DIR);
+                            config.mWarnings.add("sjbc.assetsDir 为空，已回退默认 " + SjbcConfig.DEFAULT_ASSETS_DIR);
+                        }
+                        config.mSjbc.setCertSha(normalizeCertSha(config.mSjbc.getCertSha()));
+                        if (config.mSjbc.getCertSha() == null && sjbc.getAsJsonObject().has("certSha")) {
+                            config.mWarnings.add("sjbc.certSha 为空，已忽略（不比较证书指纹）");
+                        }
+                    }
+                } else {
+                    config.mWarnings.add("sjbc 不是对象，已忽略");
+                    config.mSjbc = null;
+                }
+            }
+            // 5) 有意不读的 Pro 键：只列清单
+            for (String key : PRO_KEYS_NOT_READ) {
+                if (json.has(key)) {
+                    config.mWarnings.add("未读取的 Pro 键：" + key + "（真值在打包策略侧，避免第二份真值）");
+                }
+            }
+            return config;
+        }
+    }
 
     public static ProjectConfig fromJson(String json) {
         if (json == null) {
             return null;
         }
-        ProjectConfig config = GSON.fromJson(json, ProjectConfig.class);
+        ProjectConfig config = READ_GSON.fromJson(json, ProjectConfig.class);
         if (!isValid(config)) {
             return null;
         }
         return config;
     }
 
+    /**
+     * 纯 Java 判空（原 android.text.TextUtils.isEmpty 的等价语义 + trim）。
+     * 换掉 Android 依赖是为了让 isValid/AndroidResources 这段逻辑**能在 JVM 单测里跑**（A1-4 回归的前提）。
+     */
+    private static boolean isEmptyText(CharSequence value) {
+        return value == null || value.toString().trim().isEmpty();
+    }
+
     private static boolean isValid(ProjectConfig config) {
-        if (TextUtils.isEmpty(config.getName())) {
+        if (isEmptyText(config.getName())) {
             return false;
         }
-        if (TextUtils.isEmpty(config.getPackageName())) {
+        if (isEmptyText(config.getPackageName())) {
             return false;
         }
-        if (TextUtils.isEmpty(config.getVersionName())) {
+        if (isEmptyText(config.getVersionName())) {
             return false;
         }
-        if (TextUtils.isEmpty(config.getMainScriptFile())) {
+        if (isEmptyText(config.getMainScriptFile())) {
             return false;
         }
         if (config.getVersionCode() == -1) {
@@ -305,6 +542,19 @@ public class ProjectConfig {
         mLaunchConfig = launchConfig;
     }
 
+    /**
+     * task-101：{@code optimization.removeOcr} 的**只读**映射（与 removeOpenCv 同形）。
+     *
+     * <p>真值仍由打包侧（{@code NativeLibPolicy}/{@code ApkBuilder}）从 project.json 直接读；
+     * 这里只是给引擎/UI 一个可查询的口径，字段是 transient ⇒ **写路径逐字不变**（未设置时为 null）。</p>
+     */
+    private transient Boolean mRemoveOcr;
+
+    /** 工程是否声明 {@code optimization.removeOcr=true}（未声明 = false）。 */
+    public boolean isRemoveOcr() {
+        return Boolean.TRUE.equals(mRemoveOcr);
+    }
+
     public String toJson() {
         return GSON.toJson(this);
     }
@@ -318,7 +568,7 @@ public class ProjectConfig {
     }
 
     /**
-     * 工程模式（Auto.js Pro 的「主题/资源」特性）的资源声明。
+     * 工程模式（AI.js Pro 的「主题/资源」特性）的资源声明。
      *
      * <p>字段名与 Pro 的 {@code project.json} 一致（{@code resDir} / {@code manifest}），
      * 目的是让工程配置能原样读写不丢字段；真正用到的是 {@code resDir}。
@@ -334,7 +584,7 @@ public class ProjectConfig {
         private String mManifest;
 
         public String getResDir() {
-            return TextUtils.isEmpty(mResDir) ? "res" : mResDir;
+            return isEmptyText(mResDir) ? "res" : mResDir;
         }
 
         public void setResDir(String resDir) {
@@ -440,6 +690,14 @@ public class ProjectConfig {
             mFeatures = new ArrayList<>();
         }
         return mFeatures;
+    }
+
+    public List<String> getComponents() {
+        return mComponents == null ? null : Collections.unmodifiableList(mComponents);
+    }
+
+    public void setComponents(List<String> components) {
+        mComponents = components == null ? null : new ArrayList<>(components);
     }
 
     public void setFeatures(List<String> features) {

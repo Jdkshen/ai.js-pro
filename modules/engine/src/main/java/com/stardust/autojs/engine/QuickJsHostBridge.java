@@ -8,6 +8,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -116,6 +117,14 @@ import okhttp3.ResponseBody;
 final class QuickJsHostBridge implements AutoCloseable,
         com.stardust.autojs.core.web.QuickJsWebScriptHost {
 
+    /**
+     * Lead 2026-11-12：**外层类自己的日志标签**。
+     *
+     * <p>本文件里原本只有**内层类**里那个 {@code TAG = "QuickJsOverlay"}（文件后段），外层方法引用不到它 ⇒
+     * javac 报「找不到符号」。补日志时必须先有外层可见的标签（内层那个仍按内层作用域解析，不冲突）。
+     */
+    private static final String TAG = "QuickJsHostBridge";
+
     private final ScriptRuntime mRuntime;
     private final java.util.concurrent.atomic.AtomicBoolean mCloseStarted = new java.util.concurrent.atomic.AtomicBoolean();
     /** 本引擎在进程内的 id（ScriptEngine.getId()），浮窗注册表按 owner 清理用。 */
@@ -127,6 +136,12 @@ final class QuickJsHostBridge implements AutoCloseable,
      * 只加 Java 方法、不需要重新编译 native。
      */
     private static final Map<Integer, QuickJsHostBridge> sActiveBridges = new ConcurrentHashMap<>();
+    /**
+     * task-90：**活着的 bridge**（不依赖引擎 id —— id 由 ScriptEngineManager 后分配，构造期可能还是 0）。
+     * 仅用于 `forCurrentEngine()` 的「恰好一个在跑」兜底与诊断计数，**不参与 forEngine(id) 的定位**。
+     */
+    private static final java.util.Set<QuickJsHostBridge> sLiveBridges =
+            java.util.Collections.newSetFromMap(new ConcurrentHashMap<QuickJsHostBridge, Boolean>());
     private final AtomicLong mNextYoloHandle = new AtomicLong(1);
     private final Map<Long, YoloSession> mYoloSessions = new ConcurrentHashMap<>();
     /** QuickJS 的 `$ocr.create()` 会话（Rhino 的 __ocr__.js 也是「每次调用一个新对象」）。 */
@@ -297,6 +312,7 @@ final class QuickJsHostBridge implements AutoCloseable,
 
     QuickJsHostBridge(ScriptRuntime runtime) {
         mRuntime = runtime;
+        sLiveBridges.add(this);
         mJavaInterop = new QuickJsJavaInterop(runtime.javaResources);
         QuickJsApiExtensions.install(runtime, this);
     }
@@ -322,6 +338,64 @@ final class QuickJsHostBridge implements AutoCloseable,
         return bridge;
     }
 
+    /**
+     * task-89：**兜底取回当前脚本的 bridge** —— 脚本侧若拿不到引擎 id（`engines.myEngine().id` 取不到 /
+     * 该 id 未注册），`forEngine()` 只会抛一句「脚本引擎已经结束」，真机查不动。
+     *
+     * <p>这里只在**注册表里恰好一个活动 bridge**时兜底（单脚本场景；多脚本并存时仍然要求用 id 定位，绝不猜错引擎）。
+     */
+    public static QuickJsHostBridge forCurrentEngine() {
+        if (sActiveBridges.size() == 1) {
+            return sActiveBridges.values().iterator().next();
+        }
+        // task-90：id 可能从未分配（构造期 getId()==0 ⇒ 没进 sActiveBridges），此时用「活着的 bridge」兜底 ——
+        // 仍然只在**恰好一个**在跑时兜底，多脚本并存一律拒绝（不猜错引擎）。
+        if (sLiveBridges.size() == 1) {
+            return sLiveBridges.iterator().next();
+        }
+        throw new IllegalStateException("无法定位当前脚本引擎（已注册=" + sActiveBridges.size()
+                + " 存活=" + sLiveBridges.size() + "）；请用 forEngine(engines.myEngine().id)");
+    }
+
+    /** task-90 诊断：当前活着的 bridge 数量（不依赖 id 分配）。 */
+    public static int liveBridgeCount() {
+        return sLiveBridges.size();
+    }
+
+    /** 诊断用：当前注册的活动 bridge 数量（只读，不暴露实例）。 */
+    public static int activeBridgeCount() {
+        return sActiveBridges.size();
+    }
+
+    /** task-90 诊断：已注册的引擎 id 快照（只读、升序；不暴露实例）。 */
+    public static java.util.List<Integer> registeredIds() {
+        java.util.List<Integer> ids = new java.util.ArrayList<>(sActiveBridges.keySet());
+        java.util.Collections.sort(ids);
+        return ids;
+    }
+
+    /**
+     * task-92：同样的 id 快照，但以 **JSON 数组字符串**返回 —— 脚本侧（QuickJS/Node24 的 Java 桥会把
+     * `java.util.List` 包成 `{__javaHandle:…}` 这种宿主对象）因此拿不到可读列表；JSON 字符串 `JSON.parse` 后
+     * 就是普通整数数组。
+     */
+    public static String registeredIdsJson() {
+        StringBuilder json = new StringBuilder("[");
+        java.util.List<Integer> ids = registeredIds();
+        for (int i = 0; i < ids.size(); i++) {
+            if (i > 0) {
+                json.append(',');
+            }
+            json.append(ids.get(i));
+        }
+        return json.append(']').toString();
+    }
+
+    /** task-90 诊断：本 bridge 的原生引擎 handle（-1 表示还没 attach）。 */
+    public long engineHandle() {
+        return mEngineHandle;
+    }
+
     /** 浮窗注册表 ownerTag：qjs-<native handle>（同一脚本的宿主/worker 可区分）。 */
     private String overlayOwnerTag() {
         return "qjs-" + mEngineHandle;
@@ -333,7 +407,7 @@ final class QuickJsHostBridge implements AutoCloseable,
 
     public String modernModulesScript() {
         StringBuilder scripts = new StringBuilder();
-        String[] assets = { "modules/qjs-console-compat.js", "modules/qjs-dialogs-compat.js", "modules/pro-modern-compat.js", "modules/pro-modern-platform.js", "modules/qjs-touch-capture.js", "modules/qjs-canvas.js", "modules/qjs-plugins.js", "modules/sift-api.js", "modules/ui-accessibility.js", "modules/common-api.js", "modules/common-device.js", "modules/common-color.js", "modules/common-lang.js" };
+        String[] assets = { "modules/qjs-console-compat.js", "modules/qjs-sjbc.js", "modules/qjs-dialogs-compat.js", "modules/pro-modern-compat.js", "modules/pro-modern-platform.js", "modules/qjs-touch-capture.js", "modules/qjs-canvas.js", "modules/qjs-plugins.js", "modules/sift-api.js", "modules/ui-accessibility.js", "modules/common-api.js", "modules/common-device.js", "modules/common-color.js", "modules/common-lang.js", "modules/shizuku-api.js" };
         for (String path : assets) {
             try (InputStream input = mRuntime.uiHandler.getContext().getAssets().open(path);
                  ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
@@ -669,7 +743,7 @@ final class QuickJsHostBridge implements AutoCloseable,
     // ---- 多指手势 / 文本输入 ----
 
     /**
-     * 单指手势路径（Auto.js 的 `gesture(duration, [x, y], ...)`）：
+     * 单指手势路径（AI.js Pro 的 `gesture(duration, [x, y], ...)`）：
      * 点坐标交给 Automator，它会按 ScreenMetrics 缩放（与 Rhino 一致）。
      */
     public boolean gesture(int start, int duration, String pointsJson, boolean async) throws JSONException {
@@ -682,7 +756,7 @@ final class QuickJsHostBridge implements AutoCloseable,
     }
 
     /**
-     * 多指手势（Auto.js 的 `gestures([start, duration, [x, y], ...], ...)`）：
+     * 多指手势（AI.js Pro 的 `gestures([start, duration, [x, y], ...], ...)`）：
      * Rhino 在 JS 层拼 StrokeDescription；白名单桥不给脚本 Java 类，改由宿主拼。
      */
     public boolean gestures(String strokesJson, boolean async) throws JSONException {
@@ -694,7 +768,7 @@ final class QuickJsHostBridge implements AutoCloseable,
         return mRuntime.automator.gestures(strokes);
     }
 
-    /** Auto.js 的 input(text)：向当前聚焦的输入框追加文本（无障碍 ACTION_APPEND_TEXT）。 */
+    /** AI.js Pro 的 input(text)：向当前聚焦的输入框追加文本（无障碍 ACTION_APPEND_TEXT）。 */
     public boolean inputText(String text) {
         return mRuntime.automator.appendText(mRuntime.automator.editable(-1), text == null ? "" : text);
     }
@@ -751,6 +825,36 @@ final class QuickJsHostBridge implements AutoCloseable,
     // ------------------------------------------------------------------
     // 内置模块：crypto / zips / 运行环境信息
     // ------------------------------------------------------------------
+
+    /**
+     * task-87：QuickJS 侧的 `sjbc` 宿主 op —— **只读白名单**（op 只允许 run / runEntry），返回 JSON 字符串；
+     * JS 侧 `modules/qjs-sjbc.js` `JSON.parse` 后按属性访问（`r.steps`/`r.prints[0]`）。
+     *
+     * <p>与 Rhino 同源：这里只做形状/参数校验，真正实现是 `com.stardust.autojs.sjbc.SjbcApi` 那一份（不复制）。
+     */
+    public String sjbcCall(String op, String path, String entryIndex) {
+        if (path == null || path.trim().isEmpty()) {
+            throw new IllegalArgumentException("sjbcCall 需要非空 path");
+        }
+        int index = 0;
+        if (entryIndex != null && !entryIndex.trim().isEmpty()) {
+            try {
+                index = Integer.parseInt(entryIndex.trim());
+            } catch (NumberFormatException error) {
+                throw new IllegalArgumentException("entryIndex 必须是整数：" + entryIndex);
+            }
+        }
+        com.stardust.autojs.sjbc.SjbcApi api =
+                new com.stardust.autojs.sjbc.SjbcApi(mRuntime.uiHandler.getContext(), null);
+        switch (op == null ? "" : op) {
+            case "run":
+                return api.runJson(path);
+            case "runEntry":
+                return api.runEntryJson(path, index);
+            default:
+                throw new IllegalArgumentException("不支持的 sjbc op：" + op + "（只允许 run / runEntry）");
+        }
+    }
 
     /** `crypto` 模块（对齐 Rhino 的 `runtime.crypto`）。 */
     public String cryptoCall(String method, String arg1, String arg2) {
@@ -1276,9 +1380,9 @@ final class QuickJsHostBridge implements AutoCloseable,
      */
     public long ocrCreate(int backend, int targetSize, int cpuPower, int threads,
                           int useFp16, int recMaxWidth) {
-        OcrSession session = backend == OCR_BACKEND_PPOCR
-                ? new PPOcr(mRuntime, null, cpuPower, threads, 0f, targetSize, useFp16 != 0, recMaxWidth)
-                : new Ocr(mRuntime);
+        OcrSession session = (OcrSession) com.stardust.autojs.components.ComponentOcrBridge.createOcrSession(
+                mRuntime, mRuntime.uiHandler.getContext(), "ocr", backend == OCR_BACKEND_PPOCR ? "ppocr" : "mlkit",
+                null, cpuPower, threads, 0f, targetSize, useFp16 != 0, recMaxWidth);
         long handle = mNextOcrHandle.getAndIncrement();
         mOcrSessions.put(handle, session);
         return handle;
@@ -1927,6 +2031,25 @@ final class QuickJsHostBridge implements AutoCloseable,
         return mRuntime.files.removeDir(path);
     }
 
+    /** BitmapFactory's ARGB values, preceded by the dimensions for the JNI caller. */
+    public int[] readBitmapPixels(String path) {
+        Bitmap bitmap = BitmapFactory.decodeFile(path);
+        if (bitmap == null) {
+            throw new IllegalArgumentException("无法读取图片：" + path);
+        }
+        try {
+            int width = bitmap.getWidth();
+            int height = bitmap.getHeight();
+            int[] pixels = new int[Math.addExact(Math.multiplyExact(width, height), 2)];
+            pixels[0] = width;
+            pixels[1] = height;
+            bitmap.getPixels(pixels, 2, width, 0, 0, width, height);
+            return pixels;
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
     public byte[] filesReadBytes(String path) {
         return mRuntime.files.readBytes(path);
     }
@@ -2031,42 +2154,60 @@ final class QuickJsHostBridge implements AutoCloseable,
         try {
             String pkg = mRuntime.app.getPackageName(appName);
             return pkg != null ? pkg : "";
-        } catch (Throwable e) { return ""; }
+        } catch (Throwable e) {
+            Log.w(TAG, "appGetPackageName failed", e);
+            return "";
+        }
     }
 
     public String appGetAppName(String packageName) {
         try {
             String name = mRuntime.app.getAppName(packageName);
             return name != null ? name : "";
-        } catch (Throwable e) { return ""; }
+        } catch (Throwable e) {
+            Log.w(TAG, "appGetAppName failed", e);
+            return "";
+        }
     }
 
     public boolean appOpenAppSetting(String packageName) {
         try {
             mRuntime.app.openAppSetting(packageName);
             return true;
-        } catch (Throwable e) { return false; }
+        } catch (Throwable e) {
+            Log.w(TAG, "appOpenAppSetting failed", e);
+            return false;
+        }
     }
 
     public boolean appViewFile(String path) {
         try {
             mRuntime.app.viewFile(path);
             return true;
-        } catch (Throwable e) { return false; }
+        } catch (Throwable e) {
+            Log.w(TAG, "appViewFile failed", e);
+            return false;
+        }
     }
 
     public boolean appEditFile(String path) {
         try {
             mRuntime.app.editFile(path);
             return true;
-        } catch (Throwable e) { return false; }
+        } catch (Throwable e) {
+            Log.w(TAG, "appEditFile failed", e);
+            return false;
+        }
     }
 
     public boolean appUninstall(String packageName) {
         try {
             mRuntime.app.uninstall(packageName);
             return true;
-        } catch (Throwable e) { return false; }
+        } catch (Throwable e) {
+            Log.w(TAG, "appUninstall failed", e);
+            return false;
+        }
     }
 
     /**
@@ -2153,21 +2294,30 @@ final class QuickJsHostBridge implements AutoCloseable,
             int status = battery.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1);
             return status == android.os.BatteryManager.BATTERY_STATUS_CHARGING
                     || status == android.os.BatteryManager.BATTERY_STATUS_FULL;
-        } catch (Throwable e) { return false; }
+        } catch (Throwable e) {
+            Log.w(TAG, "deviceIsCharging failed", e);
+            return false;
+        }
     }
 
     public int deviceGetBrightness() {
         try {
             return Settings.System.getInt(mRuntime.uiHandler.getContext().getContentResolver(),
                     Settings.System.SCREEN_BRIGHTNESS);
-        } catch (Throwable e) { return -1; }
+        } catch (Throwable e) {
+            Log.w(TAG, "deviceGetBrightness failed", e);
+            return -1;
+        }
     }
 
     public int deviceGetBrightnessMode() {
         try {
             return Settings.System.getInt(mRuntime.uiHandler.getContext().getContentResolver(),
                     Settings.System.SCREEN_BRIGHTNESS_MODE);
-        } catch (Throwable e) { return -1; }
+        } catch (Throwable e) {
+            Log.w(TAG, "deviceGetBrightnessMode failed", e);
+            return -1;
+        }
     }
 
     public void deviceCancelVibration() {
@@ -2462,7 +2612,10 @@ final class QuickJsHostBridge implements AutoCloseable,
             });
             latch.await(60, java.util.concurrent.TimeUnit.SECONDS);
             return String.valueOf(result[0]);
-        } catch (Throwable e) { return "false"; }
+        } catch (Throwable e) {
+            Log.w(TAG, "dialogConfirm failed", e);
+            return "false";
+        }
     }
 
     public String dialogPrompt(String title, String prefill) {
@@ -2488,7 +2641,10 @@ final class QuickJsHostBridge implements AutoCloseable,
             });
             latch.await(60, java.util.concurrent.TimeUnit.SECONDS);
             return result[0] != null ? result[0] : "";
-        } catch (Throwable e) { return ""; }
+        } catch (Throwable e) {
+            Log.w(TAG, "dialogPrompt failed", e);
+            return "";
+        }
     }
 
     public String dialogSelect(String title, String itemsJson) {
@@ -2522,7 +2678,10 @@ final class QuickJsHostBridge implements AutoCloseable,
             });
             latch.await(60, java.util.concurrent.TimeUnit.SECONDS);
             return String.valueOf(result[0]);
-        } catch (Throwable e) { return "-1"; }
+        } catch (Throwable e) {
+            Log.w(TAG, "dialogSingleChoice failed", e);
+            return "-1";
+        }
     }
 
     public String dialogMultiChoice(String title, String itemsJson, String indicesJson) {
@@ -2568,7 +2727,10 @@ final class QuickJsHostBridge implements AutoCloseable,
             JSONArray arr = new JSONArray();
             for (int i : result) arr.put(i);
             return arr.toString();
-        } catch (Throwable e) { return "[]"; }
+        } catch (Throwable e) {
+            Log.w(TAG, "dialogMultiChoice failed", e);
+            return "[]";
+        }
     }
 
     /**
@@ -2784,7 +2946,10 @@ final class QuickJsHostBridge implements AutoCloseable,
             if (execution == null || execution.getEngine() == null) return -1;
             execution.getEngine().forceStop();
             return 0;
-        } catch (Throwable e) { return -1; }
+        } catch (Throwable e) {
+            Log.w(TAG, "threadsStop failed", e);
+            return -1;
+        }
     }
 
     // ---- shared event bus (cross-engine, incl. workers) ----
@@ -2971,7 +3136,10 @@ final class QuickJsHostBridge implements AutoCloseable,
     public int enginesStopAll() {
         try {
             return mRuntime.engines.stopAll();
-        } catch (Throwable e) { return 0; }
+        } catch (Throwable e) {
+            Log.w(TAG, "enginesStopAll failed", e);
+            return 0;
+        }
     }
 
     public void enginesStopAllAndToast() {
@@ -2992,7 +3160,10 @@ final class QuickJsHostBridge implements AutoCloseable,
             if (execution == null || execution.getEngine() == null) return false;
             execution.getEngine().forceStop();
             return true;
-        } catch (Throwable e) { return false; }
+        } catch (Throwable e) {
+            Log.w(TAG, "engineForceStop failed", e);
+            return false;
+        }
     }
 
     public boolean engineIsDestroyed(long handle) {
@@ -3007,7 +3178,10 @@ final class QuickJsHostBridge implements AutoCloseable,
             boolean destroyed = engine != null && engine.isDestroyed();
             if (destroyed) mEngineSessions.remove(handle, execution);
             return destroyed;
-        } catch (Throwable e) { return true; }
+        } catch (Throwable e) {
+            Log.w(TAG, "engineIsDestroyed failed", e);
+            return true;
+        }
     }
 
     private boolean requestsRhino(String configJson) {
@@ -3862,7 +4036,7 @@ final class QuickJsHostBridge implements AutoCloseable,
         private volatile int mRequestedWidth;
         private volatile int mRequestedHeight;
         private volatile int mContentVisibility = android.view.View.VISIBLE;
-        /** 是否能接收触摸（false = FLAG_NOT_TOUCHABLE，触摸穿透到下层，与 Auto.js 语义一致）。 */
+        /** 是否能接收触摸（false = FLAG_NOT_TOUCHABLE，触摸穿透到下层，与 AI.js Pro 语义一致）。 */
         private volatile boolean mTouchable;
         /** 是否可按住拖动窗口（setAdjustEnabled(true) 会打开）。 */
         private volatile boolean mDraggable;
@@ -4687,7 +4861,7 @@ final class QuickJsHostBridge implements AutoCloseable,
             OverlayRegistry.unregister(mRoot);
         }
 
-        // ---- view access (Auto.js-style window.<id> proxies) ----
+        // ---- view access (AI.js Pro-style window.<id> proxies) ----
 
         private View findViewById(String id) {
             try {
@@ -6899,7 +7073,7 @@ final class QuickJsHostBridge implements AutoCloseable,
     }
 
     // ------------------------------------------------------------------
-    // 控件选择器 / UiObject（Auto.js 4.x 兼容）
+    // 控件选择器 / UiObject（AI.js Pro 4.x 兼容）
     //
     // 复用 modules/automator 的同一套实现，find / waitFor / 控件动作的语义与 Rhino 完全一致。
     // 选择器、UiObject、UiObjectCollection 在 Java 侧各对应一个 long 句柄，JS 侧拿到的也只是
@@ -8244,6 +8418,7 @@ final class QuickJsHostBridge implements AutoCloseable,
         if (!mCloseStarted.compareAndSet(false, true)) return;
         if (mOwnerEngineId > 0) {
             sActiveBridges.remove(mOwnerEngineId, this);
+        sLiveBridges.remove(this);
         }
         // 最先关 overlay 窗口：异常/结束路径（engine.destroy -> bridge.close）里这一步必须在
         // 其它清理之前，保证即使后面的清理抛异常，全屏窗口也不会残留在屏幕上（残留=用户卡死）。

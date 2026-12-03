@@ -82,14 +82,14 @@ function loadDetector(options) {
         : candidatePaths();
     const failures = [];
     for (let i = 0; i < candidates.length; i++) {
-        const candidate = candidates[i];
+        let candidate = candidates[i];
         try {
             // ⚠️ 适配层的键名是 modelPath（不是 model），传错会得到“yolo.load opencv 需要 model 路径”
-            const full = Object.assign({}, request, {
+            let full = Object.assign({}, request, {
                 modelPath: candidate.model,
                 labels: candidate.labels
             });
-            const detector = adapter.loadDetector(full);
+            let detector = adapter.loadDetector(full);
             return { detector: detector, request: full, source: candidate.label, failures: failures };
         } catch (error) {
             failures.push(

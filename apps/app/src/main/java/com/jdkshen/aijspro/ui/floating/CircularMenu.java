@@ -3,15 +3,35 @@ package com.jdkshen.aijspro.ui.floating;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
+import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.text.TextUtils;
-import android.view.ContextThemeWrapper;
 import android.view.View;
 import android.widget.Toast;
+import android.widget.ImageView;
+import android.widget.ImageButton;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
+import android.graphics.Rect;
+import android.graphics.Typeface;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
+import java.util.ArrayList;
+import java.util.List;
 
 import com.afollestad.materialdialogs.MaterialDialog;
 import com.makeramen.roundedimageview.RoundedImageView;
 import com.stardust.app.DialogUtils;
-import com.stardust.app.OperationDialogBuilder;
 import com.stardust.app.OperationItemClickListener;
 import com.stardust.autojs.core.record.Recorder;
 import com.stardust.enhancedfloaty.FloatyService;
@@ -24,7 +44,6 @@ import com.jdkshen.aijspro.autojs.record.GlobalActionRecorder;
 import com.jdkshen.aijspro.external.HostScripts;
 import com.jdkshen.aijspro.model.explorer.ExplorerDirPage;
 import com.jdkshen.aijspro.model.explorer.Explorers;
-import com.jdkshen.aijspro.model.script.Scripts;
 import com.jdkshen.aijspro.tool.AccessibilityServiceTool;
 import com.jdkshen.aijspro.tool.RootTool;
 import com.jdkshen.aijspro.ui.common.NotAskAgainDialog;
@@ -33,7 +52,9 @@ import com.jdkshen.aijspro.ui.floating.layoutinspector.LayoutHierarchyFloatyWind
 import com.jdkshen.aijspro.ui.floating.layoutinspector.LayoutInspectorDiagnostics;
 import com.jdkshen.aijspro.ui.main.MainActivity;
 import com.jdkshen.aijspro.ui.explorer.ExplorerView;
-import com.jdkshen.aijspro.theme.dialog.ThemeColorMaterialDialogBuilder;
+import com.jdkshen.aijspro.ui.editor.ProCodeEditorActivity;
+import com.jdkshen.aijspro.theme.AppThemePalette;
+import com.jdkshen.aijspro.theme.AppThemeRepository;
 
 import com.stardust.util.ClipboardUtil;
 import com.stardust.util.Func1;
@@ -72,11 +93,12 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
     public static final int STATE_NORMAL = 0;
     public static final int STATE_RECORDING = 1;
 
-    private static final int IC_ACTION_VIEW = R.drawable.ic_android_eat_js;
+    private static final int IC_ACTION_VIEW = R.drawable.ai_js_pro_float_logo;
 
     CircularMenuWindow mWindow;
     private int mState;
     private RoundedImageView mActionViewIcon;
+    private CircularActionMenu mMenuItems;
     private Context mContext;
     private GlobalActionRecorder mRecorder;
     private MaterialDialog mSettingsDialog;
@@ -88,6 +110,20 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
     private long mCaptureGeneration;
     private final boolean mInitiallyHidden;
     private boolean mClosed;
+    private final FloatingRunState mRunState = new FloatingRunState();
+    private Boolean mRenderedStopAction;
+    private MaterialDialog mScriptDialog;
+    private MaterialDialog mFileActionDialog;
+    private io.reactivex.disposables.Disposable mSettingsLookup;
+    private boolean mSettingsLoading;
+    private final android.os.Handler mRunHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable mRunStatusTick = new Runnable() {
+        @Override public void run() {
+            if (mClosed) return;
+            refreshRunState();
+            mRunHandler.postDelayed(this, 500L);
+        }
+    };
 
     public CircularMenu(Context context) {
         this(context, false);
@@ -100,6 +136,7 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
         setupListeners();
         mRecorder = GlobalActionRecorder.getSingleton(context);
         mRecorder.addOnStateChangedListener(this);
+        mRunHandler.post(mRunStatusTick);
     }
 
     /**
@@ -109,20 +146,7 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
      * 再套 AppTheme —— 与 {@code ThemeColorManagerCompat.applyThemeMode()} 同一条规则。
      */
     private static Context createThemedContext(Context base) {
-        Configuration config = new Configuration(base.getResources().getConfiguration());
-        config.uiMode = (config.uiMode & ~Configuration.UI_MODE_NIGHT_MASK)
-                | (isAppInDarkTheme(base) ? Configuration.UI_MODE_NIGHT_YES
-                : Configuration.UI_MODE_NIGHT_NO);
-        return new ContextThemeWrapper(base.createConfigurationContext(config), R.style.AppTheme);
-    }
-
-    /** 应用自己的深色判定：跟随系统优先，否则看应用内开关。 */
-    private static boolean isAppInDarkTheme(Context base) {
-        if (Pref.isFollowSystemThemeEnabled()) {
-            int nightMode = base.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
-            return nightMode == Configuration.UI_MODE_NIGHT_YES;
-        }
-        return Pref.isNightModeEnabled();
+        return FloatingUiStyle.context(base);
     }
 
     private void setupListeners() {
@@ -133,6 +157,7 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
                 mWindow.collapse();
             } else {
                 // Capture only when analysis is requested; expanding the launcher needs no Binder dump.
+                refreshMenuPalette();
                 mWindow.expand();
             }
         });
@@ -146,17 +171,20 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
                 // 用 mContext（已按应用主题包好）而不是传进来的裸 context，否则主题属性会落到系统主题上
                 View actionView = View.inflate(mContext, R.layout.circular_action_view, null);
                 mActionViewIcon = actionView.findViewById(R.id.icon);
+                refreshMenuPalette();
                 return actionView;
             }
 
             @Override
             public CircularActionMenu inflateMenuItems(Context context, CircularMenuWindow window) {
                 CircularActionMenu menu = (CircularActionMenu) View.inflate(mContext, R.layout.circular_action_menu, null);
-                bindMenuItem(menu, R.id.script_list, CircularMenu.this::showScriptList);
+                mMenuItems = menu;
+                bindMenuItem(menu, R.id.floating_files, CircularMenu.this::showFileManager);
+                bindMenuItem(menu, R.id.script_list, CircularMenu.this::toggleScript);
                 bindMenuItem(menu, R.id.record, CircularMenu.this::startRecord);
                 bindMenuItem(menu, R.id.layout_inspect, CircularMenu.this::inspectLayout);
-                bindMenuItem(menu, R.id.stop_all_scripts, CircularMenu.this::stopAllScripts);
                 bindMenuItem(menu, R.id.settings, CircularMenu.this::settings);
+                refreshMenuPalette();
                 return menu;
             }
         });
@@ -178,21 +206,277 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
         }
     }
 
+    /** Re-read the current app palette when opening; no permanent theme listener. */
+    private void refreshMenuPalette() {
+        AppThemePalette app = FloatingUiStyle.palette(mContext);
+        int night = mContext.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        if (app.isDark != (night == Configuration.UI_MODE_NIGHT_YES)) {
+            // Subsequent settings/inspector dialogs should use the same current mode.
+            mContext = createThemedContext(mContext.getApplicationContext());
+        }
+        // FusionIDE 品牌色（青蓝 #168BFF）用于悬浮环形菜单；语义色仍随主题。
+        CircularMenuPalette colors = CircularMenuPalette.from(0xFF168BFF, app.danger, app.popupBackground);
+        if (mMenuItems != null) {
+            // FusionIDE 悬浮菜单：深色玻璃盘 + 青色霓虹图标/描边（与悬浮球同一语言）。
+            int glass = 0xE60B1526;
+            int neon = 0xFF37E8FF;
+            int neonRing = 0x6637E8FF;
+            boolean stop = mRunState.stopAction();
+            tintMenuItem(R.id.floating_files, glass, neon, neonRing);
+            tintMenuItem(R.id.script_list, stop ? colors.danger : glass,
+                    stop ? colors.onError : neon, stop ? 0 : neonRing);
+            tintMenuItem(R.id.layout_inspect, glass, neon, neonRing);
+            tintMenuItem(R.id.settings, glass, neon, neonRing);
+            tintMenuItem(R.id.record, colors.recordContainer, colors.onRecordContainer, 0);
+            ImageView run = mMenuItems.findViewById(R.id.script_list);
+            if (run != null) {
+                run.setImageResource(mRunState.stopAction() ? R.drawable.ic_pro_editor_stop : R.drawable.ic_pro_editor_play);
+                run.setContentDescription(mRunState.stopAction() ? "停止全部脚本" : mContext.getString(R.string.text_run_script));
+                run.setEnabled(mRunState.enabled(android.os.SystemClock.elapsedRealtime()));
+                run.setAlpha(run.isEnabled() ? 1f : .6f);
+                mRenderedStopAction = mRunState.stopAction();
+            }
+        }
+        if (mActionViewIcon != null) {
+            boolean recording = mState == STATE_RECORDING;
+            if (recording) {
+                mActionViewIcon.setBackground(menuItemBackground(colors.danger, colors.onError, colors.outline));
+                mActionViewIcon.setImageTintList(ColorStateList.valueOf(colors.onError));
+            } else {
+                mActionViewIcon.setBackground(brandBallBackground());
+                // Clear the recording tint before rendering the multicolor AI logo.
+                mActionViewIcon.setImageTintList(null);
+            }
+        }
+    }
+
+    private void tintMenuItem(int id, int background, int foreground, int outline) {
+        ImageView item = mMenuItems.findViewById(id);
+        if (item == null) return;
+        item.setBackground(menuItemBackground(background, foreground, outline));
+        // These Views are inflated by a Service, without AppCompat's tint inflater.
+        item.setImageTintList(ColorStateList.valueOf(foreground));
+    }
+
+    /** FusionIDE 品牌悬浮球底盘：外圈青蓝→紫渐变环，内核深海军蓝。 */
+    private Drawable brandBallBackground() {
+        float density = mContext.getResources().getDisplayMetrics().density;
+        GradientDrawable ring = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{0xFF37E8FF, 0xFF168BFF, 0xFF755BFF});
+        ring.setShape(GradientDrawable.OVAL);
+        GradientDrawable core = new GradientDrawable();
+        core.setShape(GradientDrawable.OVAL);
+        core.setColor(0xFF0B1526);
+        int ringWidth = Math.max(2, Math.round(2.2f * density));
+        int inset = Math.round(3 * density);
+        LayerDrawable layers = new LayerDrawable(new Drawable[]{
+                ring, new InsetDrawable(core, ringWidth)
+        });
+        GradientDrawable mask = new GradientDrawable();
+        mask.setShape(GradientDrawable.OVAL);
+        mask.setColor(Color.WHITE);
+        return new RippleDrawable(ColorStateList.valueOf(0x3337E8FF),
+                new InsetDrawable(layers, inset), new InsetDrawable(mask, inset));
+    }
+
+    private Drawable menuItemBackground(int background, int foreground, int outline) {
+        float density = mContext.getResources().getDisplayMetrics().density;
+        int inset = Math.round(3 * density);
+        GradientDrawable fill = new GradientDrawable();
+        fill.setShape(GradientDrawable.OVAL);
+        fill.setColor(background);
+        if (outline != 0) fill.setStroke(Math.max(1, Math.round(density)), outline);
+        GradientDrawable mask = new GradientDrawable();
+        mask.setShape(GradientDrawable.OVAL);
+        mask.setColor(Color.WHITE);
+        return new RippleDrawable(ColorStateList.valueOf((foreground & 0x00ffffff) | 0x33000000),
+                new InsetDrawable(fill, inset), new InsetDrawable(mask, inset));
+    }
+
+
+    private void refreshRunState() {
+        long now = android.os.SystemClock.elapsedRealtime();
+        mRunState.update(HostScripts.runningNotificationTasks().length() > 0, now);
+        ImageView run = mMenuItems == null ? null : mMenuItems.findViewById(R.id.script_list);
+        if (run != null && (mRenderedStopAction == null
+                || mRenderedStopAction != mRunState.stopAction()
+                || run.isEnabled() != mRunState.enabled(now))) {
+            refreshMenuPalette();
+        }
+    }
+
+    private void toggleScript() {
+        boolean displayedStop = mRunState.stopAction();
+        refreshRunState();
+        if (displayedStop != mRunState.stopAction()) return;
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (!mRunState.enabled(now)) return;
+        if (mRunState.stopAction()) {
+            if (!mRunState.beginStop(now)) return;
+            refreshMenuPalette();
+            stopAllScripts();
+        } else showScriptList();
+    }
 
     void showScriptList() {
+        showScriptBrowser(false);
+    }
+
+    void showFileManager() {
+        showScriptBrowser(true);
+    }
+
+    private void showScriptBrowser(boolean manageFiles) {
+        if (mClosed || (mScriptDialog != null && mScriptDialog.isShowing())) return;
+        refreshMenuPalette();
         mWindow.collapse();
         ExplorerView explorerView = new ExplorerView(mContext);
+        explorerView.setFloatingPresentation();
+        explorerView.setFloatingFileManager(manageFiles);
+        explorerView.setFloatingActionMenuPresenter((ids, labels, title) -> {
+            mFileActionDialog = showNativeActionMenu(title, ids, new int[ids.length], labels,
+                    explorerView::performExplorerActionFromMiuix);
+            return true;
+        });
         explorerView.setExplorer(Explorers.workspace(), ExplorerDirPage.createRoot(Pref.getScriptDirPath()));
         explorerView.setDirectorySpanSize(2);
-        final MaterialDialog dialog = new ThemeColorMaterialDialogBuilder(mContext)
-                .title(R.string.text_run_script)
-                .customView(explorerView, false)
-                .positiveText(R.string.cancel)
-                .build();
+        LinearLayout panel = new LinearLayout(mContext);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setClipToOutline(true);
+        LinearLayout heading = new LinearLayout(mContext);
+        heading.setGravity(Gravity.CENTER_VERTICAL);
+        int padding = FloatingUiStyle.dp(mContext, FloatingUiStyle.CONTENT_PADDING_DP);
+        heading.setPadding(padding, padding, padding, padding);
+        LinearLayout titles = new LinearLayout(mContext);
+        titles.setOrientation(LinearLayout.VERTICAL);
+        TextView title = new TextView(mContext);
+        title.setText(manageFiles ? R.string.text_floating_file_manager : R.string.text_run_script);
+        title.setTextSize(FloatingUiStyle.TITLE_SP);
+        title.setTypeface(null, Typeface.BOLD);
+        titles.addView(title, new LinearLayout.LayoutParams(-1, -2));
+        TextView subtitle = new TextView(mContext);
+        subtitle.setText(manageFiles ? "点文件编辑，右侧查看操作" : "选择脚本运行，返回键先回上级目录");
+        subtitle.setTextSize(FloatingUiStyle.SECONDARY_SP);
+        subtitle.setPadding(0, FloatingUiStyle.dp(mContext, 4), 0, 0);
+        titles.addView(subtitle, new LinearLayout.LayoutParams(-1, -2));
+        heading.addView(titles, new LinearLayout.LayoutParams(0, -2, 1));
+        ImageButton close = new ImageButton(mContext);
+        close.setImageResource(R.drawable.ic_close_white_48dp);
+        close.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        close.setContentDescription("关闭" + mContext.getString(manageFiles ? R.string.text_floating_file_manager : R.string.text_run_script));
+        int touch = FloatingUiStyle.dp(mContext, FloatingUiStyle.TOUCH_TARGET_DP);
+        int glyphPadding = FloatingUiStyle.dp(mContext, 12);
+        close.setPadding(glyphPadding, glyphPadding, glyphPadding, glyphPadding);
+        heading.addView(close, new LinearLayout.LayoutParams(touch, touch));
+        panel.addView(heading, new LinearLayout.LayoutParams(-1, -2));
+        panel.addView(explorerView, new LinearLayout.LayoutParams(-1,
+                Math.min(FloatingUiStyle.dp(mContext, 480), Math.max(touch,
+                        mContext.getResources().getDisplayMetrics().heightPixels - FloatingUiStyle.dp(mContext, 220)))));
+        final MaterialDialog dialog = FloatingUiStyle.dialogBuilder(mContext).customView(panel, false).build();
+        FloatingUiStyle.prepareDialog(dialog);
+        mScriptDialog = dialog;
+        close.setOnClickListener(view -> dialog.dismiss());
+        Runnable repaint = () -> {
+            AppThemePalette palette = FloatingUiStyle.palette(mContext);
+            panel.setBackground(FloatingUiStyle.surface(mContext, palette.popupBackground, FloatingUiStyle.PANEL_RADIUS_DP));
+            title.setTextColor(palette.textPrimary);
+            subtitle.setTextColor(palette.textSecondary);
+            close.setImageTintList(ColorStateList.valueOf(palette.iconPrimary));
+            close.setBackground(FloatingUiStyle.actionBackground(mContext, Color.TRANSPARENT, FloatingUiStyle.ROW_RADIUS_DP));
+            FloatingUiStyle.applyDialog(dialog);
+        };
+        AppThemeRepository repository = AppThemeRepository.get(mContext);
+        AppThemeRepository.ThemeListener listener = colors -> repaint.run();
+        ViewTreeObserver.OnGlobalLayoutListener fit = () -> fitFloatingPanel(dialog, explorerView);
+        dialog.setOnShowListener(ignored -> {
+            repaint.run();
+            repository.addListener(listener);
+            dialog.getWindow().getDecorView().getViewTreeObserver().addOnGlobalLayoutListener(fit);
+        });
+        dialog.setOnDismissListener(ignored -> {
+            repository.removeListener(listener);
+            if (dialog.getWindow() != null) dialog.getWindow().getDecorView().getViewTreeObserver().removeOnGlobalLayoutListener(fit);
+            if (mScriptDialog == dialog) mScriptDialog = null;
+            if (mFileActionDialog != null) { mFileActionDialog.dismiss(); mFileActionDialog = null; }
+        });
+        dialog.setOnKeyListener((ignored, code, event) -> {
+            if (code == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP && explorerView.canGoBack()) {
+                explorerView.goBack(); return true;
+            }
+            return false;
+        });
         explorerView.setOnItemOperatedListener(file -> dialog.dismiss());
-        explorerView.setOnItemClickListener((view, item) -> Scripts.INSTANCE.run(item.toScriptFile()));
+        explorerView.setOnItemClickListener((view, item) -> {
+            if (mClosed || mScriptDialog != dialog || !dialog.isShowing()) return;
+            if (manageFiles) {
+                try {
+                    mContext.startActivity(ProCodeEditorActivity.intent(mContext, item.toScriptFile())
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                    dialog.dismiss();
+                } catch (RuntimeException error) {
+                    android.util.Log.w("CircularMenu", "悬浮文件管理打开失败", error);
+                    Toast.makeText(mContext, "无法打开此文件，请从文件菜单选择操作", Toast.LENGTH_SHORT).show();
+                }
+                return;
+            }
+            refreshRunState();
+            if (!mRunState.beginStart(android.os.SystemClock.elapsedRealtime())) return;
+            boolean accepted = false;
+            try {
+                accepted = HostScripts.runScript(mContext, item.getPath());
+                if (!accepted) {
+                    mRunState.startFailed();
+                    Toast.makeText(mContext, "启动失败，请查看运行日志后重试", Toast.LENGTH_SHORT).show();
+                }
+            } catch (RuntimeException error) {
+                mRunState.startFailed();
+                android.util.Log.w("CircularMenu", "悬浮菜单启动失败", error);
+            } finally {
+                mRunState.launchReturned(HostScripts.runningNotificationTasks().length() > 0);
+                if (accepted) dialog.dismiss();
+                refreshRunState();
+            }
+        });
         DialogUtils.showDialog(dialog);
 
+    }
+
+    /** Size from the actual visible frame, including IME/system insets, after the heading has measured. */
+    private void fitFloatingPanel(MaterialDialog dialog, View body) {
+        if (dialog.getWindow() == null || !dialog.isShowing()) return;
+        View decor = dialog.getWindow().getDecorView();
+        Rect frame = new Rect(); decor.getWindowVisibleDisplayFrame(frame);
+        int available = mContext.getResources().getDisplayMetrics().heightPixels;
+        WindowInsetsCompat insets = ViewCompat.getRootWindowInsets(decor);
+        if (insets != null) {
+            androidx.core.graphics.Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.ime());
+            available -= bars.top + bars.bottom;
+        }
+        if (frame.height() > 0) available = Math.min(available, frame.height());
+        // Measure independent chrome, not decorHeight-bodyHeight: a constrained dialog can
+        // otherwise feed its clipped body height back into the next global-layout pass.
+        int chrome = 0;
+        if (body.getParent() instanceof LinearLayout) {
+            LinearLayout panel = (LinearLayout) body.getParent();
+            chrome = panel.getPaddingTop() + panel.getPaddingBottom();
+            for (int i = 0; i < panel.getChildCount(); i++) {
+                View child = panel.getChildAt(i);
+                if (child != body && child.getVisibility() != View.GONE) chrome += child.getMeasuredHeight();
+            }
+        }
+        chrome = Math.max(FloatingUiStyle.dp(mContext, 64), chrome);
+        int naturalHeight = FloatingUiStyle.dp(mContext, 480);
+        if (body instanceof ScrollView && ((ScrollView) body).getChildCount() > 0)
+            naturalHeight = ((ScrollView) body).getChildAt(0).getMeasuredHeight();
+        int height = Math.max(1, Math.min(Math.min(FloatingUiStyle.dp(mContext, 480), naturalHeight),
+                available - chrome - FloatingUiStyle.dp(mContext, 32)));
+        if (body.getLayoutParams().height != height) {
+            ViewGroup.LayoutParams params = body.getLayoutParams(); params.height = height; body.setLayoutParams(params);
+        }
+        int visibleWidth = frame.width() > 0 ? frame.width() : mContext.getResources().getDisplayMetrics().widthPixels;
+        int width = Math.max(1, Math.min(FloatingUiStyle.dp(mContext, 560), visibleWidth - FloatingUiStyle.dp(mContext, 32)));
+        if (dialog.getWindow().getAttributes().width != width) dialog.getWindow().setLayout(width, -2);
     }
 
     void startRecord() {
@@ -216,10 +500,7 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
         mState = state;
         mActionViewIcon.setImageResource(mState == STATE_RECORDING ? R.drawable.ic_ali_record :
                 IC_ACTION_VIEW);
-        // 悬浮球底色：平时是品牌浅色底盘（跟布局里的 background 一致），录制中换成主题的 error 色。
-        // 原来用的是写死的 circle_white / circle_red（见 2026-09-17 的 Miuix 化）。
-        mActionViewIcon.setBackgroundResource(mState == STATE_RECORDING ? R.drawable.circular_menu_item_danger :
-                R.drawable.ai_js_pro_float_icon_background);
+        refreshMenuPalette();
         int padding = (int) mContext.getResources().getDimension(mState == STATE_RECORDING ?
                 R.dimen.padding_circular_menu_recording : R.dimen.padding_circular_menu_normal);
         mActionViewIcon.setPadding(padding, padding, padding, padding);
@@ -232,45 +513,129 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
     }
 
     void inspectLayout() {
+        refreshMenuPalette();
         mWindow.collapse();
-        if (showMiuixActionMenu(mContext.getString(R.string.text_inspect_layout),
-                new int[]{R.id.layout_bounds, R.id.layout_hierarchy, R.id.layout_diagnostics},
-                new int[]{R.drawable.ic_circular_menu_bounds, R.drawable.ic_circular_menu_hierarchy, R.drawable.ic_circular_menu_hierarchy},
-                new String[]{mContext.getString(R.string.text_inspect_layout_bounds),
-                        mContext.getString(R.string.text_inspect_layout_hierarchy),
-                        mContext.getString(R.string.text_layout_inspector_diagnostics)})) {
-            return;
-        }
-        mLayoutInspectDialog = new OperationDialogBuilder(mContext)
-                .item(R.id.layout_bounds, R.drawable.ic_circular_menu_bounds, R.string.text_inspect_layout_bounds)
-                .item(R.id.layout_hierarchy, R.drawable.ic_circular_menu_hierarchy,
-                        R.string.text_inspect_layout_hierarchy)
-                .item(R.id.layout_diagnostics, R.drawable.ic_circular_menu_hierarchy,
-                        R.string.text_layout_inspector_diagnostics)
-                .bindItemClick(this)
-                .title(R.string.text_inspect_layout)
-                .build();
-        DialogUtils.showDialog(mLayoutInspectDialog);
+        int[] ids = {R.id.layout_bounds, R.id.layout_hierarchy, R.id.layout_diagnostics};
+        int[] icons = {R.drawable.ic_circular_menu_bounds, R.drawable.ic_circular_menu_hierarchy, R.drawable.ic_circular_menu_hierarchy};
+        String[] labels = {mContext.getString(R.string.text_inspect_layout_bounds) + "\n直接点选屏幕上的控件",
+                mContext.getString(R.string.text_inspect_layout_hierarchy) + "\n按层级浏览与定位控件",
+                mContext.getString(R.string.text_layout_inspector_diagnostics) + "\n检查节点抓取与服务状态"};
+        mLayoutInspectDialog = showNativeActionMenu("节点分析", ids, icons, labels);
     }
 
-    /**
-     * 用 miuix 源集的列表弹框（居中卡片、26dp 圆角）弹一个菜单；动作仍由 {@link #onOperationItemClick(int)} 分发。
-     *
-     * @return 是否已用 Miuix 展示；false 时调用方回落旧的 `OperationDialogBuilder`
-     */
-    private boolean showMiuixActionMenu(String title, int[] ids, int[] iconRes, String[] labels) {
-        try {
-            Class<?> host = Class.forName("com.jdkshen.aijspro.ui.floating.MiuixActionMenuHost");
-            Object handled = host.getMethod("show", Context.class, String.class, int[].class,
-                            int[].class, String[].class, java.util.function.IntConsumer.class)
-                    .invoke(null, mContext, title, ids, iconRes, labels,
-                            (java.util.function.IntConsumer) this::onOperationItemClick);
-            return Boolean.TRUE.equals(handled);
-        } catch (Throwable e) {
-            // 回落要有迹可循，不静默
-            android.util.Log.w("CircularMenu", "Miuix 列表弹框不可用，回落旧实现", e);
-            return false;
+    /** The current native tool panels share one presentation; archived Compose hosts are not loaded. */
+    private MaterialDialog showNativeActionMenu(String title, int[] ids, int[] icons, String[] labels) {
+        return showNativeActionMenu(title, ids, icons, labels, this::onOperationItemClick);
+    }
+
+    private MaterialDialog showNativeActionMenu(String title, int[] ids, int[] icons, String[] labels,
+                                               java.util.function.IntConsumer onAction) {
+        LinearLayout panel = new LinearLayout(mContext);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setClipToOutline(true);
+        LinearLayout header = new LinearLayout(mContext);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        int inset = FloatingUiStyle.dp(mContext, FloatingUiStyle.CONTENT_PADDING_DP);
+        header.setPadding(inset, FloatingUiStyle.dp(mContext, 8), inset, FloatingUiStyle.dp(mContext, 8));
+        TextView heading = new TextView(mContext);
+        heading.setText(title); heading.setTextSize(FloatingUiStyle.TITLE_SP);
+        heading.setTypeface(null, Typeface.BOLD);
+        heading.setMaxLines(2); heading.setEllipsize(TextUtils.TruncateAt.END);
+        header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+        ImageButton close = new ImageButton(mContext);
+        close.setImageResource(R.drawable.ic_close_white_48dp);
+        close.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        close.setContentDescription("关闭" + title);
+        int touch = FloatingUiStyle.dp(mContext, FloatingUiStyle.TOUCH_TARGET_DP);
+        int padding = FloatingUiStyle.dp(mContext, 12);
+        close.setPadding(padding, padding, padding, padding);
+        header.addView(close, new LinearLayout.LayoutParams(touch, touch));
+        panel.addView(header);
+        LinearLayout items = new LinearLayout(mContext);
+        items.setOrientation(LinearLayout.VERTICAL);
+        items.setPadding(inset / 2, 0, inset / 2, inset / 2);
+        List<View> rows = new ArrayList<>();
+        List<TextView> names = new ArrayList<>(), summaries = new ArrayList<>();
+        List<ImageView> glyphs = new ArrayList<>();
+        for (int i = 0; i < labels.length; i++) {
+            LinearLayout row = new LinearLayout(mContext);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(inset / 2, padding, inset / 2, padding);
+            row.setMinimumHeight(touch);
+            ImageView icon = new ImageView(mContext);
+            if (icons[i] != 0) {
+                icon.setImageResource(icons[i]);
+                LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(FloatingUiStyle.dp(mContext, 24), FloatingUiStyle.dp(mContext, 24));
+                iconParams.setMarginEnd(padding); row.addView(icon, iconParams);
+            }
+            LinearLayout text = new LinearLayout(mContext); text.setOrientation(LinearLayout.VERTICAL);
+            String[] lines = labels[i].split("\n", 2);
+            TextView name = new TextView(mContext);
+            name.setText(lines[0]); name.setTextSize(FloatingUiStyle.BODY_SP);
+            name.setMaxLines(2); name.setEllipsize(TextUtils.TruncateAt.END);
+            text.addView(name);
+            TextView summary = new TextView(mContext);
+            summary.setTag("floating-summary-" + ids[i]);
+            summary.setText(lines.length > 1 ? lines[1] : "");
+            summary.setTextSize(FloatingUiStyle.SECONDARY_SP); summary.setMaxLines(3);
+            summary.setEllipsize(TextUtils.TruncateAt.END);
+            summary.setPadding(0, FloatingUiStyle.dp(mContext, 4), 0, 0);
+            summary.setVisibility(lines.length > 1 ? View.VISIBLE : View.GONE);
+            text.addView(summary);
+            row.addView(text, new LinearLayout.LayoutParams(0, -2, 1));
+            items.addView(row, new LinearLayout.LayoutParams(-1, -2));
+            rows.add(row); names.add(name); summaries.add(summary); glyphs.add(icon);
         }
+        ScrollView scroll = new ScrollView(mContext); scroll.setFillViewport(false); scroll.addView(items);
+        panel.addView(scroll, new LinearLayout.LayoutParams(-1,
+                Math.min(FloatingUiStyle.dp(mContext, 480), FloatingUiStyle.dp(mContext, 60 + ids.length * 72))));
+        MaterialDialog dialog = FloatingUiStyle.dialogBuilder(mContext).customView(panel, false).build();
+        FloatingUiStyle.prepareDialog(dialog);
+        close.setOnClickListener(view -> dialog.dismiss());
+        for (int i = 0; i < ids.length; i++) {
+            int id = ids[i];
+            rows.get(i).setOnClickListener(view -> {
+                if (id == R.id.package_name && mSettingsLoading) {
+                    Toast.makeText(mContext, "正在读取当前应用，请稍候", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                dialog.dismiss(); onAction.accept(id);
+            });
+        }
+        Runnable repaint = () -> {
+            AppThemePalette palette = FloatingUiStyle.palette(mContext);
+            panel.setBackground(FloatingUiStyle.surface(mContext, palette.popupBackground, FloatingUiStyle.PANEL_RADIUS_DP));
+            heading.setTextColor(palette.textPrimary);
+            close.setImageTintList(ColorStateList.valueOf(palette.iconPrimary));
+            close.setBackground(FloatingUiStyle.actionBackground(mContext, Color.TRANSPARENT, FloatingUiStyle.ROW_RADIUS_DP));
+            for (int i = 0; i < ids.length; i++) {
+                boolean danger = ids[i] == R.id.floating_menu_exit || ids[i] == R.id.delete;
+                names.get(i).setTextColor(danger ? palette.danger : palette.textPrimary);
+                summaries.get(i).setTextColor(palette.textSecondary);
+                glyphs.get(i).setImageTintList(ColorStateList.valueOf(danger ? palette.danger : palette.accent));
+                rows.get(i).setBackground(FloatingUiStyle.actionBackground(mContext, Color.TRANSPARENT, FloatingUiStyle.ROW_RADIUS_DP));
+            }
+            FloatingUiStyle.applyDialog(dialog);
+        };
+        AppThemeRepository repository = AppThemeRepository.get(mContext);
+        AppThemeRepository.ThemeListener listener = colors -> repaint.run();
+        ViewTreeObserver.OnGlobalLayoutListener fit = () -> fitFloatingPanel(dialog, scroll);
+        dialog.setOnShowListener(ignored -> {
+            repaint.run(); repository.addListener(listener);
+            dialog.getWindow().getDecorView().getViewTreeObserver().addOnGlobalLayoutListener(fit);
+        });
+        dialog.setOnDismissListener(ignored -> {
+            repository.removeListener(listener);
+            if (dialog.getWindow() != null) dialog.getWindow().getDecorView().getViewTreeObserver().removeOnGlobalLayoutListener(fit);
+            if (mSettingsDialog == dialog) {
+                mSettingsDialog = null;
+                cancelSettingsLookup();
+            }
+            if (mLayoutInspectDialog == dialog) mLayoutInspectDialog = null;
+            if (mFileActionDialog == dialog) mFileActionDialog = null;
+        });
+        DialogUtils.showDialog(dialog);
+        return dialog;
     }
 
     void showLayoutBounds() {
@@ -344,13 +709,21 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
     void stopAllScripts() {
         mWindow.collapse();
         // Phase1：先停 :script/:native 宿主进程里的任务，再停主进程旧引擎任务兜底（toast 计数只反映后者）。
-        HostScripts.stopAllScripts(mContext);
+        try { HostScripts.stopAllScripts(mContext); }
+        catch (RuntimeException error) {
+            android.util.Log.w("CircularMenu", "悬浮菜单停止失败", error);
+            Toast.makeText(mContext, "停止失败，请重试", Toast.LENGTH_SHORT).show();
+        }
     }
 
 
     void settings() {
+        if (mClosed || (mSettingsDialog != null && mSettingsDialog.isShowing())) return;
+        refreshMenuPalette();
         mWindow.collapse();
-        mRunningPackage = AutoJs.getInstance().getInfoProvider().getLatestPackageByUsageStatsIfGranted();
+        cancelSettingsLookup();
+        mSettingsLoading = true;
+        mRunningPackage = null;
         mRunningActivity = AutoJs.getInstance().getInfoProvider().getLatestActivity();
         // 后两项要带上「当前包名 / 当前 Activity」的实时值，所以文案在这里拼好，两条路径共用
         int[] ids = {R.id.accessibility_service, R.id.package_name, R.id.class_name,
@@ -358,28 +731,44 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
         int[] icons = {R.drawable.ic_service_green, R.drawable.ic_ali_app, R.drawable.ic_ali_android,
                 R.drawable.ic_android_eat_js, R.drawable.ic_zoom_out_map_white_24dp,
                 R.drawable.ic_close_white_48dp};
-        String[] labels = {mContext.getString(R.string.text_accessibility_settings),
-                mContext.getString(R.string.text_current_package) + mRunningPackage,
-                mContext.getString(R.string.text_current_activity) + mRunningActivity,
+        String[] labels = {mContext.getString(R.string.text_accessibility_settings) + "\n手动管理系统服务",
+                "当前应用包名\n正在读取当前应用…",
+                "当前 Activity\n" + (TextUtils.isEmpty(mRunningActivity) ? "暂未获取，先打开目标应用" : mRunningActivity),
                 mContext.getString(R.string.text_open_main_activity),
-                mContext.getString(R.string.text_pointer_location),
+                mContext.getString(R.string.text_pointer_location) + "\n显示触摸位置与坐标",
                 mContext.getString(R.string.text_exit_floating_window)};
-        if (showMiuixActionMenu(mContext.getString(R.string.text_more), ids, icons, labels)) {
-            return;
-        }
-        mSettingsDialog = new OperationDialogBuilder(mContext)
-                .item(ids[0], icons[0], labels[0])
-                .item(ids[1], icons[1], labels[1])
-                .item(ids[2], icons[2], labels[2])
-                .item(ids[3], icons[3], labels[3])
-                .item(ids[4], icons[4], labels[4])
-                .item(ids[5], icons[5], labels[5])
-                .bindItemClick(this)
-                .title(R.string.text_more)
-                .build();
-        DialogUtils.showDialog(mSettingsDialog);
+        mSettingsDialog = showNativeActionMenu("悬浮窗设置", ids, icons, labels);
+        final MaterialDialog dialog = mSettingsDialog;
+        mSettingsLookup = io.reactivex.Single.fromCallable(() ->
+                        AutoJs.getInstance().getInfoProvider().getLatestPackageByUsageStatsIfGranted())
+                .subscribeOn(io.reactivex.schedulers.Schedulers.io())
+                .observeOn(io.reactivex.android.schedulers.AndroidSchedulers.mainThread())
+                .subscribe(packageName -> {
+                    if (mClosed || mSettingsDialog != dialog || !dialog.isShowing()) return;
+                    mSettingsLoading = false;
+                    mSettingsLookup = null;
+                    mRunningPackage = packageName;
+                    updateSettingsSummary(dialog, R.id.package_name,
+                            TextUtils.isEmpty(packageName) ? "暂未获取，先打开目标应用" : packageName);
+                }, error -> {
+                    if (mClosed || mSettingsDialog != dialog || !dialog.isShowing()) return;
+                    mSettingsLoading = false;
+                    mSettingsLookup = null;
+                    updateSettingsSummary(dialog, R.id.package_name, "读取失败，点击无障碍服务检查后重试");
+                    android.util.Log.w("CircularMenu", "当前应用信息读取失败", error);
+                });
     }
 
+    private void updateSettingsSummary(MaterialDialog dialog, int id, String value) {
+        View custom = dialog.getCustomView();
+        TextView summary = custom == null ? null : custom.findViewWithTag("floating-summary-" + id);
+        if (summary != null) summary.setText(value);
+    }
+
+    private void cancelSettingsLookup() {
+        if (mSettingsLookup != null) { mSettingsLookup.dispose(); mSettingsLookup = null; }
+        mSettingsLoading = false;
+    }
 
     void enableAccessibilityService() {
         dismissSettingsDialog();
@@ -396,16 +785,20 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
 
     void copyPackageName() {
         dismissSettingsDialog();
-        if (TextUtils.isEmpty(mRunningPackage))
+        if (TextUtils.isEmpty(mRunningPackage)) {
+            Toast.makeText(mContext, "暂未获取当前包名，请先打开目标应用", Toast.LENGTH_SHORT).show();
             return;
+        }
         ClipboardUtil.setClip(mContext, mRunningPackage);
         Toast.makeText(mContext, R.string.text_already_copy_to_clip, Toast.LENGTH_SHORT).show();
     }
 
     void copyActivityName() {
         dismissSettingsDialog();
-        if (TextUtils.isEmpty(mRunningActivity))
+        if (TextUtils.isEmpty(mRunningActivity)) {
+            Toast.makeText(mContext, "暂未获取当前 Activity，请先打开目标应用", Toast.LENGTH_SHORT).show();
             return;
+        }
         ClipboardUtil.setClip(mContext, mRunningActivity);
         Toast.makeText(mContext, R.string.text_already_copy_to_clip, Toast.LENGTH_SHORT).show();
     }
@@ -435,6 +828,12 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
     private void onWindowClosed() {
         if (mClosed) return;
         mClosed = true;
+        cancelSettingsLookup();
+        mRunHandler.removeCallbacks(mRunStatusTick);
+        if (mScriptDialog != null) { mScriptDialog.dismiss(); mScriptDialog = null; }
+        if (mSettingsDialog != null) { mSettingsDialog.dismiss(); mSettingsDialog = null; }
+        if (mLayoutInspectDialog != null) { mLayoutInspectDialog.dismiss(); mLayoutInspectDialog = null; }
+        if (mFileActionDialog != null) { mFileActionDialog.dismiss(); mFileActionDialog = null; }
         FloatyWindowManger.onCircularMenuClosed(this);
         EventBus.getDefault().post(new StateChangeEvent(STATE_CLOSED, mState));
         mState = STATE_CLOSED;

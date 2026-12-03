@@ -24,7 +24,7 @@ public class LayoutBoundsFloatyWindow extends InspectorFloatyWindow {
     }
     @Override View createInspectorView() {
         bounds = new LayoutBoundsView(context);
-        bounds.getBoundsPaint().setStrokeWidth(2f);
+        bounds.getBoundsPaint().setStrokeWidth(context.getResources().getDisplayMetrics().density);
         bounds.setOnNodeInfoSelectListener(node -> selectedByTouch(node, bounds));
         return bounds;
     }

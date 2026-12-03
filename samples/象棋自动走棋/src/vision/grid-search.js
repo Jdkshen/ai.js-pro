@@ -82,16 +82,16 @@ function typeAudit(chars) {
     }
     const list = chars || [];
     for (let i = 0; i < list.length; i++) {
-        const ch = list[i];
+        let ch = list[i];
         if (cellsContract.isPieceChar(ch)) {
-            const key = String(ch).toUpperCase();
+            let key = String(ch).toUpperCase();
             perType[key] = (perType[key] || 0) + 1;
         }
     }
     const overLimit = [];
     for (let i = 0; i < TYPES.length; i++) {
-        const type = TYPES[i];
-        const limit = MAX_PER_TYPE[type] * 2;
+        let type = TYPES[i];
+        let limit = MAX_PER_TYPE[type] * 2;
         if (perType[type] > limit) {
             overLimit.push(type + "×" + perType[type] + ">" + limit);
         }
@@ -171,7 +171,7 @@ function scoreCandidate(detections, grid, options) {
     let residualSum = 0;
     if (assigned.cells) {
         for (let i = 0; i < assigned.cells.length; i++) {
-            const cell = assigned.cells[i];
+            let cell = assigned.cells[i];
             if (cell && cell.state === assignment.STATE_PIECE) {
                 residualSum += cell.residual || 0;
             }
@@ -265,18 +265,18 @@ function candidateGrids(seeds, opts) {
     const stepScales = opts.stepScales == null ? DEFAULTS.stepScales : opts.stepScales;
     const radiusRatio = opts.radiusRatio == null ? DEFAULTS.radiusRatio : opts.radiusRatio;
     for (let s = 0; s < seeds.length; s++) {
-        const seed = seeds[s];
+        let seed = seeds[s];
         // 平移范围：固定 radius 与「格距 × radiusRatio」取大者（方案：原点 ±0.5 格）；
         // 横竖格距可能差 1%~2%，两个轴分别算。
-        const radiusX = radiusRatio == null ? radius
+        let radiusX = radiusRatio == null ? radius
             : Math.max(radius, Math.round(Math.abs(seed.stepX || 0) * radiusRatio));
-        const radiusY = radiusRatio == null ? radius
+        let radiusY = radiusRatio == null ? radius
             : Math.max(radius, Math.round(Math.abs(seed.stepY || 0) * radiusRatio));
         // 粗扫步长自适应：范围变宽后还按原 step 会爆候选量（±58px / 4px ≈ 900 个/轴）
-        const maxRadius = Math.max(radiusX, radiusY);
-        const coarseStep = Math.max(step, Math.round(maxRadius / 6) || 1);
+        let maxRadius = Math.max(radiusX, radiusY);
+        let coarseStep = Math.max(step, Math.round(maxRadius / 6) || 1);
         for (let si = 0; si < stepScales.length; si++) {
-            const scale = stepScales[si];
+            let scale = stepScales[si];
             for (let dx = -radiusX; dx <= radiusX; dx += coarseStep) {
                 for (let dy = -radiusY; dy <= radiusY; dy += coarseStep) {
                     list.push({ dx: dx, dy: dy, scale: scale, seed: seed });
@@ -324,9 +324,9 @@ function searchByDetections(detections, options) {
     const scoredAll = [];
     const candidates = candidateGrids(seeds, opts);
     for (let i = 0; i < candidates.length && tried < maxTried; i++) {
-        const item = candidates[i];
-        const scale = item.scale == null ? 1 : item.scale;
-        const grid = geometryModule.createGrid({
+        let item = candidates[i];
+        let scale = item.scale == null ? 1 : item.scale;
+        let grid = geometryModule.createGrid({
             originX: item.seed.originX + item.dx,
             originY: item.seed.originY + item.dy,
             stepX: item.seed.stepX * scale,
@@ -334,7 +334,7 @@ function searchByDetections(detections, options) {
             orientation: item.seed.orientation || orientation,
             version: item.seed.version
         });
-        const scored = scoreCandidate(detections, grid, opts);
+        let scored = scoreCandidate(detections, grid, opts);
         tried += 1;
         scored.dx = item.dx;
         scored.dy = item.dy;
@@ -372,26 +372,26 @@ function searchByDetections(detections, options) {
         const fineRadius = opts.fineRadius == null ? DEFAULTS.fineRadius : opts.fineRadius;
         const fineStep = opts.fineStep == null ? DEFAULTS.fineStep : opts.fineStep;
         for (let a = 0; a < anchors.length; a++) {
-            const base = anchors[a].grid;
+            let base = anchors[a].grid;
             for (let dx = -fineRadius; dx <= fineRadius; dx += fineStep) {
                 for (let dy = -fineRadius; dy <= fineRadius; dy += fineStep) {
                     if (dx === 0 && dy === 0) {
                         continue;   // 粗扫已经评过
                     }
-                    const grid = geometryModule.createGrid({
+                    let fineGrid = geometryModule.createGrid({
                         originX: base.originX + dx, originY: base.originY + dy,
                         stepX: base.stepX, stepY: base.stepY,
                         orientation: base.orientation, version: base.version
                     });
-                    const scored = scoreCandidate(detections, grid, opts);
+                    let fineScored = scoreCandidate(detections, fineGrid, opts);
                     tried += 1;
-                    scored.dx = dx;
-                    scored.dy = dy;
-                    if (scored.cost < best.cost) {
-                        best = scored;
+                    fineScored.dx = dx;
+                    fineScored.dy = dy;
+                    if (fineScored.cost < best.cost) {
+                        best = fineScored;
                     }
-                    if (scored.ok && (bestAccepted == null || scored.cost < bestAccepted.cost)) {
-                        bestAccepted = scored;
+                    if (fineScored.ok && (bestAccepted == null || fineScored.cost < bestAccepted.cost)) {
+                        bestAccepted = fineScored;
                     }
                 }
             }
@@ -402,7 +402,7 @@ function searchByDetections(detections, options) {
     const rejectionSummary = {};
     if (!chosen.ok) {
         for (let i = 0; i < chosen.reasons.length; i++) {
-            const reason = chosen.reasons[i];
+            let reason = chosen.reasons[i];
             rejectionSummary[reason] = (rejectionSummary[reason] || 0) + 1;
         }
     }
@@ -466,9 +466,9 @@ function deriveSeeds(size) {
 function probeGridFor(seeds) {
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (let i = 0; i < (seeds ? seeds.length : 0); i++) {
-        const seed = seeds[i];
-        const sx = Math.abs(seed.stepX || 0);
-        const sy = Math.abs(seed.stepY || 0);
+        let seed = seeds[i];
+        let sx = Math.abs(seed.stepX || 0);
+        let sy = Math.abs(seed.stepY || 0);
         if (!(sx > 0) || !(sy > 0)) {
             continue;
         }

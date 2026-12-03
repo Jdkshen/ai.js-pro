@@ -16,6 +16,8 @@ import com.jdkshen.aijspro.Pref;
 import com.jdkshen.aijspro.tool.AccessibilityServiceTool;
 import com.jdkshen.aijspro.ui.floating.FloatyWindowManger;
 import com.stardust.autojs.runtime.api.ShizukuShell;
+import com.stardust.autojs.runtime.api.ShizukuClient;
+import com.stardust.autojs.runtime.api.shizuku.InternalAdbBroker;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -118,22 +120,43 @@ final class PocServices {
     // ---- Shizuku ---------------------------------------------------------
 
     /**
-     * {"running","authorized","supported","installed","busy","phase","hint"}。
+     * Current provider status plus independent external Shizuku package visibility.
      * 轮询接口：不阻塞、不触发授权对话框。phase 保留最近一次启用结果，直到下次启用。
      */
     private static JSONObject shizukuState(Context context) throws JSONException {
-        boolean supported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M;
-        boolean installed = isPackageInstalled(context, SHIZUKU_PACKAGE);
-        boolean running = ShizukuShell.isAvailable();
-        boolean authorized = ShizukuShell.hasPermission();
+        boolean internal = InternalAdbBroker.isSelected(context);
+        boolean supported = Build.VERSION.SDK_INT >= (internal ? 30 : Build.VERSION_CODES.M);
+        boolean externalInstalled = isPackageInstalled(context, SHIZUKU_PACKAGE);
+        JSONObject state;
+        boolean running;
+        boolean authorized;
+        if (internal) {
+            state = InternalAdbBroker.status(context);
+            // Pairing/installation or a separate external service cannot stand in for
+            // this provider's real shell process.
+            running = state.optBoolean("available", false) && state.optInt("backendUid", -1) == 2000;
+            authorized = running;
+        } else {
+            // Fixed external snapshot; state() schedules its own lazy lookup when needed.
+            state = ShizukuClient.state();
+            running = state.optBoolean("binderAlive", false);
+            authorized = running && Boolean.TRUE.equals(state.opt("permissionGranted"));
+        }
         boolean busy = sEnabling.get();
         String phase = busy ? "idle" : sPhase;
-        String hint = busy ? "正在通过 Shizuku 授权并启用无障碍服务，请稍候…" : sHint;
+        String hint = busy ? "正在使用所选权限后端启用无障碍服务，请稍候…" : sHint;
         return new JSONObject()
+                .put("provider", internal ? "internal-adb" : "external-shizuku")
+                .put("internalSelected", internal)
+                .put("externalInstalled", externalInstalled)
+                .put("backendUid", state.opt("backendUid") == null ? JSONObject.NULL : state.opt("backendUid"))
+                .put("lastError", state.isNull("lastError") ? "" : state.optString("lastError", ""))
                 .put("running", running)
                 .put("authorized", authorized)
                 .put("supported", supported)
-                .put("installed", installed)
+                // Legacy field keeps its external-package meaning; internal readiness
+                // is reported by running/authorized, independent of externalInstalled.
+                .put("installed", externalInstalled)
                 .put("busy", busy)
                 .put("phase", phase == null ? "idle" : phase)
                 .put("hint", hint == null ? "" : hint);
@@ -153,7 +176,7 @@ final class PocServices {
     }
 
     /**
-     * 后台：通过 Shizuku（首次会弹授权）给应用授予 WRITE_SECURE_SETTINGS 并启用无障碍，
+     * 后台：通过 Shizuku（首次会弹授权）写入系统设置并等待无障碍真正连接，
      * 完成后在主线程回调与 shizukuState 同形状的结果，phase=success/failed。
      */
     private static void enableAccessibilityByShizuku(Activity activity,
@@ -162,8 +185,7 @@ final class PocServices {
             // 已有一次在跑：立即回报当前状态（busy=true），界面继续轮询 phase。
             JSONObject value;
             try {
-                value = shizukuState(activity)
-                        .put("hint", "正在通过 Shizuku 启用无障碍服务，请稍候…");
+                value = shizukuState(activity);
             } catch (Throwable error) {
                 Log.w(TAG, "组装 Shizuku 状态失败", error);
                 value = new JSONObject();
@@ -184,8 +206,8 @@ final class PocServices {
                 Pref.setAccessibilityUserEnabled(true);
             }
             String hint = enabled
-                    ? "已通过 Shizuku 启用无障碍服务"
-                    : "未能通过 Shizuku 启用无障碍服务：请确认 Shizuku 已运行并已授权";
+                    ? "无障碍服务已启用"
+                    : "未能启用无障碍服务：" + AccessibilityServiceTool.getFastEnableError();
             JSONObject value;
             try {
                 value = shizukuState(activity)
@@ -230,7 +252,7 @@ final class PocServices {
     private static JSONObject repairAccessibility(Activity activity) throws JSONException {
         boolean alreadyEnabled = false;
         try {
-            alreadyEnabled = AccessibilityServiceTool.isAccessibilityServiceEnabled(activity);
+            alreadyEnabled = com.jdkshen.aijspro.automation.AutomationConnectionState.isReady(activity);
         } catch (Throwable error) {
             Log.w(TAG, "读取无障碍服务状态失败", error);
         }
@@ -274,7 +296,7 @@ final class PocServices {
         // 以真实服务状态为准（MIUI 上通道可能报成功但服务没绑上）。
         boolean enabledAfter = false;
         try {
-            enabledAfter = AccessibilityServiceTool.isAccessibilityServiceEnabled(activity);
+            enabledAfter = com.jdkshen.aijspro.automation.AutomationConnectionState.isReady(activity);
         } catch (Throwable error) {
             Log.w(TAG, "复查无障碍服务状态失败", error);
         }
@@ -283,10 +305,8 @@ final class PocServices {
             return new JSONObject().put("repaired", true).put("hint", "已恢复无障碍授权");
         }
 
-        String component = activity.getPackageName() + "/" + ACCESSIBILITY_SERVICE;
-        String hint = "未能自动恢复无障碍授权，请用 adb 执行：\n"
-                + "adb shell settings put secure enabled_accessibility_services " + component + "\n"
-                + "adb shell settings put secure accessibility_enabled 1";
+        String hint = "未能自动恢复无障碍连接：" + AccessibilityServiceTool.getFastEnableError()
+                + "\n请到系统无障碍设置确认 AI.js Pro 已开启。";
         // 走到这里说明复查仍未启用：即使某条通道自报成功也不认账，以真实状态为准。
         return new JSONObject().put("repaired", false).put("hint", hint);
     }

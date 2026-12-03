@@ -48,6 +48,13 @@ import java.io.File
 class MiuixMcpActivity : ComponentActivity() {
     private var pageActive by mutableStateOf(false)
 
+    private enum class ConnectionProfile(val title: String, val path: String) {
+        CORE("轻量连接", "/mcp/core"),
+        FULL("完整连接", "/mcp");
+
+        fun address(base: String): String = base.removeSuffix("/mcp") + path
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(ComposeView(this).apply {
@@ -74,7 +81,18 @@ class MiuixMcpActivity : ComponentActivity() {
         getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(label, content))
         Toast.makeText(this, "已复制$label", Toast.LENGTH_SHORT).show()
     }
-    private data class Status(val running: Boolean, val writes: Boolean, val execution: Boolean, val count: Int, val error: String?)
+
+    private fun clientConfig(address: String): String =
+        JSONObject().put("mcpServers", JSONObject().put("ai-js-pro", JSONObject().put("url", address))).toString(2)
+
+    private data class Status(
+        val running: Boolean,
+        val writes: Boolean,
+        val execution: Boolean,
+        val count: Int,
+        val error: String?,
+        val port: Int
+    )
 
     /** task-105：运行状态以持久化 + 10s 心跳为准，避免进程被回收后 UI 仍显示「运行中」。 */
     private fun status(): Status {
@@ -85,26 +103,41 @@ class MiuixMcpActivity : ComponentActivity() {
             state.error.isNotEmpty() -> state.error
             else -> McpService.lastError
         }
-        return Status(fresh, McpService.allowWrite, McpService.allowExecution, McpService.requestCount, error)
+        val port = state.port.takeIf { it > 0 } ?: McpSettings.port(this)
+        return Status(fresh, McpService.allowWrite, McpService.allowExecution, McpService.requestCount, error, port)
     }
 
     @Composable private fun McpPage() {
         var current by remember { mutableStateOf(status()) }
         var dialog by remember { mutableStateOf<String?>(null) }
         var revision by remember { mutableIntStateOf(0) }
-        var addresses by remember { mutableStateOf(emptyList<String>()) }
+        val servicePort = current.port
+        var addresses by remember(servicePort) { mutableStateOf(emptyList<String>()) }
+        var profile by remember { mutableStateOf(ConnectionProfile.CORE) }
         var pending by remember { mutableStateOf(false) }
         var auto by remember { mutableStateOf(McpSettings.autoStart(this@MiuixMcpActivity)) }
         var events by remember { mutableStateOf(McpService.recentEvents().take(10)) }
+        LaunchedEffect(pageActive, revision, servicePort) {
+            if (pageActive) {
+                addresses = withContext(Dispatchers.IO) {
+                    McpService.lanAddresses(this@MiuixMcpActivity, servicePort)
+                }
+            }
+        }
         LaunchedEffect(pageActive, revision) {
             if (pageActive) {
-                addresses = withContext(Dispatchers.IO) { McpService.lanAddresses(this@MiuixMcpActivity) }
                 while (pageActive) {
                     current = status(); if (current.running || current.error != null) pending = false
                     events = McpService.recentEvents().take(10); delay(750)
                 }
             }
         }
+        val localAddress = "http://127.0.0.1:$servicePort${profile.path}"
+        val hostPort = McpSettings.USB_HOST_PORT
+        val usbAddress = "http://127.0.0.1:$hostPort${profile.path}"
+        val forward = "adb forward tcp:$hostPort tcp:$servicePort"
+        val lanAddresses = if (McpSettings.lanEnabled(this)) addresses.map(profile::address) else emptyList()
+        val clientAddress = lanAddresses.firstOrNull() ?: usbAddress
         Column(Modifier.fillMaxSize().background(MiuixTheme.colorScheme.background)) {
             SmallTopAppBar(title = "脚本 MCP", defaultWindowInsetsPadding = false,
                 navigationIcon = { MiuixBackButton(onClick = { finish() }) }, actions = {
@@ -132,14 +165,24 @@ class MiuixMcpActivity : ComponentActivity() {
 
                 SmallTitle("连接")
                 Card(Modifier.fillMaxWidth()) {
-                    SuperArrow(title = "本机地址", summary = McpService.localAddress(this@MiuixMcpActivity), onClick = { copy("本机地址", McpService.localAddress(this@MiuixMcpActivity)) })
-                    SuperArrow(title = "USB Host 转发", summary = "adb forward tcp:${McpSettings.USB_HOST_PORT} tcp:${McpService.activePort(this@MiuixMcpActivity)}", rightText = McpSettings.USB_HOST_PORT.toString(), onClick = { copy("ADB 命令", "adb forward tcp:${McpSettings.USB_HOST_PORT} tcp:${McpService.activePort(this@MiuixMcpActivity)}") })
+                    SuperSwitch(
+                        title = "轻量连接",
+                        summary = if (profile == ConnectionProfile.CORE) "常用工具 · ${profile.path}" else "${profile.title} · ${profile.path}",
+                        checked = profile == ConnectionProfile.CORE,
+                        onCheckedChange = { profile = if (it) ConnectionProfile.CORE else ConnectionProfile.FULL }
+                    )
+                    SuperArrow(title = "本机地址", summary = localAddress, onClick = { copy("本机地址", localAddress) })
+                    SuperArrow(title = "USB 转发命令", summary = forward, onClick = { copy("ADB 命令", forward) })
+                    SuperArrow(title = "USB 客户端地址", summary = usbAddress, onClick = { copy("USB 客户端地址", usbAddress) })
                     if (McpSettings.lanEnabled(this@MiuixMcpActivity)) {
-                        if (addresses.isEmpty()) BasicComponent(title = "局域网地址", summary = "未找到可用 IPv4 地址")
-                        addresses.forEach { address -> SuperArrow(title = "局域网地址", summary = address, onClick = { copy("局域网地址", address) }) }
+                        if (lanAddresses.isEmpty()) BasicComponent(title = "局域网地址", summary = "未找到可用 IPv4 地址")
+                        lanAddresses.forEach { address -> SuperArrow(title = "局域网地址", summary = address, onClick = { copy("局域网地址", address) }) }
                     }
-                    SuperArrow(title = "连接二维码", summary = "包含地址与 Bearer 访问令牌", rightText = "显示", onClick = { dialog = "qr" })
-                    SuperArrow(title = "复制访问令牌", summary = "Authorization: Bearer <token>", onClick = { copy("访问令牌", McpSettings.token(this@MiuixMcpActivity)) })
+                    SuperArrow(title = "复制本机配置", summary = localAddress, onClick = { copy("本机配置", clientConfig(localAddress)) })
+                    val clientLabel = if (lanAddresses.isNotEmpty()) "局域网配置" else "USB 配置"
+                    SuperArrow(title = "复制$clientLabel", summary = clientAddress, onClick = { copy(clientLabel, clientConfig(clientAddress)) })
+                    SuperArrow(title = "连接二维码", summary = profile.title, rightText = "显示", onClick = { dialog = "qr" })
+                    SuperArrow(title = "复制访问令牌", summary = "用于兼容旧客户端配置", onClick = { copy("访问令牌", McpSettings.token(this@MiuixMcpActivity)) })
                 }
 
                 SmallTitle("自动化")
@@ -168,14 +211,20 @@ class MiuixMcpActivity : ComponentActivity() {
                 Text("操作目录：${operationDisplay()}", fontSize = 12.sp, color = MiuixTheme.colorScheme.onSurfaceSecondary, modifier = Modifier.padding(horizontal = 4.dp))
                 Text("仅连接可信客户端。局域网 HTTP 未加密，请勿公网暴露或分享令牌。授权开启后会被记住，重启服务自动恢复；可随时在此关闭。", fontSize = 12.sp,
                     color = MiuixTheme.colorScheme.onSurfaceSecondary, modifier = Modifier.padding(horizontal = 4.dp))
-                Text("与 Pro 的差异：Pro 无令牌、默认对局域网开放；本 App 保留 Bearer 令牌鉴权，默认端口 8765（被占用时 8765–8795 顺延），运行状态按 10 秒心跳判定。", fontSize = 12.sp,
+                Text("默认端口 8765，端口被占用时顺延，实际端口以上方地址为准。", fontSize = 12.sp,
                     color = MiuixTheme.colorScheme.onSurfaceSecondary, modifier = Modifier.padding(horizontal = 4.dp).padding(bottom = 18.dp))
             }
         }
         when (dialog) {
             "settings" -> SettingsDialog { dialog = null; revision++ }
-            "qr" -> QrDialog(addresses.firstOrNull()) { dialog = null }
-            "help" -> MessageDialog("如何连接", "1. 启动服务，客户端选 Streamable HTTP。\n2. 同一手机的 MT 客户端填 http://127.0.0.1:${McpSettings.port(this)}/mcp，并删除空白请求头行；本机兼容开启时无需请求头。\n3. 电脑 USB 连接先执行 adb forward tcp:${McpSettings.USB_HOST_PORT} tcp:${McpSettings.port(this)}，客户端填 http://127.0.0.1:${McpSettings.USB_HOST_PORT}/mcp。\n4. 严格模式或局域网连接需填写 Authorization: Bearer <令牌>（已开启“局域网免令牌”时除外）。\n5. 从 get_status / search_scripts 开始；手机开启编辑授权后，workspace_request_apply 会直接应用工作区，并自动备份供历史页回退。") { dialog = null }
+            "qr" -> QrDialog(clientAddress) { dialog = null }
+            "help" -> MessageDialog(
+                "如何连接",
+                "1. 启动服务，客户端选 Streamable HTTP。\n" +
+                    "2. 日常使用选轻量连接 /mcp/core。需要全部工具，或客户端只读取文本结果时，切换到完整连接 /mcp。\n" +
+                    "3. 同一手机使用本机地址。同一 WiFi 的电脑使用局域网地址。\n" +
+                    "4. 通过 USB 连接时先执行页面中的转发命令，再复制 USB 客户端地址。",
+            ) { dialog = null }
             "write", "execute" -> {
                 val write = dialog == "write"
                 ConfirmDialog(if (write) "允许 AI 编辑并应用？" else "允许 AI 执行与设备操作？",
@@ -226,14 +275,15 @@ class MiuixMcpActivity : ComponentActivity() {
         if (reset) ConfirmDialog("重置令牌？", "旧令牌将立即失效，所有客户端都需重新配置。", confirm = { McpSettings.resetToken(this); reset = false; error = "令牌已更新" }, dismiss = { reset = false })
     }
 
-    @Composable private fun QrDialog(lanAddress: String?, dismiss: () -> Unit) {
-        val address = if (McpSettings.lanEnabled(this) && lanAddress != null) lanAddress else "http://127.0.0.1:${McpSettings.USB_HOST_PORT}/mcp"
-        val payload = remember(address) { JSONObject().apply { put("name", "AI.js Pro"); put("transport", "streamable-http"); put("url", address); put("headers", JSONObject().put("Authorization", "Bearer ${McpSettings.token(this@MiuixMcpActivity)}")) }.toString() }
+    @Composable private fun QrDialog(address: String, dismiss: () -> Unit) {
+        val payload = remember(address) {
+            JSONObject().put("name", "AI.js Pro").put("transport", "streamable-http").put("url", address).toString()
+        }
         val bitmap = remember(payload) { qrBitmap(payload, 720) }
         Dialog(onDismissRequest = dismiss) { Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("连接二维码", fontSize = 20.sp)
             Image(bitmap.asImageBitmap(), contentDescription = "MCP 连接二维码", modifier = Modifier.fillMaxWidth().aspectRatio(1f))
-            Text(address, fontSize = 12.sp); Text("二维码包含访问令牌，仅使用可信客户端扫码。USB 地址需先执行页面中的 adb forward 命令。", fontSize = 12.sp, color = MiuixTheme.colorScheme.onSurfaceSecondary)
+            Text(address, fontSize = 12.sp); Text("USB 地址需先执行页面中的 adb forward 命令。", fontSize = 12.sp, color = MiuixTheme.colorScheme.onSurfaceSecondary)
             Button(onClick = dismiss, modifier = Modifier.fillMaxWidth()) { Text("关闭") }
         } } }
     }

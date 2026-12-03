@@ -301,7 +301,14 @@ public class ScriptHostService extends Service {
                     }, "pool-spike-cancel");
                     long t0 = android.os.SystemClock.elapsedRealtime();
                     longTask.start();
-                    Thread.sleep(1200L);
+                    // ④（源码复查）：原来是**固定 sleep 1200ms**（每次都白等满）⇒ 改成「有上限的早退轮询」：
+                    // 一旦评测结果出现就立刻继续；上限仍是 1200ms（不改变最坏情况，只缩短常见情况）。
+                    long waitUntil = t0 + 1200L;
+                    while (cancelResult[0] == null && android.os.SystemClock.elapsedRealtime() < waitUntil) {
+                        Thread.sleep(25L);
+                    }
+                    android.util.Log.i(TAG, "NODE_POOL_SPIKE_CANCEL wait="
+                            + (android.os.SystemClock.elapsedRealtime() - t0) + "ms（上限 1200ms，早退=结果已出现）");
                     boolean cancelSent = cancelClient.cancel(cancelId);
                     longTask.join(8000);
                     JSONObject cr = cancelResult[0];
@@ -438,7 +445,7 @@ public class ScriptHostService extends Service {
         try {
             if (state.stopRequested) throw new ScriptInterruptedException();
             ScriptEngineService engineService = requireEngineService();
-            com.stardust.autojs.script.JavaScriptSource source;
+            com.stardust.autojs.script.ScriptSource source;
             ExecutionConfig config;
             String requestFile=data.getString("requestFile");
             if (requestFile!=null) {
@@ -463,7 +470,9 @@ public class ScriptHostService extends Service {
                         ? detail : "脚本暂存到应用私有目录失败：" + detail, error);
             }
 
-            source = new JavaScriptFileSource(staged.scriptFile);
+            source = com.jdkshen.aijspro.model.script.WorkspaceScriptSource.runnable(staged.scriptFile)
+                    ? com.jdkshen.aijspro.model.script.WorkspaceScriptSource.create(staged.scriptFile)
+                    : new JavaScriptFileSource(staged.scriptFile); // Project-configured Node entries can use other suffixes.
             config = ExecutionConfig.getDefault();
             config.setWorkingDirectory(staged.workingDirectory.getAbsolutePath());
             }
@@ -993,8 +1002,9 @@ public class ScriptHostService extends Service {
     }
 
     /** 脚本是否声明了 {@code "ui";}（UI 模式：走主线程 Looper 宿主）。 */
-    private static boolean isUiMode(JavaScriptSource source) {
-        return (source.getExecutionMode() & JavaScriptSource.EXECUTION_MODE_UI) != 0;
+    private static boolean isUiMode(com.stardust.autojs.script.ScriptSource source) {
+        return source instanceof JavaScriptSource &&
+                (((JavaScriptSource) source).getExecutionMode() & JavaScriptSource.EXECUTION_MODE_UI) != 0;
     }
 
     /** 取异常消息：staging 抛出的 IOException 已经是中文，直接透传给主进程。 */

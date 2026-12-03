@@ -18,10 +18,23 @@ internal class McpRunInput(args: JsonObject) {
     val loopTimes: Int
 
     init {
-        val inputs = listOf("path", "file", "source").filter { args.has(it) }
-        require(inputs.size == 1) { "必须且只能提供 path、file、source 中的一个" }
+        // 兼容别名：check_syntax 用 code、run_script 用 source，同一份文档里两套名字必然被混用；
+        // code 直接当 source 的别名，报错也点名说清楚（P0-4 反馈）。
+        val hasSource = args.has("source")
+        val hasCodeAlias = args.has("code")
+        require(!(hasSource && hasCodeAlias)) { "source 与 code 是同义参数（code 是 source 的别名），只能给一个" }
+        val inputs = listOf("path", "file").filter { args.has(it) } +
+            if (hasSource || hasCodeAlias) listOf("source") else emptyList()
+        require(inputs.size == 1) {
+            when {
+                inputs.isEmpty() && args.has("engine") && !args.has("path") ->
+                    "必须且只能提供 path、file、source（或别名 code）中的一个；只给了 engine：内存源码请放 source/code，磁盘脚本请放 path/file"
+                inputs.isEmpty() -> "必须且只能提供 path、file、source（或别名 code）中的一个：你这次一个都没传"
+                else -> "必须且只能提供 path、file、source（或别名 code）中的一个，收到：${inputs.joinToString()}（path/file 是磁盘脚本，source/code 是内存源码）"
+            }
+        }
         val input = inputs.single()
-        val value = string(args, input)!!
+        val value = if (input == "source" && !hasSource) string(args, "code") else string(args, input)!!
         source = value.takeIf { input == "source" }
         path = value.takeIf { input != "source" }
         require(source == null || source.toByteArray(Charsets.UTF_8).size <= 256 * 1024) { "源码不得超过 256 KiB" }
@@ -43,7 +56,7 @@ internal class McpRunInput(args: JsonObject) {
         wait = args.get("wait")?.let {
             require(it.isJsonPrimitive && it.asJsonPrimitive.isBoolean) { "wait 必须是 boolean" }; it.asBoolean
         } ?: false
-        timeoutSeconds = integer(args, "timeoutSeconds", 60, 1..600)
+        timeoutSeconds = parseWaitTimeout(args)
         delay = integer(config, "delay", 0, 0..600000)
         interval = integer(config, "interval", 0, 0..600000)
         loopTimes = integer(config, "loopTimes", 1, 0..100000)
@@ -54,6 +67,27 @@ internal class McpRunInput(args: JsonObject) {
         ?.map { it.asString }.orEmpty()
 
     companion object {
+        /** MCP 的一次等待上限，不是脚本生命周期；与 waitFor() 的 coerceIn 保持一致。 */
+        const val WAIT_TIMEOUT_MIN_SECONDS = 1
+        const val WAIT_TIMEOUT_MAX_SECONDS = 600
+        /** Node 宿主 path 脚本自身的执行上限（Node24JavaScriptEngine.DEFAULT_TIMEOUT_MILLIS）。 */
+        const val NODE_PATH_SCRIPT_TIMEOUT_SECONDS = 3_600
+        const val WAIT_TIMEOUT_DESCRIPTION =
+            "MCP 等待上限（秒），不是脚本生命周期：1..600，默认 60。path 脚本在 Node 宿主可运行最长 1 小时；" +
+                "要等更久请 wait=false 后轮询 wait_execution/get_execution。"
+
+        private fun parseWaitTimeout(args: JsonObject): Int = try {
+            integer(args, "timeoutSeconds", 60, WAIT_TIMEOUT_MIN_SECONDS..WAIT_TIMEOUT_MAX_SECONDS)
+        } catch (error: IllegalArgumentException) {
+            throw IllegalArgumentException(
+                "timeoutSeconds 是 MCP 等待上限，范围 1..$WAIT_TIMEOUT_MAX_SECONDS 秒；不是脚本运行上限。" +
+                    "path 脚本在 Node 宿主可运行最长 1 小时（$NODE_PATH_SCRIPT_TIMEOUT_SECONDS 秒）；" +
+                    "等待更久请 wait=false 后用 wait_execution/get_execution 继续。收到值：" +
+                    args.get("timeoutSeconds"),
+                error
+            )
+        }
+
         private fun string(obj: JsonObject, key: String): String? = obj.get(key)?.let {
             require(it.isJsonPrimitive && it.asJsonPrimitive.isString) { "$key 必须是 string" }; it.asString
         }

@@ -52,7 +52,7 @@ function createSamples(adapter) {
         const out = [];
         for (let y = y0; y <= y1; y += step) {
             for (let x = x0; x <= x1; x += step) {
-                const px = adapter.rgbAt(image, x, y);
+                let px = adapter.rgbAt(image, x, y);
                 if (!px) {
                     continue;
                 }
@@ -96,8 +96,8 @@ function createGlyphSource(deps) {
     function describeNotes(notes) {
         const parts = [];
         for (let i = 0; i < notes.length; i++) {
-            const n = notes[i];
-            const at = "r" + n.row + "c" + n.col;
+            let n = notes[i];
+            let at = "r" + n.row + "c" + n.col;
             if (n.kind === "unknown") {
                 if (n.gate === "side") {
                     parts.push(
@@ -141,42 +141,46 @@ function createGlyphSource(deps) {
         if (d.host) {
             return d.host;
         }
+        const api = d.images || (d.adapter && typeof d.adapter.imageApi === "function"
+            ? d.adapter.imageApi() : (typeof images !== "undefined" ? images : null));
+        const color = d.colors || (d.adapter && typeof d.adapter.colorApi === "function"
+            ? d.adapter.colorApi() : (typeof colors !== "undefined" ? colors : null));
         return {
             sizeOf: function (image) {
                 return d.adapter.sizeOf(image);
             },
             grayscale: function (image) {
-                return images.grayscale(image);
+                return api.grayscale(image);
             },
             clip: function (image, x, y, w, h) {
-                return images.clip(image, x, y, w, h);
+                return api.clip(image, x, y, w, h);
             },
             threshold: function (image, t, max) {
-                return images.threshold(image, t, max);
+                return api.threshold(image, t, max);
             },
             countColor: function (image, color, options) {
                 return d.adapter.countColor(image, color, options);
             },
             matchTemplate: function (image, template, options) {
-                return images.matchTemplate(image, template, options);
+                return api.matchTemplate(image, template, options);
             },
             pixel: function (image, x, y) {
-                return images.pixel(image, x, y);
+                return api.pixel(image, x, y);
             },
             red: function (pixel) {
-                return colors.red(pixel);
+                return color.red(pixel);
             },
             green: function (pixel) {
-                return colors.green(pixel);
+                return color.green(pixel);
             },
             blue: function (pixel) {
-                return colors.blue(pixel);
+                return color.blue(pixel);
             },
             resize: function (image, size) {
-                return images.resize(image, size);
+                return api.resize(image, size);
             },
             read: function (path) {
-                return images.read(path);
+                return api.read(path);
             },
             nowMono: function () {
                 return d.adapter.nowMono();

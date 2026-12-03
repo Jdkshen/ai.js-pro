@@ -70,11 +70,11 @@ function fingerprintAll(countColor, image, grid, options) {
     const out = new Array(90);
     for (let r = 0; r < 10; r++) {
         for (let c = 0; c < 9; c++) {
-            const idx = r * 9 + c;
-            const region = regionOf(grid, c, r, opts);
-            const red = countOnce(countColor, image, opts.red, region, opts.threshold);
-            const black = countOnce(countColor, image, opts.black, region, opts.threshold);
-            const dark = countOnce(countColor, image, opts.dark, region, opts.darkThreshold);
+            let idx = r * 9 + c;
+            let region = regionOf(grid, c, r, opts);
+            let red = countOnce(countColor, image, opts.red, region, opts.threshold);
+            let black = countOnce(countColor, image, opts.black, region, opts.threshold);
+            let dark = countOnce(countColor, image, opts.dark, region, opts.darkThreshold);
             out[idx] = (red == null || black == null)
                 ? null
                 : [red, black, dark == null ? 0 : dark, region.width * region.height];
@@ -87,8 +87,8 @@ function fingerprintAll(countColor, image, grid, options) {
 function compare(prev, next, tol) {
     const changed = [];
     for (let i = 0; i < 90; i++) {
-        const a = prev ? prev[i] : null;
-        const b = next ? next[i] : null;
+        let a = prev ? prev[i] : null;
+        let b = next ? next[i] : null;
         if (!a || !b) {
             changed.push(i);
             continue;
@@ -123,13 +123,13 @@ function buildAdopt(rec, options) {
     const cells = (rec && rec.cells) || [];
     const byIdx = {};
     for (let i = 0; i < cells.length; i++) {
-        const one = cells[i];
-        if (one && one.idx != null) {
-            byIdx[one.idx] = one;
+        let cellEvidence = cells[i];
+        if (cellEvidence && cellEvidence.idx != null) {
+            byIdx[cellEvidence.idx] = cellEvidence;
         }
     }
     for (let i = 0; i < 90; i++) {
-        const ch = chars[i];
+        let ch = chars[i];
         if (ch === ".") {
             out[i] = { char: "." };
             continue;
@@ -138,8 +138,8 @@ function buildAdopt(rec, options) {
             out[i] = null;
             continue;
         }
-        const one = byIdx[i];
-        const sim = one && one.sim != null ? Number(one.sim) : null;
+        let one = byIdx[i];
+        let sim = one && one.sim != null ? Number(one.sim) : null;
         if (!one || !(sim >= opts.adoptMinSim)) {
             out[i] = null;
             continue;
@@ -234,7 +234,7 @@ function create(deps) {
                 if (changedMap[i]) {
                     continue;
                 }
-                const one = cache.adopt ? cache.adopt[i] : null;
+                let one = cache.adopt ? cache.adopt[i] : null;
                 if (one) {
                     adopt[i] = one;
                     adoptable += 1;

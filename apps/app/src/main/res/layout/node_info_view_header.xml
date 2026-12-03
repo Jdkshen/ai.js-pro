@@ -3,22 +3,25 @@
               android:layout_width="match_parent"
               android:layout_height="wrap_content"
               android:orientation="horizontal"
+              android:minHeight="40dp"
+              android:gravity="center_vertical"
               android:padding="4dp"
-              android:paddingStart="36dp">
+              android:paddingStart="52dp">
 
     <TextView
         android:id="@+id/name"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:layout_weight="1"
-        android:textColor="#8a000000"
+        android:paddingEnd="12dp"
+        android:textColor="?android:attr/textColorSecondary"
         android:textSize="12sp"/>
 
     <TextView
         android:id="@+id/value"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:layout_weight="1"
-        android:textColor="#8a000000"
+        android:layout_weight="1.5"
+        android:textColor="?android:attr/textColorSecondary"
         android:textSize="12sp"/>
 </LinearLayout>

@@ -21,6 +21,9 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.jdkshen.aijspro.external.HostScripts;
+import com.jdkshen.aijspro.ui.floating.FloatingRunState;
+
 import com.jdkshen.aijspro.flutterpoc.scriptproc.PocScriptHost;
 import com.stardust.autojs.ScriptEngineService;
 import com.stardust.autojs.execution.ExecutionConfig;
@@ -36,7 +39,7 @@ import java.util.List;
 
 /**
  * 「悬浮运行」显示的原生悬浮控制条：
- * 可拖动（位置持久化），只保留 ▶ 运行当前脚本、⏹ 停止全部两个运行/停止入口，
+ * 可拖动（位置持久化），同一按钮闲置时 ▶ 运行当前脚本，运行时红色 ⏹ 停止全部，
  * 另有 📄 打开 Flutter 运行日志、✎ 在编辑器打开当前脚本、✕ 关闭。
  *
  * <p>「停止当前」入口已按用户要求移除（task-42）：停止只保留 ⏹ 停止全部，
@@ -49,10 +52,22 @@ import java.util.List;
 final class PocFloatingBar {
 
     private static final String TAG = "GlassFlutterPoc";
+    private static final android.os.Handler MAIN = new android.os.Handler(android.os.Looper.getMainLooper());
+    private static final Runnable STATUS_TICK = new Runnable() {
+        @Override public void run() {
+            if (barView == null) return;
+            updateLabel();
+            MAIN.postDelayed(this, 1000L);
+        }
+    };
     private static final String PREFS = "flutter-glass";
     private static final String KEY_X = "floaty_bar.x";
     private static final String KEY_Y = "floaty_bar.y";
     private static final String KEY_COLLAPSED = "floaty_bar.collapsed";
+    private static long statusVisibleUntil;
+    private static TextView runView;
+    private static Boolean renderedStopAction;
+    private static FloatingRunState runState = new FloatingRunState();
     /** Flutter 玻璃主界面：📄 日志入口走 pending_action 后拉起它，由 Flutter 打开 LogPage。 */
     private static final String GLASS_ACTIVITY =
             "com.jdkshen.aijspro.flutterpoc.GlassFlutterActivity";
@@ -121,14 +136,19 @@ final class PocFloatingBar {
         windowManager = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
         collapsible.clear();
         LinearLayout row = new LinearLayout(context);
-        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setOrientation(LinearLayout.VERTICAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(context, 8), dp(context, 4), dp(context, 4), dp(context, 4));
+        row.setPadding(dp(context, 8), dp(context, 4), dp(context, 8), dp(context, 4));
         GradientDrawable background = new GradientDrawable();
         background.setColor(0xF01A1F27);
-        background.setCornerRadius(dp(context, 22));
+        background.setCornerRadius(dp(context, 18));
         background.setStroke(dp(context, 1), 0x66FFFFFF);
         row.setBackground(background);
+        row.setElevation(dp(context, 8));
+        LinearLayout header = new LinearLayout(context);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(header);
 
         dragView = action(context, "≡", 0xFFE8F3F1, null);
         dragView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
@@ -138,17 +158,17 @@ final class PocFloatingBar {
         dragChip.setColor(0x1FFFFFFF);
         dragView.setBackground(dragChip);
         dragView.setOnTouchListener((view, event) -> dragBar(view, event));
-        row.addView(dragView);
+        header.addView(dragView);
 
         labelView = new TextView(context);
         labelView.setTextColor(0xFFE8F3F1);
         labelView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         labelView.setSingleLine(true);
         labelView.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-        labelView.setMaxWidth(dp(context, 84));
+        labelView.setMaxWidth(dp(context, 176));
         labelView.setPadding(dp(context, 2), 0, dp(context, 2), 0);
         labelView.setOnTouchListener((view, event) -> dragBar(view, event));
-        row.addView(labelView);
+        header.addView(labelView);
         collapsible.add(labelView);
 
         collapseView = new ChevronView(context);
@@ -161,18 +181,25 @@ final class PocFloatingBar {
         collapseView.setBackground(new RippleDrawable(
                 ColorStateList.valueOf(0x40FFFFFF), collapseChip, null));
         collapseView.setOnClickListener(view -> toggleCollapsed());
-        LinearLayout.LayoutParams collapseParams = new LinearLayout.LayoutParams(dp(context, 30), dp(context, 30));
+        LinearLayout.LayoutParams collapseParams = new LinearLayout.LayoutParams(dp(context, 44), dp(context, 44));
         collapseParams.setMargins(dp(context, 2), 0, dp(context, 2), 0);
-        row.addView(collapseView, collapseParams);
+        header.addView(collapseView, collapseParams);
         collapsible.add(collapseView);
-        // 只保留一个运行和一个停止：▶ 运行 / ⏹ 停止全部（不再提供 ■ 停止当前）。
-        addCollapsible(row, action(context, "▶", 0xFF6BE88A, view -> start()));
-        addCollapsible(row, action(context, "⏹", 0xFFFFB74D, view -> stopAll()));
-        TextView edit = action(context, "✎", 0xFF7EC8FF, view -> openEditor());
+        // 运行 / 停止共用一个按钮，真实运行列表决定颜色与点击动作。
+        LinearLayout actions = new LinearLayout(context);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.CENTER);
+        row.addView(actions);
+        collapsible.add(actions);
+        runState = new FloatingRunState();
+        runView = action(context, "▶", 0xFF6BE88A, view -> toggleRun());
+        renderedStopAction = null;
+        addCollapsible(actions, runView);
+        TextView edit = action(context, "✎", 0xFFE8F3F1, view -> openEditor());
         edit.setContentDescription("在编辑器中打开当前脚本");
-        addCollapsible(row, edit);
-        addCollapsible(row, action(context, "📄", 0xFF4DD0E1, view -> openLog()));
-        addCollapsible(row, action(context, "✕", 0xFFFF7B8A, view -> close()));
+        addCollapsible(actions, edit);
+        addCollapsible(actions, action(context, "📄", 0xFFE8F3F1, view -> openLog()));
+        addCollapsible(actions, action(context, "✕", 0xFFE8F3F1, view -> close()));
 
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         params = new WindowManager.LayoutParams(
@@ -206,6 +233,8 @@ final class PocFloatingBar {
                 }
             });
             row.post(PocFloatingBar::clampPosition);
+            MAIN.removeCallbacks(STATUS_TICK);
+            MAIN.postDelayed(STATUS_TICK, 1000L);
         } catch (Throwable error) {
             Log.w(TAG, "悬浮控制条添加失败", error);
             barView = null;
@@ -329,9 +358,16 @@ final class PocFloatingBar {
         view.setIncludeFontPadding(false);
         view.setPadding(0, 0, 0, 0);
         view.setLineSpacing(0, 1f);
-        int size = dp(context, 30);
+        int size = dp(context, 44);
         view.setMinWidth(size);
         view.setMinHeight(size);
+        String description = "▶".equals(text) ? "运行当前脚本"
+                : "⏹".equals(text) ? "停止全部脚本"
+                : "✎".equals(text) ? "编辑当前脚本"
+                : "📄".equals(text) ? "查看运行日志"
+                : "✕".equals(text) ? "关闭悬浮控制条并停止当前脚本" : "拖动悬浮控制条";
+        view.setContentDescription(description);
+        view.setTooltipText(description);
         GradientDrawable chip = new GradientDrawable();
         chip.setShape(GradientDrawable.OVAL);
         // 每个按钮一圈同色半透明底，远看能分清颜色又不会太花。
@@ -363,11 +399,20 @@ final class PocFloatingBar {
      * </ul>
      */
     private static void start() {
-        if (scriptFile == null || isRunning()) {
+        statusVisibleUntil = 0L;
+        if (scriptFile == null || !scriptFile.isFile()) {
+            runState.startFailed();
+            updateLabel("脚本不存在，请重新选择");
+            return;
+        }
+        if (isRunning()) {
             // 已经在跑（宿主进程或旧的主进程执行对象）：重复点 ▶ 不重复启动。
+            runState.launchReturned(true);
             updateLabel();
             return;
         }
+        // A new run starts a new stop cycle; the previous stop's debounce must not block it.
+        sLastStopAllAt = 0L;
         // auto 脚本在 AUTO 门控关闭时仍留主进程；门控打开（P1 验收后）即和普通脚本一样走 :script。
         boolean autoStaysInMainProcess = PocRuntime.isAutoModeScript(scriptFile)
                 && !PocRuntime.isAutoInScriptEnabled();
@@ -376,8 +421,12 @@ final class PocFloatingBar {
                 PocRuntime.runScript(appContext, scriptFile.getPath());
                 updateLabel();
             } catch (Throwable error) {
+                runState.startFailed();
                 Log.w(TAG, "悬浮运行启动失败", error);
                 updateLabel("启动失败：" + error.getMessage());
+            } finally {
+                runState.launchReturned(isRunning());
+                updateLabel();
             }
             return;
         }
@@ -387,28 +436,33 @@ final class PocFloatingBar {
             ExecutionConfig config = ExecutionConfig.getDefault();
             config.setWorkingDirectory(scriptFile.getParent() == null ? "" : scriptFile.getParent());
             execution = ScriptEngineService.getInstance().execute(source, config);
+            if (execution == null) runState.startFailed();
             updateLabel();
         } catch (Throwable error) {
+            runState.startFailed();
             Log.w(TAG, "悬浮运行启动失败", error);
             execution = null;
             updateLabel("启动失败：" + error.getMessage());
+        } finally {
+            runState.launchReturned(isRunning());
+            updateLabel();
         }
     }
 
-    /** 当前脚本是否在跑：先看宿主进程（:script/:native）里有没有同路径任务，再兼容旧 execution。 */
+    /** 与通知/任务管理同源，含 :script/:native/Node 和主进程；不把旧 execution 引用当运行事实。 */
     private static boolean isRunning() {
-        if (execution != null) {
-            return true;
-        }
-        if (scriptFile == null) {
-            return false;
-        }
-        try {
-            return PocRuntime.hasRunningScript(scriptFile.getPath());
-        } catch (Throwable error) {
-            Log.w(TAG, "查询脚本运行状态失败", error);
-            return false;
-        }
+        return HostScripts.runningNotificationTasks().length() > 0;
+    }
+
+    private static void toggleRun() {
+        long now = android.os.SystemClock.elapsedRealtime();
+        boolean displayedStop = runState.stopAction();
+        runState.update(isRunning(), now);
+        if (displayedStop != runState.stopAction()) { updateLabel(); return; }
+        if (runState.stopAction()) {
+            if (runState.beginStop(now)) stopAll();
+        } else if (runState.beginStart(now)) start();
+        updateLabel();
     }
 
     /**
@@ -450,9 +504,14 @@ final class PocFloatingBar {
         }
         sLastStopAllAt = now;
         // task-165：统一停止入口（宿主进程 + 主进程 + Node UI overlay + 前台通知）。
-        PocRuntime.stopAllScripts(appContext);
-        execution = null;
-        updateLabel();
+        try {
+            PocRuntime.stopAllScripts(appContext);
+            execution = null;
+            updateLabel();
+        } catch (RuntimeException error) {
+            Log.w(TAG, "悬浮运行停止失败", error);
+            updateLabel("停止失败，请重试");
+        }
     }
 
     /** task-166：调试广播复验悬浮菜单停止入口（仅 flutterPoc debug）。 */
@@ -530,6 +589,7 @@ final class PocFloatingBar {
     }
 
     private static void close() {
+        MAIN.removeCallbacks(STATUS_TICK);
         stopCurrentScript();
         if (barView != null && windowManager != null) {
             try {
@@ -548,16 +608,41 @@ final class PocFloatingBar {
         if (labelView == null || scriptFile == null) {
             return;
         }
+        long now = android.os.SystemClock.elapsedRealtime();
+        boolean running = isRunning();
+        runState.update(running, now);
+        if (runView != null) {
+            boolean stop = runState.stopAction();
+            if (renderedStopAction == null || renderedStopAction != stop) {
+                runView.setText(stop ? "⏹" : "▶");
+                runView.setTextColor(stop ? 0xFFFFFFFF : 0xFF6BE88A);
+                String description = stop ? "停止全部脚本" : "运行当前脚本";
+                runView.setContentDescription(description);
+                runView.setTooltipText(description);
+                GradientDrawable chip = new GradientDrawable();
+                chip.setShape(GradientDrawable.OVAL);
+                chip.setColor(stop ? 0xFFD32F2F : 0x266BE88A);
+                runView.setBackground(new RippleDrawable(ColorStateList.valueOf(0x40FFFFFF), chip, null));
+                renderedStopAction = stop;
+            }
+            boolean enabled = runState.enabled(now);
+            if (runView.isEnabled() != enabled) runView.setEnabled(enabled);
+            float alpha = enabled ? 1f : .6f;
+            if (runView.getAlpha() != alpha) runView.setAlpha(alpha);
+        }
         if (status != null) {
             labelView.setText(status);
+            labelView.setContentDescription(status);
+            statusVisibleUntil = android.os.SystemClock.elapsedRealtime() + 8000L;
             return;
         }
+        if (android.os.SystemClock.elapsedRealtime() < statusVisibleUntil) return;
         String name = scriptFile.getName();
-        boolean running = isRunning();
         if (dragView != null) {
             dragView.setTextColor(running ? 0xFF6BE88A : 0xFFE8F3F1);
         }
         labelView.setText(running ? "● " + name : "▶ " + name);
+        labelView.setContentDescription(name + (running ? "，运行中" : "，未运行"));
         labelView.setTextColor(running ? 0xFF6BE88A : 0xFFE8F3F1);
         labelView.setTypeface(null, running ? android.graphics.Typeface.BOLD
                 : android.graphics.Typeface.NORMAL);

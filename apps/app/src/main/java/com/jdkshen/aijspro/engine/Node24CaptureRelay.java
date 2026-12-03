@@ -6,6 +6,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.util.Log;
 
+import com.stardust.autojs.core.image.capture.ScreenCaptureIntents;
+
 /**
  * task-180：Node24 截图授权中继。
  *
@@ -60,7 +62,7 @@ public final class Node24CaptureRelay extends BroadcastReceiver {
         Intent target = new Intent()
                 .setClassName(app.getPackageName(), activity)
                 .putExtra(EXTRA_TOKEN, token)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+                .addFlags(ScreenCaptureIntents.requestActivityFlags());
         try {
             PendingIntent pendingIntent = PendingIntent.getActivity(app,
                     token.hashCode() & 0x7fffffff, target,

@@ -1,0 +1,2735 @@
+{
+  "apk_workspace_open": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "工具目录内的 APK 路径；已有 APK 上下文用 aijs://current-apk 取回（没有上下文时先按实际路径打开）；已保存工作区用 aijs://workspace/<workspaceId> 且 temporary=false。公开写法只使用 aijs://，旧 URI 仅作输入兼容。"
+      },
+      "temporary": {
+        "type": "boolean",
+        "description": "true 为一次性临时工作区；可省略，省略时=true。打开已保存工作区（aijs://workspace/<id>）必须显式传 false。",
+        "default": true
+      },
+      "autoGc": {
+        "type": "boolean",
+        "default": true,
+        "description": "配额满时是否先自动回收过期/临时/无主工作区（沿用 apk_workspace_gc 判定；活动引用/当前/编辑会话受保护）。默认 true；false 则直接报配额错误。"
+      }
+    },
+    "required": [
+      "path"
+    ]
+  },
+  "apk_list_available_apks": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "prefix": {
+        "type": "string",
+        "description": "路径前缀；可省略，省略时为空字符串。",
+        "default": ""
+      },
+      "limit": {
+        "type": "integer",
+        "description": "最多返回数量，1..200；可省略，省略时=50。",
+        "minimum": 1,
+        "maximum": 200,
+        "default": 50
+      }
+    },
+    "required": []
+  },
+  "apk_workspace_list": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {},
+    "required": []
+  },
+  "apk_list": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "view": {
+        "type": "string",
+        "description": "列表视图；可省略，省略时=zip_entries。",
+        "default": "zip_entries",
+        "enum": [
+          "zip_entries",
+          "dex_classes",
+          "resource_table"
+        ]
+      },
+      "prefix": {
+        "type": "string",
+        "description": "条目路径前缀；可省略，省略时为空字符串。",
+        "default": ""
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1000,
+        "description": "本页最多1000项，后续用apk_continue；可省略，省略时=200。",
+        "default": 200
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId"
+    ]
+  },
+  "apk_search": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "target": {
+        "type": "string",
+        "description": "搜索范围。overview 覆盖 ZIP 路径、AXML 文本、资源名/值和 DEX（类/字段/方法/字符串）；资源文件路径用 resource_table_file_paths，native 用 native_symbols/native_strings；files 搜索 ZIP 路径及解码后的 AXML；smali 只支持 contains。可省略，省略时=overview。",
+        "default": "overview",
+        "enum": [
+          "overview",
+          "files",
+          "resource_table_names",
+          "resource_table_values",
+          "resource_table_file_paths",
+          "dex_names",
+          "dex_strings",
+          "dex_string_members",
+          "smali",
+          "native_symbols",
+          "native_strings"
+        ]
+      },
+      "query": {
+        "type": "string",
+        "maxLength": 16384
+      },
+      "queryType": {
+        "type": "string",
+        "description": "regex 使用 Java java.util.regex（支持环视/反向引用），受时间/字符访问预算限制。等价于 matchMode=regex；新调用建议直接用 matchMode。可省略，省略时=literal。",
+        "default": "literal",
+        "enum": [
+          "literal",
+          "regex"
+        ]
+      },
+      "caseSensitive": {
+        "type": "boolean",
+        "description": "false 时使用 Unicode 不区分大小写匹配。可省略，省略时=false。",
+        "default": false
+      },
+      "matchMode": {
+        "type": "string",
+        "description": "匹配方式。literal=字面量子串（默认，旧 contains 语义；注意 caseSensitive:false 时会命中 FRIDAY 这类包含关系）；literalWord=按词/标识符边界匹配（frida 不会命中 FRIDAY/friday/blackfriday）；regex=Java 正则；contains/exact 为旧值仍兼容（contains=literal；exact 要求整个候选文本匹配，smali 不支持 exact）。返回值里 matchModeUsed 会告诉你这次实际用了哪种。",
+        "enum": [
+          "literal",
+          "literalWord",
+          "regex",
+          "contains",
+          "exact"
+        ]
+      },
+      "prefix": {
+        "type": "string",
+        "description": "按目标类型过滤候选：DEX 可用 Java 包名或 JVM 描述符，资源可用 type/name 或 0x ID，ZIP/native 用路径前缀；overview 的 prefix 必须为空。可省略，省略时为空字符串。",
+        "default": ""
+      },
+      "includeMatchOffsets": {
+        "type": "boolean",
+        "description": "true 时返回 matchOffsets.start/end（Java UTF-16 偏移，不是码点）和 matchOffset。可省略，省略时=false。",
+        "default": false
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 200,
+        "description": "本页最多200条；可省略，省略时=50。",
+        "default": 50
+      },
+      "snippetMaxChars": {
+        "type": "integer",
+        "description": "匹配预览的最大码点数；0 表示不返回 snippet。可省略，省略时=240。",
+        "minimum": 0,
+        "maximum": 1000,
+        "default": 240
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "query"
+    ]
+  },
+  "apk_read_text": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string",
+        "description": "必填：APK 工作区 ID；先用 apk_workspace_open 打开。"
+      },
+      "editSessionId": {
+        "type": "string",
+        "description": "必填：编辑会话 ID；先 apk_session_create（只读调用也用于版本/分页绑定）。"
+      },
+      "locator": {
+        "type": "string",
+        "description": "必填：条目/类/方法/资源定位符；由 apk_list、apk_search 或相关列表工具返回。二进制 AXML/AndroidManifest.xml 用 axml:<entry> 或 zip_entry:<entry>（返回解码 XML 和 targetVersion）。"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 2000,
+        "default": 500,
+        "description": "本页最多触及的逻辑行数，1..2000；可省略，省略时=500。"
+      },
+      "maxChars": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 131072,
+        "default": 49152,
+        "description": "本页最多返回的 Unicode 码点数，1..131072；可省略，省略时=49152。"
+      },
+      "startLine": {
+        "type": "integer",
+        "minimum": 0,
+        "default": 0,
+        "description": "0 起始逻辑行号；可省略，省略时=0。"
+      },
+      "startColumn": {
+        "type": "integer",
+        "minimum": 0,
+        "default": 0,
+        "description": "0 起始 Unicode 码点列号；可省略，省略时=0。"
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 10000000,
+        "description": "可选：Unicode 码点偏移，直接切正文（普通 zip_entry 文本同样生效）；存在时优先于 startLine/startColumn。续读用返回的 nextOffset，不要传 startLine 再猜。"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "locator"
+    ]
+  },
+  "apk_read_bytes": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string",
+        "description": "必填：APK 工作区 ID；先用 apk_workspace_open 打开。"
+      },
+      "editSessionId": {
+        "type": "string",
+        "description": "必填：编辑会话 ID；先 apk_session_create（只读调用也用于版本/分页绑定）。"
+      },
+      "locator": {
+        "type": "string",
+        "description": "必填：条目/类/方法/资源定位符；由 apk_list、apk_search 或相关列表工具返回。"
+      },
+      "byteOffset": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "条目内容中的未压缩字节偏移，不是 ZIP 文件偏移；可省略，省略时=0。",
+        "default": 0
+      },
+      "maxBytes": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 65536,
+        "description": "单页最多返回的字节数，1..65536；可省略，省略时=256。",
+        "default": 256
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "locator"
+    ]
+  },
+  "apk_dex_read_class_outline": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string",
+        "description": "必填：APK 工作区 ID；先用 apk_workspace_open 打开。"
+      },
+      "editSessionId": {
+        "type": "string",
+        "description": "必填：编辑会话 ID；先 apk_session_create（只读调用也用于版本/分页绑定）。"
+      },
+      "locator": {
+        "type": "string",
+        "description": "必填：条目/类/方法/资源定位符；由 apk_list、apk_search 或相关列表工具返回。"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1000,
+        "description": "本页最多1000项，后续用apk_continue；可省略，省略时=200。",
+        "default": 200
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "locator"
+    ]
+  },
+  "apk_dex_xref": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string",
+        "description": "必填：APK 工作区 ID；先用 apk_workspace_open 打开。"
+      },
+      "editSessionId": {
+        "type": "string",
+        "description": "必填：编辑会话 ID；先 apk_session_create。"
+      },
+      "locator": {
+        "type": "string",
+        "description": "必填：要查交叉引用的原始 DEX locator。"
+      },
+      "methodResolution": {
+        "type": "string",
+        "enum": [
+          "exact",
+          "slot",
+          "dispatch",
+          "not_applicable"
+        ],
+        "description": "省略时按 locator 自动：dex_method 用 dispatch，其它用 not_applicable；exact/slot 为显式覆盖。"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 200,
+        "default": 50,
+        "description": "本页最多返回条数，1..200；可省略，省略时=50。"
+      },
+      "includeImplementations": {
+        "type": "boolean",
+        "default": false,
+        "description": "true=同时给出该接口/类的实现者（用 hierarchy 扫描）。"
+      },
+      "includeOverrides": {
+        "type": "boolean",
+        "default": false,
+        "description": "true=同时给出该方法的重写者（需 dex_method 定位符）。"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "locator"
+    ]
+  },
+  "apk_resource_read": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "reads": {
+        "type": "array",
+        "description": "必填：1..200 个独立读取；一项失败不会丢弃同批其他结果。",
+        "minItems": 1,
+        "maxItems": 200,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "locator": {
+              "type": "string",
+              "description": "resources.arsc 的资源定位符（resource:...）；不包含二进制 AXML/AndroidManifest.xml，AXML 请用 apk_read_text/apk_edit_text 的 axml: locator。"
+            },
+            "variant": {
+              "type": "string",
+              "description": "空字符串或 default 表示默认配置；否则必须精确匹配资源配置名。可省略，省略时=default。",
+              "default": "default"
+            }
+          },
+          "required": [
+            "locator"
+          ]
+        }
+      },
+      "maxValueChars": {
+        "type": "integer",
+        "description": "value 的最大码点数，超出后截断并标记 valueTruncated。可省略，省略时=4096。",
+        "default": 4096,
+        "minimum": 1,
+        "maximum": 32768
+      },
+      "maxValueXmlChars": {
+        "type": "integer",
+        "description": "valueXml 的最大字符数；超出时不返回 XML（null），并标记 valueXmlTruncated，不能写回半截 XML。整批结果另受 8MiB 预算。可省略，省略时=32768。",
+        "default": 32768,
+        "minimum": 1,
+        "maximum": 1048576
+      },
+      "maxItemsPerValue": {
+        "type": "integer",
+        "description": "复杂资源最多返回的子项数；0 只返回 itemCount/itemsTruncated。可省略，省略时=50。",
+        "default": 50,
+        "minimum": 0,
+        "maximum": 2000
+      },
+      "resolveDepth": {
+        "type": "integer",
+        "description": "0 不解析引用；1 只解析一级直接引用（优先同配置，其次默认配置），不递归。可省略，省略时=0。",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 1
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "reads"
+    ]
+  },
+  "apk_resource_xref": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string",
+        "description": "必填：APK 工作区 ID；先用 apk_workspace_open 打开。"
+      },
+      "editSessionId": {
+        "type": "string",
+        "description": "必填：编辑会话 ID；先 apk_session_create（只读调用也用于版本绑定）。"
+      },
+      "locator": {
+        "type": "string",
+        "description": "必填：条目/类/方法/资源定位符；由 apk_list、apk_search 或相关列表工具返回。"
+      },
+      "scopes": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "dex",
+            "axml",
+            "resource_table"
+          ]
+        },
+        "default": [
+          "dex",
+          "axml",
+          "resource_table"
+        ],
+        "description": "搜索范围；可省略，省略时扫描 dex/axml/resource_table 全部。"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 200,
+        "default": 50,
+        "description": "本页最多返回条数，1..200；可省略，省略时=50。"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "locator"
+    ]
+  },
+  "apk_native_inspect": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "locator": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "locator"
+    ]
+  },
+  "apk_native_list_items": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string",
+        "description": "必填：APK 工作区 ID；先用 apk_workspace_open 打开。"
+      },
+      "editSessionId": {
+        "type": "string",
+        "description": "必填：编辑会话 ID；先 apk_session_create（只读调用也用于版本/分页绑定）。"
+      },
+      "locator": {
+        "type": "string",
+        "description": "必填：条目/类/方法/资源定位符；由 apk_list、apk_search 或相关列表工具返回。"
+      },
+      "itemKind": {
+        "type": "string",
+        "enum": [
+          "neededLibraries",
+          "sections",
+          "segments",
+          "imports",
+          "symbols",
+          "entries",
+          "initArray",
+          "finiArray",
+          "relocations"
+        ],
+        "description": "必填：要列出的 ELF 项目类型（sections/segments/symbols/imports/neededLibraries/relocations 等）；不同 kind 返回字段不同。"
+      },
+      "namePrefix": {
+        "type": "string",
+        "default": "",
+        "description": "名称前缀过滤；可省略，省略时=空字符串（不过滤）。"
+      },
+      "demangle": {
+        "type": "boolean",
+        "default": false,
+        "description": "是否附带 C++ demangle 名称；可省略，省略时=false。"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 500,
+        "description": "本页最多500项，后续用apk_continue；可省略，省略时=100。",
+        "default": 100
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "locator",
+      "itemKind"
+    ]
+  },
+  "apk_native_map_address": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "locator": {
+        "type": "string"
+      },
+      "addressKind": {
+        "type": "string",
+        "enum": [
+          "virtual",
+          "file_offset"
+        ],
+        "description": "必填：virtual 表示虚拟地址，file_offset 表示文件偏移；决定 address 的解释，不能省略。"
+      },
+      "address": {
+        "type": "string",
+        "description": "必填：与 addressKind 对应的地址/文件偏移（通常 0x 前缀十六进制）。"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "locator",
+      "addressKind",
+      "address"
+    ]
+  },
+  "apk_native_xref": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "locator": {
+        "type": "string"
+      },
+      "addressKind": {
+        "type": "string",
+        "enum": [
+          "virtual",
+          "file_offset"
+        ],
+        "description": "必填：virtual 表示虚拟地址，file_offset 表示文件偏移；决定 address 的解释，不能省略。"
+      },
+      "address": {
+        "type": "string",
+        "description": "必填：与 addressKind 对应的地址/文件偏移（通常 0x 前缀十六进制）。"
+      },
+      "instructionMode": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "arm",
+          "thumb"
+        ],
+        "default": "auto",
+        "description": "指令模式；可省略，省略时=auto（按地址 T-bit 推断 ARM/Thumb）。"
+      },
+      "scanKind": {
+        "type": "string",
+        "enum": [
+          "code",
+          "data",
+          "both"
+        ],
+        "default": "both",
+        "description": "扫描代码/数据/两者；可省略，省略时=both。"
+      },
+      "referenceKinds": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "call",
+            "jump",
+            "data",
+            "unknown"
+          ]
+        },
+        "default": [
+          "call",
+          "jump",
+          "data",
+          "unknown"
+        ],
+        "description": "要纳入的引用类型；可省略，省略时四种全要。"
+      },
+      "maxScanBytes": {
+        "type": "integer",
+        "minimum": 4,
+        "maximum": 8388608,
+        "default": 1048576,
+        "description": "扫描字节预算，4..8388608；可省略，省略时=1048576。"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 200,
+        "default": 50,
+        "description": "本页最多返回条数，1..200；可省略，省略时=50。"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "locator",
+      "addressKind",
+      "address"
+    ]
+  },
+  "apk_native_disassemble": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "locator": {
+        "type": "string"
+      },
+      "addressKind": {
+        "type": "string",
+        "enum": [
+          "virtual",
+          "file_offset"
+        ],
+        "description": "必填：virtual 表示虚拟地址，file_offset 表示文件偏移；决定 address 的解释，不能省略。"
+      },
+      "address": {
+        "type": "string",
+        "description": "必填：与 addressKind 对应的地址/文件偏移（通常 0x 前缀十六进制）。"
+      },
+      "instructionMode": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "arm",
+          "thumb"
+        ],
+        "default": "auto",
+        "description": "指令模式；可省略，省略时=auto。"
+      },
+      "stopAtSymbolBoundary": {
+        "type": "boolean",
+        "default": true,
+        "description": "是否在包含地址的符号内停止；可省略，省略时=true。"
+      },
+      "maxBytes": {
+        "type": "integer",
+        "minimum": 4,
+        "maximum": 65536,
+        "default": 256,
+        "description": "最多解码字节数，4..65536；可省略，省略时=256。"
+      },
+      "maxInstructions": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 16384,
+        "default": 64,
+        "description": "最多返回指令数，1..16384；可省略，省略时=64。"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "locator",
+      "addressKind",
+      "address"
+    ]
+  },
+  "apk_native_analyze_control_flow": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "locator": {
+        "type": "string"
+      },
+      "addressKind": {
+        "type": "string",
+        "enum": [
+          "virtual",
+          "file_offset"
+        ],
+        "description": "必填：virtual 表示虚拟地址，file_offset 表示文件偏移；决定 address 的解释，不能省略。"
+      },
+      "address": {
+        "type": "string",
+        "description": "必填：与 addressKind 对应的地址/文件偏移（通常 0x 前缀十六进制）。"
+      },
+      "instructionMode": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "arm",
+          "thumb"
+        ],
+        "default": "auto",
+        "description": "指令模式；可省略，省略时=auto。"
+      },
+      "outputMode": {
+        "type": "string",
+        "enum": [
+          "full",
+          "summary"
+        ],
+        "default": "full",
+        "description": "full 返回 blocks/edges；summary 只返回汇总；可省略，省略时=full。"
+      },
+      "maxAnalysisBytes": {
+        "type": "integer",
+        "minimum": 4,
+        "maximum": 65536,
+        "default": 4096,
+        "description": "分析字节预算，4..65536；可省略，省略时=4096。"
+      },
+      "maxBlocks": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 4096,
+        "default": 128,
+        "description": "最多基本块数，1..4096；可省略，省略时=128。"
+      },
+      "maxInstructions": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 16384,
+        "default": 2048,
+        "description": "最多指令数，1..16384；可省略，省略时=2048。"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "locator",
+      "addressKind",
+      "address"
+    ]
+  },
+  "apk_continue": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string",
+        "description": "必填：APK 工作区 ID；先用 apk_workspace_open 打开。"
+      },
+      "editSessionId": {
+        "type": "string",
+        "description": "必填：编辑会话 ID；先 apk_session_create（只读调用也用于版本/分页绑定）。"
+      },
+      "nextCursor": {
+        "type": "string",
+        "description": "必填：上一页返回的 nextCursor；5 分钟过期，绑定 workspaceId/editSessionId 和会话 revision，编辑后必须重新查询。APK 分页工具的 nextCursor 用 apk_continue；apk_dex_list_classes/list_methods 的 nextCursor 是原工具 cursor（同工具、同过滤条件、同 workspace/session/revision），不能传给 apk_continue。"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 200,
+        "default": 200,
+        "description": "本页最多返回条数，1..200；可省略，省略时=200。"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "nextCursor"
+    ]
+  },
+  "apk_session_create": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "workspaceId"
+    ]
+  },
+  "apk_edit_text": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "locator": {
+        "type": "string",
+        "description": "必填：要编辑的条目/类/方法/资源定位符。二进制 AXML/AndroidManifest.xml 用 axml:<entry>（先 apk_read_text 拿 targetVersion，再用完整 XML write_target；内部 ToolkitResources.encodeXml 原子写会话）。"
+      },
+      "targetVersion": {
+        "type": "string",
+        "description": "必填：读取结果返回的内容 SHA-256；新建目标用 missing，并配合单个 write_target。"
+      },
+      "edits": {
+        "type": "array",
+        "description": "必填：1..200 条编辑；同一批基于一个不可变的 LF 归一化原文。write_target 模式下 matchText 可省略且必须为空串；其它模式 matchText 必填且必须唯一匹配。",
+        "minItems": 1,
+        "maxItems": 200,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "write_target",
+                "replace_match",
+                "insert_before_match",
+                "insert_after_match"
+              ],
+              "description": "write_target 整体写（需唯一）；replace_match/insert_before_match/insert_after_match 按 matchText 唯一匹配后修改/插入。"
+            },
+            "matchText": {
+              "type": "string",
+              "default": "",
+              "description": "精确匹配文本；write_target 模式可省略/必须为空串，其它模式必填且必须在原文中恰好出现一次。"
+            },
+            "writeText": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "mode",
+            "writeText"
+          ]
+        }
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "locator",
+      "targetVersion",
+      "edits"
+    ]
+  },
+  "apk_delete_target": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "locator": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "locator"
+    ]
+  },
+  "apk_resource_edit": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "edits": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "locator": {
+              "type": "string",
+              "description": "resources.arsc 的资源定位符（resource:...）；不包含 AXML/Manifest。"
+            },
+            "variant": {
+              "type": "string",
+              "default": "",
+              "description": "省略时为空字符串，即默认配置；否则必须精确匹配资源配置名。"
+            },
+            "targetVersion": {
+              "type": "string"
+            },
+            "valueXml": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "locator",
+            "targetVersion",
+            "valueXml"
+          ]
+        },
+        "description": "必填：1..200 个资源编辑；每项必须带 locator/targetVersion/valueXml。"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "edits"
+    ]
+  },
+  "apk_resource_add": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "adds": {
+        "type": "array",
+        "items": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "resource"
+                  ]
+                },
+                "packageId": {
+                  "type": "string"
+                },
+                "values": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "variant": {
+                        "type": "string",
+                        "default": "",
+                        "description": "省略时为空字符串，即默认配置；否则必须精确匹配资源配置名。"
+                      },
+                      "valueXml": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "valueXml"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "kind",
+                "packageId",
+                "values"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "variant"
+                  ]
+                },
+                "locator": {
+                  "type": "string"
+                },
+                "values": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "variant": {
+                        "type": "string",
+                        "default": "",
+                        "description": "省略时为空字符串，即默认配置；否则必须精确匹配资源配置名。"
+                      },
+                      "valueXml": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "valueXml"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "kind",
+                "locator",
+                "values"
+              ]
+            }
+          ]
+        },
+        "description": "必填：1..200 个新增资源；每项按 kind/packageId/locator/values 描述。"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "adds"
+    ]
+  },
+  "apk_patch_bytes": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "locator": {
+        "type": "string",
+        "description": "必填：普通 ZIP 条目定位符；AXML/AndroidManifest.xml、classes*.dex、resources.arsc 会被拒绝。改 AXML 用 apk_read_text + apk_edit_text(locator=axml:<entry>)；或 apk_decode_project → file_edit_text → apk_build_project。"
+      },
+      "patches": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "byteOffset": {
+              "type": "integer"
+            },
+            "expectedHex": {
+              "type": "string"
+            },
+            "replacementHex": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "byteOffset",
+            "expectedHex",
+            "replacementHex"
+          ]
+        },
+        "description": "必填：1..200 个等长、互不重叠的字节补丁；先校验 expectedHex/版本再写。"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "locator",
+      "patches"
+    ]
+  },
+  "apk_native_patch_instructions": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "locator": {
+        "type": "string"
+      },
+      "addressKind": {
+        "type": "string",
+        "enum": [
+          "virtual",
+          "file_offset"
+        ],
+        "description": "必填：virtual 表示虚拟地址，file_offset 表示文件偏移；决定 address 的解释，不能省略。"
+      },
+      "address": {
+        "type": "string",
+        "description": "必填：与 addressKind 对应的地址/文件偏移（通常 0x 前缀十六进制）。"
+      },
+      "instructionMode": {
+        "type": "string",
+        "description": "指令模式；可省略，省略时=auto。",
+        "enum": [
+          "auto",
+          "arm",
+          "thumb"
+        ],
+        "default": "auto"
+      },
+      "expectedHex": {
+        "type": "string",
+        "description": "当前字节的大写/小写十六进制；必须匹配，最多 256 字节。",
+        "maxLength": 512
+      },
+      "replacementAssembly": {
+        "type": "string",
+        "description": "必填：汇编源码为空无法生成补丁；内置汇编器只覆盖 AArch64 常见指令，其余需可选 clang。",
+        "maxLength": 4096
+      },
+      "paddingMode": {
+        "type": "string",
+        "description": "none 要求汇编结果与窗口等长；nop 用对应架构 NOP 填充。可省略，省略时=none。",
+        "enum": [
+          "none",
+          "nop"
+        ],
+        "default": "none"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "locator",
+      "addressKind",
+      "address",
+      "expectedHex",
+      "replacementAssembly"
+    ]
+  },
+  "apk_native_patch_string": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "locator": {
+        "type": "string"
+      },
+      "addressKind": {
+        "type": "string",
+        "enum": [
+          "virtual",
+          "file_offset"
+        ],
+        "description": "必填：virtual 表示虚拟地址，file_offset 表示文件偏移；决定 address 的解释，不能省略。"
+      },
+      "address": {
+        "type": "string",
+        "description": "必填：与 addressKind 对应的地址/文件偏移（通常 0x 前缀十六进制）。"
+      },
+      "expectedText": {
+        "type": "string",
+        "description": "当前严格 UTF-8 文本，必须匹配；不能包含 NUL。"
+      },
+      "replacementText": {
+        "type": "string",
+        "description": "替换文本，可为空；可省略，省略时为空字符串。不能包含 NUL。",
+        "default": ""
+      },
+      "paddingMode": {
+        "type": "string",
+        "description": "none 要求等长；null_pad/space_pad 只能利用已有 padding 增长。可省略，省略时=none。",
+        "enum": [
+          "none",
+          "null_pad",
+          "space_pad"
+        ],
+        "default": "none"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "locator",
+      "addressKind",
+      "address",
+      "expectedText"
+    ]
+  },
+  "apk_session_check": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "runBuildChecks": {
+        "type": "boolean",
+        "description": "true 运行结构检查并返回 valid；false 只返回编辑摘要，valid=null。可省略，省略时=true；apk_build 总会重新运行检查。",
+        "default": true
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId"
+    ]
+  },
+  "apk_build": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "detail": {
+        "type": "string",
+        "enum": [
+          "full",
+          "summary"
+        ],
+        "description": "full（默认）返回完整 verification/alignment 诊断；summary 只回 path/size/sha256/signed/signer/schemes/changed* 等关键字段，适合轮询或大包。"
+      },
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "outputName": {
+        "type": "string",
+        "description": "输出文件名，或工具目录内的绝对路径；不能覆盖源 APK。可省略，省略时自动使用源文件名 + _mcp_<session>_<sign|unsigned>.apk。"
+      },
+      "overwrite": {
+        "type": "boolean",
+        "description": "必填：目标已存在时必须显式传 true，避免误覆盖；不存在时可传 false/true。"
+      },
+      "sign": {
+        "type": "boolean",
+        "description": "false 导出未签名 APK；true 使用本机 AI.js Pro 签名身份重签并移除原签名。可省略，省略时=false。",
+        "default": false
+      },
+      "organize": {
+        "type": "boolean",
+        "default": true,
+        "description": "产出目录归置：默认 true。裸文件名或直接落在操作根的输出会被自动写进默认项目目录（没有则自动建 mcp-out-YYYYMMDD）；显式子目录不改写；传 false 关闭。返回体出现 organized 即为被改写。"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "overwrite"
+    ]
+  },
+  "apk_workspace_delete": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "workspaceId"
+    ]
+  },
+  "apk_read_signature": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string",
+        "description": "读取该工作区 APK 的 V1/V2/V3/V3.1 证书与方案元数据。默认只读元数据：verified=false 且 verification=not_run 表示「没有跑验签」，不是「验签失败」；verificationReason/verifyWith 会说明该去调什么。密码学验签请用 apk_verify{workspaceId} 或本工具 verify=true。"
+      },
+      "verify": {
+        "type": "boolean",
+        "default": false,
+        "description": "默认 false：只读证书元数据（verification=not_run）。true 时在同一次调用里复用 ToolkitApkVerifier 跑密码学验签，额外返回 verification=executed、verificationStatus/verdict、schemes（逐方案 V1/V2/V3/V3.1/V4 状态）、errors、backendDiagnosis、issues；验签后端不可用时如实返回 verification=backend_error 与原因。"
+      }
+    },
+    "required": [
+      "workspaceId"
+    ]
+  },
+  "apk_copy_entry": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "direction": {
+        "type": "string",
+        "enum": [
+          "workspace_to_local",
+          "local_to_edit_session"
+        ],
+        "description": "必填：workspace_to_local 或 local_to_edit_session，决定复制方向。"
+      },
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "locator": {
+        "type": "string",
+        "description": "必填：ZIP 条目/DEX/资源定位符来源。"
+      },
+      "localPath": {
+        "type": "string",
+        "description": "必填：本地目标/源路径（工具目录内）。"
+      },
+      "overwrite": {
+        "type": "boolean",
+        "description": "必填：目标已存在时必须显式传 true，避免误覆盖；不存在时可传 false/true。"
+      }
+    },
+    "required": [
+      "direction",
+      "workspaceId",
+      "editSessionId",
+      "locator",
+      "localPath",
+      "overwrite"
+    ]
+  },
+  "apk_verify": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "path": {
+        "type": "string"
+      },
+      "workspaceId": {
+        "type": "string"
+      },
+      "minSdk": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1000
+      },
+      "maxSdk": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1000
+      }
+    },
+    "oneOf": [
+      {
+        "required": [
+          "path"
+        ]
+      },
+      {
+        "required": [
+          "workspaceId"
+        ]
+      }
+    ]
+  },
+  "apk_dex_search_members": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "query": {
+        "type": "string"
+      },
+      "queryType": {
+        "type": "string",
+        "enum": [
+          "literal",
+          "regex"
+        ]
+      },
+      "matchMode": {
+        "type": "string",
+        "enum": [
+          "contains",
+          "exact"
+        ]
+      },
+      "caseSensitive": {
+        "type": "boolean"
+      },
+      "scope": {
+        "type": "string",
+        "enum": [
+          "method",
+          "name",
+          "descriptor",
+          "string",
+          "reference",
+          "all"
+        ]
+      },
+      "prefix": {
+        "type": "string"
+      },
+      "dexEntry": {
+        "type": "string"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 10000
+      },
+      "snippetMaxChars": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 1000
+      },
+      "includeMatchOffsets": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "query"
+    ]
+  },
+  "apk_dex_call_graph": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "locator": {
+        "type": "string"
+      },
+      "dexEntry": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "direction": {
+        "type": "string",
+        "enum": [
+          "callers",
+          "callees",
+          "both"
+        ]
+      },
+      "methodResolution": {
+        "type": "string",
+        "enum": [
+          "exact",
+          "slot",
+          "dispatch"
+        ]
+      },
+      "maxDepth": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 12
+      },
+      "maxNodes": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 2000
+      },
+      "maxEdges": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 10000
+      },
+      "includePotential": {
+        "type": "boolean"
+      },
+      "includeExternal": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "locator"
+    ]
+  },
+  "apk_dex_hierarchy": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "locator": {
+        "type": "string"
+      },
+      "dexEntry": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "direction": {
+        "type": "string",
+        "enum": [
+          "supertypes",
+          "subtypes",
+          "both"
+        ]
+      },
+      "methodResolution": {
+        "type": "string",
+        "enum": [
+          "exact",
+          "slot",
+          "dispatch",
+          "not_applicable"
+        ]
+      },
+      "maxDepth": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 64
+      },
+      "maxNodes": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 5000
+      },
+      "includeOverrides": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "locator"
+    ]
+  },
+  "apk_decompile_class": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "locator": {
+        "type": "string"
+      },
+      "dexEntry": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "background": {
+        "type": "boolean"
+      },
+      "timeoutSeconds": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 300
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 10000000
+      },
+      "maxChars": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 200000
+      }
+    },
+    "required": [
+      "workspaceId",
+      "locator"
+    ]
+  },
+  "apk_decompile_method": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "locator": {
+        "type": "string"
+      },
+      "dexEntry": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "background": {
+        "type": "boolean"
+      },
+      "timeoutSeconds": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 300
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 10000000
+      },
+      "maxChars": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 200000
+      }
+    },
+    "required": [
+      "workspaceId",
+      "locator"
+    ]
+  },
+  "android_resources_compile": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "projectDir": {
+        "type": "string"
+      },
+      "resDir": {
+        "type": "string"
+      },
+      "manifest": {
+        "type": "string"
+      },
+      "outDir": {
+        "type": "string"
+      },
+      "hostApk": {
+        "type": "string"
+      },
+      "resourcePackage": {
+        "type": "string"
+      },
+      "background": {
+        "type": "boolean"
+      },
+      "timeoutSeconds": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1800
+      }
+    },
+    "required": [
+      "projectDir"
+    ]
+  },
+  "apk_component_status": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "refresh": {
+        "type": "boolean",
+        "default": false,
+        "description": "显式检查默认GitHub与自定义清单；只检查不安装，默认后台返回jobId。"
+      },
+      "component": {
+        "type": "string",
+        "enum": [
+          "jadx",
+          "apk-resources",
+          "apktool",
+          "radare2",
+          "r2ghidra",
+          "yara",
+          "unicorn",
+          "frida",
+          "frida-gadget",
+          "cpp"
+        ],
+        "description": "只检查该可下载组件；省略则检查全部。"
+      },
+      "background": {
+        "type": "boolean",
+        "default": true,
+        "description": "refresh=true时是否后台执行。"
+      }
+    }
+  },
+  "apk_component_install": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "component": {
+        "type": "string",
+        "enum": [
+          "jadx",
+          "apk-resources",
+          "apktool",
+          "radare2",
+          "r2ghidra",
+          "yara",
+          "unicorn",
+          "frida",
+          "frida-gadget",
+          "cpp"
+        ]
+      },
+      "manifestUrl": {
+        "type": "string"
+      },
+      "background": {
+        "type": "boolean"
+      },
+      "timeoutSeconds": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1800
+      }
+    },
+    "required": [
+      "component"
+    ]
+  },
+  "apk_component_remove": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "component": {
+        "type": "string",
+        "enum": [
+          "jadx",
+          "apk-resources",
+          "apktool",
+          "radare2",
+          "r2ghidra",
+          "yara",
+          "unicorn",
+          "frida",
+          "frida-gadget",
+          "cpp"
+        ]
+      }
+    },
+    "required": [
+      "component"
+    ]
+  },
+  "apk_job_start": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "operation": {
+        "type": "string"
+      },
+      "arguments": {
+        "type": "object"
+      },
+      "timeoutSeconds": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1800
+      }
+    },
+    "required": [
+      "operation",
+      "arguments"
+    ]
+  },
+  "apk_job_list": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "operation": {
+        "type": "string",
+        "description": "按后台操作名精确过滤，例如 apk_decompile_class。"
+      },
+      "state": {
+        "type": "string",
+        "description": "按任务状态精确过滤：QUEUED/RUNNING/CANCELLING/SUCCEEDED/SUCCEEDED_WITH_WARNINGS/FAILED/CANCELLED/INTERRUPTED。"
+      },
+      "owner": {
+        "type": "string",
+        "description": "按 owner 过滤；不传则不过滤。"
+      },
+      "clientId": {
+        "type": "string"
+      },
+      "sessionId": {
+        "type": "string"
+      },
+      "locator": {
+        "type": "string",
+        "description": "按 locator 过滤；同 locator 的最新任务见 items[].latestForLocator 与 latestByLocator。"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 200,
+        "description": "显式分页大小；省略时返回全部，保持旧行为。"
+      },
+      "cursor": {
+        "type": "string",
+        "description": "分页游标，使用上一次返回的 nextCursor；不要自己构造。"
+      }
+    }
+  },
+  "project_folder": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": [
+          "state",
+          "create",
+          "set",
+          "tidy"
+        ],
+        "default": "state",
+        "description": "state 查看；create/set 建并设为默认；tidy 默认 dryRun=true 移到项目 _incoming/。"
+      },
+      "name": {
+        "type": "string",
+        "description": "项目名，例如 云镜分析；create/set 时创建操作根下 <name>/。"
+      },
+      "path": {
+        "type": "string",
+        "description": "可选：create/set 指定操作根内的项目目录；与 name 二选一。"
+      },
+      "move": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "tidy 要移动的文件相对路径列表。"
+      },
+      "pattern": {
+        "type": "string",
+        "description": "tidy 的可选根目录文件名 glob（* 和 ?）。"
+      },
+      "dryRun": {
+        "type": "boolean",
+        "default": true,
+        "description": "tidy 默认只预览，不移动。"
+      }
+    },
+    "required": []
+  },
+  "apk_job_status": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "jobId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "jobId"
+    ]
+  },
+  "apk_job_cancel": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "jobId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "jobId"
+    ]
+  },
+  "apk_job_result": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "jobId": {
+        "type": "string"
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 25165824
+      },
+      "maxChars": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1048576,
+        "description": "单次读取窗口；省略时默认 1048576 字符；显式传值时上限 1048576（1 MiB）。"
+      },
+      "format": {
+        "type": "string",
+        "enum": [
+          "json",
+          "text"
+        ],
+        "default": "json",
+        "description": "返回形态：json（默认，保持结构化 data 原样）/ text（顶层直接给正文 text，附 chars/truncated/nextOffset，适合反编译/smali/日志这类长文本，免去二次解析）。"
+      }
+    },
+    "required": [
+      "jobId"
+    ],
+    "description": "分块读取后台任务最终JSON结果，offset以返回nextOffset继续。 终态还会给 suggestedExportPath/exportHint（可直接 apk_job_export 落盘到默认项目目录）。"
+  },
+  "apk_job_export": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "jobId": {
+        "type": "string"
+      },
+      "outPath": {
+        "type": "string",
+        "description": "工具操作目录内的相对路径或目录内绝对路径；原子写入，同名文件会被覆盖。"
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 25165824
+      },
+      "maxChars": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1048576,
+        "description": "单次导出窗口；省略时导出全部结果；显式传值时上限 1048576（1 MiB）。"
+      },
+      "organize": {
+        "type": "boolean",
+        "default": true,
+        "description": "产出目录归置：默认 true。裸文件名或直接落在操作根的输出会被自动写进默认项目目录（没有则自动建 mcp-out-YYYYMMDD）；显式子目录不改写；传 false 关闭。返回体出现 organized 即为被改写。"
+      }
+    },
+    "required": [
+      "jobId",
+      "outPath"
+    ]
+  },
+  "apk_session_diff": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 200
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId"
+    ]
+  },
+  "apk_session_checkpoint": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "label": {
+        "type": "string"
+      },
+      "expectedRevision": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId"
+    ]
+  },
+  "apk_session_checkpoints": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId"
+    ]
+  },
+  "apk_session_rollback": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "checkpointId": {
+        "type": "string"
+      },
+      "expectedRevision": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId",
+      "checkpointId",
+      "expectedRevision"
+    ]
+  },
+  "artifact_open": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "path": {
+        "type": "string"
+      },
+      "temporary": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "path"
+    ]
+  },
+  "artifact_export": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "path": {
+        "type": "string"
+      },
+      "overwrite": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "path"
+    ]
+  },
+  "apk_set_members": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 200
+      }
+    },
+    "required": [
+      "workspaceId"
+    ]
+  },
+  "apk_set_open_member": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string"
+      },
+      "member": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "member"
+    ]
+  },
+  "apk_session_release": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string",
+        "description": "只释放该工作区的编辑会话；与 all=true 二选一。"
+      },
+      "all": {
+        "type": "boolean",
+        "default": false,
+        "description": "释放所有工作区的编辑会话（不删除工作区与 base.apk）。"
+      }
+    }
+  },
+  "binary_transform": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "工具目录内的输入文件（≤64 MiB）。"
+      },
+      "op": {
+        "type": "string",
+        "enum": [
+          "xor",
+          "bswap",
+          "index_permute",
+          "aes_decrypt",
+          "inflate",
+          "pointer_table_restore"
+        ],
+        "description": "变换类型；统一记录参数来源、输出哈希与验证断言。"
+      },
+      "rangeStart": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "rangeEnd": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "params": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "string"
+        },
+        "description": "keyHex/ivHex/mode/width/permutation/baseAddress/lowAddress/highAddress/expectMagic/expectCrc32/minLength/maxLength；密钥只回显长度与哈希前缀。"
+      },
+      "analysisOnly": {
+        "type": "boolean",
+        "default": true,
+        "description": "默认 true：结果只是分析副本，不得流入构建产物。"
+      },
+      "paramsSource": {
+        "type": "string"
+      },
+      "outPath": {
+        "type": "string",
+        "description": "可选；不传则只返回证据与输出哈希，不落盘。"
+      }
+    },
+    "required": [
+      "path",
+      "op"
+    ]
+  },
+  "evidence_export": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "outPath": {
+        "type": "string",
+        "description": "新归档路径（父目录需存在）。"
+      },
+      "path": {
+        "type": "string",
+        "description": "可选；收集该目录下的文件一起打包。"
+      },
+      "identity": {
+        "type": "object"
+      },
+      "overlay": {
+        "type": "object"
+      },
+      "editDiff": {
+        "type": "object"
+      },
+      "tools": {
+        "type": "object"
+      },
+      "reports": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "commands": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "claims": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        },
+        "description": "[{claim, level}]；level 取 documented/static_inferred/static_confirmed/runtime_confirmed/post_change_verified。"
+      },
+      "debugKeyIncluded": {
+        "type": "boolean",
+        "default": false
+      },
+      "redactSensitive": {
+        "type": "boolean",
+        "default": true
+      },
+      "maxEntries": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 4096,
+        "default": 512
+      }
+    },
+    "required": [
+      "outPath"
+    ]
+  },
+  "apk_workspace_inventory": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "expiredAfterMinutes": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 525600,
+        "description": "临时工作区超过该分钟数未访问即视为 expired（默认 1440，即一天）。"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 512,
+        "description": "本页最多返回的工作区条目（默认 256），超出时 itemsTruncated=true。"
+      }
+    }
+  },
+  "apk_workspace_gc": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "dryRun": {
+        "type": "boolean",
+        "description": "默认 true：只预览 wouldDeleteIds/wouldReclaimBytes，不删除任何文件；显式 false 才执行清理。"
+      },
+      "protectedIds": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 512,
+        "description": "明确保护的工作区 id；即使过期也不会被清理。"
+      },
+      "minAgeMinutes": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 525600,
+        "description": "最短保留时间（默认 60 分钟），比它新的临时工作区跳过。"
+      },
+      "expiredAfterMinutes": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 525600,
+        "description": "过期判定阈值（默认 1440 分钟）。"
+      },
+      "owner": {
+        "type": "string",
+        "description": "显式指定 caller 身份：只处理该 owner 的工作区，其它 owner 一律 other_owner 跳过。省略时按服务端默认身份 mcp-host 比较（服务端自己写下的 ownerSource=server-default 记录即视为本方），所以省略不再等于「什么都不放行」。"
+      },
+      "clientId": {
+        "type": "string",
+        "description": "显式指定 caller 的 clientId：只处理该 clientId 的工作区，其它 client 一律 other_client 跳过。省略时按 server-default 比较：clientId=server-default 或未记录 clientId 且归属已确认是本人的记录不被拦截，真实的第三方 clientId 仍然拦截。"
+      },
+      "includeTemporary": {
+        "type": "boolean",
+        "description": "默认 false：只有显式打开才把过期的非当前临时工作区纳入候选。"
+      },
+      "includeUnknownOwner": {
+        "type": "boolean",
+        "description": "默认 false：旧记录没有 owner/clientId/sessionId 时全部保护；显式 true 才允许清理。注意 owner=mcp-host/ownerSource=server-default 的服务端记录**不需要**它（不传 owner/clientId 时就按服务端默认身份比较）。"
+      },
+      "includeEditSessions": {
+        "type": "boolean",
+        "default": false,
+        "description": "默认 false：带编辑会话的工作区一律视作被 edit_session 保护；显式 true 才允许连同编辑会话一起释放（覆盖 temporary 与 expired；返回 releasedEditSessions/releasedSessionIds 如实计数）。要连会话释放的常用组合：{dryRun:true,includeTemporary:true,minAgeMinutes:0,includeEditSessions:true}。"
+      },
+      "allowUnknownAge": {
+        "type": "boolean",
+        "description": "默认 false：无法确定创建/访问时间的工作区按“未知年龄”保护。"
+      }
+    }
+  },
+  "chain_resume": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string",
+        "description": "APK 工作区 id。"
+      },
+      "editSessionId": {
+        "type": "string",
+        "description": "编辑会话 id（回编必须有会话；与 apk_build 同义）。"
+      },
+      "checkpoint": {
+        "type": "string",
+        "description": "可选：apk_session_checkpoint 返回的检查点 id。给了就先按 apk_session_rollback 语义把会话恢复到该检查点；检查点不存在或 revision 过期会明确失败 CHAIN_RESTORE_FAILED 且不产出任何产物。"
+      },
+      "expectedRevision": {
+        "type": "string",
+        "description": "可选：恢复时要求的 revision（与 apk_session_rollback 的 expectedRevision 同义）。省略时取当前 revision（返回 restoredFrom.expectedRevisionSource=current）；传了过期值会被拒绝，不会静默用当前 revision。"
+      },
+      "steps": {
+        "type": "string",
+        "enum": [
+          "all",
+          "build",
+          "sign",
+          "verify"
+        ],
+        "default": "all",
+        "description": "跑哪些步：all=回编+对齐签名+验签（默认）；build=只回编（未签名，verified=false）；sign=回编+对齐签名（未验签）；verify=回编+对齐签名+验签。顺序固定，sign 隐含 build、verify 隐含 build+sign。"
+      },
+      "outPath": {
+        "type": "string",
+        "description": "回编产物路径或文件名（透传给 apk_build 的 outputName，不能覆盖源 APK）；省略时自动用源文件名 + _mcp_<session>_<sign|unsigned>.apk。"
+      },
+      "overwrite": {
+        "type": "boolean",
+        "description": "目标已存在时必须显式传 true（同 apk_build，避免误覆盖）。"
+      },
+      "organize": {
+        "type": "boolean",
+        "default": true,
+        "description": "产物归置（同 apk_build）：裸文件名会被写进默认项目目录；传 false 关闭。"
+      },
+      "label": {
+        "type": "string",
+        "description": "可选：归置标签（同 outputOrganizer）。"
+      },
+      "detail": {
+        "type": "string",
+        "enum": [
+          "full",
+          "summary"
+        ],
+        "default": "full",
+        "description": "透传给回编步：full（默认）保留完整 verification/alignment 诊断。"
+      }
+    },
+    "required": [
+      "workspaceId",
+      "editSessionId"
+    ]
+  },
+  "vm_survey": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "workspaceId": {
+        "type": "string",
+        "description": "APK 工作区 id（与 path 二选一）。只给 blobHex 时可省略（blob-only 模式：只反汇编、不扫 DEX）。"
+      },
+      "editSessionId": {
+        "type": "string",
+        "description": "可选：带上编辑会话里的改动一起分析（与 apk_read_text 同一套会话）。"
+      },
+      "path": {
+        "type": "string",
+        "description": "可选：工具目录内的 APK/DEX 路径（与 workspaceId 二选一）。只给 blobHex 时可省略（blob-only 模式）。"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 200,
+        "default": 20,
+        "description": "候选/负载/簇成员最多返回多少条（默认 20）。"
+      },
+      "minScore": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 100,
+        "default": 0,
+        "description": "只返回分数 >= minScore 的候选（默认 0=不额外过滤）。分数 0 表示没有任何 dispatch 特征，一律不进候选（所以 0 候选是合法结果）。分数是可解释启发式，不是「已识别 VMP」。"
+      },
+      "payloadMinBytes": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1048576,
+        "default": 64,
+        "description": "大常量负载阈值（byte[]/String，默认 64 字节）。"
+      },
+      "approxPercent": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 100,
+        "default": 0,
+        "description": "近似聚类阈值（总变差距离 0..100）：0=只做精确同签名聚类；小于等于阈值合并、大于不合并。"
+      },
+      "maxInstructions": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 4096,
+        "default": 512,
+        "description": "线性反汇编最多输出多少条指令（默认 512；超出时给 stopsAt 与 stopReason=max_instructions）。"
+      },
+      "weights": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "可选：覆盖候选打分的权重（非负整数，键=7 个可调特征；未给的项用默认表）。打分是显式线性组合 contribution=normalizedValue*weight，score=min(100,Σ) 仍封顶、未封顶值见候选的 rawScore。未知键/负数/全 0 一律 INVALID_ARGUMENT；权重 0=关闭该项（显式给 0 的特征仍出现在 contributions 里且为 0）。返回 weights/weightsSource 是实际生效的表；默认权重与历史版本逐字段一致。",
+        "properties": {
+          "switchCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000,
+            "description": "switchCount 的权重（默认 18；作用项 switch_dispatch，归一化 min(switchCount,4)）。"
+          },
+          "switchCases": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000,
+            "description": "switchCases 的权重（默认 2；作用项 switch_cases，归一化 min(switchCases/4,20)）。"
+          },
+          "dispatchLoopBackEdges": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000,
+            "description": "dispatchLoopBackEdges 的权重（默认 5；作用项 dispatch_loop_backedge，归一化 min(backBranches,4)）。"
+          },
+          "arrayIndexOps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000,
+            "description": "arrayIndexOps 的权重（默认 2；作用项 array_index_ops，归一化 min(arrayOps,16)）。"
+          },
+          "invokeCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000,
+            "description": "invokeCount 的权重（默认 1；作用项 call_fanout，归一化 min(invokeCount,8)）。"
+          },
+          "instructionCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000,
+            "description": "instructionCount 的权重（默认 1；作用项 method_size，归一化 min(instructionCount/32,8)）。"
+          },
+          "classPayloadBytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000,
+            "description": "classPayloadBytes 的权重（默认 1；作用项 large_constant_payload，归一化 classPayloadBytes>=payloadMinBytes ? 12+min(classPayloadBytes/4096,12) : 0）。把它拉高可让大常量类排到前面。"
+          }
+        }
+      },
+      "opcodeRules": {
+        "type": "array",
+        "maxItems": 512,
+        "description": "用户提供的 opcode 规则（线性反汇编用）：index=首字节 0..255、mnemonic、length=指令字节数 1..64。",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "index": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255
+            },
+            "mnemonic": {
+              "type": "string"
+            },
+            "length": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 64
+            }
+          },
+          "required": [
+            "index",
+            "mnemonic",
+            "length"
+          ]
+        }
+      },
+      "blobHex": {
+        "type": "string",
+        "description": "要线性反汇编的字节码 blob（十六进制；与 payloadRef 二选一）。给了非空 blobHex 且没给 workspaceId/path 时进入 blob-only 模式：只做反汇编 + 规则校验 + coveragePercent/停点，不扫描任何 dex（sources 为空）。"
+      },
+      "payloadRef": {
+        "type": "string",
+        "description": "用返回里 payloads[].field 作为 blob（与 blobHex 二选一）。"
+      },
+      "method": {
+        "type": "string",
+        "description": "要导出基本块起点的 dex_method 定位符（如 dex_method:Lpkg/Foo;->bar()V）；只做块边界与覆盖计数。"
+      },
+      "dispatchArray": {
+        "type": "string",
+        "description": "要摊平的 dispatch 数组字段（如 Lpkg/Foo;->table:[I，或只给字段名）；省略自动挑最大的 int/short/byte 数组。"
+      }
+    }
+  },
+  "apk_dex_interface_table": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "descriptor"
+    ],
+    "properties": {
+      "descriptor": {
+        "type": "string",
+        "description": "接口 descriptor（Lpkg/IFoo; 或 pkg.IFoo，也接受 dex_class: 定位符）。"
+      },
+      "dexEntry": {
+        "type": "string",
+        "description": "可选：跨 DEX 同名类时指定 dex 条目消歧。"
+      },
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      },
+      "mode": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "descriptor",
+          "string_const"
+        ],
+        "default": "auto",
+        "description": "auto（默认）：接口类存在且能取到权威编号时走 descriptor；否则自动退到「字符串常量 + transact 常量」兜底。descriptor：只用 canonical AIDL 命名（static_field）。string_const：只用字符串池 + transact/onTransact 常量（不要求接口类存在，适合 R8 混淆/无接口类的样本）。"
+      }
+    },
+    "description": "Binder/AIDL 接口事务号表：输入接口 descriptor，输出方法/transactCode/参数/返回/oneway，并给出 Stub 与 Proxy 两侧对照。transactSource 说明编号来源（static_field 才是权威；declaration_order 只是推导）。"
+  },
+  "apk_dex_list_classes": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {
+      "prefix": {
+        "type": "string",
+        "description": "可选：类名/descriptor 前缀过滤。"
+      },
+      "packageFilter": {
+        "type": "string",
+        "description": "可选：包名过滤。"
+      },
+      "dexEntry": {
+        "type": "string"
+      },
+      "cursor": {
+        "type": "string"
+      },
+      "limit": {
+        "type": "integer",
+        "default": 50,
+        "minimum": 1,
+        "maximum": 500
+      },
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      }
+    },
+    "description": "分页列出 DEX 里的类（替代盲搜）。返回 items/total/returned/nextCursor/hasMore/truncated 与 cursorTool。nextCursor 是原工具 cursor：原样传回本工具 cursor，并保持 prefix/packageFilter/dexEntry 不变；不能传给 apk_continue（不是任务分页）。"
+  },
+  "apk_dex_list_methods": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {
+      "owner": {
+        "type": "string",
+        "description": "可选：类 descriptor 或简单类名。"
+      },
+      "prefix": {
+        "type": "string"
+      },
+      "dexEntry": {
+        "type": "string"
+      },
+      "cursor": {
+        "type": "string"
+      },
+      "limit": {
+        "type": "integer",
+        "default": 50,
+        "minimum": 1,
+        "maximum": 500
+      },
+      "workspaceId": {
+        "type": "string"
+      },
+      "editSessionId": {
+        "type": "string"
+      }
+    },
+    "description": "分页列出 DEX 里的方法（可按 owner 过滤）。返回 name/descriptor/access/returnType/paramTypes/locator + nextCursor 与 cursorTool。nextCursor 是原工具 cursor：原样传回本工具 cursor，并保持 owner/prefix/dexEntry 不变；不能传给 apk_continue。"
+  },
+  "crypto_": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "op"
+    ],
+    "properties": {
+      "op": {
+        "type": "string",
+        "enum": [
+          "hash",
+          "hmac",
+          "aes_gcm",
+          "rsa_sign",
+          "rsa_verify"
+        ],
+        "description": "操作类型（必填）：hash 摘要｜hmac 消息认证码｜aes_gcm 加解密｜rsa_sign 签名｜rsa_verify 验签。各 op 需要哪些参数见下面字段说明；不适用于该 op 的参数会被显式拒绝，不静默忽略。"
+      },
+      "alg": {
+        "type": "string",
+        "description": "算法名：hash=MD5/SHA-1/SHA-256/SHA-384/SHA-512；hmac=HmacMD5/HmacSHA1/HmacSHA256/HmacSHA384/HmacSHA512；aes_gcm 只支持 AES/GCM/NoPadding；rsa_*=MD5withRSA/SHA1withRSA/SHA256withRSA/SHA384withRSA/SHA512withRSA。不传时按 op 取合理默认，返回里回显实际使用的 alg。"
+      },
+      "keyHex": {
+        "type": "string",
+        "description": "显式十六进制密钥：HMAC/AES 的原始密钥字节；RSA 的 PKCS#8 DER（也可给 PEM 文本的十六进制）。与 keyRef 二选一。返回只回显 keyBytes/keySha256Prefix，不回显密钥内容。"
+      },
+      "keyRef": {
+        "type": "string",
+        "description": "工具目录内的密钥文件路径（二进制 DER 或 PEM 文本都支持）；越界路径会被拒绝（KEY_INVALID）。与 keyHex 二选一。本工具不读取 App 私有密钥库/签名身份。"
+      },
+      "ivHex": {
+        "type": "string",
+        "description": "aes_gcm 的十六进制 IV/GCM nonce（推荐 12 字节，接受 1..16 字节）。必填。"
+      },
+      "aadHex": {
+        "type": "string",
+        "description": "aes_gcm 的可选 AAD（十六进制，不参与加密输出但参与 tag 计算）；解密时给错会 MAC_INVALID。"
+      },
+      "tagLengthBits": {
+        "type": "integer",
+        "minimum": 96,
+        "maximum": 128,
+        "default": 128,
+        "description": "aes_gcm 的认证标签位数（96..128，8 的倍数）。加密输出的最后 tagLengthBits/8 字节就是 tag。"
+      },
+      "mode": {
+        "type": "string",
+        "enum": [
+          "encrypt",
+          "decrypt"
+        ],
+        "description": "aes_gcm 的方向；与 decrypt 只能给一个，同时给且冲突会拒绝。"
+      },
+      "decrypt": {
+        "type": "boolean",
+        "default": false,
+        "description": "aes_gcm 方向的布尔写法（true=解密）；与 mode 只能给一个。"
+      },
+      "padding": {
+        "type": "string",
+        "description": "仅 aes_gcm 有意义且只接受 NoPadding（GCM 不带 padding）；其它值 ALG_UNSUPPORTED。"
+      },
+      "inputHex": {
+        "type": "string",
+        "description": "十六进制输入。与 inputText/path 三选一；空串表示空输入（例如 SHA-256 空串向量）。"
+      },
+      "inputText": {
+        "type": "string",
+        "description": "UTF-8 文本输入。与 inputHex/path 三选一。"
+      },
+      "path": {
+        "type": "string",
+        "description": "工具目录内的输入文件（≤64 MiB；hash/hmac 流式读）。与 inputHex/inputText 三选一。"
+      },
+      "signatureHex": {
+        "type": "string",
+        "description": "rsa_verify 的十六进制签名。验签不匹配时返回 valid=false（工具执行成功），不是工具错误。"
+      },
+      "outPath": {
+        "type": "string",
+        "description": "可选：把输出（摘要/HMAC/密文/明文/签名）原子写入该新文件；不传时只返回 outputHex（超过 64 KiB 只给 outputHexOmitted 提示）。失败不产出半成品。"
+      },
+      "organize": {
+        "type": "boolean",
+        "default": true,
+        "description": "默认 true：裸文件名或直接落在操作根的输出会按既有归置规则改写进默认项目；显式子目录/项目内路径不动。"
+      }
+    }
+  }
+}

@@ -45,6 +45,10 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
     'android.permission.POST_NOTIFICATIONS': '发送通知（POST_NOTIFICATIONS）'
   };
   final form = GlobalKey<FormState>();
+  final expandedSections = <String>{'脚本和加密'};
+  static const configurationSections = {
+    '脚本和加密', '运行库与资源', '打包优化', '架构与权限', '应用签名', '启动界面'
+  };
   final fields = <String, TextEditingController>{
     for (final name in [
       'name',
@@ -66,7 +70,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
   Map<String, dynamic> baseline = {};
   String? error, statusError;
   int encryptLevel = 0, loadToken = 0, jobGeneration = 0;
-  bool displaySplash = true, hideLogs = false, stableMode = false;
+  bool displaySplash = true, hideLogs = false, logBridge = false, stableMode = false;
   bool loading = false, saving = false, submitting = false, actionBusy = false;
   bool statusBusy = false, leaving = false, appActive = true;
   List<String> abis = List<String>.from(allAbis);
@@ -161,6 +165,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
         'launchConfig': {
           'displaySplash': displaySplash,
           'hideLogs': hideLogs,
+          'logBridge': logBridge,
           'stableMode': stableMode,
           'splashText': fields['splashText']!.text
         }
@@ -308,7 +313,10 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
           ? config['optimization'] as Map
           : const {};
       optimization = {
-        for (final key in optimization.keys) key: rawOptimization[key] == true
+        for (final key in optimization.keys) key: rawOptimization[key] == true,
+        // task-103：removeOcr **只在文件里已有该键时**回填 —— 没有该键就不写回 project.json
+        if (rawOptimization.containsKey('removeOcr'))
+          'removeOcr': rawOptimization['removeOcr'] == true
       };
       signing = next['signing'] is Map
           ? Map<String, dynamic>.from(next['signing'] as Map)
@@ -322,6 +330,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
       clearSigning = false;
       displaySplash = launch['displaySplash'] != false;
       hideLogs = launch['hideLogs'] == true;
+      logBridge = launch['logBridge'] == true;
       stableMode = launch['stableMode'] == true;
       baseline =
           Map<String, dynamic>.from(jsonDecode(jsonEncode(values())) as Map);
@@ -408,7 +417,10 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
 
   Future<bool> save({bool notify = true}) async {
     if (loading || saving || loaded == null || running) return false;
-    if (!(form.currentState?.validate() ?? false)) return false;
+    if (!(form.currentState?.validate() ?? false)) {
+      setState(() => expandedSections.addAll(configurationSections));
+      return false;
+    }
     final change = patch();
     final signingChange = signingPatch();
     final version = revision;
@@ -884,14 +896,14 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
         .where((item) => !plugins.containsKey(item['packageName']))
         .toList();
     if (choices.isEmpty) {
-      message(context, '没有可添加的已安装 SDK 插件，请先到插件页安装，再重新读取项目配置');
+      message(context, '没有可添加的已安装 SDK 组件，请先到组件页安装，再重新读取项目配置');
       return;
     }
     final name = await showDialog<String>(
         context: context,
         builder: (dialog) =>
             AlertDialog(
-                title: const Text('添加已安装插件'),
+                title: const Text('添加已安装组件'),
                 content: SizedBox(
                     width: 360,
                     child: SingleChildScrollView(
@@ -936,7 +948,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
               const DropdownMenuItem(
                   value: '__default', child: Text('沿用模板默认设置')),
               ...options.entries.map((entry) =>
-                  DropdownMenuItem(value: entry.key, child: Text(entry.value))),
+                  DropdownMenuItem(value: entry.key, child: Text(entry.value, maxLines: 1, overflow: TextOverflow.ellipsis))),
               if (choice == '__custom')
                 const DropdownMenuItem(
                     value: '__custom', child: Text('保留项目现有自定义配置'))
@@ -994,21 +1006,169 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                   helperText: helper,
                   helperMaxLines: 3,
                   suffixIcon: suffix,
-                  border: const OutlineInputBorder(),
+                  filled: true,
+                  fillColor: Theme.of(context).colorScheme.surfaceContainerHighest.withValues(alpha: .25),
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                  enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12),
+                      borderSide: BorderSide(color: Theme.of(context).colorScheme.outlineVariant.withValues(alpha: .6))),
+                  focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12),
+                      borderSide: BorderSide(color: Theme.of(context).colorScheme.primary, width: 1.5)),
                   isDense: true)));
 
-  Widget card(String title, List<Widget> children) => Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: GlassSurface(
-          blur: false,
-          child:
-              Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            Text(title,
-                style:
-                    const TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
-            const SizedBox(height: 14),
-            ...children
-          ])));
+  /// task-86 修正（Lead 2026-11-10 读桥实现后抓到）：`projectLoad` 返回的是
+  /// `{path, config, revision, engine, …}`，**整份 project.json 在 `loaded['config']` 下** ⇒
+  /// 原来判 `loaded['sjbc']` 会让这一行**永远不显示**。这里统一从 `config['sjbc']` 取。
+  Map<String, dynamic>? sjbcConfig() {
+    final config = loaded?['config'];
+    if (config is! Map) return null;
+    final sjbc = config['sjbc'];
+    return sjbc is Map ? Map<String, dynamic>.from(sjbc) : null;
+  }
+
+  /// task-86：SJBC 容器配置的**只读**展示行。
+  ///
+  /// 只展示 project.json 里已有的真值（assetsDir / certSha），**不可编辑**（避免第二份真值）；
+  /// 没配 sjbc 的工程根本不显示这一行（调用点判 `sjbcConfig() != null`）。
+  Widget sjbcRow() {
+    final sjbc = sjbcConfig() ?? const <String, dynamic>{};
+    final assetsDir = sjbc['assetsDir']?.toString() ?? 'assets/sjbc';
+    final certSha = sjbc['certSha']?.toString();
+    final fingerprint = (certSha == null || certSha.isEmpty)
+        ? '未设置'
+        : certSha.substring(0, certSha.length < 12 ? certSha.length : 12) + '…';
+    return FutureBuilder<int?>(
+        future: countSjbcFiles(assetsDir),
+        builder: (context, snapshot) {
+          final count =
+              snapshot.hasData ? '（检测到 ' + snapshot.data.toString() + ' 个 .sjbc）' : '';
+          return Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                  'SJBC 资源目录：' + assetsDir + count + '\n期望指纹：' + fingerprint +
+                      '（只读，真值在 project.json）',
+                  style: const TextStyle(fontSize: 13)));
+        });
+  }
+
+  /// 只读统计项目内 .sjbc 数量；拿不到就返回 null（不显示数字，也绝不抛）。
+  Future<int?> countSjbcFiles(String assetsDir) async {
+    try {
+      final base = projectPath.replaceAll(RegExp(r'/+$'), '');
+      final value = await LocalBridge.call('list', {'path': base + '/' + assetsDir});
+      final items = value is List
+          ? value
+          : (value is Map && value['items'] is List ? value['items'] as List : const []);
+      var count = 0;
+      for (final item in items) {
+        final path = item is Map
+            ? (item['path'] ?? item['name'] ?? '').toString()
+            : item.toString();
+        if (path.toLowerCase().endsWith('.sjbc')) count += 1;
+      }
+      return count;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Widget card(String title, List<Widget> children) {
+    final scheme = Theme.of(context).colorScheme;
+    final collapsible = configurationSections.contains(title);
+    final expanded = !collapsible || expandedSections.contains(title);
+    final icons = {
+      '应用信息': Icons.apps_rounded, '脚本和加密': Icons.code_rounded,
+      '运行库与资源': Icons.inventory_2_outlined, '打包优化': Icons.tune_rounded,
+      '架构与权限': Icons.admin_panel_settings_outlined, '应用签名': Icons.key_outlined,
+      '启动界面': Icons.phone_android_outlined, '本地打包': Icons.android_rounded
+    };
+    final subtitles = {
+      '脚本和加密': '入口、加密等级与应用图标',
+      '运行库与资源': '运行库、模型与附加文件',
+      '打包优化': '资源精简与组件设置',
+      '架构与权限': '${abis.length} 种架构 · ${permissions.length} 项权限',
+      '应用签名': customSignature ? '使用自定义签名' : '使用内置签名',
+      '启动界面': '启动页、日志与运行偏好'
+    };
+    return Padding(padding: const EdgeInsets.only(bottom: 12),
+        child: Material(
+            color: Color.alphaBlend(scheme.onSurface.withValues(alpha: .025), scheme.surface),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18),
+                side: BorderSide(color: scheme.outlineVariant.withValues(alpha: .45))),
+            clipBehavior: Clip.antiAlias,
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              InkWell(
+                  key: ValueKey('project-section-$title'),
+                  onTap: !collapsible ? null : () => setState(() {
+                    if (expanded) expandedSections.remove(title); else expandedSections.add(title);
+                  }),
+                  child: Padding(padding: const EdgeInsets.all(16),
+                      child: Row(children: [
+                        Icon(icons[title] ?? Icons.description_outlined, size: 21, color: scheme.primary),
+                        const SizedBox(width: 11),
+                        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          Text(title, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: scheme.onSurface)),
+                          if (subtitles[title] != null) ...[
+                            const SizedBox(height: 4),
+                            Text(subtitles[title]!, style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant))
+                          ]
+                        ])),
+                        if (collapsible) Icon(expanded ? Icons.expand_less : Icons.expand_more,
+                            size: 22, color: scheme.onSurfaceVariant)
+                      ]))),
+              // Keep collapsed fields mounted: validators and unsaved values still apply.
+              Offstage(offstage: !expanded,
+                  child: Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children)))
+            ])));
+  }
+
+  Widget projectOverview() {
+    final scheme = Theme.of(context).colorScheme;
+    final name = fields['name']!.text.trim();
+    final segments = File(projectPath).uri.pathSegments.where((s) => s.isNotEmpty).toList();
+    final title = name.isNotEmpty ? name : segments.isEmpty ? '脚本项目' : segments.last;
+    final engine = const {'node': 'Node.js', 'nodejs': 'Node.js', 'quickjs': 'QuickJS', 'rhino': 'Rhino'}[loaded?['engine']] ?? '脚本项目';
+    return Container(
+        margin: const EdgeInsets.only(bottom: 20),
+        padding: const EdgeInsets.all(18),
+        decoration: BoxDecoration(
+            color: scheme.primary.withValues(alpha: .055),
+            border: Border.all(color: scheme.primary.withValues(alpha: .14)),
+            borderRadius: BorderRadius.circular(20)),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const WorkspaceFileIcon(file: {'directory': true, 'project': true}, size: 52),
+            const SizedBox(width: 14),
+            Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(title,
+                  maxLines: 2, overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 20, height: 1.25, fontWeight: FontWeight.w600, color: scheme.onSurface)),
+              const SizedBox(height: 8),
+              Wrap(spacing: 6, runSpacing: 6, children: [
+                WorkspaceTag(engine),
+                if (fields['versionName']!.text.isNotEmpty) WorkspaceTag('v${fields['versionName']!.text}'),
+                WorkspaceTag(loaded == null ? '未读取' : dirty ? '未保存' : '已保存')
+              ])
+            ]))
+          ]),
+          const SizedBox(height: 15),
+          Container(height: 1, color: scheme.primary.withValues(alpha: .10)),
+          const SizedBox(height: 10),
+          Row(children: [
+            Icon(Icons.folder_open_outlined, size: 16, color: scheme.onSurfaceVariant),
+            const SizedBox(width: 8),
+            Expanded(child: SelectableText(projectPath, maxLines: 2,
+                style: TextStyle(fontSize: 11, height: 1.45, color: scheme.onSurfaceVariant))),
+            IconButton(tooltip: '复制项目路径', visualDensity: VisualDensity.compact,
+                icon: Icon(Icons.copy_outlined, size: 17, color: scheme.onSurfaceVariant),
+                onPressed: () async {
+                  await Clipboard.setData(ClipboardData(text: projectPath));
+                  if (mounted) message(context, '项目路径已复制');
+                })
+          ])
+        ]));
+  }
 
   String stageLabel(String raw) {
     const names = {
@@ -1032,6 +1192,34 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
       RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(job?['sha256']?.toString() ?? '') &&
       job?['size'] is num &&
       (job!['size'] as num) > 0;
+
+  /// task-96：只读查询产物的大小构成（桥方法 apkBreakdown）；拿不到就返回 null，页面据此不显示。
+  Future<Map<String, dynamic>?> apkBreakdown(String path) async {
+    try {
+      final value = await LocalBridge.call('apkBreakdown', {'path': path});
+      if (value is Map) return Map<String, dynamic>.from(value);
+      // task-100：桥回了但不是对象（例如空/纯字符串）→ 也要说清楚，不静默
+      return {'error': '桥返回了非对象结果'};
+    } catch (failure) {
+      return {'error': failure.toString()};
+    }
+  }
+
+  /// 桶 key → 中文标签（判据在桥侧 ApkSizeBreakdown.bucketOf，这里是纯展示映射）。
+  String breakdownLabel(String key) {
+    switch (key) {
+      case 'engine':
+        return '引擎与模板';
+      case 'ocr':
+        return '内建 OCR';
+      case 'opencv':
+        return 'OpenCV';
+      case 'project':
+        return '你的工程';
+      default:
+        return key;
+    }
+  }
 
   Future<void> artifactAction(String method) async {
     if (actionBusy || !validArtifact) return;
@@ -1123,6 +1311,36 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                 child: Text('本次 APK 架构：${(current['abis'] as List).join('、')}',
                     key: const ValueKey('project-build-abis'),
                     style: const TextStyle(fontSize: 12))),
+          // task-96：只读的「大小构成」（数据来自产物本身；拿不到就不显示，绝不写死估算）
+          FutureBuilder<Map<String, dynamic>?>(
+              key: const ValueKey('project-build-breakdown'),
+              future: apkBreakdown(current['path'].toString()),
+              builder: (context, snapshot) {
+                final data = snapshot.data;
+                // task-100：不再静默 —— 调用失败要显式说出来（原因来自桥/异常）
+                final failure = data?['error']?.toString();
+                if (failure != null) {
+                  return Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: DegradedLine(
+                          UiCopy.breakdownUnavailable + failure + '）'));
+                }
+                final buckets = data?['buckets'];
+                if (data == null || buckets is! List) return const SizedBox.shrink();
+                final parts = <String>[];
+                for (final item in buckets) {
+                  if (item is! Map) continue;
+                  final mib = item['uncompressedMiB'];
+                  if (mib is! num) continue;
+                  parts.add(breakdownLabel(item['key']?.toString() ?? '') +
+                      ' ~' + mib.toString() + ' MB');
+                }
+                if (parts.isEmpty) return const SizedBox.shrink();
+                return Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text('大小构成（未压缩）：' + parts.join(' · '),
+                        style: const TextStyle(fontSize: 12)));
+              }),
           const SizedBox(height: 6),
           SelectableText('SHA-256：${current['sha256']}',
               style: const TextStyle(fontSize: 11)),
@@ -1149,6 +1367,37 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                 label: const Text('安装 APK'))
           ])
         ],
+          // task-115：模板来源（只读；label 为空/缺失就整行不显示，不猜）
+          if (current['templateLabel'] is String &&
+              (current['templateLabel'] as String).isNotEmpty)
+            Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text('打包模板：' + (current['templateLabel'] as String),
+                    key: const ValueKey('project-build-template-source'),
+                    style: const TextStyle(fontSize: 12))),
+          // task-110：打包提示（可折叠）。没有提示就不显示；字段缺失/读取失败要说出来（不静默）
+          if (status == 'success')
+            current['warnings'] is List
+                ? ((current['warnings'] as List).isEmpty
+                    ? const SizedBox.shrink()
+                    : ExpansionTile(
+                        key: ValueKey('project-build-warnings-' + current['id'].toString()),
+                        tilePadding: EdgeInsets.zero,
+                        title: Text(
+                            '打包提示（' + (current['warnings'] as List).length.toString() + '）',
+                            style: const TextStyle(fontSize: 14)),
+                        children: (current['warnings'] as List)
+                            .map((item) => Padding(
+                                padding: const EdgeInsets.only(bottom: 6),
+                                child: Text('· ' + item.toString(),
+                                    style: const TextStyle(fontSize: 12))))
+                            .toList()))
+                : const Padding(
+                    padding: EdgeInsets.only(top: 6),
+                    child: Text(
+                        UiCopy.packagingWarningsUnavailable +
+              UiCopy.packagingWarningsUnavailableDetail,
+                        style: TextStyle(fontSize: 12))),
         ExpansionTile(
             key: ValueKey('project-events-${current['id']}'),
             tilePadding: EdgeInsets.zero,
@@ -1179,10 +1428,6 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
       key: form,
       child: Column(children: [
         card('应用信息', [
-          Text(
-              '${loaded?['engine'] == 'node' ? 'Node.js' : loaded?['engine'] == 'rhino' ? 'Rhino' : loaded?['engine']} 引擎 · ${loaded?['signature'] == 'project' ? '使用项目已有签名' : '使用内置签名'}',
-              style: const TextStyle(fontSize: 12)),
-          const SizedBox(height: 14),
           textField('name', '应用名称',
               validator: (text) =>
                   (text?.trim().isEmpty ?? true) ? '请输入应用名称' : null),
@@ -1212,7 +1457,15 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                   tooltip: '选择入口脚本',
                   onPressed: busy ? null : chooseMain,
                   icon: const Icon(Icons.folder_open_outlined))),
+          // task-115：UI 脚本的只读提示（不校验、不写回、不改打包行为）
+          const Padding(
+              padding: EdgeInsets.only(bottom: 8),
+              child: Text(
+                  'UI 脚本（含 ui.layout）在打包版里由宿主 Activity 运行；纯 auto 脚本无界面',
+                  key: ValueKey('project-ui-script-note'),
+                  style: TextStyle(fontSize: 12))),
           DropdownButtonFormField<int>(
+              isExpanded: true,
               key: const ValueKey('project-encryptLevel'),
               value: [0, 1, 2, 3].contains(encryptLevel) ? encryptLevel : null,
               decoration: const InputDecoration(
@@ -1222,11 +1475,19 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
               items: [0, 1, 2, 3]
                   .map((level) => DropdownMenuItem<int>(
                       value: level,
+                      // task-128：口径同步到 **v2 = AES-256-GCM**（W1 task-126 已定稿）：真 256 位密钥
+                      // （SHA-256(...) 的 hex 再解码成 32 字节）、每个文件随机 12 字节 GCM IV、AAD = 头部前 12 字节、
+                      // 16 字节 tag（篡改必失败）；密钥材料含签名证书指纹 ⇒ 绑定签名证书。
+                      // UI **只给一句算法口径**（GCM + 绑定证书）：不暴露 native/JVM 走哪条路、不写死字节数 ✓。
+                      // 历史口径（task-124 落过的 CBC，以及更早的「离线加密」）已作废：
+                      // 密钥/IV 由「包名 + 随机盐 + 签名证书指纹」派生 ⇒ **绑定签名证书**（换证书重签解不开）。
+                      // level 3(Snapshot) 仍被 ScriptProtection.normalize 的 min(level, MAX_LEVEL=2) 夹到 2，
+                      // 所以文案保留该项但**写清为什么**（不做「看似可选其实等价」的静默）。
                       child: Text(const [
-                        '不加密',
-                        '离线加密',
-                        '离线加密 · Dex',
-                        '离线加密 · Snapshot'
+                        '不加密（用 SJBC 容器时推荐：容器自带加密）',
+                        '加密（AES-256-GCM，绑定签名证书）',
+                        '编译并加密（AES-256-GCM，绑定签名证书）',
+                        'Snapshot（引擎当前最高等级为 2：按「编译并加密」处理）'
                       ][level])))
                   .toList(),
               validator: (level) => level == null ? '请选择 0 到 3 的加密等级' : null,
@@ -1244,7 +1505,14 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                     style: TextStyle(
                         fontSize: 12,
                         color: Theme.of(context).colorScheme.error))),
-          const Text('由本机打包引擎处理所选等级，结果以实际日志和生成文件为准。',
+          const Text(
+              '由本机打包引擎处理所选等级，结果以实际日志和生成文件为准。'
+              '用 SJBC 容器时建议选「不加密」：.sjbc 自带 AES-256-GCM + HKDF 双层加密，再套一层不会更安全，只会多一层开销；'
+              '其余等级仍可选，表示在容器之外再套一层。',
+              style: TextStyle(fontSize: 12)),
+          // task-124：旧方案（无随机盐/未绑定证书）运行端已不支持 —— 只读短提示，不弹窗
+          const Text('旧产物（无随机盐、未绑定签名证书）无法在本版运行，需用本版重新打包。',
+              key: ValueKey('project-encryptLevel-legacy-note'),
               style: TextStyle(fontSize: 12)),
           const SizedBox(height: 14),
           textField('icon', '应用图标',
@@ -1259,7 +1527,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
           featureChoice('nodejs', 'Node.js 运行库', {
             'auto': '自动按项目决定',
             'enabled': '包含 Node.js 运行库',
-            'disabled': '不包含 Node.js 运行库'
+            'disabled': '不包含 Node.js 运行库（产物少约 1.4 MB）'
           }),
           featureChoice('builtInOCR', '内置 OCR', {
             'disabled': '关闭 OCR',
@@ -1287,8 +1555,11 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
             }
             return null;
           }),
+          // task-86：SJBC 资源**只读**展示（有 sjbc 字段才显示；不可编辑，真值在 project.json）
+          // Lead 修正：sjbc 在 loaded['config']['sjbc'] 下（见 sjbcConfig()），不是 loaded['sjbc']。
+          if (sjbcConfig() != null) sjbcRow(),
           Row(children: [
-            const Expanded(child: Text('打包插件')),
+            const Expanded(child: Text('打包组件')),
             TextButton.icon(
                 onPressed: busy ? null : addPlugin,
                 icon: const Icon(Icons.add, size: 18),
@@ -1297,24 +1568,26 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
           if (plugins.isEmpty)
             const Align(
                 alignment: Alignment.centerLeft,
-                child: Text('未添加插件', style: TextStyle(fontSize: 12))),
+                child: Text('未添加组件', style: TextStyle(fontSize: 12))),
           ...plugins.keys.map((name) => ListTile(
               contentPadding: EdgeInsets.zero,
               title: Text(name),
               trailing: IconButton(
-                  tooltip: '移除插件 $name',
+                  tooltip: '移除组件 $name',
                   icon: const Icon(Icons.close),
                   onPressed: busy
                       ? null
                       : () => setState(
                           () => plugins = {...plugins}..remove(name))))),
-          const Text('插件需要已安装在本机，打包时会包含选中的插件 APK。',
+          const Text('组件需要已安装在本机，打包时会包含选中的组件 APK。',
               style: TextStyle(fontSize: 12))
         ]),
         card('打包优化', [
           ...{
             'unusedResources': '移除未使用资源',
             'removeOpenCv': '移除 OpenCV',
+            // task-103：与 removeOpenCv 同一套 optimization 读写路径；默认不勾（键不在 map 里 ⇒ 不写回）
+            'removeOcr': '移除内建 OCR（产物少约 7.8 MB）',
             'removeAccessibilityService': '移除无障碍服务',
             'obfuscateComponents': '混淆 Android 组件名'
           }.entries.map((entry) => CheckboxListTile(
@@ -1324,17 +1597,29 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
               value: optimization[entry.key] == true,
               onChanged: busy
                   ? null
-                  : (value) => setState(() => optimization = {
-                        ...optimization,
-                        entry.key: value == true
+                  : (value) => setState(() {
+                        final next = {...optimization};
+                        if (entry.key == 'removeOcr' && value != true) {
+                          // task-108：取消勾选 = **删键** ⇒ 保存后 project.json 不会留下 removeOcr（回到「没有该键」的默认态）
+                          next.remove('removeOcr');
+                        } else {
+                          next[entry.key] = value == true;
+                        }
+                        optimization = next;
                       }))),
           const Text('移除 OpenCV 后不能使用相关图像功能；移除无障碍服务后不能使用无障碍自动操作。',
+              style: TextStyle(fontSize: 12)),
+          const Text(
+              '「移除内建 OCR」会剔除 libppocr / libmlkit 的 OCR 库与识别模型：'
+              '产物少约 7.8 MB（未压缩约 17 MB）；'
+              '剔除后脚本里 \$ocr 的可用性会变（调用时会点名提示未随包）。',
               style: TextStyle(fontSize: 12))
         ]),
         card('架构与权限', [
           Text(abiHelper, style: const TextStyle(fontSize: 12)),
           const SizedBox(height: 14),
           DropdownButtonFormField<String>(
+              isExpanded: true,
               key: const ValueKey('project-abi'),
               value: abiChoice,
               decoration: const InputDecoration(
@@ -1347,7 +1632,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                       enabled: entry.key == 'all' ||
                           abiInfo('shipped').isEmpty ||
                           abiInfo('shipped').contains(entry.key),
-                      child: Text(entry.value)))
+                      child: Text(entry.value, maxLines: 1, overflow: TextOverflow.ellipsis)))
                   .toList(),
               validator: (choice) => choice == null
                   ? '请选择 ABI 架构'
@@ -1542,6 +1827,16 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
               onChanged:
                   busy ? null : (value) => setState(() => hideLogs = value)),
           SwitchListTile(
+              key: const ValueKey('project-logBridge'),
+              contentPadding: EdgeInsets.zero,
+              title: const Text('VSCode 日志'),
+              subtitle: const Text(
+                  '打包版允许 VSCode 查看脚本日志（仅日志，默认关闭；打开后打包版会在 9317 端口提供只读日志通道）',
+                  style: TextStyle(fontSize: 12)),
+              value: logBridge,
+              onChanged:
+                  busy ? null : (value) => setState(() => logBridge = value)),
+          SwitchListTile(
               key: const ValueKey('project-stableMode'),
               contentPadding: EdgeInsets.zero,
               title: const Text('稳定模式'),
@@ -1556,6 +1851,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
       child: WillPopScope(
           onWillPop: leave,
           child: Scaffold(
+              backgroundColor: Theme.of(context).colorScheme.surfaceContainerLowest,
               appBar: AppBar(
                   foregroundColor: Theme.of(context).colorScheme.onSurface,
                   systemOverlayStyle: utilitySystemBars(context),
@@ -1571,7 +1867,9 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                   ]),
               body: loaded == null && loading
                   ? const Center(child: CircularProgressIndicator())
-                  : ListView(padding: const EdgeInsets.all(16), children: [
+                  : Align(alignment: Alignment.topCenter,
+                      child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 760),
+                          child: ListView(padding: const EdgeInsets.fromLTRB(16, 8, 16, 24), children: [
                       if (nativeBridge?['detected'] == true)
                         card('第三方 native 库提示', [
                           Text(
@@ -1582,21 +1880,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                                   color: Theme.of(context).colorScheme.error)),
                           const SizedBox(height: 8),
                         ]),
-                      SelectableText(projectPath,
-                          style: const TextStyle(fontSize: 12)),
-                      Padding(
-                          padding: const EdgeInsets.only(top: 4, bottom: 12),
-                          child: Text(
-                              loaded == null
-                                  ? '项目配置尚未读取'
-                                  : dirty
-                                      ? '配置未保存'
-                                      : '配置已保存',
-                              style: TextStyle(
-                                  fontSize: 12,
-                                  color: dirty
-                                      ? Theme.of(context).colorScheme.primary
-                                      : null))),
+                      projectOverview(),
                       if (error != null)
                         card('操作未完成', [
                           SelectableText(error!,
@@ -1615,7 +1899,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                       buildStatus(),
                       if (loaded != null) configuration(),
                       if (loading) const LinearProgressIndicator()
-                    ]),
+                    ]))),
               bottomNavigationBar: loaded == null
                   ? null
                   : SafeArea(
@@ -1624,7 +1908,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                           radius: 0,
                           blur: false,
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 8),
+                              horizontal: 16, vertical: 12),
                           child:
                               Column(mainAxisSize: MainAxisSize.min, children: [
                             if (running)
@@ -1634,18 +1918,26 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                                       style: TextStyle(fontSize: 12))),
                             Row(children: [
                               Expanded(
-                                  child: OutlinedButton(
+                                  child: OutlinedButton.icon(
+                                      icon: const Icon(Icons.save_outlined, size: 18),
+                                      style: OutlinedButton.styleFrom(
+                                          minimumSize: const Size(0, 48),
+                                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13))),
                                       onPressed:
                                           busy || running ? null : () => save(),
-                                      child: Text(saving && !submitting
+                                      label: Text(saving && !submitting
                                           ? '正在保存…'
                                           : '保存配置'))),
                               const SizedBox(width: 10),
                               Expanded(
-                                  child: ElevatedButton(
+                                  child: ElevatedButton.icon(
+                                      icon: const Icon(Icons.android_rounded, size: 19),
+                                      style: ElevatedButton.styleFrom(
+                                          elevation: 0, minimumSize: const Size(0, 48),
+                                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13))),
                                       onPressed:
                                           busy || running ? null : buildProject,
-                                      child: Text(submitting
+                                      label: Text(submitting
                                           ? '正在提交…'
                                           : job?['status'] == 'failed'
                                               ? '保存并重试'

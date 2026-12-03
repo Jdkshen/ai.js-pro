@@ -40,6 +40,10 @@ public final class Node24Prelude {
     /**
      * task-146：imgui-re 的 Pro 语义模块（独立于 prelude.js，加载即 __ajsRegisterModule 并合并旧对象）。
      * 数组顺序即生产加载顺序；zip/ocr 放在最后，不改变已有模块的注册顺序。
+     *
+     * <p>task-139（报告 P0-3）：{@code node24/modules/images.js} 在 media 之后加载，注册 Auto.js/QuickJS
+     * 语义的同步 {@code images} 门面（read/captureScreen/clip/pixel/findColor/findMultiColors）。
+     * 它只转发 prelude 的 kind:"image"/"projection" 宿主协议，不复制图像实现。
      */
     private static final String[] MODULE_ASSETS = {
             "modules/common-color.js",
@@ -48,6 +52,7 @@ public final class Node24Prelude {
             "node24/modules/zip.js",
             "node24/modules/ocr.js",
             "node24/modules/media.js",
+            "node24/modules/images.js",
             "node24/modules/plugins.js",
             "node24/modules/root_automator.js",
             "node24/modules/console.js",

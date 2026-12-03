@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "id": "poc",
+  "version": "1.0.0",
+  "entry": {
+    "method": "loadDefault",
+    "dex": "dex/classes.dex",
+    "class": "com.aijspro.poc.ComponentEntry",
+    "ping": "ping",
+    "nativePing": "nativePing"
+  },
+  "native": {
+    "load": "component",
+    "abi": "arm64-v8a",
+    "libraries": ["libpoc.so"]
+  }
+}

@@ -12,7 +12,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 
-/** Dedicated :inspector renderer. It never reaches the main process's AutoJs singleton. */
+/** Dedicated :inspector renderer. It never reaches the main process's AI.js Pro singleton. */
 public final class InspectorHostService extends FloatyService {
     private static final String TAG = "InspectorRenderer";
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -76,10 +76,14 @@ public final class InspectorHostService extends FloatyService {
             loading = io.submit(() -> {
                 try {
                     InspectorSnapshotTransport.Payload snapshot = InspectorSnapshotTransport.read(this, token);
+                    // Detached snapshots have no UI dependencies. Index their nodes alongside
+                    // deserialization so opening a large tree does not block the renderer frame.
+                    if (Thread.currentThread().isInterrupted()) return;
+                    InspectorSession session = new InspectorSession(snapshot.root, snapshot.windows);
+                    if (Thread.currentThread().isInterrupted()) return;
                     MAIN.post(() -> {
                         if (destroying || requestGeneration != generation || !sessionOwner.equals(owner)) return;
                         try {
-                            InspectorSession session = new InspectorSession(snapshot.root, snapshot.windows);
                             InspectorFloatyWindow next = snapshot.hierarchy
                                     ? new LayoutHierarchyFloatyWindow(session) : new LayoutBoundsFloatyWindow(session);
                             replaceWindow(next);
@@ -88,7 +92,7 @@ public final class InspectorHostService extends FloatyService {
                         } catch (RuntimeException error) { fail(error.getClass().getSimpleName()); }
                     });
                 } catch (IOException | RuntimeException error) {
-                    MAIN.post(() -> { if (requestGeneration == generation && sessionOwner.equals(owner)) fail(error.getMessage()); });
+                    MAIN.post(() -> { if (!destroying && requestGeneration == generation && sessionOwner.equals(owner)) fail(error.getMessage()); });
                 } finally { InspectorSnapshotTransport.discard(this, token); }
             });
         } catch (RejectedExecutionException busy) { fail("上次布局仍在清理，请重新打开"); }

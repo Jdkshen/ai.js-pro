@@ -19,6 +19,22 @@ data class UiBounds(val left: Int, val top: Int, val right: Int, val bottom: Int
     val centerX: Int get() = left + width / 2
     val centerY: Int get() = top + height / 2
 
+    /** 中心点 clamp 到 [0,maxX]/[0,maxY]；用于「节点被滚出屏幕导致 bounds 越界」的情况。 */
+    fun clampedCenterX(maxX: Int): Int = centerX.coerceIn(0, maxOf(0, maxX))
+    fun clampedCenterY(maxY: Int): Int = centerY.coerceIn(0, maxOf(0, maxY))
+
+    /**
+     * 与屏幕矩形求交（.4 实测问题 4：滚动列表里的节点 bounds 可能出现负高度/越界，
+     * 如 [52,535][1228,-1163]；归一化后中心点会落在屏幕外，点不到）。
+     * 返回 null 表示**完全不可见**（与屏幕无交集）⇒ 调用方应明确失败而不是盲点。
+     */
+    fun intersectClip(maxX: Int, maxY: Int): UiBounds? {
+        val l = left.coerceIn(0, maxX); val t = top.coerceIn(0, maxY)
+        val r = right.coerceIn(0, maxX); val b = bottom.coerceIn(0, maxY)
+        if (r <= l || b <= t) return null
+        return UiBounds(l, t, r, b)
+    }
+
     override fun toString(): String = "[$left,$top][$right,$bottom]"
 }
 

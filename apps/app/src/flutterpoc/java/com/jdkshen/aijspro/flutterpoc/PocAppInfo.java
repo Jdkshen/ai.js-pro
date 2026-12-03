@@ -101,9 +101,12 @@ final class PocAppInfo {
             if (!url.isEmpty() && !url.startsWith("http://") && !url.startsWith("https://")) {
                 throw new IOException("更新源需要 http(s) 地址");
             }
-            Pref.setPrefString(activity.getString(R.string.key_update_source_url), url);
+            com.jdkshen.aijspro.network.UpdateSourceSettings.setCustomUrl(activity, url);
         }
-        return new JSONObject().put("url", VersionService.updateSourceUrl(activity));
+        return new JSONObject().put("url", VersionService.updateSourceUrl(activity))
+                .put("defaultSource", com.jdkshen.aijspro.network.GitHubUpdateProxy.UPDATE_SOURCE)
+                .put("sources", new org.json.JSONArray(VersionService.updateSourceUrls(activity)))
+                .put("mode", "parallel");
     }
 
     /** 问题反馈：用系统浏览器打开仓库 issues 页（my_github + "/issues"）。 */

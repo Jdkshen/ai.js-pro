@@ -4,8 +4,10 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.util.AttributeSet;
+import android.util.DisplayMetrics;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.widget.AdapterView;
@@ -14,16 +16,21 @@ import android.widget.ListView;
 import android.widget.TextView;
 
 import com.jdkshen.aijspro.R;
+import com.jdkshen.aijspro.ui.floating.FloatingUiStyle;
 import com.stardust.view.accessibility.NodeInfo;
 import com.stardust.util.ViewUtil;
 import com.jdkshen.aijspro.ui.widget.LevelBeamView;
 
 import java.util.Collections;
+import java.util.ArrayDeque;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Set;
 import java.util.Stack;
+import java.util.function.Consumer;
 
 import pl.openrnd.multilevellistview.ItemInfo;
 import pl.openrnd.multilevellistview.MultiLevelListAdapter;
@@ -66,9 +73,13 @@ public class LayoutHierarchyView extends MultiLevelListView {
     private Drawable mOriginalBackground;
 
     private boolean mShowClickedNodeBounds;
-    private int mClickedColor = 0x99b2b3b7;
+    private int mClickedColor = Color.TRANSPARENT;
     private NodeInfo mRootNode;
     private Set<NodeInfo> mInitiallyExpandedNodes = new HashSet<>();
+    private int mViewportWidth;
+    private Consumer<TreeWidthSpec> mOnWidthMeasurementRequested;
+    private TreeWidthSpec mRequestedWidthSpec, mCachedWidthSpec;
+    private int mCachedTreeWidth;
 
     public LayoutHierarchyView(Context context) {
         super(context);
@@ -94,7 +105,7 @@ public class LayoutHierarchyView extends MultiLevelListView {
     }
 
     private void init() {
-        palette = com.jdkshen.aijspro.theme.AppThemeRepository.get(getContext()).getPalette();
+        palette = FloatingUiStyle.palette(getContext());
         mClickedColor = palette.accentMuted;
         mAdapter = new Adapter();
         setAdapter(mAdapter);
@@ -136,11 +147,14 @@ public class LayoutHierarchyView extends MultiLevelListView {
     }
 
     public void setRootNode(NodeInfo rootNodeInfo) {
+        if (mRootNode != rootNodeInfo) mCachedWidthSpec = null;
+        mRequestedWidthSpec = null;
         mRootNode = rootNodeInfo;
         mAdapter.setDataItems(Collections.singletonList(rootNodeInfo));
         mClickedNodeInfo = null;
         mClickedView = null;
         mInitiallyExpandedNodes.clear();
+        requestLayout();
         invalidate();
     }
 
@@ -154,6 +168,126 @@ public class LayoutHierarchyView extends MultiLevelListView {
         if (View.MeasureSpec.getMode(widthMeasureSpec) == View.MeasureSpec.UNSPECIFIED)
             widthMeasureSpec = View.MeasureSpec.makeMeasureSpec(getMinimumWidth(), View.MeasureSpec.EXACTLY);
         super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+        requestTreeWidth();
+    }
+
+    void setViewportWidth(int width) {
+        if (width <= 0 || width == mViewportWidth) return;
+        mViewportWidth = width;
+        requestLayout();
+    }
+
+    void setOnWidthMeasurementRequested(Consumer<TreeWidthSpec> listener) {
+        mOnWidthMeasurementRequested = listener;
+    }
+
+    private void requestTreeWidth() {
+        if (mRootNode == null || mViewportWidth <= 0 || mOnWidthMeasurementRequested == null) return;
+        ListView list = (ListView) getChildAt(0);
+        View row = list.getChildAt(0);
+        // A first measure may precede ListView attaching its first row. Inflating one row
+        // still captures themed fonts/sp sizes without inspecting the rest of the tree.
+        if (row == null) row = LayoutInflater.from(getContext()).inflate(R.layout.layout_hierarchy_view_item, list, false);
+        TextView name = row.findViewById(R.id.dataItemName);
+        TextView detail = row.findViewById(R.id.dataItemInfo);
+        Paint namePaint = new Paint(name.getPaint());
+        // Reserve selected-row width too; selecting a bold row must not rescan the tree.
+        namePaint.setTypeface(Typeface.create(namePaint.getTypeface(), Typeface.BOLD));
+        TreeWidthSpec spec = new TreeWidthSpec(mRootNode, mViewportWidth,
+                getResources().getDisplayMetrics(), namePaint, detail.getPaint());
+        if (spec.sameMeasurement(mRequestedWidthSpec)) return;
+        mRequestedWidthSpec = spec;
+        mOnWidthMeasurementRequested.accept(spec);
+    }
+
+    boolean isCurrentWidthSpec(TreeWidthSpec spec) {
+        return mRootNode == spec.root && spec.sameMeasurement(mRequestedWidthSpec);
+    }
+
+    int cachedTreeWidth(TreeWidthSpec spec) {
+        return spec.sameMeasurement(mCachedWidthSpec) ? mCachedTreeWidth : -1;
+    }
+
+    boolean cacheTreeWidth(TreeWidthSpec spec, int width) {
+        if (!isCurrentWidthSpec(spec)) return false;
+        mCachedWidthSpec = spec;
+        mCachedTreeWidth = Math.max(spec.viewportWidth, Math.min(spec.maximumWidth, width));
+        return true;
+    }
+
+    /** Immutable snapshot of row typography and tree identity, safe to measure off-thread. */
+    static final class TreeWidthSpec {
+        final NodeInfo root;
+        final int viewportWidth, maximumWidth;
+        private final float density, scaledDensity;
+        private final Paint namePaint, detailPaint;
+        private final PaintStyle nameStyle, detailStyle;
+
+        TreeWidthSpec(NodeInfo root, int viewportWidth, DisplayMetrics metrics, Paint name, Paint detail) {
+            this.root = root;
+            this.viewportWidth = viewportWidth;
+            density = metrics.density;
+            scaledDensity = metrics.scaledDensity;
+            maximumWidth = Math.max(viewportWidth, Math.round(1600 * density));
+            namePaint = new Paint(name);
+            detailPaint = new Paint(detail);
+            nameStyle = new PaintStyle(namePaint);
+            detailStyle = new PaintStyle(detailPaint);
+        }
+
+        boolean sameMeasurement(TreeWidthSpec other) {
+            return other != null && root == other.root && viewportWidth == other.viewportWidth
+                    && maximumWidth == other.maximumWidth && density == other.density
+                    && scaledDensity == other.scaledDensity && nameStyle.matches(other.nameStyle)
+                    && detailStyle.matches(other.detailStyle);
+        }
+
+        int measure() {
+            float width = viewportWidth;
+            ArrayDeque<NodeInfo> queue = new ArrayDeque<>();
+            IdentityHashMap<NodeInfo, Boolean> seen = new IdentityHashMap<>();
+            queue.add(root);
+            while (!queue.isEmpty() && width < maximumWidth) {
+                if (Thread.currentThread().isInterrupted()) return -1;
+                NodeInfo node = queue.removeFirst();
+                if (seen.put(node, Boolean.TRUE) != null) continue;
+                String name = node.getClassName();
+                float text = Math.max(namePaint.measureText(name == null ? "" : name),
+                        detailPaint.measureText(rowDetail(node)));
+                width = Math.max(width, text + (32 + (Math.max(0, node.getDepth()) + 1f) * 8) * density);
+                if (width >= maximumWidth) return maximumWidth;
+                for (NodeInfo child : node.getChildren()) if (child != null) queue.addLast(child);
+            }
+            return Math.min(maximumWidth, (int) Math.ceil(width));
+        }
+    }
+
+    private static final class PaintStyle {
+        private final int flags, hinting;
+        private final float size, scale, skew, spacing;
+        private final Typeface typeface;
+        private final Object locales;
+        private final String features, variations;
+        private final boolean elegant;
+
+        PaintStyle(Paint paint) {
+            flags = paint.getFlags(); hinting = paint.getHinting();
+            size = paint.getTextSize(); scale = paint.getTextScaleX();
+            skew = paint.getTextSkewX(); spacing = paint.getLetterSpacing();
+            typeface = paint.getTypeface();
+            locales = android.os.Build.VERSION.SDK_INT >= 24 ? paint.getTextLocales() : paint.getTextLocale();
+            features = paint.getFontFeatureSettings();
+            variations = android.os.Build.VERSION.SDK_INT >= 26 ? paint.getFontVariationSettings() : null;
+            elegant = paint.isElegantTextHeight();
+        }
+
+        boolean matches(PaintStyle other) {
+            return flags == other.flags && hinting == other.hinting && size == other.size
+                    && scale == other.scale && skew == other.skew && spacing == other.spacing
+                    && elegant == other.elegant && Objects.equals(typeface, other.typeface)
+                    && Objects.equals(locales, other.locales) && Objects.equals(features, other.features)
+                    && Objects.equals(variations, other.variations);
+        }
     }
 
     @Override
@@ -269,7 +403,10 @@ public class LayoutHierarchyView extends MultiLevelListView {
             }
 
             viewHolder.nameView.setText(nodeInfo.getClassName());
-            viewHolder.nameView.setTextColor(nodeInfo.getChildren().isEmpty() ? palette.textPrimary : palette.accent);
+            viewHolder.nameView.setTextColor(nodeInfo.getChildren().isEmpty() ? palette.textPrimary
+                    : FloatingUiStyle.textAccent(palette.accent, palette.surfacePrimary));
+            viewHolder.nameView.setTypeface(null, nodeInfo == mClickedNodeInfo
+                    ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
             viewHolder.nodeInfo = nodeInfo;
             viewHolder.infoView.setText(rowDetail(nodeInfo));
             viewHolder.infoView.setTextColor(palette.textSecondary);

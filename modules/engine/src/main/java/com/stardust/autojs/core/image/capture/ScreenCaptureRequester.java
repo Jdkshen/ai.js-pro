@@ -85,17 +85,14 @@ public interface ScreenCaptureRequester {
         public void request() {
             MediaProjectionManager manager = (MediaProjectionManager)
                     mActivity.getSystemService(Context.MEDIA_PROJECTION_SERVICE);
-            // 自动化必须拿整屏：单应用模式切换 App 后会黑帧（真机实测），
-            // API 34+ 明确请求 defaultDisplay 范围，避免用户/自动授权误选单应用。
+            // Let the user choose one app or the entire display on systems that support it.
             Intent intent = ScreenCaptureIntents.create(manager);
-            // 自动化场景：系统「共享屏幕」授权条自动点掉（只命中已知文案才点）。
-            ScreenCaptureAutoConsent.arm();
+            // The system dialog stays visible until the user confirms or cancels.
             mActivity.startActivityForResult(intent, REQUEST_CODE_MEDIA_PROJECTION);
         }
 
         @Override
         public void onActivityResult(int requestCode, int resultCode, Intent data) {
-            ScreenCaptureAutoConsent.disarm();
             mMediator.removeDelegate(this);
             onResult(resultCode, data);
         }

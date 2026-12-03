@@ -118,7 +118,7 @@ function lerpAt(resp, position) {
 function windowMax(resp, position, winPx) {
     let best = 0;
     for (let d = -winPx; d <= winPx; d += resp.step) {
-        const value = responseAt(resp, position + d);
+        let value = responseAt(resp, position + d);
         if (value > best) {
             best = value;
         }
@@ -202,7 +202,7 @@ function combScore(resp, count, origin, step, options) {
     const acc = accumulator(drop);
     const perLine = new Array(count);
     for (let k = 0; k < count; k++) {
-        const value = windowMax(resp, origin + k * step, win);
+        let value = windowMax(resp, origin + k * step, win);
         perLine[k] = value;
         acc.push(value);
     }
@@ -222,7 +222,7 @@ function scoreInterp(resp, count, origin, step, options) {
     const acc = accumulator(drop);
     const values = new Array(count);
     for (let k = 0; k < count; k++) {
-        const value = lerpAt(resp, origin + k * step);
+        let value = lerpAt(resp, origin + k * step);
         values[k] = value;
         acc.push(value);
     }
@@ -337,13 +337,13 @@ function combFit(resp, count, options) {
     }
 
     for (let step = stepMin; step <= stepMax + 1e-9; step += stepInc) {
-        const span = (count - 1) * step;
+        let span = (count - 1) * step;
         let oMin = Math.max(resp.from - step * 0.6, boundsMin - 2);
         let oMax = Math.min(resp.to + step * 0.6 - span, boundsMax + 2 - span);
         if (firstStrong >= 0) {
             // 强区夹逼：笵子（第 0 条线）最多比第一条强线早 2.5 格，最后一条线同理
-            const firstPos = resp.from + firstStrong * resp.step;
-            const lastPos = resp.from + lastStrong * resp.step;
+            let firstPos = resp.from + firstStrong * resp.step;
+            let lastPos = resp.from + lastStrong * resp.step;
             oMin = Math.max(oMin, firstPos - step * 2.5);
             oMax = Math.min(oMax, lastPos + step * 2.5 - span);
         }
@@ -364,12 +364,12 @@ function combFit(resp, count, options) {
     //   ② 平顶中心化：把插值评分「不低于极值 99%」的连续区间取中点（否则会停在平台边缘）。
     const inc = opts.refineInc == null ? DEFAULTS.refineInc : opts.refineInc;
     // 细扫范围要把「粗扫的两个粒度」都盖住：origin ±originStep、step ±stepInc
-    const span = settings.sampleWindow + resp.step + originStep + 2;
+    const originSpan = settings.sampleWindow + resp.step + originStep + 2;
     const stepSpan = stepInc + 2;
     let fine = null;
     for (let step = best.step - stepSpan; step <= best.step + stepSpan + 1e-9; step += inc / 2) {
-        for (let origin = best.origin - span; origin <= best.origin + span + 1e-9; origin += inc) {
-            const value = scoreInterp(resp, count, origin, step, settings);
+        for (let origin = best.origin - originSpan; origin <= best.origin + originSpan + 1e-9; origin += inc) {
+            let value = scoreInterp(resp, count, origin, step, settings);
             evaluations += 1;
             if (fine === null || value > fine.value) {
                 fine = { origin: origin, step: step, value: value };
@@ -435,10 +435,10 @@ function buildResponse(host, image, axis, band, options) {
                 continue;
             }
         }
-        const region = { x: rx, y: ry, width: rw, height: rh };
+        let region = { x: rx, y: ry, width: rw, height: rh };
         let count = 0;
         for (let r = 0; r < refs.length; r++) {
-            const got = host.countColor(image, refs[r].color, { region: region, threshold: refs[r].threshold });
+            let got = host.countColor(image, refs[r].color, { region: region, threshold: refs[r].threshold });
             calls += 1;
             if (got == null) {
                 return null;   // 宿主没有找色能力（旧引擎）⇒ 调用方回退旧路
@@ -469,7 +469,7 @@ function buildResponse(host, image, axis, band, options) {
 function detect(host, image, options) {
     const opts = options || {};
     const merged = {};
-    for (const key in DEFAULTS) {
+    for (let key in DEFAULTS) {
         merged[key] = (opts[key] === undefined) ? DEFAULTS[key] : opts[key];
     }
     merged.orientation = opts.orientation || "RED_BOTTOM";

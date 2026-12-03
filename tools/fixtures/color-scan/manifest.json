@@ -1,0 +1,87 @@
+{
+  "schema": 1,
+  "purpose": "Phone-only deterministic complete-API color scan validation and timing; no screenshot/network/device actions performed by generator",
+  "files": [
+    {
+      "engine": "rhino",
+      "file": "rhino-color-bench.js",
+      "mcpTool": "run_script",
+      "arguments": {
+        "engine": "rhino",
+        "source": "<entire UTF-8 contents of this file>",
+        "wait": true,
+        "timeoutSeconds": 180
+      },
+      "resultPrefix": "COLOR_BENCH_RESULT ",
+      "selfContained": true,
+      "sourceFile": "rhino-color-bench.js"
+    },
+    {
+      "engine": "quickjs",
+      "file": "quickjs-color-bench.js",
+      "mcpTool": "run_script",
+      "arguments": {
+        "engine": "quickjs",
+        "source": "<entire UTF-8 contents of this file>",
+        "wait": true,
+        "timeoutSeconds": 180
+      },
+      "resultPrefix": "COLOR_BENCH_RESULT ",
+      "selfContained": true,
+      "sourceFile": "quickjs-color-bench.js"
+    },
+    {
+      "engine": "nodejs",
+      "file": "nodejs-color-bench.js",
+      "mcpTool": "run_script",
+      "arguments": {
+        "engine": "nodejs",
+        "source": "<entire UTF-8 contents of this file>",
+        "wait": true,
+        "timeoutSeconds": 180
+      },
+      "resultPrefix": "COLOR_BENCH_RESULT ",
+      "selfContained": true,
+      "sourceFile": "nodejs-color-bench.js"
+    }
+  ],
+  "warmup": 6,
+  "samples": 31,
+  "bitmap": {
+    "width": 1920,
+    "height": 1080,
+    "anchors": [
+      [
+        320,
+        240
+      ],
+      [
+        1600,
+        900
+      ]
+    ],
+    "secondAnchorToleranceDelta": 4
+  },
+  "notes": [
+    "All file writes stay in the app private cache and are deleted in finally.",
+    "Median/p95 include bridge/readback/result allocation, excluding Bitmap/PNG setup.",
+    "Node original image-module Promise variants are timed separately.",
+    "NativeSearch.isNativeAvailable must be true; false is a failed check.",
+    "QuickJS fast-capture non-unit frame scaling is explicitly outside this no-capture fixture.",
+    "Fresh runtime per engine recommended; serialize runs and wait for each completion."
+  ],
+  "knownCompatibility": [
+    {
+      "engine": "rhino",
+      "subject": "Numeric overload choice for Bitmap.eraseColor(int) vs Bitmap.eraseColor(long)",
+      "observed": "Bare JS number and boxed Integer both selected the long/ColorLong overload. K40 dev1616 produced getPixel(0,0)=40545454 rather than ff304050; explicit eraseColor(int) produced ff304050.",
+      "workaround": "bitmap['eraseColor(int)'](0xff304050 | 0)",
+      "fixtureGuard": "All three fixtures now require actual Bitmap.getPixel(0,0)==0xff304050 before searches. Search assertions remain unchanged.",
+      "evidence": [
+        ".artifacts/fix-20261117/rhino-erase-probe.json",
+        ".artifacts/fix-20261117/rhino-erase-explicit-probe.json"
+      ],
+      "scope": "Fixture construction issue and known Rhino overloaded-Java API caveat; no production bridge or color search change was made."
+    }
+  ]
+}

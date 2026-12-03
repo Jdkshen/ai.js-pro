@@ -1,18 +1,79 @@
 package org.autojs.source.engine.android;
 
 import android.content.Context;
+import android.preference.PreferenceManager;
+import android.util.Log;
+import com.stardust.autojs.core.pref.MultiProcessPrefs;
 import java.io.*;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import org.json.JSONObject;
 
 /** Lazily extracts the bundled Node/npm shell tools. No runtime download. */
 public final class Node24Tools {
+    public static final String NPM_REGISTRY_KEY = "key_npm_registry";
+    private static final String NPM_REGISTRY_STORE_KEY = "node24.npm.registry";
+    private static final String DEFAULT_REGISTRY = "default";
     private static final String ASSETS = "node24/tools/";
+    private static final Pattern HOST_WITHOUT_SCHEME = Pattern.compile(
+            "(?i)(?:localhost|[a-z0-9-]+(?:\\.[a-z0-9-]+)+|\\[[0-9a-f:.]+\\])(?::[0-9]+)?(?:/.*)?");
     private static String prepared;
     private Node24Tools() { }
+
+    /** Empty selects npm's own default configuration. */
+    public static String normalizeNpmRegistry(String value) {
+        String text = value == null ? "" : value.trim();
+        if (text.isEmpty()) return "";
+        // The old settings field suggested a hostname without a scheme.
+        if (HOST_WITHOUT_SCHEME.matcher(text).matches()) text = "https://" + text;
+        final URI uri;
+        try {
+            uri = new URI(text);
+        } catch (URISyntaxException invalid) {
+            throw new IllegalArgumentException("请输入完整的 HTTP 或 HTTPS npm 镜像地址");
+        }
+        String scheme = uri.getScheme();
+        if (!("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))
+                || uri.getHost() == null || uri.getRawAuthority().endsWith(":")
+                || uri.getPort() == 0 || uri.getPort() > 65535
+                || uri.getRawUserInfo() != null || uri.getRawQuery() != null
+                || uri.getRawFragment() != null) {
+            throw new IllegalArgumentException("请输入完整的 HTTP 或 HTTPS npm 镜像地址，地址不能含用户名、密码、查询参数或片段");
+        }
+        String url = uri.toASCIIString();
+        return url.endsWith("/") ? url : url + "/";
+    }
+
+    public static String npmRegistry(Context context) {
+        try {
+            String stored = MultiProcessPrefs.prefs(context).string(NPM_REGISTRY_STORE_KEY);
+            if (stored != null) return DEFAULT_REGISTRY.equals(stored) ? "" : normalizeNpmRegistry(stored);
+            // The previous UI only saved this value to the default preferences XML.
+            return normalizeNpmRegistry(PreferenceManager.getDefaultSharedPreferences(context)
+                    .getString(NPM_REGISTRY_KEY, ""));
+        } catch (IllegalArgumentException | ClassCastException invalid) {
+            return "";
+        } catch (Exception failure) {
+            Log.w("Node24Tools", "Could not read npm registry", failure);
+            return "";
+        }
+    }
+
+    public static void setNpmRegistry(Context context, String value) {
+        String registry = normalizeNpmRegistry(value);
+        // An empty value removes a store entry. Keep an explicit default so a warm
+        // Node process cannot restore the old URL from its cached preferences XML.
+        MultiProcessPrefs.prefs(context).put(NPM_REGISTRY_STORE_KEY,
+                registry.isEmpty() ? DEFAULT_REGISTRY : registry);
+        PreferenceManager.getDefaultSharedPreferences(context).edit()
+                .putString(NPM_REGISTRY_KEY, registry).apply();
+    }
+
     public static synchronized String prepare(Context context) throws Exception {
         if (prepared != null) return prepared;
         JSONObject pin;
