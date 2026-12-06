@@ -3,11 +3,8 @@ package com.jdkshen.aijspro.privilege;
 import org.junit.Assume;
 import org.junit.Test;
 
-import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
-import java.util.Collections;
-import java.util.Enumeration;
 
 import static org.junit.Assert.fail;
 
@@ -20,21 +17,11 @@ public class InternalAdbControllerTest {
     }
 
     @Test public void acceptsAnAssignedNumericInterfaceAddress() throws Exception {
-        String assigned = null;
-        Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
-        if (interfaces != null) {
-            outer: for (NetworkInterface nic : Collections.list(interfaces)) {
-                for (InetAddress address : Collections.list(nic.getInetAddresses())) {
-                    if (address instanceof Inet4Address && !address.isLoopbackAddress()
-                            && !address.isAnyLocalAddress() && !address.isMulticastAddress()) {
-                        assigned = address.getHostAddress();
-                        break outer;
-                    }
-                }
-            }
+        InternalAdbNetworkInfo local = InternalAdbNetworkInfo.read();
+        Assume.assumeFalse("This JVM has no active non-loopback address", local.addresses.isEmpty());
+        for (InternalAdbNetworkInfo.Address address : local.addresses) {
+            InternalAdbController.requireLocalHost(address.literal());
         }
-        Assume.assumeTrue("This JVM has no assigned non-loopback IPv4 address", assigned != null);
-        InternalAdbController.requireLocalHost(assigned);
     }
 
     @Test public void rejectsAnotherHostsNumericAddress() throws Exception {
