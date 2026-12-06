@@ -2,6 +2,7 @@ package com.jdkshen.aijspro.mcp
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import android.preference.PreferenceManager
 import android.util.DisplayMetrics
 import android.view.WindowManager
@@ -250,7 +251,7 @@ internal object McpCoordinateTools {
         val appMetrics = context.resources.displayMetrics
         val app = Size(appMetrics.widthPixels, appMetrics.heightPixels)
         val rotation = runCatching { @Suppress("DEPRECATION") wm.defaultDisplay.rotation }.getOrDefault(0)
-        val screenshot = if (measureScreenshot) {
+        val screenshot = if (measureScreenshot && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             runCatching {
                 val shot = com.stardust.autojs.core.image.capture.AccessibilityScreenCapturer().capture(3000)
                 try { Size(shot.width, shot.height) } finally { shot.recycle() }

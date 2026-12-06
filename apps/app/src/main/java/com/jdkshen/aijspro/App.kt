@@ -1,7 +1,6 @@
 package com.jdkshen.aijspro
 
 import android.annotation.SuppressLint
-import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -23,6 +22,7 @@ import com.stardust.autojs.ScriptEngineService
 import com.stardust.autojs.core.ui.inflater.ImageLoader
 import com.stardust.autojs.core.ui.inflater.util.Drawables
 import com.stardust.autojs.core.opencv.OpenCVHelper
+import com.stardust.autojs.execution.ScriptProcessIdentity
 import com.stardust.theme.ThemeColor
 import com.tencent.bugly.Bugly
 import com.tencent.bugly.crashreport.CrashReport
@@ -51,7 +51,7 @@ class App : MultiDexApplication() {
         // Shizuku 的 UserService（:vd）本身就是 shell 身份的服务进程，再跑一遍客户端初始化没必要，
         // 而且它在那个进程里可能抛异常 —— 一旦从 attachBaseContext 逃出去，makeApplication 失败，
         // Shizuku 会直接 System.exit(1)，服务永远回连不上（真机表现：客户端 8 秒后 VD_BIND_TIMEOUT）。
-        val processName = runCatching { getProcessName() }.getOrNull()
+        val processName = currentProcessName()
         val isVdProcess = processName != null && processName.endsWith(":vd")
         if (!isVdProcess) {
             // Shizuku delivers its binder only to the provider's process. Enable the SDK's
@@ -64,8 +64,7 @@ class App : MultiDexApplication() {
         // QuickJS :script and Node :node24. Keep the main process's existing data.
         try {
             if (android.os.Build.VERSION.SDK_INT >= 28) {
-                // :vd 进程里 getProcessName() 可能返回 null（真机实测）⇒ 直接用包名兜底，
-                // 绝不能让它抛（Kotlin 会把非空声明编译成 Intrinsics.checkNotNull）。
+                // 进程名读取失败时使用包名兜底，避免 attachBaseContext 中断。
                 val process = processName ?: base.packageName
                 if (process != base.packageName) {
                     android.webkit.WebView.setDataDirectorySuffix(process.replace(':', '_'))
@@ -81,8 +80,8 @@ class App : MultiDexApplication() {
         GlobalAppContext.set(this)
         // :vd 是 Shizuku 起的虚拟屏服务进程：只需要 GlobalAppContext（VdHost.serviceArgs 用），
         // 引擎/Flutter/日志/图片库一律不初始化，避免把 shell 进程拖重或抛异常。
-        val vdProcess = runCatching { getProcessName() }.getOrNull()
-        if (vdProcess != null && vdProcess.endsWith(":vd")) {
+        val processName = currentProcessName()
+        if (processName?.endsWith(":vd") == true) {
             instance = WeakReference(this)
             android.util.Log.i("App", ":vd 进程：跳过主进程初始化")
             return
@@ -93,7 +92,7 @@ class App : MultiDexApplication() {
         // 预热虚拟屏服务：Shizuku 首次冷启动要 >45 秒（fork shell 进程 + 加载 113MB APK 的 dex），
         // 提前在 App 启动后拉起，用户点 pip/vdstart 时只剩 12ms 级。失败无害。
         // §4.17.3：只在主进程预热（:script / :tools 里 Shizuku binder 投递不到，绑不上 UserService）
-        if (runCatching { getProcessName() }.getOrNull() == packageName) {
+        if (processName == packageName) {
             runCatching { com.jdkshen.aijspro.vd.VdHost.prewarm() }
             // §4.20.3：首次 attach 原来靠「3 次 × 3s 硬重试」，用户会看到 6~9 秒黑屏。
             // 正确做法是监听 Shizuku binder 到达就立刻预热（binder 来得比固定轮询早）。
@@ -139,6 +138,9 @@ class App : MultiDexApplication() {
         // 但脚本不会自己跑（面板窗口消失）——这里补上自动重拉，见 ExternalRunResume。
         com.jdkshen.aijspro.external.ExternalRunResume.resumeIfNeeded(this)
     }
+
+    private fun currentProcessName(): String? =
+        runCatching { ScriptProcessIdentity.name().takeIf { it.isNotEmpty() } }.getOrNull()
 
     private fun setUpStaticsTool() {
         if (BuildConfig.DEBUG)

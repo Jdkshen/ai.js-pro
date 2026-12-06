@@ -5,7 +5,7 @@ AI.js Pro 是 Android 上的 JavaScript 自动化开发工具，支持 Rhino、Q
 | 入口 | 说明 |
 | --- | --- |
 | [使用文档](docs/README.md) | 入门、三引擎 API、Node UI、MCP 和开发指南 |
-| [更新日志](CHANGELOG.md) | 当前源码基线为 `dev-1693` |
+| [更新日志](CHANGELOG.md) | 当前源码基线为 `dev-1694` |
 | [GitHub Releases](https://github.com/Jdkshen/ai.js-pro/releases/latest) | 公开 APK 下载，版本以发布页为准 |
 
 ## 能做什么

@@ -1,5 +1,7 @@
 package com.jdkshen.aijspro.mcp
 
+import android.Manifest
+import android.content.pm.PackageManager
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.stardust.autojs.runtime.api.ShizukuShell
@@ -171,10 +173,12 @@ object McpVdTool {
                 }
             }
             // 修法 B（§4.6.5）：应用在后台时，系统会在 0.55 秒后 STOP 掉刚拉起的 Activity ⇒ 进不了 PiP。
-            // targetSdk 28 上 getRunningTasks + moveTaskToFront 仍可用，先把自己的任务提到前台。
+            // 已有任务调度权限时先把本应用的任务提到前台，其余情况直接启动小窗 Activity。
             try {
                 val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
-                if (am != null) {
+                if (am != null &&
+                    context.checkSelfPermission(Manifest.permission.REORDER_TASKS) == PackageManager.PERMISSION_GRANTED
+                ) {
                     @Suppress("DEPRECATION")
                     val tasks = am.getRunningTasks(10)
                     for (task in tasks) {

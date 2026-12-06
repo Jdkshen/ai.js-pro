@@ -1046,7 +1046,8 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
             Rect bounds = new Rect(metrics.getBounds());
             android.graphics.Insets insets = metrics.getWindowInsets().getInsetsIgnoringVisibility(
                     WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            bounds.inset(insets.left, insets.top, insets.right, insets.bottom);
+            bounds.set(bounds.left + insets.left, bounds.top + insets.top,
+                    bounds.right - insets.right, bounds.bottom - insets.bottom);
             return bounds;
         }
         Rect bounds = new Rect();

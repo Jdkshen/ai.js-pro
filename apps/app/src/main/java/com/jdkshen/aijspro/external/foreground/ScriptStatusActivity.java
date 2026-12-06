@@ -57,7 +57,7 @@ public final class ScriptStatusActivity extends Activity {
     @Override protected void onPause(){visible=false;++generation;if(styleDialog!=null){styleDialog.dismiss();styleDialog=null;}if(worker!=null)worker.shutdownNow();main.removeCallbacksAndMessages(null);super.onPause();}
 
     private void build(){
-        rowsKey="";LinearLayout content=new LinearLayout(this);content.setOrientation(1);content.setPadding(dp(20),dp(12),dp(20),dp(24));content.setBackgroundColor(palette.surfacePrimary);
+        rowsKey="";LinearLayout content=new LinearLayout(this);content.setOrientation(LinearLayout.VERTICAL);content.setPadding(dp(20),dp(12),dp(20),dp(24));content.setBackgroundColor(palette.surfacePrimary);
         ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.addView(content);setContentView(scroll);
         button(content,"返回",this::finish);
         text(content,"脚本运行状态",24,palette.textPrimary);
@@ -78,14 +78,14 @@ public final class ScriptStatusActivity extends Activity {
         button(content,"复制诊断信息",()->{((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("脚本运行与实况通知诊断",copied));Toast.makeText(this,"诊断已复制",Toast.LENGTH_SHORT).show();});
         stopAll=button(content,"停止全部脚本",()->submit(()->{HostScripts.stopAllScripts(getApplicationContext());RunningScriptNotifications.refresh();}));
         count=text(content,"正在读取任务…",18,palette.textPrimary);
-        rows=new LinearLayout(this);rows.setOrientation(1);content.addView(rows);
+        rows=new LinearLayout(this);rows.setOrientation(LinearLayout.VERTICAL);content.addView(rows);
         text(content,"请在脚本运行期间复制诊断，再回桌面观察实况通知或原子岛。本页属于通知所属应用；可先用无悬浮窗脚本排除展示干扰。样式不适合时可在文字状态与运行进度间对照；进度样式不计算脚本完成百分比。",13,palette.textSecondary);
     }
 
     private void chooseStyle(){
         Dialog dialog=new Dialog(this);
         styleDialog=dialog;dialog.setOnDismissListener(ignored->{if(styleDialog==dialog)styleDialog=null;});
-        LinearLayout choices=new LinearLayout(this);choices.setOrientation(1);choices.setPadding(dp(16),dp(12),dp(16),dp(20));choices.setBackgroundColor(palette.surfacePrimary);
+        LinearLayout choices=new LinearLayout(this);choices.setOrientation(LinearLayout.VERTICAL);choices.setPadding(dp(16),dp(12),dp(16),dp(20));choices.setBackgroundColor(palette.surfacePrimary);
         text(choices,"实况通知样式",20,palette.textPrimary);
         String[] modes={"auto","text","progress"};
         for(String mode:modes)button(choices,NotificationPresentation.styleLabel(mode),()->{

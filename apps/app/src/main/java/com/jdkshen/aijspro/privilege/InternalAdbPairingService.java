@@ -156,7 +156,12 @@ public final class InternalAdbPairingService extends Service {
             // ActivityManager can publish this notification asynchronously after a
             // later notify() update. The first foreground payload must already carry
             // the same usable reply action, including in a fast R8 release startup.
-            startForeground(NOTIFICATION_ID, notification(acceptingInput), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+            Notification foregroundNotification = notification(acceptingInput);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, foregroundNotification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+            } else {
+                startForeground(NOTIFICATION_ID, foregroundNotification);
+            }
             foreground = true;
             replyNotificationPosted = acceptingInput && inputAction != null;
         } catch (RuntimeException failure) {
@@ -462,8 +467,10 @@ public final class InternalAdbPairingService extends Service {
         RemoteInput input = new RemoteInput.Builder(INPUT).setLabel(label).setAllowFreeFormInput(true).build();
         Notification.Action.Builder action = new Notification.Action.Builder(android.R.drawable.ic_menu_edit,
                 InternalAdbPairingPolicy.validPort(inputPort) ? "输入配对码" : "输入端口和配对码", inputPending)
-                .addRemoteInput(input).setAllowGeneratedReplies(false)
-                .setSemanticAction(Notification.Action.SEMANTIC_ACTION_REPLY);
+                .addRemoteInput(input).setAllowGeneratedReplies(false);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            action.setSemanticAction(Notification.Action.SEMANTIC_ACTION_REPLY);
+        }
         if (Build.VERSION.SDK_INT >= 31) action.setAuthenticationRequired(true);
         inputAction = action.build();
         return inputAction;

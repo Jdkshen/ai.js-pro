@@ -162,7 +162,7 @@ final class FloatingGraphicsPanel {
     }
 
     private Bitmap captureFrame() throws IOException {
-        if (AccessibilityScreenCapturer.isAvailable()) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && AccessibilityScreenCapturer.isAvailable()) {
             return new AccessibilityScreenCapturer().capture(CAPTURE_TIMEOUT_MS);
         }
         if (!AccessibilityServiceTool.isAccessibilityServiceEnabled(context)) {

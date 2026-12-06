@@ -2,6 +2,12 @@
 
 这里记录 GitHub 默认分支的源码更新。公开安装包可在 [GitHub Releases](https://github.com/Jdkshen/ai.js-pro/releases) 查看。
 
+## dev-1694 · 2026-12-06
+
+- 修复 Android 8 至 11 上的系统 API 版本检查，覆盖启动、无障碍截图、布局分析和无线调试通知。
+- 修复脚本运行状态页的布局方向常量。画中画在将本应用任务移到前台前检查系统权限。
+- 将 Flutter 桥和打包测试纳入对应源集，修复在 CI 上选中停用网卡导致的 ADB 地址测试失败。
+
 ## dev-1693 · 2026-12-05
 
 - Rhino 调试支持原生 Java 点击、长按监听器和显式 `JavaAdapter`。暂停时延后 `Handler.postDelayed(Runnable)` 回调，继续后按序执行，停止时清理待执行回调。
