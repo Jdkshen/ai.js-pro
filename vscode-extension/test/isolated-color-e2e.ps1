@@ -1,4 +1,4 @@
-#!/usr/bin/env powershell
+﻿#!/usr/bin/env powershell
 # Isolated VS Code color-assistant E2E:
 #   1. install our VSIX into a clean profile
 #   2. env hook auto-connects to the phone (127.0.0.1:19317 via adb forward) and

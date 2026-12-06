@@ -1,4 +1,4 @@
-#!/usr/bin/env powershell
+﻿#!/usr/bin/env powershell
 # Isolated VS Code debug E2E:
 #   1. install our VSIX into a clean profile
 #   2. open a temp workspace containing one JS file
