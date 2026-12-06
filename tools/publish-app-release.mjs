@@ -1,111 +1,221 @@
 #!/usr/bin/env node
-// 把主程序 APK 发布到 GitHub Release（只发资产，不推代码）。
-// 与 upload-plugin-release.mjs 同一约定：token 只需 repo 权限，用完可撤销。
-//
-// 用法（PowerShell）：
-//   $env:GITHUB_TOKEN='<token>'; node tools/publish-app-release.mjs \
-//     --tag dev-1638 --name "FusionIDE dev-1638" --apk .artifacts/updates/AI-js-Pro-Flutter-dev-1638.apk \
-//     --assets ".artifacts/updates/SHA256SUMS,.artifacts/updates/update.json,.artifacts/updates/update-gh-proxy.json" \
-//     --notes-file output/release-notes-dev-1638.md
-//
-// 不传 GITHUB_TOKEN 时回退到 Git Credential Manager（git credential fill）。
-import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
+// 用法：node tools/publish-app-release.mjs --tag dev-1694 --apk <apk> --notes-file <md>
+// 加 --prepare-only 只生成两套清单、校验文件和下载说明。
+import { createReadStream, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { basename } from 'node:path';
+import { basename, join } from 'node:path';
+import { parseArgs } from 'node:util';
 
-const OWNER = 'Jdkshen';
-const REPO = 'ai.js-pro';
-const API = 'https://api.github.com';
+const REPO = 'Jdkshen/ai.js-pro';
+const API = 'https://api.github.com/repos/' + REPO;
+const DOWNLOAD = 'https://github.com/' + REPO + '/releases/download/';
+const PROXY = 'https://gh-proxy.com/';
 
-function arg(name, fallback = '') {
-  const i = process.argv.indexOf('--' + name);
-  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
+function releaseVersion(options, seed) {
+  const { tag } = options;
+  const dev = /^dev-(\d+)$/.exec(tag);
+  const stable = /^v(.+)\+(\d+)$/.exec(tag);
+  const versionCode = Number(options['version-code'] ?? seed.versionCode ?? dev?.[1] ?? stable?.[2]);
+  const versionName = options['version-name'] ?? seed.versionName ?? (dev ? tag : stable?.[1]);
+  if (!Number.isSafeInteger(versionCode) || versionCode <= 0 || !versionName ||
+      (dev && versionCode !== Number(dev[1])) ||
+      (stable && (versionCode !== Number(stable[2]) || versionName !== stable[1])) ||
+      (seed.versionCode != null && seed.versionCode !== versionCode) ||
+      (seed.versionName != null && seed.versionName !== versionName)) {
+    throw new Error('版本信息缺失或不一致。请核对标签、--version-code、--version-name 与原清单');
+  }
+  return { versionCode, versionName };
+}
+
+function acceleratedNotes(notes, assets) {
+  const title = '## APK 下载';
+  const start = '<!-- aijspro-apk-downloads -->';
+  const end = '<!-- /aijspro-apk-downloads -->';
+  const startAt = notes.indexOf(start);
+  if (startAt >= 0) {
+    const endAt = notes.indexOf(end, startAt);
+    if (endAt < 0) throw new Error('发布说明里的 APK 下载区块不完整');
+    notes = notes.slice(0, startAt) + notes.slice(endAt + end.length);
+  }
+  const links = assets.map(asset =>
+    '- `' + asset.name + '` · [加速下载](' + PROXY + asset.url + ') · [GitHub 直连](' + asset.url + ')');
+  return [
+    notes.trim(), '',
+    start, title, '', ...links, '',
+    'App 默认检查 GitHub 加速源。代理不可用时会尝试 GitHub 直连。', end, '',
+  ].join('\n').trimStart();
+}
+
+async function releaseFile(path) {
+  const name = basename(path);
+  const size = statSync(path).size;
+  const digest = createHash('sha256');
+  for await (const chunk of createReadStream(path)) digest.update(chunk);
+  return { path, name, size, digest: digest.digest('hex') };
+}
+
+async function prepare(options) {
+  const { tag, apk = [] } = options;
+  if (!tag || apk.length === 0 || !/^[A-Za-z0-9][A-Za-z0-9._+-]*$/.test(tag)) {
+    throw new Error('需要有效的 --tag 和至少一个 --apk');
+  }
+  const extra = (options.assets ?? '').split(',').map(path => path.trim()).filter(Boolean);
+  const metadataNames = new Set(['SHA256SUMS', 'update.json', 'update-gh-proxy.json', 'release-notes.md']);
+  const sourceManifest = options.manifest ?? extra.find(path => basename(path) === 'update.json');
+  const seed = sourceManifest ? JSON.parse(readFileSync(sourceManifest, 'utf8').replace(/^\uFEFF/, '')) : {};
+  const notes = options['notes-file']
+    ? readFileSync(options['notes-file'], 'utf8').replace(/^\uFEFF/, '')
+    : seed.releaseNotes ?? '';
+  const { versionCode, versionName } = releaseVersion(options, seed);
+
+  const allPaths = [...apk, ...extra.filter(path => !metadataNames.has(basename(path)))];
+  const inputNames = allPaths.map(path => basename(path));
+  if (new Set(inputNames).size !== inputNames.length ||
+      inputNames.some(name => !/^[A-Za-z0-9][A-Za-z0-9._+-]*$/.test(name)) ||
+      apk.some(path => !/\.apk$/i.test(path))) {
+    throw new Error('APK 与附件应使用不重复的文件名，仅含字母、数字、点、下划线、加号或连字符');
+  }
+
+  const files = await Promise.all(allPaths.map(releaseFile));
+  const assets = files.slice(0, apk.length).map(file => ({
+    name: file.name,
+    url: DOWNLOAD + encodeURIComponent(tag) + '/' + encodeURIComponent(file.name),
+    abi: /(?:^|-)(arm64-v8a|armeabi-v7a|x86_64|x86)(?:-|\.)/.exec(file.name)?.[1] ?? '',
+    sha256: 'sha256:' + file.digest,
+    size: file.size,
+  }));
+  const primary = assets[0];
+  // Only supply the manifest-wide fallback when there is one unrestricted APK.
+  const fallback = assets.length === 1 && !primary.abi
+    ? { apkUrl: primary.url, apkSha256: primary.sha256, apkSize: primary.size } : {};
+  const direct = {
+    versionCode, versionName, releaseNotes: notes.trim(),
+    ...fallback,
+    deprecated: seed.deprecated ?? 0, assets,
+    oldVersions: seed.oldVersions ?? [],
+  };
+  const accelerated = {
+    ...direct,
+    ...(direct.apkUrl ? { apkUrl: PROXY + direct.apkUrl } : {}),
+    assets: assets.map(asset => ({ ...asset, url: PROXY + asset.url })),
+  };
+  const out = options['out-dir'] ?? join('.artifacts', 'github-release', tag);
+  mkdirSync(out, { recursive: true });
+  const body = acceleratedNotes(notes, assets);
+  const metadata = [
+    ['update.json', JSON.stringify(direct, null, 2) + '\n'],
+    ['update-gh-proxy.json', JSON.stringify(accelerated, null, 2) + '\n'],
+    ['SHA256SUMS', files.map(({ name, digest }) => digest + '  ' + name).join('\n') + '\n'],
+  ];
+  const generated = metadata.map(([name, contents]) => {
+    const path = join(out, name);
+    writeFileSync(path, contents);
+    return { name, path, size: Buffer.byteLength(contents),
+      digest: createHash('sha256').update(contents).digest('hex') };
+  });
+  writeFileSync(join(out, 'release-notes.md'), body);
+  console.log('已生成 GitHub 直连和加速更新清单：' + out);
+  return { files: [...files, ...generated], body };
 }
 
 function token() {
-  const env = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '';
-  if (env) return env.trim();
-  const out = execFileSync('git', ['credential', 'fill'], {
+  const env = process.env.GITHUB_TOKEN?.trim() || process.env.GH_TOKEN?.trim();
+  if (env) return env;
+  const credential = execFileSync('git', ['credential', 'fill'], {
     input: 'protocol=https\nhost=github.com\n\n',
     encoding: 'utf8',
     env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'Never' },
-  });
-  const line = out.split(/\r?\n/).find((l) => l.startsWith('password='));
-  if (!line) throw new Error('拿不到 GitHub 凭据（GITHUB_TOKEN 未设置，credential manager 也没有）');
-  return line.slice('password='.length).trim();
+    stdio: ['pipe', 'pipe', 'ignore'],
+  }).split(/\r?\n/).find(line => line.startsWith('password='))?.slice(9);
+  if (!credential) throw new Error('缺少 GitHub 发布凭据');
+  return credential;
 }
 
-const TOKEN = token();
-const headers = {
-  Authorization: 'Bearer ' + TOKEN,
-  Accept: 'application/vnd.github+json',
-  'User-Agent': 'aijspro-app-release',
-};
-
-async function api(url, init = {}) {
-  const res = await fetch(url, { ...init, headers: { ...headers, ...(init.headers || {}) } });
-  const text = await res.text();
-  let json = null;
-  try { json = text ? JSON.parse(text) : null; } catch { }
-  return { status: res.status, json, text, headers: res.headers };
+function verifyAsset(asset, file) {
+  if (asset?.state !== 'uploaded' || asset.size !== file.size || asset.digest !== 'sha256:' + file.digest) {
+    throw new Error('GitHub 附件校验失败：' + file.name);
+  }
 }
 
-async function uploadAsset(uploadUrl, file) {
-  const name = basename(file);
-  const size = statSync(file).size;
-  const url = uploadUrl.replace('{?name,label}', '') + '?name=' + encodeURIComponent(name);
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      ...headers,
-      'Content-Type': 'application/octet-stream',
-      'Content-Length': String(size),
-    },
-    body: createReadStream(file),
-    duplex: 'half',
-  });
-  const text = await res.text();
-  if (res.status >= 300) throw new Error('上传 ' + name + ' 失败：' + res.status + ' ' + text.slice(0, 300));
-  const json = JSON.parse(text);
-  console.log('  上传 OK: ' + json.name + '  ' + json.size + ' B  ' + (json.digest || ''));
-  return json;
+async function publish(options, prepared) {
+  const { tag, target = 'main', name = 'AI.js Pro ' + tag } = options;
+  const headers = {
+    Authorization: 'Bearer ' + token(),
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'aijspro-app-release',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  async function request(url, init, missing = false) {
+    const response = await fetch(url, { ...init, headers: { ...headers, ...init?.headers } });
+    const data = await response.json();
+    if (missing && response.status === 404) return null;
+    if (!response.ok) throw new Error(`GitHub HTTP ${response.status}：${data.message ?? url}`);
+    return data;
+  }
+  function json(method, data) {
+    return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) };
+  }
+  const releaseByTag = API + '/releases/tags/' + encodeURIComponent(tag);
+  let release = await request(releaseByTag, {}, true);
+  if (!release) {
+    const recent = await request(API + '/releases?per_page=100');
+    release = recent.find(item => item.tag_name === tag);
+  }
+  if (!release) {
+    release = await request(API + '/releases', json('POST', {
+      tag_name: tag, target_commitish: target, name, body: prepared.body,
+      draft: true, prerelease: false,
+    }));
+  }
+
+  const upload = new URL(release.upload_url.replace('{?name,label}', ''));
+  if (upload.protocol !== 'https:' || upload.hostname !== 'uploads.github.com') {
+    throw new Error('GitHub 附件上传地址无效');
+  }
+  for (const file of prepared.files) {
+    const existing = release.assets.find(asset => asset.name === file.name);
+    if (existing) {
+      verifyAsset(existing, file);
+      continue;
+    }
+    upload.searchParams.set('name', file.name);
+    const asset = await request(upload.href, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(file.size) },
+      body: createReadStream(file.path),
+      duplex: 'half',
+    });
+    verifyAsset(asset, file);
+    console.log('已上传并核验 ' + file.name);
+  }
+  const releaseUrl = API + '/releases/' + release.id;
+  release = await request(releaseUrl);
+  for (const file of prepared.files) verifyAsset(release.assets.find(asset => asset.name === file.name), file);
+  if (release.draft) {
+    release = await request(releaseUrl, json('PATCH', {
+      draft: false, prerelease: false, make_latest: 'true', body: prepared.body,
+    }));
+  }
+  console.log(release.html_url);
 }
 
 async function main() {
-  const tag = arg('tag');
-  const name = arg('name', tag);
-  const target = arg('target', 'main');
-  const notesFile = arg('notes-file');
-  const apk = arg('apk');
-  if (!tag || !apk || !existsSync(apk)) throw new Error('必须给 --tag 和存在的 --apk');
-  const body = notesFile && existsSync(notesFile) ? readFileSync(notesFile, 'utf8') : '';
-  const extra = arg('assets').split(',').map((s) => s.trim()).filter(Boolean);
-  const files = [apk, ...extra];
-  for (const f of files) if (!existsSync(f)) throw new Error('资产不存在：' + f);
-
-  console.log('Release: ' + OWNER + '/' + REPO + '  tag=' + tag + '  target=' + target);
-  let rel = await api(API + '/repos/' + OWNER + '/' + REPO + '/releases/tags/' + encodeURIComponent(tag));
-  if (rel.status === 404) {
-    console.log('创建 Release（不推代码，仅创建 tag 锚点 + 资产）…');
-    rel = await api(API + '/repos/' + OWNER + '/' + REPO + '/releases', {
-      method: 'POST',
-      body: JSON.stringify({ tag_name: tag, target_commitish: target, name, body, draft: false, prerelease: false }),
-    });
-  }
-  if (rel.status >= 300) throw new Error('创建/读取 Release 失败：' + rel.status + ' ' + rel.text.slice(0, 400));
-  console.log('Release: ' + rel.json.html_url);
-
-  const existing = new Set((rel.json.assets || []).map((a) => a.name));
-  for (const file of files) {
-    const nameOnly = basename(file);
-    if (existing.has(nameOnly)) { console.log('  已存在，跳过: ' + nameOnly); continue; }
-    await uploadAsset(rel.json.upload_url, file);
-  }
-
-  const done = await api(API + '/repos/' + OWNER + '/' + REPO + '/releases/tags/' + encodeURIComponent(tag));
-  console.log('\n发布完成，资产：');
-  for (const a of done.json.assets || []) console.log('  - ' + a.name + '  ' + a.size + ' B  ' + a.browser_download_url);
-  console.log('页面：' + done.json.html_url);
+  const { values } = parseArgs({ options: {
+    tag: { type: 'string' },
+    name: { type: 'string' },
+    target: { type: 'string' },
+    apk: { type: 'string', multiple: true },
+    assets: { type: 'string' },
+    manifest: { type: 'string' },
+    'version-code': { type: 'string' },
+    'version-name': { type: 'string' },
+    'notes-file': { type: 'string' },
+    'out-dir': { type: 'string' },
+    'prepare-only': { type: 'boolean' },
+  } });
+  const prepared = await prepare(values);
+  if (!values['prepare-only']) await publish(values, prepared);
 }
 
-main().catch((e) => { console.error('发布失败：' + (e && e.message || e)); process.exit(1); });
+main().catch(error => { console.error('发布失败：' + error.message); process.exitCode = 1; });

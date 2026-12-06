@@ -137,15 +137,21 @@ jobs:
           mkdir -p dist
           cp plugins/apkbuilder-plugin/build/outputs/apk/release/*.apk dist/apkbuilder-plugin.apk
 
-      - name: Generate checksums
+      - name: Prepare update manifests and checksums
         shell: bash
         run: |
-          find apps/app/build/outputs/apk/miuixCompat/release \
-               apps/app/build/outputs/apk/miuixLite/release \
-               -maxdepth 1 -type f -name '*.apk' -print0 \
-            | sort -z \
-            | xargs -0 sha256sum > AI-js-Pro-SHA256SUMS.txt
-          sha256sum dist/apkbuilder-plugin.apk >> AI-js-Pro-SHA256SUMS.txt
+          apk_args=()
+          for apk in apps/app/build/outputs/apk/miuixCompat/release/*.apk \
+                     apps/app/build/outputs/apk/miuixLite/release/*.apk; do
+            apk_args+=(--apk "$apk")
+          done
+          node tools/publish-app-release.mjs --prepare-only \
+            --tag "$GITHUB_REF_NAME" \
+            --version-code "$(jq -r .appVersionCode project-versions.json)" \
+            --version-name "$(jq -r .appVersionName project-versions.json)" \
+            "${apk_args[@]}" \
+            --assets dist/apkbuilder-plugin.apk \
+            --out-dir dist/release
 
       - name: Publish GitHub Release
         shell: bash
@@ -156,7 +162,10 @@ jobs:
             apps/app/build/outputs/apk/miuixCompat/release/*.apk \
             apps/app/build/outputs/apk/miuixLite/release/*.apk \
             dist/apkbuilder-plugin.apk \
-            AI-js-Pro-SHA256SUMS.txt \
+            dist/release/SHA256SUMS \
+            dist/release/update.json \
+            dist/release/update-gh-proxy.json \
             --verify-tag \
             --generate-notes \
+            --notes-file dist/release/release-notes.md \
             --title "AI.js Pro $(jq -r .appVersionName project-versions.json)"
