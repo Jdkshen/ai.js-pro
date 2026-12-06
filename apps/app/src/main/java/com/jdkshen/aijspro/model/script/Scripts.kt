@@ -9,7 +9,9 @@ import com.stardust.app.GlobalAppContext
 import com.stardust.autojs.execution.ExecutionConfig
 import com.stardust.autojs.execution.ScriptExecution
 import com.stardust.autojs.execution.ScriptExecutionListener
+import com.stardust.autojs.execution.ScriptExecutionTask
 import com.stardust.autojs.execution.SimpleScriptExecutionListener
+import com.stardust.autojs.rhino.debug.Debugger
 import com.stardust.autojs.runtime.exception.ScriptInterruptedException
 import com.stardust.autojs.script.ScriptSource
 import com.stardust.util.IntentUtil
@@ -141,13 +143,21 @@ object Scripts {
     fun runWithBroadcastSender(file: File): ScriptExecution = runWithBroadcastSender(file, null)
 
     fun runWithBroadcastSender(file: File, stopRequested: AtomicBoolean?): ScriptExecution {
+        return AutoJs.getInstance().scriptEngineService.execute(executionTask(file, stopRequested))
+    }
+
+    fun runWithDebugger(file: File, stopRequested: AtomicBoolean, debugger: Debugger): ScriptExecution {
+        return AutoJs.getInstance().scriptEngineService.executeRhinoDebug(executionTask(file, stopRequested), debugger)
+    }
+
+    private fun executionTask(file: File, stopRequested: AtomicBoolean?): ScriptExecutionTask {
         val listener = if (stopRequested == null) BROADCAST_SENDER_SCRIPT_EXECUTION_LISTENER else
             object : ScriptExecutionListener by BROADCAST_SENDER_SCRIPT_EXECUTION_LISTENER {
                 override fun onStart(execution: ScriptExecution) {
                     if (stopRequested.get()) throw ScriptInterruptedException()
                 }
             }
-        return AutoJs.getInstance().scriptEngineService.execute(ScriptFile(file).toSource(), listener,
+        return ScriptExecutionTask(ScriptFile(file).toSource(), listener,
                 ExecutionConfig(workingDirectory = workingDirectory(file)))
     }
 

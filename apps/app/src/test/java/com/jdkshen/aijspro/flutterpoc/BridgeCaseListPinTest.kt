@@ -57,6 +57,8 @@ class BridgeCaseListPinTest {
         "scriptsRoot", "share", "shareFile", "shareLogText", "shizukuOpen",
         "shizukuState", "stopAllScripts", "stopTasks", "storagePermission", "tasks",
         "theme", "timedTask", "toolkitCall", "trashList", "workspaceContext",
+        // File preview is a local Flutter interaction tied to the current screen.
+        "previewImage", "previewMarkdown",
         // File-form components have explicit file_component_* MCP schemas/backend operations.
         // Flutter keeps these UI-shaped bridge routes; do not expose a second reflection-only API.
         "componentsFileList", "componentsFileInstall", "componentsFileDeactivate", "componentsAutoStatus"

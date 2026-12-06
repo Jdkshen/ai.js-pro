@@ -70,6 +70,7 @@
     <string name="key_use_volume_control_record">key_use_volume_control_record</string>
     <string name="text_mobile_qq_not_installed">未安装手机QQ</string>
     <string name="text_edit">编辑</string>
+    <string name="text_preview_markdown">预览 Markdown</string>
     <string name="key_max_length_for_code_completion">key_max_length_for_code_completion</string>
     <string name="text_max_length_for_code_completion">代码补全最大文件长度</string>
     <string name="text_file_exists">文件已存在</string>
@@ -571,6 +572,7 @@
     <string name="text_on">开</string>
     <string name="text_off">关</string>
     <string name="text_layout_inspector_diagnostics">节点诊断日志</string>
+    <string name="text_layout_inspector_unavailable">暂时无法分析当前界面</string>
     <string name="text_layout_inspector_copy_log">复制日志</string>
     <string name="splash_tagline">多引擎 · 自动化 · AI</string>
 </resources>

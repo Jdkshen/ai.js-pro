@@ -40,6 +40,13 @@ assert(items.some(i=>i.label==='value'),'relative CommonJS module');
 workspace.set('/workspace/helper.js','exports.answer = { changed: true };');
 items=request('textDocument/completion',{position:{line:1,character:14}});
 assert(items.some(i=>i.label==='changed') && !items.some(i=>i.label==='value'),'changed sibling file');
+const exactColorSample = path.resolve(__dirname,
+    '../apps/app/src/main/assets/sample/Rhino 引擎/图片与图色处理/精确找色.js');
+open(fs.readFileSync(exactColorSample, 'utf8'));
+request('textDocument/diagnostic');
+const drawingDiagnostics = messages.findLast(m => m.method === 'textDocument/publishDiagnostics');
+assert.deepEqual(Array.from(drawingDiagnostics.params.diagnostics), [],
+    'Rhino Canvas and Paint globals are available to the editor worker');
 open('const broken = ;');
 request('textDocument/diagnostic');
 const d=messages.findLast(m=>m.method==='textDocument/publishDiagnostics');

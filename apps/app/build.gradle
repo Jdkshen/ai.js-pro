@@ -1,6 +1,5 @@
 apply plugin: 'com.android.application'
 apply plugin: 'kotlin-android'
-apply plugin: 'org.jetbrains.kotlin.plugin.compose'
 
 def releaseSigningValues = [
         storeFile    : System.getenv('AIJSPRO_KEYSTORE'),
@@ -163,7 +162,6 @@ android {
     buildToolsVersion versions.buildTool
     buildFeatures {
         buildConfig true
-        compose true
         // Phase1：:script 进程的 AIDL 骨架（apps/app/src/main/aidl/com/stardust/autojs/host/）。
         // 仓库此前没有 AIDL，这里显式开启，不依赖 AGP 版本默认值（buildConfig 同理）。
         aidl true
@@ -290,8 +288,7 @@ android {
         }
     }
     productFlavors {
-        // 只保留 Miuix 一条界靨线：common / coolapk 两个旧界面 flavor 已退役
-        // （发布脚本与 CI 一直只用 miuix 变体），因此不再需要 MIUIX_PILOT 这类双轨开关。
+        // 保留发布脚本和 CI 已使用的变体名称。
         miuix {
             dimension "channel"
             minSdkVersion 26
@@ -308,20 +305,6 @@ android {
         }
     }
     sourceSets {
-        // ---- task-177：去掉 Miuix，统一 Flutter 界面 ---------------------------------
-        // miuix flavor 对应目录 src/miuix 的 UI 页面（Compose/Miuix 组件、Activity、Fragment）
-        // 不再编入构建；非 UI 逻辑（com.jdkshen.aijspro.mcp 包、PermissionCatalog、
-        // PlatformPermissions）已 git mv 到 src/main，MCP 服务因此继续可用。
-        // 源码仍完整留在磁盘上（先排除不物理删），回退方式见
-        // docs/reports/2026-10-19_去Miuix统一Flutter.md。
-        miuix {
-            java.srcDirs = []
-            resources.srcDirs = []
-            assets.srcDirs = []
-        }
-        testMiuix {
-            java.srcDirs = []
-        }
         if (flutterPocEnabled) {
             testDebug {
                 java.srcDir 'src/flutterpocTest/java'
@@ -648,9 +631,6 @@ def verifyToolkitAndroidApis = tasks.register('verifyToolkitAndroidApis', Exec) 
 tasks.named('preBuild').configure { dependsOn verifyToolkitAndroidApis }
 
 dependencies {
-    // The app-wide Compose compiler also runs for the non-pilot variants.
-    implementation 'androidx.compose.runtime:runtime:1.7.6'
-    // task-177：Miuix / zxing 依赖随 miuix 源集退役（zxing 只被 MiuixMcpActivity 的二维码用）。
     androidTestImplementation('androidx.test.espresso:espresso-core:3.1.1-alpha01', {
         exclude group: 'com.android.support', module: 'support-annotations'
     })
@@ -673,6 +653,7 @@ dependencies {
     // Common Markdown
     implementation 'com.atlassian.commonmark:commonmark:0.9.0'
     implementation 'com.atlassian.commonmark:commonmark-ext-heading-anchor:0.9.0'
+    implementation 'com.atlassian.commonmark:commonmark-ext-gfm-tables:0.9.0'
     //MultiLevelListView
     implementation project(':multilevellistview')
     //Licenses Dialog

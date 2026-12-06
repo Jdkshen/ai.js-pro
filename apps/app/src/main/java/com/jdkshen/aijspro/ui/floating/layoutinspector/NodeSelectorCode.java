@@ -10,7 +10,7 @@ import java.util.regex.Pattern;
 final class NodeSelectorCode {
     private static final Gson JSON = new Gson();
     static boolean selectable(String name, Object value) {
-        return value != null && !name.equals("idHex");
+        return value != null && NodeProperties.isSelectorProperty(name);
     }
     static String generate(Map<String, Object> values, Set<String> selected) {
         StringBuilder code = new StringBuilder();

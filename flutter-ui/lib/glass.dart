@@ -4,6 +4,26 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
+abstract final class GlassStyle {
+  static const panelRadius = 18.0;
+
+  static Color panelColor(bool dark) =>
+      dark ? const Color(0xff262d30) : const Color(0xfffbfcfc);
+
+  static BorderSide outline(bool dark) => BorderSide(
+        color: dark
+            ? Colors.white.withValues(alpha: .19)
+            : const Color(0xff527478).withValues(alpha: .22),
+      );
+
+  static RoundedRectangleBorder shape(
+    bool dark, {
+    BorderRadiusGeometry borderRadius =
+        const BorderRadius.all(Radius.circular(panelRadius)),
+  }) =>
+      RoundedRectangleBorder(borderRadius: borderRadius, side: outline(dark));
+}
+
 class GlassSurface extends StatelessWidget {
   final Widget child;
   final EdgeInsets padding;
@@ -15,8 +35,8 @@ class GlassSurface extends StatelessWidget {
       {Key? key,
       required this.child,
       this.padding = const EdgeInsets.all(16),
-      this.radius = 18,
-      this.blur = true,
+      this.radius = GlassStyle.panelRadius,
+      this.blur = false,
       this.border = true})
       : super(key: key);
   @override
@@ -38,9 +58,7 @@ class GlassSurface extends StatelessWidget {
                       Colors.white.withValues(alpha: .80),
                       Colors.white.withValues(alpha: .38)
                     ]),
-          border: border
-              ? Border.all(color: Colors.white.withValues(alpha: dark ? .19 : .9))
-              : null),
+          border: border ? Border.fromBorderSide(GlassStyle.outline(dark)) : null),
         child: child);
     return Container(
         decoration: BoxDecoration(
@@ -70,17 +88,22 @@ class GlassBackground extends StatelessWidget {
   static Color colourFor(bool dark) =>
       dark ? const Color(0xff1c2022) : const Color(0xfff7f7f8);
 
+  static SystemUiOverlayStyle systemBarsFor(bool dark,
+      {bool transparentStatusBar = false}) {
+    final iconBrightness = dark ? Brightness.light : Brightness.dark;
+    return SystemUiOverlayStyle(
+      statusBarColor: transparentStatusBar ? Colors.transparent : colourFor(dark),
+      statusBarIconBrightness: iconBrightness,
+      systemNavigationBarColor: colourFor(dark),
+      systemNavigationBarIconBrightness: iconBrightness,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
     return AnnotatedRegion<SystemUiOverlayStyle>(
-        value: SystemUiOverlayStyle(
-          statusBarColor: colourFor(dark),
-          statusBarIconBrightness: dark ? Brightness.light : Brightness.dark,
-          systemNavigationBarColor: colourFor(dark),
-          systemNavigationBarIconBrightness:
-              dark ? Brightness.light : Brightness.dark,
-        ),
+        value: systemBarsFor(dark),
         child: Container(color: colourFor(dark), child: child));
   }
 }

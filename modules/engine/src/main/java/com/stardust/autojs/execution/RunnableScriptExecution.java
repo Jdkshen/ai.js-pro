@@ -22,6 +22,9 @@ public class RunnableScriptExecution extends ScriptExecution.AbstractScriptExecu
     private volatile ScriptEngine mScriptEngine;
     private ScriptEngineManager mScriptEngineManager;
     private ScriptRunLog mRunLog;
+    private final Object mRunCompletionLock = new Object();
+    private boolean mRunFinished;
+    private Runnable mOnRunFinished;
 
     public RunnableScriptExecution(ScriptEngineManager manager, ScriptExecutionTask task) {
         super(task);
@@ -40,7 +43,36 @@ public class RunnableScriptExecution extends ScriptExecution.AbstractScriptExecu
             // its guarded block (for example a Rhino script in a lite build).
             // Report it through the normal listener instead of killing the app process.
             onException(null, error);
+        } finally {
+            Runnable listener;
+            synchronized (mRunCompletionLock) {
+                mRunFinished = true;
+                listener = mOnRunFinished;
+                mOnRunFinished = null;
+            }
+            if (listener != null) {
+                listener.run();
+            }
         }
+    }
+
+    /**
+     * Notify the host after the run thread finishes engine and run-log cleanup.
+     * This is later than onSuccess/onException and than the engine's isDestroyed flag.
+     * Register one callback per execution. If the thread has already finished,
+     * the callback runs immediately on the caller's thread.
+     */
+    public void whenRunFinished(Runnable listener) {
+        synchronized (mRunCompletionLock) {
+            if (!mRunFinished) {
+                if (mOnRunFinished != null) {
+                    throw new IllegalStateException("Run completion listener is already registered");
+                }
+                mOnRunFinished = listener;
+                return;
+            }
+        }
+        listener.run();
     }
 
     public Object execute() {

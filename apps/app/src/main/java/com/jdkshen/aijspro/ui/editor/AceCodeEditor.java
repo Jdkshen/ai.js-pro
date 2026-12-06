@@ -142,23 +142,38 @@ public final class AceCodeEditor extends FrameLayout {
 
     /** A JS evaluation barrier is required before save, run, close and save-as. */
     public void withSnapshot(Runnable action) {
-        if (destroyed) return;
+        withSnapshot(action, () -> { });
+    }
+
+    void withSnapshot(Runnable action, Runnable onError) {
+        if (destroyed) {
+            onError.run();
+            return;
+        }
         // A snapshot of a hidden session never changes the visible tab or its IME.
         if (!ready) host.prepare(this, active);
         final boolean[] completed = {false};
         Runnable timeout = () -> {
-            if (!destroyed && !completed[0]) {
-                completed[0] = true;
+            if (completed[0]) return;
+            completed[0] = true;
+            if (!destroyed) {
                 Toast.makeText(getContext(), "编辑器暂时无响应，请重试保存", Toast.LENGTH_LONG).show();
             }
+            onError.run();
         };
         host.handler.postDelayed(timeout, 12000);
         whenReady(() -> host.view.evaluateJavascript("port.snapshotSession(" + JSONObject.quote(sessionId) + ")", result -> {
-            if (destroyed || completed[0]) return;
-            completed[0] = true; host.handler.removeCallbacks(timeout);
+            if (completed[0]) return;
+            completed[0] = true;
+            host.handler.removeCallbacks(timeout);
+            if (destroyed) {
+                onError.run();
+                return;
+            }
             try { acceptSnapshot(new JSONObject(result)); action.run(); }
             catch (JSONException error) {
                 Toast.makeText(getContext(), "无法读取编辑器内容，请重试", Toast.LENGTH_LONG).show();
+                onError.run();
             }
         }));
     }

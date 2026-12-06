@@ -5,7 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter/foundation.dart'
-    show LicenseRegistry, LicenseEntryWithLineBreaks;
+    show LicenseRegistry, LicenseEntryWithLineBreaks, mapEquals;
 import 'bridge.dart';
 import 'glass.dart';
 import 'glass_navigation.dart';
@@ -21,6 +21,7 @@ import 'engine_diagnostics.dart';
 // task-145（T2「组件管理」页）：纯逻辑与页面分开，逻辑可被 test/ 直接断言。
 import 'components_logic.dart';
 part 'browser.dart';
+part 'workspace_creation.dart';
 part 'degraded.dart';
 part 'utility_pages.dart';
 part 'task_page.dart';
@@ -256,14 +257,7 @@ class _GlassAppState extends State<GlassApp> {
 
   @override
   Widget build(BuildContext context) {
-    SystemChrome.setSystemUIOverlayStyle(SystemUiOverlayStyle(
-      statusBarColor: GlassBackground.colourFor(dark),
-      statusBarIconBrightness: dark ? Brightness.light : Brightness.dark,
-      systemNavigationBarColor:
-          dark ? const Color(0xff1c2022) : const Color(0xfff7f7f8),
-      systemNavigationBarIconBrightness:
-          dark ? Brightness.light : Brightness.dark,
-    ));
+    SystemChrome.setSystemUIOverlayStyle(GlassBackground.systemBarsFor(dark));
     return MaterialApp(
         title: _appDisplayName,
         // Material 组件中文化：关于对话框按钮（查看许可/关闭）、日期选择等。
@@ -726,6 +720,56 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       onTab: selectTab,
       openPage: openUtility);
 
+  Widget toolbar() => LayoutBuilder(builder: (context, constraints) {
+        final compact = constraints.maxWidth < 360;
+        final targetWidth = compact ? 44.0 : 48.0;
+        return SizedBox(
+            height: 56,
+            child: Padding(
+                padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 12),
+                child: Row(children: [
+                  ActionIcon(
+                      tooltip: '打开菜单',
+                      width: targetWidth,
+                      height: 48,
+                      icon: const Icon(Icons.menu_rounded),
+                      onPressed: () => scaffold.currentState?.openDrawer()),
+                  const SizedBox(width: 8),
+                  Expanded(
+                      child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(_appDisplayName,
+                              style: TextStyle(
+                                  fontSize: compact ? 19 : 22,
+                                  fontWeight: FontWeight.w500)))),
+                  ActionIcon(
+                      tooltip: '打开工作区',
+                      width: targetWidth,
+                      height: 48,
+                      icon: const Icon(Icons.code),
+                      onPressed: boot == null ? null : openWorkspace),
+                  ActionIcon(
+                      tooltip: '运行日志',
+                      width: targetWidth,
+                      height: 48,
+                      icon: const Icon(Icons.assignment),
+                      onPressed: () => openUtility(const LogPage(), name: 'log')),
+                  ActionIcon(
+                      tooltip: 'API 文档',
+                      width: targetWidth,
+                      height: 48,
+                      icon: const Icon(Icons.bookmark),
+                      onPressed: () => openApiDocumentation(context)),
+                  ActionIcon(
+                      tooltip: tab == 4 ? '搜索任务' : '搜索文件',
+                      width: targetWidth,
+                      height: 48,
+                      icon: const Icon(Icons.search),
+                      onPressed: boot == null ? null : searchCurrentPage),
+                ])));
+      });
+
   @override
   Widget build(BuildContext context) => WillPopScope(
       // 兜底（旧原生仍走 navigationChannel.popRoute 时）：先做一次内部返回；
@@ -742,51 +786,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               onDrawerChanged: (value) => setState(() => drawerOpen = value),
               body: SafeArea(
                   child: Column(children: [
-                SizedBox(
-                    height: 56,
-                    child: Padding(
-                        // 对齐 FusionIDE MiuixMainNavigationHost.kt:49 —— 水平 12（原为 8）
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        child: Row(children: [
-                          ActionIcon(
-                              tooltip: '打开菜单',
-                              // 对齐 FusionIDE MiuixMainNavigationHost.kt:88 —— 命中区 48×48（原为 56×56）
-                              width: 48,
-                              height: 48,
-                              icon: const Icon(Icons.menu_rounded),
-                              onPressed: () =>
-                                  scaffold.currentState?.openDrawer()),
-                          const SizedBox(width: 12),
-                          const Expanded(
-                              child: FittedBox(
-                                  fit: BoxFit.scaleDown,
-                                  alignment: Alignment.centerLeft,
-                                  child: Text(_appDisplayName,
-                                      style: TextStyle(
-                                          // 对齐 FusionIDE MiuixMainNavigationHost.kt:55 —— 22sp（原为 20）
-                                          fontSize: 22,
-                                          fontWeight: FontWeight.w400)))),
-                          ActionIcon(
-                              tooltip: '打开工作区',
-                              icon: const Icon(Icons.code),
-                              onPressed: boot == null ? null : openWorkspace),
-                          ActionIcon(
-                              tooltip: '运行日志',
-                              icon: const Icon(Icons.assignment),
-                              onPressed: () =>
-                                  openUtility(const LogPage(), name: 'log')),
-                          ActionIcon(
-                              tooltip: 'API 文档',
-                              icon: const Icon(Icons.bookmark),
-                              onPressed: () => openApiDocumentation(context)),
-                          ActionIcon(
-                              tooltip: tab == 4 ? '搜索任务' : '搜索文件',
-                              icon: const Icon(Icons.search),
-                              onPressed:
-                                  boot == null ? null : searchCurrentPage)
-                        ]))),
+                toolbar(),
                 Padding(
-                    padding: const EdgeInsets.fromLTRB(0, 0, 0, 4),
+                    padding: MediaQuery.sizeOf(context).width < 360
+                        ? const EdgeInsets.fromLTRB(8, 0, 8, 8)
+                        : const EdgeInsets.fromLTRB(12, 0, 12, 8),
                     child: GlassNavigation(
                         controller: pages,
                         icons: icons,
@@ -888,7 +892,6 @@ class ActionIcon extends StatelessWidget {
   final String tooltip;
   final Widget icon;
   final VoidCallback? onPressed;
-  // 参考版顶部按钮为 48×56 dp、左侧菜单键 56×56 dp（即 132×154 / 154×154 px）。
   final double width;
   final double height;
   const ActionIcon(

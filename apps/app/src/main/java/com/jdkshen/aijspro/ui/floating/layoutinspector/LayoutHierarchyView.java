@@ -53,6 +53,8 @@ public class LayoutHierarchyView extends MultiLevelListView {
     private OnItemLongClickListener mOnItemLongClickListener;
     private java.util.function.Consumer<NodeInfo> mOnNodeSelected;
     public void setOnNodeSelectedListener(java.util.function.Consumer<NodeInfo> listener) { mOnNodeSelected = listener; }
+    private Consumer<NodeInfo> mOnNodeActivated;
+    void setOnNodeActivatedListener(Consumer<NodeInfo> listener) { mOnNodeActivated = listener; }
     private AdapterView.OnItemLongClickListener mOnItemLongClickListenerProxy = new AdapterView.OnItemLongClickListener() {
         @Override
         public boolean onItemLongClick(AdapterView<?> parent, View view, int position, long id) {
@@ -75,6 +77,8 @@ public class LayoutHierarchyView extends MultiLevelListView {
     private boolean mShowClickedNodeBounds;
     private int mClickedColor = Color.TRANSPARENT;
     private NodeInfo mRootNode;
+    private InspectorHierarchyFilter<NodeInfo> mFilter;
+    private Consumer<NodeInfo> mFilterRootListener;
     private Set<NodeInfo> mInitiallyExpandedNodes = new HashSet<>();
     private int mViewportWidth;
     private Consumer<TreeWidthSpec> mOnWidthMeasurementRequested;
@@ -116,7 +120,9 @@ public class LayoutHierarchyView extends MultiLevelListView {
         setOnItemClickListener(new OnItemClickListener() {
             @Override
             public void onItemClicked(MultiLevelListView parent, View view, Object item, ItemInfo itemInfo) {
-                setClickedItem(view, (NodeInfo) item);
+                NodeInfo node = (NodeInfo) item;
+                setClickedItem(view, node);
+                if (mOnNodeActivated != null) mOnNodeActivated.accept(node);
             }
 
             @Override
@@ -150,11 +156,36 @@ public class LayoutHierarchyView extends MultiLevelListView {
         if (mRootNode != rootNodeInfo) mCachedWidthSpec = null;
         mRequestedWidthSpec = null;
         mRootNode = rootNodeInfo;
-        mAdapter.setDataItems(Collections.singletonList(rootNodeInfo));
+        mFilter = null;
         mClickedNodeInfo = null;
         mClickedView = null;
         mInitiallyExpandedNodes.clear();
+        mAdapter.setDataItems(Collections.singletonList(rootNodeInfo));
         requestLayout();
+        invalidate();
+        if (mFilterRootListener != null) mFilterRootListener.accept(rootNodeInfo);
+    }
+
+    void setFilterRootListener(Consumer<NodeInfo> listener) {
+        mFilterRootListener = listener;
+        if (listener != null && mRootNode != null) listener.accept(mRootNode);
+    }
+
+    void applyHierarchyFilter(NodeInfo root, InspectorHierarchyFilter<NodeInfo> filter) {
+        if (mRootNode != root || mFilter == filter) return;
+        mFilter = filter;
+        if (filter != null && !filter.shows(root)) {
+            mAdapter.setDataItems(Collections.emptyList());
+        } else {
+            if (filter == null && mClickedNodeInfo != null) {
+                for (NodeInfo parent = mClickedNodeInfo.getParent(); parent != null; parent = parent.getParent()) {
+                    mInitiallyExpandedNodes.add(parent);
+                    if (parent == root) break;
+                }
+            }
+            mAdapter.setDataItems(Collections.singletonList(root));
+            if (mClickedNodeInfo != null) revealSelection(mClickedNodeInfo);
+        }
         invalidate();
     }
 
@@ -321,8 +352,13 @@ public class LayoutHierarchyView extends MultiLevelListView {
         mInitiallyExpandedNodes.addAll(parents);
         mAdapter.reloadData();
         invalidate();
+        revealSelection(selectedNode);
+    }
+
+    private void revealSelection(NodeInfo selectedNode) {
         // The adapter expands all ancestors; bring the selected row into view after layout.
         post(() -> {
+            if (mClickedNodeInfo != selectedNode) return;
             ListView list = (ListView) getChildAt(0);
             int position = mAdapter.indexOfObject(selectedNode);
             if (position >= 0) list.setSelection(position);
@@ -377,17 +413,18 @@ public class LayoutHierarchyView extends MultiLevelListView {
 
         @Override
         protected List<?> getSubObjects(Object object) {
-            return ((NodeInfo) object).getChildren();
+            NodeInfo node = (NodeInfo) object;
+            return mFilter == null ? node.getChildren() : mFilter.children(node);
         }
 
         @Override
         protected boolean isExpandable(Object object) {
-            return !((NodeInfo) object).getChildren().isEmpty();
+            return !getSubObjects(object).isEmpty();
         }
 
         @Override
         protected boolean isInitiallyExpanded(Object object) {
-            return mInitiallyExpandedNodes.contains((NodeInfo) object);
+            return mFilter != null || mInitiallyExpandedNodes.contains((NodeInfo) object);
         }
 
         @Override
@@ -403,9 +440,10 @@ public class LayoutHierarchyView extends MultiLevelListView {
             }
 
             viewHolder.nameView.setText(nodeInfo.getClassName());
-            viewHolder.nameView.setTextColor(nodeInfo.getChildren().isEmpty() ? palette.textPrimary
-                    : FloatingUiStyle.textAccent(palette.accent, palette.surfacePrimary));
-            viewHolder.nameView.setTypeface(null, nodeInfo == mClickedNodeInfo
+            boolean isMatch = mFilter != null && mFilter.matches(nodeInfo);
+            viewHolder.nameView.setTextColor(nodeInfo.getChildren().isEmpty() && !isMatch
+                    ? palette.textPrimary : FloatingUiStyle.textAccent(palette.accent, palette.surfacePrimary));
+            viewHolder.nameView.setTypeface(null, nodeInfo == mClickedNodeInfo || isMatch
                     ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
             viewHolder.nodeInfo = nodeInfo;
             viewHolder.infoView.setText(rowDetail(nodeInfo));

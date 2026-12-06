@@ -6,12 +6,8 @@ import 'package:flutter/rendering.dart';
 import 'app_theme.dart';
 import 'glass.dart';
 
-/// FusionIDE's GlassTabLayout interaction: relative drag, continuous page,
-/// then nearest-page snapping. The lens paints vector icons, never screenshots.
-///
-/// The lens material itself is a snapshot of the bar's own pixels, which the
-/// runtime shader (see [GlassRefraction]) resamples into a glass lens. When the
-/// shader cannot be used the lens keeps its original painted appearance.
+/// Relative drag, continuous paging, then nearest-page snapping.
+/// The lens refracts the track while vector icons stay sharp above it.
 class GlassNavigation extends StatefulWidget {
   final PageController controller;
   final List<IconData> icons;
@@ -33,6 +29,9 @@ class GlassNavigation extends StatefulWidget {
 }
 
 class _GlassNavigationState extends State<GlassNavigation> {
+  static const double height = 48;
+  static const double radius = 20;
+
   Drag? drag;
   double lastX = 0;
 
@@ -41,19 +40,15 @@ class _GlassNavigationState extends State<GlassNavigation> {
   final GlobalKey materialKey = GlobalKey();
   ui.Image? material;
 
-  /// Identity of the captured material (theme/size/page/selection).
-  String? materialSignature;
+  (Brightness, Size)? materialSignature;
   int materialRetries = 0;
   bool capturing = false;
   bool captureQueued = false;
   bool captureScheduled = false;
-  PageController? attached;
-  int lastRound = 0;
 
   @override
   void initState() {
     super.initState();
-    _attach();
     // Shader loading is asynchronous: re-check the material once it resolves.
     // On failure the bar simply keeps its original painted look.
     GlassRefraction.ensure().then((_) {
@@ -62,53 +57,11 @@ class _GlassNavigationState extends State<GlassNavigation> {
   }
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    // Brightness and text scale change what the bar is made of.
-    _scheduleMaterial();
-  }
-
-  @override
-  void didUpdateWidget(GlassNavigation oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.controller != widget.controller) {
-      _detach();
-      _attach();
-    }
-    if (oldWidget.selected != widget.selected ||
-        oldWidget.icons != widget.icons ||
-        oldWidget.labels != widget.labels ||
-        oldWidget.enabled != widget.enabled) {
-      _scheduleMaterial();
-    }
-  }
-
-  void _attach() {
-    attached = widget.controller;
-    widget.controller.addListener(_pageTick);
-    lastRound = currentPage().round();
-  }
-
-  void _detach() {
-    attached?.removeListener(_pageTick);
-    attached = null;
-  }
-
-  /// The bar's own pixels change when the highlighted tab crosses a half page.
-  void _pageTick() {
-    final int round = currentPage().round();
-    if (round == lastRound) return;
-    lastRound = round;
-    _scheduleMaterial();
-  }
-
-  @override
   void dispose() {
     // ScrollPosition owns and disposes its drag activity with PageView. Calling
     // cancel/goIdle here would notify an already detached Material ancestor.
     // Snapshots are left to the engine's handle finalizer: they can still be
     // referenced by the frame being rasterised, and a disposed image is fatal.
-    _detach();
     drag = null;
     super.dispose();
   }
@@ -144,9 +97,7 @@ class _GlassNavigationState extends State<GlassNavigation> {
     final RenderObject? object =
         materialKey.currentContext?.findRenderObject();
     if (object is! RenderRepaintBoundary) return;
-    final String signature = '${Theme.of(context).brightness == Brightness.dark ? 'd' : 'l'}|'
-        '${object.size.width.round()}x${object.size.height.round()}|'
-        '${currentPage().round()}';
+    final signature = (Theme.of(context).brightness, object.size);
     if (signature == materialSignature) return;
     if (capturing) {
       captureQueued = true;
@@ -197,7 +148,7 @@ class _GlassNavigationState extends State<GlassNavigation> {
       ? widget.controller.page ?? widget.selected.toDouble()
       : widget.selected.toDouble();
 
-  /// One tappable tab per label, unchanged from the painted bar.
+  /// Each icon has a full-height hit target and an accessible label.
   Widget tabs() => Row(
       children: List.generate(
           widget.labels.length,
@@ -211,15 +162,19 @@ class _GlassNavigationState extends State<GlassNavigation> {
                   selected: widget.selected == i,
                   child: ExcludeSemantics(
                       child: InkWell(
-                          borderRadius: BorderRadius.circular(24),
+                          borderRadius: BorderRadius.circular(radius),
                           onTap:
                               widget.enabled ? () => widget.onSelect(i) : null,
-                          child: const SizedBox(height: 48)))))));
+                          child: const SizedBox(height: height)))))));
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(builder: (context, box) {
-        final bool dark = Theme.of(context).brightness == Brightness.dark;
+        final theme = Theme.of(context);
+        final bool dark = theme.brightness == Brightness.dark;
         final bool rtl = Directionality.of(context) == TextDirection.rtl;
+        if (materialSignature != (theme.brightness, Size(box.maxWidth, height))) {
+          _scheduleMaterial();
+        }
         double page() => currentPage().clamp(0.0, widget.labels.length - 1.0);
         final ui.Image? source = GlassRefraction.enabled ? material : null;
         final ui.FragmentProgram? shader =
@@ -260,49 +215,41 @@ class _GlassNavigationState extends State<GlassNavigation> {
                       },
                 onHorizontalDragEnd: !widget.enabled ? null : (_) => finish(),
                 onHorizontalDragCancel: !widget.enabled ? null : finish,
-                child: Stack(children: <Widget>[
-                  // Material layer: the bar's own pixels, captured for the lens.
-                  RepaintBoundary(
-                      key: materialKey,
-                      child: Container(
-                          color: GlassBackground.colourFor(dark),
-                          child: GlassSurface(
-                              radius: 24,
-                              padding: EdgeInsets.zero,
-                              border: false,
-                              // Blurring an opaque solid backdrop adds no detail.
-                              blur: false,
-                              child: AnimatedBuilder(
-                                  animation: widget.controller,
-                                  child: tabs(),
-                                  builder: (context, child) => CustomPaint(
-                                      painter: _NavMaterialPainter(
-                                          page: page(),
-                                          dark: dark,
-                                          rtl: rtl,
-                                          icons: widget.icons),
-                                      child: child))))),
-                  // Lens layer: refracted pixels when the shader is usable,
-                  // otherwise the original painted lens.
-                  Positioned.fill(
-                      child: IgnorePointer(
+                child: SizedBox(
+                    height: height,
+                    child: Stack(fit: StackFit.expand, children: <Widget>[
+                      RepaintBoundary(
+                          key: materialKey,
+                          child: ColoredBox(
+                              color: GlassBackground.colourFor(dark),
+                              child: const GlassSurface(
+                                  radius: radius,
+                                  padding: EdgeInsets.zero,
+                                  child: SizedBox.expand()))),
+                      IgnorePointer(
                           child: AnimatedBuilder(
                               animation: widget.controller,
                               builder: (context, _) => CustomPaint(
-                                  size: Size.infinite,
-                                  painter: _LensPainter(
+                                  painter: _GlassNavigationPainter(
                                       page: page(),
                                       dark: dark,
                                       rtl: rtl,
+                                      enabled: widget.enabled,
                                       icons: widget.icons,
+                                      inactive: theme.colorScheme.onSurfaceVariant,
                                       material: source,
-                                      program: shader)))))
-                ])));
+                                      program: shader)))),
+                      Material(
+                          type: MaterialType.transparency,
+                          borderRadius: BorderRadius.circular(radius),
+                          clipBehavior: Clip.antiAlias,
+                          child: tabs()),
+                    ]))));
       });
 }
 
 void _paintGlyph(Canvas canvas, Size size, IconData icon, double x,
-    bool highlight, bool dark) {
+    Color color) {
   final TextPainter text = TextPainter(
       textDirection: TextDirection.ltr,
       text: TextSpan(
@@ -311,59 +258,26 @@ void _paintGlyph(Canvas canvas, Size size, IconData icon, double x,
               fontFamily: icon.fontFamily,
               package: icon.fontPackage,
               fontSize: 22,
-              color: highlight
-                  ? AppTheme.primaryFor(dark)
-                  : (dark
-                      ? const Color(0xffa5afb2)
-                      : const Color(0xff858c95)))));
+              color: color)));
   text.layout();
   text.paint(canvas,
       Offset(x - text.width / 2, (size.height - text.height) / 2));
 }
 
-void _paintGlyphs(Canvas canvas, Size size, List<IconData> icons, double page,
-    bool dark, bool rtl) {
-  final double cell = size.width / icons.length;
-  for (var i = 0; i < icons.length; i++) {
-    final double x = (rtl ? icons.length - .5 - i : i + .5) * cell;
-    _paintGlyph(canvas, size, icons[i], x, i == page.round(), dark);
-  }
-}
-
-/// The bar's own material: the vector icons the lens will refract.
-class _NavMaterialPainter extends CustomPainter {
+class _GlassNavigationPainter extends CustomPainter {
   final double page;
-  final bool dark, rtl;
-  final List<IconData> icons;
-  _NavMaterialPainter(
-      {required this.page,
-      required this.dark,
-      required this.rtl,
-      required this.icons});
-  @override
-  void paint(Canvas canvas, Size size) {
-    _paintGlyphs(canvas, size, icons, page, dark, rtl);
-  }
-
-  @override
-  bool shouldRepaint(_NavMaterialPainter old) =>
-      page.round() != old.page.round() ||
-      dark != old.dark ||
-      rtl != old.rtl ||
-      icons != old.icons;
-}
-
-class _LensPainter extends CustomPainter {
-  final double page;
-  final bool dark, rtl;
+  final bool dark, rtl, enabled;
+  final Color inactive;
   final List<IconData> icons;
   final ui.Image? material;
   final ui.FragmentProgram? program;
-  _LensPainter(
+  _GlassNavigationPainter(
       {required this.page,
       required this.dark,
       required this.rtl,
+      required this.enabled,
       required this.icons,
+      required this.inactive,
       this.material,
       this.program});
 
@@ -374,11 +288,11 @@ class _LensPainter extends CustomPainter {
     final center = Offset(
         (rtl ? icons.length - .5 - page : page + .5) * cell, size.height / 2);
     final stretch = math.sin((page - page.floor()) * math.pi);
-    final width = math.min(cell * (.66 + .30 * stretch), size.width - 8);
-    final height = math.min(size.height - 8, 34 + 4 * stretch);
+    final width = math.min(cell * (.70 + .20 * stretch), size.width - 8);
+    final height = math.min(size.height - 8, 32 + 4 * stretch);
     final lens = RRect.fromRectAndRadius(
         Rect.fromCenter(center: center, width: width, height: height),
-        const Radius.circular(24));
+        const Radius.circular(16));
 
     final ui.Image? source = material;
     final ui.FragmentProgram? shader = program;
@@ -400,37 +314,32 @@ class _LensPainter extends CustomPainter {
       if (source != null && shader != null) {
         debugPrint('GlassRefraction: 镜片装配失败，回落原有外观');
       }
-      canvas.drawRRect(
-          lens,
-          Paint()
-            ..shader = LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: dark
-                        ? const [Color(0xff344947), Color(0xff263936)]
-                        : const [Color(0xffecf7f2), Color(0xffdcebe6)])
-                .createShader(lens.outerRect));
-      canvas.save();
-      canvas.clipRRect(lens);
-      canvas.translate(center.dx, center.dy);
-      canvas.scale(1.06 + .32 * stretch, 1.06 + .16 * stretch);
-      canvas.translate(-center.dx, -center.dy);
-      _paintGlyphs(canvas, size, icons, page, dark, rtl);
-      canvas.restore();
+      canvas.drawRRect(lens, Paint()..color = GlassStyle.panelColor(dark));
     }
+    final active = AppTheme.primaryFor(dark);
+    canvas.drawRRect(lens, Paint()..color = active.withValues(alpha: .15));
     canvas.drawRRect(
         lens.deflate(.5),
         Paint()
           ..style = PaintingStyle.stroke
           ..strokeWidth = 1
-          ..color = Colors.white.withValues(alpha: dark ? .20 : .8));
+          ..color = active.withValues(alpha: .42));
+
+    for (var i = 0; i < icons.length; i++) {
+      final x = (rtl ? icons.length - .5 - i : i + .5) * cell;
+      final color = i == page.round() ? active : inactive;
+      _paintGlyph(canvas, size, icons[i], x,
+          enabled ? color : color.withValues(alpha: .38));
+    }
   }
 
   @override
-  bool shouldRepaint(_LensPainter old) =>
+  bool shouldRepaint(_GlassNavigationPainter old) =>
       page != old.page ||
       dark != old.dark ||
       rtl != old.rtl ||
+      enabled != old.enabled ||
+      inactive != old.inactive ||
       icons != old.icons ||
       material != old.material ||
       program != old.program;

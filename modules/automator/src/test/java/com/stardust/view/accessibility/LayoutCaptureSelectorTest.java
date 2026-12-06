@@ -1,6 +1,7 @@
 package com.stardust.view.accessibility;
 
 import org.junit.Test;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import static org.junit.Assert.*;
@@ -71,5 +72,23 @@ public class LayoutCaptureSelectorTest {
         assertNull(LayoutCaptureSelector.select(Collections.singletonList(
                 window("empty-app", 7, true, true, true, 2)), "empty-app", 7, READABLE));
         assertNull(LayoutCaptureSelector.select(Collections.emptyList(), "empty-app", 7, READABLE));
+    }
+
+    @Test public void interactiveSystemDialogCanBeCapturedAsForeground() {
+        assertEquals("confirmation", LayoutCaptureSelector.select(Arrays.asList(
+                window("settings", 7, true, false, false, 2),
+                new LayoutCaptureSelector.Window<>("cached-dialog", 9, false, true, true, 5, true)),
+                "confirmation", 9));
+    }
+
+    @Test public void ranksWindowsBeforeReadingTheirTrees() {
+        ArrayList<String> read = new ArrayList<>();
+        assertEquals("focused", LayoutCaptureSelector.select(Arrays.asList(
+                window("other", 7, true, false, false, 7),
+                window("focused", 9, true, false, true, 2)), null, -1, root -> {
+            read.add(root);
+            return true;
+        }));
+        assertEquals(Collections.singletonList("focused"), read);
     }
 }

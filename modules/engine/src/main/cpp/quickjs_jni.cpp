@@ -11584,6 +11584,91 @@ Java_com_stardust_autojs_engine_QuickJsNativeBridge_compileToBytecode(
     return result;
 }
 
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_com_stardust_autojs_engine_QuickJsNativeBridge_transformRhinoSource(
+        JNIEnv *env, jclass, jstring compiler, jstring transformFunction,
+        jstring source, jstring sourceName) {
+    const std::string bundle = "var console = {log:function(){},warn:function(){},error:function(){}};\n"
+            + fromJavaString(env, compiler);
+    const std::string transform = "(" + fromJavaString(env, transformFunction) + ")";
+    const std::string script = fromJavaString(env, source);
+    const std::string name = fromJavaString(env, sourceName);
+    if (env->ExceptionCheck()) return nullptr;
+
+    int64_t deadline = nowMillis() + 10000;
+    std::unique_ptr<JSRuntime, decltype(&JS_FreeRuntime)> runtime(JS_NewRuntime(), JS_FreeRuntime);
+    if (!runtime) {
+        throwQuickJs(env, "Unable to create Rhino compiler runtime");
+        return nullptr;
+    }
+    JS_SetMemoryLimit(runtime.get(), 96 * 1024 * 1024);
+    JS_SetMaxStackSize(runtime.get(), 768 * 1024);
+    JS_SetInterruptHandler(runtime.get(), [](JSRuntime *, void *opaque) -> int {
+        return nowMillis() >= *static_cast<const int64_t *>(opaque);
+    }, &deadline);
+    std::unique_ptr<JSContext, decltype(&JS_FreeContext)> contextHolder(
+            JS_NewContext(runtime.get()), JS_FreeContext);
+    JSContext *context = contextHolder.get();
+    if (context == nullptr) {
+        throwQuickJs(env, "Unable to create Rhino compiler context");
+        return nullptr;
+    }
+
+    JSValue bootstrap = JS_Eval(context, bundle.data(), bundle.size(), "rhino-compiler/babel.min.js",
+                                JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(bootstrap)) {
+        throwQuickJs(env, quickJsException(context));
+        return nullptr;
+    }
+    JS_FreeValue(context, bootstrap);
+    JSValue function = JS_Eval(context, transform.data(), transform.size(), "rhino-compiler-transform.js",
+                               JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(function)) {
+        throwQuickJs(env, quickJsException(context));
+        return nullptr;
+    }
+
+    // The compiler sees the user's source only as a string argument.
+    JSValue args[] = {JS_NewStringLen(context, script.data(), script.size()),
+                      JS_NewStringLen(context, name.data(), name.size())};
+    JSValue output = JS_EXCEPTION;
+    if (!JS_IsException(args[0]) && !JS_IsException(args[1])) {
+        output = JS_Call(context, function, JS_UNDEFINED, 2, args);
+    }
+    JS_FreeValue(context, function);
+    JS_FreeValue(context, args[0]);
+    JS_FreeValue(context, args[1]);
+    if (JS_IsException(output)) {
+        throwQuickJs(env, quickJsException(context));
+        return nullptr;
+    }
+
+    JSValue code = JS_GetPropertyStr(context, output, "code");
+    JSValue module = JS_GetPropertyStr(context, output, "module");
+    const bool isModule = JS_IsBool(module) && JS_ToBool(context, module) == 1;
+    size_t length = 0;
+    const char *chars = JS_IsString(code) ? JS_ToCStringLen(context, &length, code) : nullptr;
+    JS_FreeValue(context, code);
+    JS_FreeValue(context, module);
+    JS_FreeValue(context, output);
+    if (chars == nullptr) {
+        throwQuickJs(env, "Rhino compiler did not return generated source");
+        return nullptr;
+    }
+    jstring generated = toJavaString(env, std::string(chars, length));
+    JS_FreeCString(context, chars);
+    if (generated == nullptr) return nullptr;
+
+    jclass stringClass = env->FindClass("java/lang/String");
+    if (stringClass == nullptr) return nullptr;
+    jobjectArray result = env->NewObjectArray(2, stringClass, generated);
+    if (result == nullptr) return nullptr;
+    jstring moduleFlag = env->NewStringUTF(isModule ? "true" : "false");
+    if (moduleFlag == nullptr) return nullptr;
+    env->SetObjectArrayElement(result, 1, moduleFlag);
+    return result;
+}
+
 // 执行 QuickJS 字节码（打包加密等级 ≥ 2 的产物）。
 extern "C" JNIEXPORT jobject JNICALL
 Java_com_stardust_autojs_engine_QuickJsNativeBridge_evaluateBytecode(

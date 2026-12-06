@@ -3,12 +3,9 @@ package com.jdkshen.aijspro.flutterpoc;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
-import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.provider.Settings;
 import android.util.Log;
@@ -21,8 +18,13 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.core.graphics.ColorUtils;
+
 import com.jdkshen.aijspro.external.HostScripts;
+import com.jdkshen.aijspro.theme.AppThemePalette;
+import com.jdkshen.aijspro.theme.AppThemeRepository;
 import com.jdkshen.aijspro.ui.floating.FloatingRunState;
+import com.jdkshen.aijspro.ui.floating.FloatingUiStyle;
 
 import com.jdkshen.aijspro.flutterpoc.scriptproc.PocScriptHost;
 import com.stardust.autojs.ScriptEngineService;
@@ -68,11 +70,6 @@ final class PocFloatingBar {
     private static TextView runView;
     private static Boolean renderedStopAction;
     private static FloatingRunState runState = new FloatingRunState();
-    /** Flutter 玻璃主界面：📄 日志入口走 pending_action 后拉起它，由 Flutter 打开 LogPage。 */
-    private static final String GLASS_ACTIVITY =
-            "com.jdkshen.aijspro.flutterpoc.GlassFlutterActivity";
-    /** pendingAction 的存储键（与 PocIntegration.pendingFromPrefs 读取的 key 一致）。 */
-    private static final String KEY_PENDING_ACTION = "pending_action";
     private static final String EDITOR_ACTIVITY =
             "com.jdkshen.aijspro.ui.editor.ProCodeEditorActivity";
 
@@ -139,29 +136,19 @@ final class PocFloatingBar {
         row.setOrientation(LinearLayout.VERTICAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(context, 8), dp(context, 4), dp(context, 8), dp(context, 4));
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(0xF01A1F27);
-        background.setCornerRadius(dp(context, 18));
-        background.setStroke(dp(context, 1), 0x66FFFFFF);
-        row.setBackground(background);
         row.setElevation(dp(context, 8));
         LinearLayout header = new LinearLayout(context);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         row.addView(header);
 
-        dragView = action(context, "≡", 0xFFE8F3F1, null);
+        dragView = action(context, "≡", null);
         dragView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
         dragView.setContentDescription("拖动悬浮控制条");
-        GradientDrawable dragChip = new GradientDrawable();
-        dragChip.setShape(GradientDrawable.OVAL);
-        dragChip.setColor(0x1FFFFFFF);
-        dragView.setBackground(dragChip);
         dragView.setOnTouchListener((view, event) -> dragBar(view, event));
         header.addView(dragView);
 
         labelView = new TextView(context);
-        labelView.setTextColor(0xFFE8F3F1);
         labelView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         labelView.setSingleLine(true);
         labelView.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
@@ -172,14 +159,8 @@ final class PocFloatingBar {
         collapsible.add(labelView);
 
         collapseView = new ChevronView(context);
-        collapseView.setColor(0xFFC9A7FF);
         collapseView.setContentDescription("收起悬浮窗");
         collapseView.setTooltipText("收起悬浮窗");
-        GradientDrawable collapseChip = new GradientDrawable();
-        collapseChip.setShape(GradientDrawable.OVAL);
-        collapseChip.setColor(0x26C9A7FF);
-        collapseView.setBackground(new RippleDrawable(
-                ColorStateList.valueOf(0x40FFFFFF), collapseChip, null));
         collapseView.setOnClickListener(view -> toggleCollapsed());
         LinearLayout.LayoutParams collapseParams = new LinearLayout.LayoutParams(dp(context, 44), dp(context, 44));
         collapseParams.setMargins(dp(context, 2), 0, dp(context, 2), 0);
@@ -192,14 +173,13 @@ final class PocFloatingBar {
         row.addView(actions);
         collapsible.add(actions);
         runState = new FloatingRunState();
-        runView = action(context, "▶", 0xFF6BE88A, view -> toggleRun());
-        renderedStopAction = null;
+        runView = action(context, "▶", view -> toggleRun());
         addCollapsible(actions, runView);
-        TextView edit = action(context, "✎", 0xFFE8F3F1, view -> openEditor());
+        TextView edit = action(context, "✎", view -> openEditor());
         edit.setContentDescription("在编辑器中打开当前脚本");
         addCollapsible(actions, edit);
-        addCollapsible(actions, action(context, "📄", 0xFFE8F3F1, view -> openLog()));
-        addCollapsible(actions, action(context, "✕", 0xFFE8F3F1, view -> close()));
+        addCollapsible(actions, action(context, "📄", view -> openLog()));
+        addCollapsible(actions, action(context, "✕", view -> close()));
 
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         params = new WindowManager.LayoutParams(
@@ -215,7 +195,13 @@ final class PocFloatingBar {
         barView = row;
         collapsed = prefs.getBoolean(KEY_COLLAPSED, false);
         applyCollapsed();
-        updateLabel();
+        applyTheme();
+        AppThemeRepository themes = AppThemeRepository.get(context);
+        AppThemeRepository.ThemeListener listener = ignored -> applyTheme();
+        row.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View view) { themes.addListener(listener); }
+            @Override public void onViewDetachedFromWindow(View view) { themes.removeListener(listener); }
+        });
         // 先量一遍内容再固定窗口尺寸：否则覆盖窗口按「不超出屏幕」的旧宽度测量，
         // 最右边的 ✕ 会被窗口裁掉（dev-920 现象）。
         row.measure(View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
@@ -348,11 +334,9 @@ final class PocFloatingBar {
         collapsible.add(view);
     }
 
-    private static TextView action(Context context, String text, int color,
-                                  View.OnClickListener listener) {
+    private static TextView action(Context context, String text, View.OnClickListener listener) {
         TextView view = new TextView(context);
         view.setText(text);
-        view.setTextColor(color);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
         view.setGravity(Gravity.CENTER);
         view.setIncludeFontPadding(false);
@@ -368,13 +352,6 @@ final class PocFloatingBar {
                 : "✕".equals(text) ? "关闭悬浮控制条并停止当前脚本" : "拖动悬浮控制条";
         view.setContentDescription(description);
         view.setTooltipText(description);
-        GradientDrawable chip = new GradientDrawable();
-        chip.setShape(GradientDrawable.OVAL);
-        // 每个按钮一圈同色半透明底，远看能分清颜色又不会太花。
-        chip.setColor((color & 0x00FFFFFF) | 0x26000000);
-        // 按下时有轻微水波反馈，点起来不「木」。
-        view.setBackground(new RippleDrawable(
-                ColorStateList.valueOf(0x40FFFFFF), chip, null));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -576,14 +553,7 @@ final class PocFloatingBar {
         }
     }
 
-    /**
-     * 📄 打开 Flutter 新版运行日志页（与工具栏日志入口一致）。
-     *
-     * <p>悬浮条跑在覆盖窗口里、拿不到 Flutter 的导航栈，所以沿用 ✎/▤ 那套 pendingAction：
-     * 先把 {@code {"action":"log"}} 写进 flutter-glass 偏好，再拉起/恢复 GlassFlutterActivity；
-     * Flutter resume 时 consumeFloatingAction 会 openUtility(LogPage())，读完即清 pending。
-     * 不再直接启动原生日志 Activity。
-     */
+    /** Opens the same Flutter log page as the app toolbar. */
     private static void openLog() {
         if (appContext != null) com.jdkshen.aijspro.log.UnifiedLogNavigation.open(appContext);
     }
@@ -604,25 +574,45 @@ final class PocFloatingBar {
         updateLabel(null);
     }
 
+    private static void applyTheme() {
+        if (barView == null) return;
+        Context context = barView.getContext();
+        AppThemePalette colors = FloatingUiStyle.palette(context);
+        int neutral = ColorUtils.setAlphaComponent(colors.textPrimary, 22);
+        barView.setBackground(FloatingUiStyle.glassPanel(context));
+        labelView.setTextColor(colors.textPrimary);
+        dragView.setTextColor(colors.textPrimary);
+        dragView.setBackground(FloatingUiStyle.actionBackground(context, neutral, 22));
+        collapseView.setColor(FloatingUiStyle.accentText(colors));
+        collapseView.setBackground(FloatingUiStyle.actionBackground(context, colors.accentMuted, 22));
+        for (View view : collapsible) {
+            if (view instanceof TextView && view != labelView && view != runView) {
+                ((TextView) view).setTextColor(colors.textPrimary);
+                view.setBackground(FloatingUiStyle.actionBackground(context, neutral, 22));
+            }
+        }
+        renderedStopAction = null;
+        updateLabel();
+    }
+
     private static void updateLabel(String status) {
         if (labelView == null || scriptFile == null) {
             return;
         }
         long now = android.os.SystemClock.elapsedRealtime();
         boolean running = isRunning();
+        AppThemePalette colors = FloatingUiStyle.palette(labelView.getContext());
         runState.update(running, now);
         if (runView != null) {
             boolean stop = runState.stopAction();
             if (renderedStopAction == null || renderedStopAction != stop) {
                 runView.setText(stop ? "⏹" : "▶");
-                runView.setTextColor(stop ? 0xFFFFFFFF : 0xFF6BE88A);
+                runView.setTextColor(stop ? FloatingUiStyle.onColor(colors.danger) : FloatingUiStyle.accentText(colors));
                 String description = stop ? "停止全部脚本" : "运行当前脚本";
                 runView.setContentDescription(description);
                 runView.setTooltipText(description);
-                GradientDrawable chip = new GradientDrawable();
-                chip.setShape(GradientDrawable.OVAL);
-                chip.setColor(stop ? 0xFFD32F2F : 0x266BE88A);
-                runView.setBackground(new RippleDrawable(ColorStateList.valueOf(0x40FFFFFF), chip, null));
+                runView.setBackground(FloatingUiStyle.actionBackground(runView.getContext(),
+                        stop ? colors.danger : colors.accentMuted, 22));
                 renderedStopAction = stop;
             }
             boolean enabled = runState.enabled(now);
@@ -639,7 +629,7 @@ final class PocFloatingBar {
         if (android.os.SystemClock.elapsedRealtime() < statusVisibleUntil) return;
         String name = scriptFile.getName();
         if (dragView != null) {
-            dragView.setTextColor(running ? 0xFF6BE88A : 0xFFE8F3F1);
+            dragView.setTextColor(running ? FloatingUiStyle.accentText(colors) : colors.textPrimary);
         }
         labelView.setText(running ? "● " + name : "▶ " + name);
         labelView.setContentDescription(name + (running ? "，运行中" : "，未运行"));

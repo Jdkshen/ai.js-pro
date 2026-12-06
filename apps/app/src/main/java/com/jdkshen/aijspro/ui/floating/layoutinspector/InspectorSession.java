@@ -12,9 +12,13 @@ final class InspectorSession {
     final List<NodeInfo> nodes = new ArrayList<>(), matches = new ArrayList<>();
     final IdentityHashMap<NodeInfo, Integer> indices = new IdentityHashMap<>();
     String query = "";
+    String hierarchyQuery = "";
+    boolean hierarchyDiagram = true;
+    InspectorNodeGraph<NodeInfo> hierarchyGraph;
     boolean matchCase, searchOpen;
     int matchIndex = -1;
     float searchX = -1, searchY = -1;
+    int hierarchyBarX = -1, hierarchyBarY = -1;
     Set<String> properties;
     InspectorSession(NodeInfo root) {
         this.root = root;

@@ -3,6 +3,7 @@ package com.stardust.autojs.rhino
 import org.mozilla.javascript.Context
 import org.mozilla.javascript.ContextFactory
 import org.mozilla.javascript.ContinuationPending
+import org.mozilla.javascript.ScriptRuntime
 import org.mozilla.javascript.Scriptable
 
 class AutoJsContext(factory: ContextFactory?) : Context(factory) {
@@ -17,7 +18,9 @@ class AutoJsContext(factory: ContextFactory?) : Context(factory) {
 
     override fun resumeContinuation(continuation: Any, scope: Scriptable?, functionResult: Any?): Any {
         mContinuations.remove(continuation)
-        return super.resumeContinuation(continuation, scope, functionResult)
+        val result = super.resumeContinuation(continuation, scope, functionResult)
+        if (!ScriptRuntime.hasTopCall(this)) processMicrotasks()
+        return result
     }
 
     fun hasPendingContinuation(): Boolean {

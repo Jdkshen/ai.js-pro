@@ -484,10 +484,8 @@ module.exports = function (runtime, scope) {
         }
 
         images.findColorEquals = function (img, color, x, y, width, height) {
-            return findColor(img, color, {
-                region: [x, y, width, height],
-                threshold: 0
-            });
+            // The exact-color pixel backend does not need OpenCV initialization.
+            return colorFinder.findColorEquals(img, parseColor(color), buildRegion([x, y, width, height], img));
         }
 
         images.findAllPointsForColor = function (img, color, options) {

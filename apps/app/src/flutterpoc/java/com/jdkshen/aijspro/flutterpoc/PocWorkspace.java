@@ -14,6 +14,8 @@ import com.jdkshen.aijspro.external.fileprovider.AppFileProvider;
 import com.jdkshen.aijspro.model.sample.SampleFiles;
 import com.jdkshen.aijspro.model.script.ProjectArchive;
 import com.jdkshen.aijspro.model.script.ProjectSharing;
+import com.jdkshen.aijspro.ui.explorer.ImagePreviewActivity;
+import com.jdkshen.aijspro.ui.explorer.MarkdownPreviewActivity;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -178,6 +180,18 @@ final class PocWorkspace {
                 throw new IllegalStateException("分享必须通过后台文件操作执行");
             case "openWith":
                 return openWith(args);
+            case "previewImage":
+                ImagePreviewActivity.open(activity, readable(args.getString("path")));
+                return Boolean.TRUE;
+            case "previewMarkdown": {
+                File file = readable(args.getString("path"));
+                if (within(file, samples)) {
+                    PocIntegration.openSampleMarkdownPreview(activity, samples, file);
+                } else {
+                    MarkdownPreviewActivity.open(activity, file);
+                }
+                return Boolean.TRUE;
+            }
             case "aceOpenFile":
                 return openInEditor(args);
             default:

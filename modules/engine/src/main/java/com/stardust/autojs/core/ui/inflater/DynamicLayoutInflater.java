@@ -20,6 +20,9 @@ import android.widget.TextView;
 import android.widget.TimePicker;
 
 import com.google.android.material.appbar.AppBarLayout;
+import com.stardust.autojs.core.ui.ViewExtras;
+import com.stardust.autojs.core.ui.attribute.ProgressBarAttributes;
+import com.stardust.autojs.core.ui.attribute.ViewAttributes;
 import com.stardust.autojs.core.ui.inflater.inflaters.AppBarInflater;
 import com.stardust.autojs.core.ui.inflater.inflaters.BaseViewInflater;
 import com.stardust.autojs.core.ui.inflater.inflaters.DatePickerInflater;
@@ -524,7 +527,14 @@ public class DynamicLayoutInflater {
         if (mLayoutInflaterDelegate.beforeApplyAttributes(context, view, inflater, attrs, parent)) {
             return inflater;
         }
-        applyAttributes(context, view, inflater, attrs, parent);
+        ViewAttributes attributes = view instanceof ProgressBar
+                ? ViewExtras.getViewAttributes(view, mResourceParser) : null;
+        if (attributes instanceof ProgressBarAttributes) {
+            ((ProgressBarAttributes) attributes).applyLayoutAttributes(
+                    () -> applyAttributes(context, view, inflater, attrs, parent));
+        } else {
+            applyAttributes(context, view, inflater, attrs, parent);
+        }
         mLayoutInflaterDelegate.afterApplyAttributes(context, view, inflater, attrs, parent);
         return inflater;
     }

@@ -478,9 +478,6 @@ class _ServiceDrawerState extends State<ServiceDrawer>
     }
   }
 
-  // 字号对齐 FusionIDE：MiuixDrawerHost 的行组件全部走库默认
-  // （SuperSwitch/SuperArrow/BasicComponent：标题 17.sp Medium、摘要 14.sp；
-  //  SmallTitle：padding 28/8、14.sp Medium）。原为 14 / 10 / 11。
   Widget heading(String value) => Padding(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 5),
       child: Text(value,
@@ -616,9 +613,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
         operationError ?? error ?? (stateError.isEmpty ? null : stateError);
     return Drawer(
         width: 304,
-        backgroundColor: Theme.of(context).brightness == Brightness.dark
-            ? const Color(0xff252c2e)
-            : const Color(0xfff4f8f8),
+        clipBehavior: Clip.antiAlias,
         child: SafeArea(
             // task-152：底部留白（原来最后一项「设置」被抽屉下边缘切掉 ✗）
             child: ListView(

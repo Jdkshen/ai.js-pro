@@ -221,11 +221,13 @@ public final class InspectorProcessBridge {
             if (fallbackWindow != null) {
                 MAIN.post(() -> {
                     try {
-                        if (!fallbackWindow.isClosedForFallback()) {
-                            FloatyWindowManger.addWindowInProcess(context, fallbackWindow);
+                        if (fallbackWindow.isClosedForFallback()
+                                || !FloatyWindowManger.addWindowInProcess(context, fallbackWindow)) {
+                            fallbackWindow.notifySessionClosed();
                         }
                     } catch (RuntimeException fallbackError) {
                         Log.w(TAG, "in-process inspector fallback failed", fallbackError);
+                        fallbackWindow.notifySessionClosed();
                     }
                 });
             }
@@ -239,6 +241,7 @@ public final class InspectorProcessBridge {
             if (binder != null) binder.unlinkToDeath(death, 0);
             renderer = null; binder = null; unbind();
             for (String token : new ArrayList<>(files)) discard(token);
+            if (fallbackWindow == null && fallback != null) fallback.notifySessionClosed();
             if (error != null) { Log.w(TAG, error); Toast.makeText(context, error, Toast.LENGTH_LONG).show(); }
         }
         void unbind() {

@@ -10,6 +10,7 @@ import com.stardust.autojs.ScriptEngineService;
 import com.stardust.autojs.engine.RhinoJavaScriptEngine;
 import com.stardust.autojs.engine.ScriptEngine;
 import com.stardust.autojs.engine.ScriptEngineManager;
+import com.stardust.autojs.runtime.exception.ScriptInterruptedException;
 
 import org.mozilla.javascript.*;
 import org.mozilla.javascript.debug.*;
@@ -53,7 +54,7 @@ public class Dim {
     /**
      * Whether the debugger should break.
      */
-    private boolean breakFlag;
+    private volatile boolean breakFlag;
 
     /**
      * The ScopeProvider object that provides the scope in which to
@@ -158,7 +159,7 @@ public class Dim {
     /**
      * ContextFactory.Listener instance attached to {@link #contextFactory}.
      */
-    private DimIProxy listener;
+    private volatile DimIProxy listener;
 
     /**
      * Sets the GuiCallback object to use.
@@ -171,7 +172,11 @@ public class Dim {
      * Tells the debugger to break at the next opportunity.
      */
     public void setBreak() {
-        this.breakFlag = true;
+        setBreakOnNextLine(true);
+    }
+
+    void setBreakOnNextLine(boolean enabled) {
+        breakFlag = enabled;
     }
 
     /**
@@ -233,9 +238,10 @@ public class Dim {
     public void detach() {
         if (listener != null) {
             scriptEngineService.unregisterEngineLifecycleCallback(listener);
+            listener = null;
+            go();
             contextFactory = null;
             scriptEngineService = null;
-            listener = null;
         }
     }
 
@@ -515,7 +521,7 @@ public class Dim {
      */
     private void handleExceptionThrown(Context cx, Throwable ex,
                                        StackFrame frame) {
-        if (breakOnExceptions) {
+        if (breakOnExceptions && !ScriptInterruptedException.causedByInterrupted(ex)) {
             ContextData cd = frame.contextData();
             if (cd.lastProcessedException != ex) {
                 interrupted(cx, frame, ex);
@@ -525,7 +531,7 @@ public class Dim {
     }
 
     public boolean isAttached() {
-        return contextFactory != null && scriptEngineService != null;
+        return listener != null;
     }
 
     /**
@@ -543,6 +549,7 @@ public class Dim {
             this.returnValue = returnValue;
             monitor.notify();
         }
+        callback.wakeGuiThread();
     }
 
     /**
@@ -553,6 +560,7 @@ public class Dim {
             this.returnValue = GO;
             monitor.notifyAll();
         }
+        callback.wakeGuiThread();
     }
 
     /**
@@ -568,7 +576,7 @@ public class Dim {
             return result;
         }
         StackFrame frame = contextData.getFrame(frameIndex);
-        if (contextData.eventThreadFlag) {
+        if (contextData.eventThreadFlag && callback.isGuiEventThread()) {
             Context cx = Context.getCurrentContext();
             result = do_eval(cx, frame, expr);
         } else {
@@ -730,47 +738,27 @@ public class Dim {
      */
     private void interrupted(Context cx, final StackFrame frame,
                              Throwable scriptException) {
+        boolean attached = isAttached();
+        RhinoJavaScriptEngine engine = RhinoJavaScriptEngine.Companion.getEngineOfContext(cx);
+        if (engine != null && engine.isStopRequested()) throw new ScriptInterruptedException();
+        if (!attached) return;
         ContextData contextData = frame.contextData();
         boolean eventThreadFlag = callback.isGuiEventThread();
+        if (eventThreadFlag && !callback.canPauseGuiThread()) return;
         contextData.eventThreadFlag = eventThreadFlag;
 
-        boolean recursiveEventThreadCall = false;
-
-        interruptedCheck:
         synchronized (eventThreadMonitor) {
-            if (eventThreadFlag) {
-                if (interruptedContextData != null) {
-                    recursiveEventThreadCall = true;
-                    break interruptedCheck;
-                }
-            } else {
-                while (interruptedContextData != null) {
-                    try {
-                        eventThreadMonitor.wait();
-                    } catch (InterruptedException exc) {
-                        return;
-                    }
+            while (interruptedContextData != null) {
+                if (eventThreadFlag) return;
+                try {
+                    eventThreadMonitor.wait();
+                } catch (InterruptedException exc) {
+                    Thread.currentThread().interrupt();
+                    if (engine != null && engine.isStopRequested()) throw new ScriptInterruptedException();
+                    return;
                 }
             }
             interruptedContextData = contextData;
-        }
-
-        if (recursiveEventThreadCall) {
-            // XXX: For now the following is commented out as on Linux
-            // too deep recursion of dispatchNextGuiEvent causes GUI lockout.
-            // Note: it can make GUI unresponsive if long-running script
-            // will be called on GUI thread while processing another interrupt
-            if (false) {
-                // Run event dispatch until gui sets a flag to exit the initial
-                // call to interrupted.
-                while (this.returnValue == -1) {
-                    try {
-                        callback.dispatchNextGuiEvent();
-                    } catch (InterruptedException exc) {
-                    }
-                }
-            }
-            return;
         }
 
         if (interruptedContextData == null) Kit.codeBug();
@@ -791,6 +779,10 @@ public class Dim {
                 int returnValue = -1;
                 if (!eventThreadFlag) {
                     synchronized (monitor) {
+                        if (!isAttached()) {
+                            if (engine != null && engine.isStopRequested()) throw new ScriptInterruptedException();
+                            return;
+                        }
                         if (insideInterruptLoop) Kit.codeBug();
                         this.insideInterruptLoop = true;
                         this.evalRequest = null;
@@ -829,11 +821,9 @@ public class Dim {
                 } else {
                     this.returnValue = -1;
                     callback.enterInterrupt(frame, threadTitle, alertMessage);
-                    while (this.returnValue == -1) {
-                        try {
-                            callback.dispatchNextGuiEvent();
-                        } catch (InterruptedException exc) {
-                        }
+                    if (this.returnValue == -1) {
+                        callback.awaitGuiCommand(engine, frame, alertMessage,
+                                () -> this.returnValue != -1 || !isAttached());
                     }
                     returnValue = this.returnValue;
                 }
@@ -861,6 +851,8 @@ public class Dim {
                 eventThreadMonitor.notifyAll();
             }
         }
+        // Stop can wake the monitor before Rhino reaches the next instruction-count check.
+        if (engine != null && engine.isStopRequested()) throw new ScriptInterruptedException();
 
     }
 

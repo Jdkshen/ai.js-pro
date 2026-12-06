@@ -15,12 +15,53 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../lib/app_theme.dart';
+import '../lib/glass.dart';
 
 void main() {
   for (final dark in <bool>[false, true]) {
     final mode = dark ? 'dark' : 'light';
 
     group('AppTheme $mode', () {
+      test('cards and overlays share readable glass surfaces', () {
+        final theme = AppTheme.create(dark);
+        final panelColor = GlassStyle.panelColor(dark);
+        final outline = GlassStyle.outline(dark);
+
+        expect(theme.cardTheme.color, panelColor);
+        expect(theme.dialogTheme.backgroundColor, panelColor);
+        expect(theme.bottomSheetTheme.modalBackgroundColor, panelColor);
+        expect(theme.drawerTheme.backgroundColor, panelColor);
+        expect(theme.popupMenuTheme.color, panelColor);
+        for (final shape in [
+          theme.cardTheme.shape,
+          theme.dialogTheme.shape,
+          theme.bottomSheetTheme.shape,
+          theme.drawerTheme.shape,
+          theme.popupMenuTheme.shape,
+        ]) {
+          expect((shape as RoundedRectangleBorder).side, outline);
+        }
+        expect(_contrast(theme.colorScheme.onSurface, panelColor),
+            greaterThanOrEqualTo(4.5));
+      });
+
+      testWidgets('glass panels only blur the backdrop when requested',
+          (tester) async {
+        await _pumpThemed(
+          tester,
+          AppTheme.create(dark),
+          const Column(children: [
+            GlassSurface(child: Text('Card')),
+            GlassSurface(blur: true, child: Text('Overlay')),
+          ]),
+        );
+
+        final filter = find.byType(BackdropFilter);
+        expect(filter, findsOneWidget);
+        expect(find.descendant(of: filter, matching: find.text('Overlay')),
+            findsOneWidget);
+      });
+
       testWidgets('keeps Material 2 and exposes one primary action pair',
           (tester) async {
         final theme = AppTheme.create(dark);

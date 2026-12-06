@@ -1308,7 +1308,7 @@ public class ApkBuilder {
                 flags = EncryptedScriptFileHeader.INSTANCE.flagsWithPayloadType(
                         EncryptedScriptFileHeader.PAYLOAD_TYPE_QUICKJS_BYTECODE, modeFlags);
             } else {
-                payload = compileEntryScript(source);
+                payload = compileEntryScript(sourceText, source.getName());
                 flags = EncryptedScriptFileHeader.INSTANCE.flagsWithPayloadType(
                         EncryptedScriptFileHeader.PAYLOAD_TYPE_RHINO_CLASS, modeFlags);
             }
@@ -1474,14 +1474,13 @@ public class ApkBuilder {
      * <p>借用一个「记录字节 + 正常加载」的类加载器（{@link RecordingClassLoader}）：
      * Rhino 编译出类时会通过 defineClass 把字节交给我们，一边存一边照常加载。
      */
-    private byte[] compileEntryScript(File source) throws Exception {
-        String text = new String(PFiles.readBytes(source.getPath()), "UTF-8");
+    private byte[] compileEntryScript(String source, String scriptName) throws Exception {
         Map<String, byte[]> sink = new LinkedHashMap<>();
         File cacheDir = new File(mWorkspacePath, "compiled-classes");
         RecordingClassLoader loader = new RecordingClassLoader(
                 ApkBuilder.class.getClassLoader(), cacheDir, sink);
-        ScriptCompiler.CompiledClass compiled = ScriptCompiler.compile(text,
-                source.getName(), ScriptCompiler.factoryFor(loader), sink);
+        ScriptCompiler.CompiledClass compiled = ScriptCompiler.compile(GlobalAppContext.get(), source,
+                scriptName, ScriptCompiler.factoryFor(loader), sink);
         return new CompiledScriptPayload(compiled.className, compiled.bytes).toBytes();
     }
 

@@ -69,6 +69,11 @@ public class AndroidClassLoader extends ClassLoader implements GeneratedClassLoa
      */
     @Override
     public Class<?> defineClass(String name, byte[] data) {
+        if (RhinoJavaAdapterBytecode.isAdapterName(name) && RhinoJavaCallbacks.isUiDebugContext()
+                && RhinoJavaAdapterBytecode.isRhinoAdapterLoad()) {
+            // Rhino ClassCache reuses the resulting class for this adapter signature and scope.
+            data = RhinoJavaAdapterBytecode.rewrite(name, data);
+        }
         return defineClass(name, data, false);
     }
 

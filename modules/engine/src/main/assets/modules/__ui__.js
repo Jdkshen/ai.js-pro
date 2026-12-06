@@ -118,7 +118,7 @@ module.exports = function (runtime, global) {
         var err = null;
         var result;
         var disposable = global.threads.disposable();
-        runtime.uiHandler.post(function () {
+        runtime.postToUi(function () {
             try {
                 result = action();
                 disposable.setAndNotify(true);
@@ -126,7 +126,7 @@ module.exports = function (runtime, global) {
                 err = e;
                 disposable.setAndNotify(true);
             }
-        });
+        }, 0);
         disposable.blockedGet();
         if (err) {
             throw err;
@@ -135,11 +135,7 @@ module.exports = function (runtime, global) {
     }
 
     ui.post = function (action, delay) {
-        if(delay == undefined){
-            runtime.getUiHandler().post(wrapUiAction(action));
-        }else{
-            runtime.getUiHandler().postDelayed(wrapUiAction(action), delay);
-        }
+        runtime.postToUi(wrapUiAction(action), delay == undefined ? 0 : delay);
     }
 
     ui.statusBarColor = function (color) {

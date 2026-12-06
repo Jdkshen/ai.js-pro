@@ -251,6 +251,10 @@ void main() {
         await mount(tester, narrow: true, dark: dark, storedScroll: true);
         final details = find.byKey(const ValueKey('components-toolkit-details-jadx'));
         await tester.ensureVisible(details);
+        if (kind != 'builtin') {
+          final action = find.byKey(const ValueKey('components-toolkit-action-jadx'));
+          expect(tester.getRect(action).bottom, lessThanOrEqualTo(tester.getRect(details).top));
+        }
         await tester.tap(find.descendant(of: details, matching: find.text('详情')));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);

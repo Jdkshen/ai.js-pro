@@ -28,6 +28,31 @@
 
 > ⚠️ 别把 `optimizeLevel` /「优化等级」当性能开关：见 §5。
 
+### Rhino 现代 JavaScript 语法
+
+在脚本开头写 `"rhino";` 即可继续使用 Rhino API。脚本用到 `class`、默认参数、剩余参数、数组或对象展开、`for (const … of …)`、可选链、空值合并或 `async/await` 时，引擎按需转换源码。原有的 XML 界面布局与 Java 互操作可以继续使用。
+
+转换器优先在独立的 QuickJS 环境里运行。它将脚本文本交给 Babel 解析，转换结果仍由 Rhino 执行。缺少 QuickJS 库的独立包会用 Rhino 运行转换器。相同源码的转换结果可在当前进程内复用。
+
+```js
+"rhino";
+
+class Counter {
+    constructor(value = 1) { this.value = value; }
+}
+
+async function run() {
+    const result = await new Promise(resolve => setTimeout(() => resolve(new Counter()), 30));
+    log(result?.value ?? 0);
+}
+
+run().catch(error => console.error(error));
+```
+
+项目内可以在 `.js` 文件间使用 `import` / `export`。例如 `import { run } from "./helpers.js"` 会通过项目已有的 `require` 路径加载 `helpers.js`，其中可写 `export function run() { … }`。MCP 的 `check_syntax` 使用 `engine: "rhino"` 时走同一套编译逻辑；独立 APK 的加密预编译也使用这套逻辑。
+
+`await` 请放在 `async` 函数内。代码中的动态 `eval` 与 `new Function` 仍由 Rhino 自身解析。需要转换的源码如果混用了 `node.@attr` 等 E4X 专用运算符，可以把对应 XML 操作留在独立 `.js` 模块里用 `require` 加载。Rhino 的运行时对象与 API 按实际引擎能力使用，Node 标准库需用 Node 引擎。
+
 ---
 
 ## 3. engines.suggestEngine(source)

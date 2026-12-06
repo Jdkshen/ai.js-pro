@@ -6,7 +6,7 @@ import java.util.regex.Pattern;
 /** Floating browser counterpart of flutter-ui/lib/workspace_models.dart. No disk access. */
 final class FloatingExplorerFilePolicy {
     private static final Pattern EDITABLE = Pattern.compile(
-            ".*\\.(c|h|cpp|hpp|cc|css|html|htm|vue|java|js|mjs|json|kt|lua|md|py|sh|ts|xml|txt|ignore|gitignore|tsx|jsx|yaml|yml|gradle|properties|toml|ini|cfg|log|csv)$",
+            ".*\\.(c|h|cpp|hpp|cc|css|html|htm|vue|java|js|mjs|json|kt|lua|md|markdown|py|sh|ts|xml|txt|ignore|gitignore|tsx|jsx|yaml|yml|gradle|properties|toml|ini|cfg|log|csv)$",
             Pattern.CASE_INSENSITIVE);
 
     enum Icon { FOLDER, PROJECT, CODE, JSON, WEB, TERMINAL, TOUCH, IMAGE, AUDIO, VIDEO, ARCHIVE, APK, BINARY, DOCUMENT }

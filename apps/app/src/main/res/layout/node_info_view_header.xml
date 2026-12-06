@@ -3,10 +3,10 @@
               android:layout_width="match_parent"
               android:layout_height="wrap_content"
               android:orientation="horizontal"
-              android:minHeight="40dp"
+              android:minHeight="38dp"
               android:gravity="center_vertical"
               android:padding="4dp"
-              android:paddingStart="52dp">
+              android:paddingStart="12dp">
 
     <TextView
         android:id="@+id/name"
@@ -15,7 +15,8 @@
         android:layout_weight="1"
         android:paddingEnd="12dp"
         android:textColor="?android:attr/textColorSecondary"
-        android:textSize="12sp"/>
+        android:textSize="13sp"
+        android:textStyle="bold"/>
 
     <TextView
         android:id="@+id/value"

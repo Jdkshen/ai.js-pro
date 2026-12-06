@@ -22,6 +22,7 @@ import android.widget.Toast;
 import androidx.annotation.Nullable;
 
 import com.jdkshen.aijspro.log.UnifiedConsoleLogBridge;
+import com.jdkshen.aijspro.log.UnifiedLogNavigation;
 import com.jdkshen.aijspro.theme.AppThemePalette;
 import com.jdkshen.aijspro.theme.AppThemeRepository;
 import com.jdkshen.aijspro.ui.BaseActivity;
@@ -29,27 +30,7 @@ import com.jdkshen.aijspro.ui.BaseActivity;
 import java.util.List;
 
 /**
- * 原生日志页（统一日志源版）。
- *
- * <p>历史：本类以前只是转发到 Miuix 的 {@code MiuixLogActivity}（Compose/ConsoleView，只读
- * GlobalConsole 与运行日志文件）。现在统一到 {@code HostConsoleSink} 这一份数据源：
- * 主进程日志（GlobalConsole appender 旁路，token=main）+ {@code :script} 的 103 转发 +
- * {@code :native} 的 103 转发，全部进同一个 2000 行环；本页与 Flutter 运行日志页看到的是
- * 同一批行（同时间/同内容/同等级/同格式）。
- *
- * <p>取舍（为什么不直接打开 Flutter LogPage）：
- * <ul>
- *   <li>Flutter 界面只有一个 {@code GlassFlutterActivity}，没有给原生侧暴露「打开日志页」的
- *       Intent/路由契约（只有 PocBridge 的 logs/liveLogs 数据接口），原生直接跳转需要新增
- *       Flutter 侧路由桥，超出本次 Flutter 侧不改动的范围；</li>
- *   <li>Miuix 日志页是 {@code apps/app/src/miuix} 源集的 Kotlin/Compose 实现，绑定的是
- *       ConsoleView+ScriptRunLog，不在本任务的 Java 写作用域；</li>
- *   <li>因此这里用 Java 实现一个功能等价的原生统一日志页（等级过滤/复制/自动跟随/选择复制），
- *       所有菜单入口仍走 {@link LogActivity}，用户看到的就是统一流；Miuix 页保留但不再是主入口。
- *       后续若 Flutter 侧提供 openLogPage 路由，可把本页替换成直接跳 Flutter。</li>
- * </ul>
- *
- * <p>非 flutterPoc 构建（没有 HostConsoleSink）保留旧行为：转发到 Miuix 日志页。
+ * 原生入口的日志查看器。通过 {@link UnifiedConsoleLogBridge} 读取 Flutter 运行日志页共用的数据源。
  */
 public class LogActivity extends BaseActivity {
 
@@ -79,6 +60,11 @@ public class LogActivity extends BaseActivity {
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // Older editor and script console entry points still launch this Activity.
+        if (UnifiedLogNavigation.open(this)) {
+            finish();
+            return;
+        }
         if (!UnifiedConsoleLogBridge.isAvailable()) {
             // Flutter owns the shared ring; isolated screens subscribe through its broker.
             Toast.makeText(this, "统一日志源未就绪，请从 Flutter 界面打开运行日志", Toast.LENGTH_SHORT).show();

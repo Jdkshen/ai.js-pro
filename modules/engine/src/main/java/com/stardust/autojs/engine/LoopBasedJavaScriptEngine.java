@@ -77,15 +77,16 @@ public class LoopBasedJavaScriptEngine extends RhinoJavaScriptEngine {
     @Override
     public void forceStop() {
         super.forceStop();
-        LooperHelper.quitForThread(getThread());
+        Thread thread = getThreadOrNull();
+        if (thread != null) LooperHelper.quitForThread(thread);
         Activity activity = (Activity) getTag("activity");
         if (activity != null) activity.runOnUiThread(activity::finish);
     }
 
     @Override
     public synchronized void destroy() {
-        Thread thread = getThread();
-        LooperHelper.quitForThread(thread);
+        Thread thread = getThreadOrNull();
+        if (thread != null) LooperHelper.quitForThread(thread);
         super.destroy();
     }
 

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="text_floating_ball_menu">AI floating menu</string>
+    <string name="text_floating_tasks">Tasks</string>
+    <string name="text_floating_graphics">Image and color tools</string>
+    <string name="text_floating_stop_all">Stop all scripts</string>
+</resources>

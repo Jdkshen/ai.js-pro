@@ -45,15 +45,6 @@ public class ShortcutIconSelectActivity extends BaseActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        try {
-            Class.forName("com.jdkshen.aijspro.ui.shortcut.MiuixIconPicker")
-                    .getMethod("install", ShortcutIconSelectActivity.class).invoke(null, this);
-            return;
-        } catch (ClassNotFoundException ignored) {
-            // Other skins retain their native picker.
-        } catch (ReflectiveOperationException error) {
-            throw new IllegalStateException("Cannot initialize icon picker", error);
-        }
         setContentView(R.layout.activity_shortcut_icon_select);
         mApps = findViewById(R.id.apps);
         setupViews();

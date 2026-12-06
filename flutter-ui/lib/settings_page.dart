@@ -399,15 +399,24 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
     );
   }
 
-  // 对齐 FusionIDE：设置页行全部走 Miuix 库默认 ——
-  // SmallTitle `14.sp` Medium（原为 12）、行标题 `17.sp` Medium、摘要 `14.sp`。
-  Widget heading(String value) => Padding(
+  static const _settingsDivider =
+      Divider(height: 1, indent: 16, endIndent: 16);
+
+  Widget heading(String value) {
+    final theme = Theme.of(context);
+    return Padding(
       padding: const EdgeInsets.fromLTRB(12, 18, 12, 8),
-      child: Text(value,
-          style: TextStyle(
-              fontSize: 14,
-              fontWeight: FontWeight.w500,
-              color: Theme.of(context).colorScheme.onSurface.withValues(alpha: .6))));
+      child: Semantics(
+        header: true,
+        child: Text(
+          value,
+          style: theme.textTheme.titleSmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) => GlassBackground(
@@ -444,7 +453,9 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                 // 建元素，设置项变多以后下面的分组在测试与无障碍节点里都不存在，
                 // ensureVisible / 节点抓取会直接找不到。
                 child: SingleChildScrollView(
-                    padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
+                    padding: MediaQuery.sizeOf(context).width < 360
+                        ? const EdgeInsets.fromLTRB(12, 0, 12, 24)
+                        : const EdgeInsets.fromLTRB(20, 0, 20, 24),
                     child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
@@ -489,19 +500,23 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                                                 message(context, e.toString());
                                               }
                                             })),
-                          heading('调试与脚本运行'),
-                          if (preferences != null)
+                          if (preferences != null) ...[
+                            heading('调试与脚本运行'),
                             GlassSurface(
                                 blur: false,
                                 padding: EdgeInsets.zero,
-                                child: Column(
-                                    children: runFlags.map(flagTile).toList())),
-                          heading('Node.js'),
-                          if (preferences != null)
+                                child: Column(children: [
+                                  for (var i = 0; i < runFlags.length; i++) ...[
+                                    if (i > 0) _settingsDivider,
+                                    flagTile(runFlags[i]),
+                                  ],
+                                ])),
+                            heading('Node.js'),
                             GlassSurface(
                                 blur: false,
                                 padding: EdgeInsets.zero,
                                 child: npmRegistryTile()),
+                          ],
                           heading('编辑器'),
                           GlassSurface(
                               blur: false,
@@ -550,7 +565,8 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                                           ? null
                                           : (value) =>
                                               update('stableMode', value)),
-                                  for (final setting in numeric)
+                                  for (final setting in numeric) ...[
+                                    _settingsDivider,
                                     ListTile(
                                         key: ValueKey('runtime-${setting[0]}'),
                                         title: Text(setting[1] as String),
@@ -567,6 +583,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                                         onTap: loading || updating != null
                                             ? null
                                             : () => number(setting)),
+                                  ],
                                 ])),
                           const SizedBox(height: 8),
                           GlassSurface(
@@ -583,6 +600,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                                     // 单实例：已有日志页就回到它，连点不叠加。
                                     onTap: () => pushOnce(context, 'log',
                                         (_) => const LogPage())),
+                                _settingsDivider,
                                 ListTile(
                                     leading: const Icon(
                                         Icons.restore_from_trash_outlined),

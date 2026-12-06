@@ -1066,7 +1066,12 @@ class _ComponentsPageState extends State<ComponentsPage> {
   }
 
   Widget _toolkitComponentCard(BuildContext context, ToolkitComponentEntry item) {
-    final colors = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final detailStyle = theme.textTheme.bodySmall?.copyWith(
+      color: colors.onSurfaceVariant,
+      height: 1.4,
+    );
     final job = toolkitJobs[item.id] ?? item.job;
     final submitting = toolkitSubmitting.contains(item.id);
     final removing = toolkitRemoving.contains(item.id);
@@ -1111,41 +1116,98 @@ class _ComponentsPageState extends State<ComponentsPage> {
         ],
         if (failure.isNotEmpty) Text('操作未完成，展开详情查看原因', maxLines: 2,
             style: TextStyle(fontSize: 12, color: colors.error)),
-        Row(children: [
-          Expanded(child: _detailsTile(key: ValueKey('components-toolkit-details-' + item.id), title: '详情', children: [
-            if (failure.isNotEmpty) SelectableText(failure, style: TextStyle(color: colors.error)),
-            if (item.reason.isNotEmpty && item.reason != failure) SelectableText(item.reason),
-            if (item.manifestUrl.isNotEmpty) SelectableText(item.manifestUrl),
-            if (sources is List) for (final source in sources) SelectableText(source is Map
-                ? '${source['label'] ?? '下载源'}：${source['url'] ?? ''}' : source.toString()),
+        if (!item.builtin || job?.busy == true || item.hasLocalFiles) ...[
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 6,
+            runSpacing: 2,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (job?.busy == true)
+                TextButton(
+                  key: ValueKey('components-toolkit-cancel-' + item.id),
+                  onPressed: submitting || job!.state == 'CANCELLING'
+                      ? null
+                      : () => cancelToolkitJob(item.id),
+                  child: const Text('取消'),
+                ),
+              if (!item.builtin)
+                FilledButton.tonal(
+                  key: ValueKey('components-toolkit-action-' + item.id),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: colors.secondaryContainer,
+                    foregroundColor: colors.onSecondaryContainer,
+                  ),
+                  onPressed: updating || !item.installable
+                      ? null
+                      : unknown
+                          ? pollToolkitJobs
+                          : () => toolkitComponentAction(
+                                item.id,
+                                item.installed && !updateAvailable
+                                    ? 'checkUpdates'
+                                    : 'install',
+                              ),
+                  child: Text(button),
+                ),
+              if (item.hasLocalFiles)
+                TextButton.icon(
+                  key: ValueKey('components-toolkit-remove-' + item.id),
+                  style: TextButton.styleFrom(foregroundColor: colors.error),
+                  onPressed: toolkitLoading || toolkitRemovalBusy(item.id)
+                      ? null
+                      : () => removeToolkitComponent(item),
+                  icon: const Icon(Icons.delete_outline, size: 18),
+                  label: Text(removing ? '删除中' : '删除'),
+                ),
+            ],
+          ),
+        ],
+        _detailsTile(
+          key: ValueKey('components-toolkit-details-' + item.id),
+          title: '详情',
+          children: [
+            if (failure.isNotEmpty)
+              SelectableText(
+                failure,
+                style: detailStyle?.copyWith(color: colors.error),
+              ),
+            if (item.reason.isNotEmpty && item.reason != failure)
+              SelectableText(item.reason, style: detailStyle),
+            if (item.manifestUrl.isNotEmpty)
+              SelectableText(item.manifestUrl, style: detailStyle),
+            if (sources is List)
+              for (final source in sources)
+                SelectableText(
+                  source is Map
+                      ? '${source['label'] ?? '下载源'}：${source['url'] ?? ''}'
+                      : source.toString(),
+                  style: detailStyle,
+                ),
             if (item.raw['sourceErrors'] is List)
-              for (final error in item.raw['sourceErrors'] as List) SelectableText(error is Map
-                  ? '${error['source'] ?? error['url'] ?? '下载源'}：${error['message'] ?? error['error'] ?? ''}'
-                  : error.toString()),
+              for (final error in item.raw['sourceErrors'] as List)
+                SelectableText(
+                  error is Map
+                      ? '${error['source'] ?? error['url'] ?? '下载源'}：${error['message'] ?? error['error'] ?? ''}'
+                      : error.toString(),
+                  style: detailStyle,
+                ),
             if (item.builtin) const Text('随应用提供，无需额外下载。'),
-            TextButton.icon(key: ValueKey('components-toolkit-copy-' + item.id),
+            TextButton.icon(
+              key: ValueKey('components-toolkit-copy-' + item.id),
               onPressed: () async {
                 try {
                   await Clipboard.setData(ClipboardData(text: diagnostic));
                   if (mounted) message(context, '已复制组件诊断');
-                } catch (error) { if (mounted) message(context, '复制失败：${BridgeCall.readable(error)}'); }
-              }, icon: const Icon(Icons.copy_outlined, size: 16), label: const Text('复制诊断')),
-          ])),
-          if (job?.busy == true) TextButton(key: ValueKey('components-toolkit-cancel-' + item.id),
-              onPressed: submitting || job!.state == 'CANCELLING' ? null : () => cancelToolkitJob(item.id),
-              child: const Text('取消')),
-          if (!item.builtin) FilledButton.tonal(key: ValueKey('components-toolkit-action-' + item.id),
-            onPressed: updating || !item.installable ? null : unknown ? pollToolkitJobs
-                : () => toolkitComponentAction(item.id, item.installed && !updateAvailable ? 'checkUpdates' : 'install'),
-            child: Text(button)),
-        ]),
-        if (item.hasLocalFiles) Align(alignment: Alignment.centerRight, child: TextButton.icon(
-          key: ValueKey('components-toolkit-remove-' + item.id),
-          style: TextButton.styleFrom(foregroundColor: colors.error),
-          onPressed: toolkitLoading || toolkitRemovalBusy(item.id) ? null : () => removeToolkitComponent(item),
-          icon: const Icon(Icons.delete_outline, size: 18),
-          label: Text(removing ? '删除中' : '删除'),
-        )),
+                } catch (error) {
+                  if (mounted) message(context, '复制失败：${BridgeCall.readable(error)}');
+                }
+              },
+              icon: const Icon(Icons.copy_outlined, size: 16),
+              label: const Text('复制诊断'),
+            ),
+          ],
+        ),
       ]);
   }
 
@@ -1508,6 +1570,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
     final auto = autoSnapshot?.itemOf(item.id);
     final stateColor = item.installed ? colors.primary : colors.outline;
     final meta = fileComponentSummaryMeta(item);
+    final hint = fileComponentSummaryHint(item, auto);
     final percent = auto == null ? null : provisionPercentOf(auto);
     return _ComponentCard(
       key: ValueKey('components-file-card-' + item.id),
@@ -1519,18 +1582,28 @@ class _ComponentsPageState extends State<ComponentsPage> {
       stateKey: ValueKey('components-file-state-' + item.id),
       stateColor: stateColor,
       children: [
-        if (meta.isNotEmpty) Text(meta,
-          key: ValueKey('components-file-summary-meta-' + item.id),
-          style: const TextStyle(fontSize: 13)),
-        DegradedLine(fileComponentSummaryHint(item, auto),
-          key: ValueKey('components-file-hint-' + item.id),
-          error: fileComponentHasDownloadError(auto), maxLines: 2),
+        if (meta.isNotEmpty)
+          Text(
+            meta,
+            key: ValueKey('components-file-summary-meta-' + item.id),
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: colors.onSurfaceVariant,
+                ),
+          ),
+        if (hint.isNotEmpty)
+          DegradedLine(
+            hint,
+            key: ValueKey('components-file-hint-' + item.id),
+            error: fileComponentHasDownloadError(auto),
+            maxLines: 2,
+          ),
         if (auto?.isBusy == true) Padding(
           padding: const EdgeInsets.only(top: 6),
           child: LinearProgressIndicator(
             key: ValueKey('components-file-auto-progress-' + item.id),
             value: percent == null ? null : percent / 100)),
-        Wrap(spacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
+        const SizedBox(height: 4),
+        Wrap(spacing: 6, runSpacing: 2, crossAxisAlignment: WrapCrossAlignment.center, children: [
           if (item.id == 'privilege-adb') TextButton.icon(
             icon: const Icon(Icons.security, size: 18), label: const Text('配对与启动'),
             onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(
@@ -1543,8 +1616,12 @@ class _ComponentsPageState extends State<ComponentsPage> {
                 alignment: .1, duration: const Duration(milliseconds: 250));
             },
             child: const Text('从 ZIP 安装')),
-          if (auto != null) OutlinedButton(
+          if (auto != null) FilledButton.tonal(
             key: ValueKey('components-file-auto-retry-' + item.id),
+            style: FilledButton.styleFrom(
+              backgroundColor: colors.secondaryContainer,
+              foregroundColor: colors.onSecondaryContainer,
+            ),
             // Ready components use the same explicit catalogue recheck as a retry.
             // Merely reading status must never trigger downloads or upgrades.
             onPressed: !autoBusy && !fileBusy &&
@@ -1553,7 +1630,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
             child: Text(auto.isBusy || (autoBusy && autoActionId == item.id)
                 ? '处理中'
                 : auto.state == provisionStateReady ? '检查更新' : provisionRetryText(auto))),
-          if (item.installed) OutlinedButton(
+          if (item.installed) TextButton(
             key: ValueKey('components-file-deactivate-' + item.id),
             onPressed: fileBusy || fileLoading ? null : () => deactivateFileComponent(item),
             child: const Text('停用')),
@@ -1937,44 +2014,77 @@ class _ComponentCard extends StatelessWidget {
   final Key? titleKey, stateKey;
 
   @override
-  Widget build(BuildContext context) => Card(
-    margin: const EdgeInsets.only(bottom: 8),
-    clipBehavior: Clip.antiAlias,
-    child: Padding(
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Card(
+      margin: const EdgeInsets.only(bottom: 8),
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(children: [
-              icon,
-              const SizedBox(width: 10),
-              Expanded(child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(title, key: titleKey,
-                    style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500)),
-                  if (identity.isNotEmpty) Text(identity, maxLines: 2, overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 11,
-                      color: Theme.of(context).colorScheme.onSurface.withValues(alpha: .60))),
-                ],
-              )),
-              const SizedBox(width: 8),
-              Flexible(child: Container(
-                key: stateKey,
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: stateColor),
-                  color: stateColor.withValues(alpha: .10),
+            Row(
+              children: [
+                Container(
+                  width: 36,
+                  height: 36,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(10),
+                    color: stateColor.withValues(alpha: .09),
+                  ),
+                  child: icon,
                 ),
-                child: Text(state, maxLines: 2, overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 11, color: stateColor)),
-              )),
-            ]),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        key: titleKey,
+                        style: theme.textTheme.titleSmall
+                            ?.copyWith(fontWeight: FontWeight.w600),
+                      ),
+                      if (identity.isNotEmpty)
+                        Text(
+                          identity,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 112),
+                  child: Container(
+                    key: stateKey,
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: stateColor.withValues(alpha: .48)),
+                      color: stateColor.withValues(alpha: .10),
+                    ),
+                    child: Text(
+                      state,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(color: stateColor),
+                    ),
+                  ),
+                ),
+              ],
+            ),
             const SizedBox(height: 8),
             ...children,
           ],
         ),
       ),
-  );
+    );
+  }
 }

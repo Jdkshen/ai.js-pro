@@ -17,6 +17,7 @@ import com.jdkshen.aijspro.Pref;
 import com.jdkshen.aijspro.external.fileprovider.AppFileProvider;
 import com.jdkshen.aijspro.model.sample.SampleFiles;
 import com.jdkshen.aijspro.model.script.ScriptFile;
+import com.jdkshen.aijspro.ui.explorer.MarkdownPreviewActivity;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -1060,14 +1061,8 @@ final class PocIntegration {
         switch (action) {
             case "view": {
                 File file = materializeSample(activity, samples, disk);
-                String assetPath = sampleAssetPath(samples, disk);
-                // 下载版示例在安装包里没有对应 asset：不标记成内置示例，编辑器里就不会出现
-                // 「重置示例」（那条路要从 assets 读，下载版没有）。
-                if (!assetExists(activity, assetPath)) {
-                    assetPath = null;
-                }
                 Intent intent = com.jdkshen.aijspro.ui.editor.ProCodeEditorActivity.sampleIntent(
-                        activity, file, assetPath);
+                        activity, file, bundledSampleAssetPath(activity, samples, disk));
                 activity.startActivity(intent);
                 return Boolean.TRUE;
             }
@@ -1098,6 +1093,20 @@ final class PocIntegration {
             default:
                 throw new IOException("不支持的示例操作：" + action);
         }
+    }
+
+    static void openSampleMarkdownPreview(Activity activity, File samples, File disk)
+            throws Exception {
+        File file = materializeSample(activity, samples, disk);
+        activity.startActivity(MarkdownPreviewActivity.intent(activity, file,
+                bundledSampleAssetPath(activity, samples, disk)));
+    }
+
+    private static String bundledSampleAssetPath(Activity activity, File samples, File disk)
+            throws IOException {
+        String assetPath = sampleAssetPath(samples, disk);
+        // Downloaded examples have no packaged asset for the editor's reset action.
+        return assetExists(activity, assetPath) ? assetPath : null;
     }
 
     /** 示例文件若还没落盘，从 assets 补齐同目录伴生文件；目录直接返回。 */

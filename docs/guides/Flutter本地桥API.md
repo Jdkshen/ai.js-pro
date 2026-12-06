@@ -73,7 +73,7 @@ args / 返回列由脚本从源码抽取（`tools/flutter-bridge-contract.mjs` �
 | `timedTask` | `path` | — | `PocRuntime.java:188` |
 | `logs` | — | `content`, `truncated`, `length`, `start`, `end`, `name`, `path`, `modified` | `PocRuntime.java:186` |
 
-### 文件、工作区与回收站（15）
+### 文件、工作区与回收站（16）
 
 | 方法 | args | 返回 `data`（键） | 实现位置 |
 |---|---|---|---|
@@ -91,6 +91,8 @@ args / 返回列由脚本从源码抽取（`tools/flutter-bridge-contract.mjs` �
 | `share` | — | — | `PocWorkspace.java:176` |
 | `shareFile` | — | — | `PocWorkspace.java:177` |
 | `openWith` | — | — | `PocWorkspace.java:179` |
+| `previewImage` | `{path}` | `true`，打开内置图片预览 | `PocWorkspace` 校验脚本或示例目录内的本地文件，支持 PNG、JPG、JPEG、WebP、GIF、BMP |
+| `previewMarkdown` | `{path}` | `true`，打开 Markdown 预览 | `PocWorkspace` 校验脚本或示例目录内的 `.md`、`.markdown` 文件，预览页可用目录跳转章节并进入编程器 |
 | `aceOpenFile` | — | — | `PocWorkspace.java:181` |
 
 ### MCP / 插件 / 示例 / 快捷方式（33）

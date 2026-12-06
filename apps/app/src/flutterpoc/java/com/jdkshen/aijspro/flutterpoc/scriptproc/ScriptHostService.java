@@ -20,6 +20,7 @@ import com.stardust.autojs.core.console.ConsoleImpl;
 import com.stardust.autojs.engine.JavaScriptEngine;
 import com.stardust.autojs.engine.ScriptEngine;
 import com.stardust.autojs.execution.ExecutionConfig;
+import com.stardust.autojs.execution.RunnableScriptExecution;
 import com.stardust.autojs.execution.ScriptExecution;
 import com.stardust.autojs.execution.ScriptExecutionListener;
 import com.stardust.autojs.execution.ScriptExecutionTask;
@@ -604,33 +605,34 @@ public class ScriptHostService extends Service {
 
     }
 
-    private void completeAfterRelease(RunState state,ScriptExecution execution,Throwable error) {
+    private void completeAfterRelease(RunState state, ScriptExecution execution, Throwable error) {
         synchronized (mLock) {
             if (state.finished) return;
-            if (error!=null) state.failure=error;
+            if (error != null) state.failure = error;
             if (state.completing) return;
-            state.completing=true;
+            state.completing = true;
         }
+        Runnable completion = () -> finish(state, execution);
+        if (execution instanceof RunnableScriptExecution) {
+            // Run cleanup is complete, and console drain and Messenger send are thread-safe.
+            ((RunnableScriptExecution) execution).whenRunFinished(completion);
+            return;
+        }
+        // Activity-based executions do not use the run-thread lifecycle.
         mConsoleHandler.post(new Runnable() {
             @Override public void run() {
                 if (state.finished) return;
-                if (execution.getEngine()!=null && !execution.getEngine().isDestroyed()) {
-                    mConsoleHandler.postDelayed(this,20L); return;
+                ScriptEngine engine = execution.getEngine();
+                if (engine != null && !engine.isDestroyed()) {
+                    mConsoleHandler.postDelayed(this, 20L);
+                    return;
                 }
-                flushConsoleBeforeFinish(state);
-                forwardGlobalLine(state,formatFinishedLine(state,execution));
-                finish(state,state.failure);
+                completion.run();
             }
         });
     }
 
-    private void flushConsoleBeforeFinish(RunState state) {
-        ConsoleForwarder forwarder;
-        synchronized (mLock) { forwarder = state.consoleForwarder; }
-        if (forwarder != null) forwarder.flush();
-    }
-
-    private void finish(RunState state, Throwable error) {
+    private void finish(RunState state, ScriptExecution execution) {
         synchronized (mLock) {
             if (state.finished) {
                 return;
@@ -638,8 +640,10 @@ public class ScriptHostService extends Service {
             state.finished = true;
             mRuns.remove(state.token);
         }
-        // 先 flush + 解挂 console 监听，保证 103 日志先于 101/102 到达主进程（顺序不乱）。
+        // Close and drain before publishing the final line and terminal reply.
         detachConsoleForwarder(state);
+        forwardGlobalLine(state, formatFinishedLine(state, execution));
+        Throwable error = state.failure;
         if (error == null) {
             reply(state.replyTo, REPLY_FINISHED, state, null, null);
         } else {

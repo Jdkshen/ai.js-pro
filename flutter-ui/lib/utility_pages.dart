@@ -4,13 +4,7 @@ final logRouteObserver = RouteObserver<ModalRoute<dynamic>>();
 
 SystemUiOverlayStyle utilitySystemBars(BuildContext context) {
   final dark = Theme.of(context).brightness == Brightness.dark;
-  return SystemUiOverlayStyle(
-      statusBarColor: Colors.transparent,
-      statusBarIconBrightness: dark ? Brightness.light : Brightness.dark,
-      systemNavigationBarColor:
-          dark ? const Color(0xff1c2022) : const Color(0xfff7f7f8),
-      systemNavigationBarIconBrightness:
-          dark ? Brightness.light : Brightness.dark);
+  return GlassBackground.systemBarsFor(dark, transparentStatusBar: true);
 }
 
 /// 一条日志。对齐原版 `FileConsoleView$MutableLogItem`：
@@ -41,6 +35,7 @@ final _scriptLogPattern =
     RegExp(r'^(\d{2}):(\d{2}):(\d{2})\.(\d{3}) \[([A-Z])\] (.*)$');
 final _consoleLogPattern =
     RegExp(r'^(\d{2}):(\d{2}):(\d{2})\.(\d{3})/([VDIWEA]): (.*)$');
+final _displayLogPrefix = RegExp(r'^[^\n]*?/[VDIWEA]: ');
 Map<String, Color> _nativeLogDark = {};
 Map<String, Color> _nativeLogLight = {};
 
@@ -77,10 +72,10 @@ const _levelShort = <String, String>{
 /// 日志页调色板：固定浅色值在换主题后会和背景同色/对比不足（dev-964 反馈"看不到内容"），
 /// 因此所有日志色都走本调色板，由 [LogPalette.of] 按 Theme.brightness 二选一：
 ///
-/// * **深色主题**：深底亮字。等级色沿用本项目原生日志页 MiuixLogActivity 的 dark 配色
+/// * **深色主题**：深底亮字。
 ///   （V #9E9E9E / D #E6E6E6 / I #64DD17 / W #FFD54F / E #FF5252 / A #FF7043），
 ///   在 #14181D 背景上对比度 5.6~14.3，符合 WCAG AA；
-/// * **浅色主题**：浅底深字。沿用 MiuixLogActivity 的 light 配色
+/// * **浅色主题**：浅底深字。
 ///   （V #616161 / D #212121 / I #2E7D32 / W #BF360C / E #C62828 / A #B71C1C），
 ///   在 #F5F7F9 背景上对比度 4.8~15；
 ///   —— Pro 的浅色常量（如 INFO #64DD17、WARN #2962FF）在浅底对比不足，故浅色采用本 App
@@ -352,6 +347,7 @@ class _LogPageState extends State<LogPage>
   StreamSubscription<dynamic>? logSubscription;
   ModalRoute<dynamic>? route;
   final scroll = ScrollController();
+  final searchInput = TextEditingController();
 
   /// 是否跟随最新日志：reverse 列表 offset=0 时新行自然停在底部；
   /// 用户上翻后不再抢滚动，改由右下角按钮提示“有新日志/回到最新”。
@@ -380,6 +376,7 @@ class _LogPageState extends State<LogPage>
   int liveVersion = 0;
   int? liveGeneration;
   bool clearingLive = false;
+  bool taskLiveCleared = false;
 
   /// 当前显示的是「回退的历史运行日志文件」而不是实时行。
   bool liveShowingFile = false;
@@ -597,6 +594,7 @@ class _LogPageState extends State<LogPage>
     logSubscription?.cancel();
     logRouteObserver.unsubscribe(this);
     scroll.dispose();
+    searchInput.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -724,6 +722,7 @@ class _LogPageState extends State<LogPage>
   Future<void> loadLive(
       {bool silent = false, bool fresh = false, bool force = false}) {
     if (clearingLive) return Future.value();
+    if (clearingLive) return Future.value();
     // 历史/任务历史模式里“清空显示”之后，轮询不要再把文件内容刷回来；
     // 手动刷新或切换实时/历史会清掉这个抑制标记。
     if (historySuppressed && !force && !fresh) return Future.value();
@@ -758,7 +757,7 @@ class _LogPageState extends State<LogPage>
   /// 无实时行时回退运行日志文件（任务页按 token 过滤、普通页=最近一次脚本运行日志）；
   /// 都拿不到就给空态提示。
   Future<void> readLiveStream(int epoch, {required bool fresh, bool force = false}) async {
-    if (fresh) {
+    if (fresh && !taskLiveCleared) {
       liveVersion = 0;
       liveText = '';
       liveShowingFile = false;
@@ -833,8 +832,8 @@ class _LogPageState extends State<LogPage>
         if (error != failure) setState(() => error = failure);
         return;
       }
-      // 桥未实现/旧构建时不要整页报错：回退运行日志文件，再不行给空态提示。
-      final file = await readRunLogFile(epoch);
+      // A cleared view must not restore the historical fallback on a failed poll.
+      final file = liveSuppressFallback ? null : await readRunLogFile(epoch);
       if (!mounted || epoch != observationEpoch) return;
       liveText = file?.text ?? '';
       liveShowingFile = file != null;
@@ -993,6 +992,7 @@ class _LogPageState extends State<LogPage>
   void toggleHistory() {
     historyMode = !historyMode;
     historySuppressed = false;
+    taskLiveCleared = false;
     liveText = '';
     liveVersion = 0;
     liveGeneration = null;
@@ -1116,14 +1116,17 @@ class _LogPageState extends State<LogPage>
       },
       child: Builder(builder: (context) {
         final palette = LogPalette.of(context);
-        return Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6),
-          child: Row(mainAxisSize: MainAxisSize.min, children: [
-            Text(logLevelNames[effective] ?? 'Verbose',
-                style: TextStyle(
-                    fontSize: 14, color: palette.levelColor(effective))),
-            Icon(Icons.arrow_drop_down, size: 20, color: palette.bodyText),
-          ]),
+        return ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Text(logLevelLabel(effective),
+                  style: TextStyle(
+                      fontSize: 14, color: palette.levelColor(effective))),
+              Icon(Icons.expand_more, size: 19, color: palette.secondaryText),
+            ]),
+          ),
         );
       }),
     );
@@ -1138,6 +1141,7 @@ class _LogPageState extends State<LogPage>
   }
 
   void _toggleSearch() {
+    if (searching) searchInput.clear();
     setState(() {
       searching = !searching;
       if (!searching) {
@@ -1147,37 +1151,48 @@ class _LogPageState extends State<LogPage>
     });
   }
 
+  void _updateSearch(String value) {
+    setState(() {
+      searchText = value.isEmpty ? null : value;
+      unseenLogs = false;
+      reparseIfNeeded();
+    });
+  }
+
   Future<void> _clearDisplay() async {
-    // 只清显示，不删日志文件：实时模式清统一缓冲；历史/任务历史模式只清本地列表。
+    if (clearingLive) return;
     if (!historyMode) {
       ++observationEpoch;
-      clearingLive = true;
-      try {
-        final result = await LocalBridge.call('clearLiveLogs');
-        if (!mounted) return;
-        if (result is! Map || result['cleared'] != true) {
-          throw StateError('清空结果未确认');
+      if (taskMode) {
+        // Keep the task's cursor so the next poll only displays subsequent rows.
+        taskLiveCleared = true;
+      } else {
+        setState(() => clearingLive = true);
+        try {
+          final result = await LocalBridge.call('clearLiveLogs');
+          if (!mounted) return;
+          if (result is! Map || result['cleared'] != true) {
+            throw StateError('清空结果未确认');
+          }
+          liveVersion = (result['version'] as num?)?.toInt() ?? liveVersion;
+          liveGeneration =
+              (result['generation'] as num?)?.toInt() ?? liveGeneration;
+        } catch (e) {
+          if (mounted) message(context, '清空日志失败：$e');
+          return;
+        } finally {
+          if (mounted) setState(() => clearingLive = false);
         }
-        liveVersion = (result['version'] as num?)?.toInt() ?? liveVersion;
-        liveGeneration =
-            (result['generation'] as num?)?.toInt() ?? liveGeneration;
-      } catch (e) {
-        if (mounted) message(context, '清空日志失败：$e');
-        return;
-      } finally {
-        clearingLive = false;
       }
-      // 实时模式：只清本地显示；下次从当前 version 继续增量，不会把旧行刷回来；
-      // 同时暂时禁用「无实时行回退文件」，免得清空后回退文件又被重新加载。
       liveText = '';
       liveShowingFile = false;
       liveSuppressFallback = true;
       liveHint = null;
     } else {
-      // 任务历史模式每 500ms 会重读运行日志文件；不暂停的话清空后会立刻刷回来。
       historySuppressed = true;
-      liveHint = '已清空显示（日志文件未删除）；下拉刷新可重新读取';
+      liveHint = '已清空显示，下拉可重新读取';
     }
+
     setState(() {
       followTail = true;
       unseenLogs = false;
@@ -1194,17 +1209,22 @@ class _LogPageState extends State<LogPage>
       parsed = const [];
       reparseIfNeeded();
     });
-    if (!historyMode) loadLive(silent: true);
+    if (!historyMode) {
+      if (liveReading == null) {
+        loadLive(silent: true);
+      } else {
+        liveReread = true;
+      }
+    }
     if (mounted) {
-      message(context,
-          historyMode ? '已清空显示（日志文件未删除）' : '已清空日志显示（不删除日志文件）');
+      message(context, taskMode ? '已清空该任务的日志显示' : '已清空日志显示');
     }
   }
 
   Future<void> _refresh() {
     historySuppressed = false;
-    if (!historyMode) return loadLive(fresh: true, force: true);
-    if (taskMode) return loadLive(fresh: true, force: true);
+    taskLiveCleared = false;
+    if (!historyMode || taskMode) return loadLive(fresh: true, force: true);
     return load(fresh: true, force: true);
   }
 
@@ -1237,50 +1257,122 @@ class _LogPageState extends State<LogPage>
     }
   }
 
-  Widget _moreLogActions() => PopupMenuButton<String>(
-        tooltip: '更多日志操作',
-        onSelected: (value) {
-          if (value == 'copy') _copyAll();
-          if (value == 'refresh') _refresh();
-        },
-        itemBuilder: (context) => [
-          PopupMenuItem<String>(
-              value: 'copy',
-              enabled: visibleLines.isNotEmpty,
-              child: Text('复制显示日志（${visibleLines.length} 条）')),
-          PopupMenuItem<String>(
-              value: 'refresh', enabled: !loading, child: const Text('刷新日志')),
-        ],
-        child:
-            const SizedBox(width: 36, height: 48, child: Icon(Icons.more_vert)),
-      );
+  Widget _buildLogControls(LogPalette palette) {
+    final theme = Theme.of(context);
+    final hint = ready ? liveHint : null;
+    final taskName = taskMode ? scriptDisplayName : '';
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      child: GlassSurface(
+        radius: 16,
+        padding: const EdgeInsets.fromLTRB(10, 2, 6, 2),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (taskName.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(4, 8, 6, 2),
+                child: Text(
+                  taskName,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleSmall,
+                ),
+              ),
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 4,
+              children: [
+                SegmentedButton<bool>(
+                  key: const ValueKey('log-source'),
+                  segments: const [
+                    ButtonSegment(value: false, label: Text('实时')),
+                    ButtonSegment(value: true, label: Text('历史')),
+                  ],
+                  selected: {historyMode},
+                  showSelectedIcon: false,
+                  style: SegmentedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    minimumSize: const Size(0, 36),
+                  ),
+                  onSelectionChanged: clearingLive
+                      ? null
+                      : (value) {
+                          if (value.single != historyMode) toggleHistory();
+                        },
+                ),
+                _levelButton(),
+                ActionIcon(
+                  tooltip: '刷新日志',
+                  icon: const Icon(Icons.refresh_rounded, size: 21),
+                  width: 44,
+                  height: 44,
+                  onPressed: loading || clearingLive ? null : _refresh,
+                ),
+              ],
+            ),
+            if (hint != null || visibleLines.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(4, 0, 6, 6),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        hint ?? '',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: palette.secondaryText,
+                        ),
+                      ),
+                    ),
+                    if (visibleLines.isNotEmpty)
+                      Text(
+                        '${visibleLines.length} 条',
+                        key: const ValueKey('log-visible-count'),
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: palette.secondaryText,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
 
-  Widget _buildTitle(BuildContext context, LogPalette palette) {
+  Widget _buildTitle(LogPalette palette) {
     if (!searching) {
-      if (taskMode) {
-        final name = scriptDisplayName;
-        return Text(name.isEmpty ? '日志' : '日志 - $name');
-      }
-      return const Text('日志');
+      return const Text('运行日志', maxLines: 1, overflow: TextOverflow.ellipsis);
     }
-    // Pro 是 Toolbar 内的 SearchView（actionViewClass=SearchView）：展开时占住标题位。
-    // 输入文字/光标/hint 全用调色板，两种主题下都可读。
     return TextField(
+      controller: searchInput,
       autofocus: true,
       style: TextStyle(fontSize: 15, color: palette.bodyText),
       cursorColor: palette.cursorColor,
-      onChanged: (value) {
-        setState(() {
-          searchText = value.isEmpty ? null : value;
-          unseenLogs = false;
-          reparseIfNeeded();
-        });
-      },
+      onChanged: _updateSearch,
       decoration: InputDecoration(
         isDense: true,
         border: InputBorder.none,
         hintText: '搜索日志内容',
         hintStyle: TextStyle(fontSize: 15, color: palette.secondaryText),
+        suffixIconConstraints: const BoxConstraints(
+          minWidth: 36,
+          minHeight: 44,
+        ),
+        suffixIcon: searchText == null
+            ? null
+            : IconButton(
+                tooltip: '清除搜索内容',
+                icon: const Icon(Icons.cancel_outlined, size: 17),
+                onPressed: () {
+                  searchInput.clear();
+                  _updateSearch('');
+                },
+              ),
       ),
     );
   }
@@ -1291,122 +1383,139 @@ class _LogPageState extends State<LogPage>
   Widget build(BuildContext context) {
     // Theme.of(context) 建立依赖：系统/App 切换深色浅色主题时本页立即重建并换调色板。
     final palette = LogPalette.of(context);
-    return GlassBackground(
+    return PopScope(
+      canPop: !searching,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && searching) _toggleSearch();
+      },
+      child: GlassBackground(
         child: Scaffold(
-            appBar: AppBar(
-                systemOverlayStyle: utilitySystemBars(context),
-                foregroundColor: palette.bodyText,
-                leadingWidth: 48,
-                leading: BackButton(onPressed: () {
-                  if (Navigator.of(context).canPop()) Navigator.pop(context);
-                  else SystemNavigator.pop();
-                }),
-                titleSpacing: 0,
-                title: _buildTitle(context, palette),
-                // Pro 的 SearchView 展开时会收起其它 action；这里搜索态也只留关闭按钮，
-                // 把标题区完整让给搜索框，避免 360dp 宽度下标题被挤没。
-                actions: searching
-                    ? [
-                        ActionIcon(
-                            tooltip: '关闭搜索',
-                            icon: const Icon(Icons.close),
-                            onPressed: _toggleSearch),
-                      ]
-                    // 高级版的等级下拉 / 搜索 / 清空 / 分享；额外动作收入菜单以适配窄屏。
-                    : [
-                        _levelButton(),
-                        ActionIcon(
-                            tooltip: '搜索日志',
-                            icon: const Icon(Icons.search),
-                            width: 36,
-                            onPressed: _toggleSearch),
-                        ActionIcon(
-                            tooltip: '清空日志显示',
-                            icon: const Icon(Icons.delete_outline),
-                            width: 36,
-                            onPressed: _clearDisplay),
-                        ActionIcon(
-                            tooltip: '分享显示日志',
-                            icon: const Icon(Icons.share),
-                            width: 36,
-                            onPressed:
-                                visibleLines.isNotEmpty ? _shareLogs : null),
-                        _moreLogActions(),
-                      ]),
-            body: Column(children: [
+          appBar: AppBar(
+            systemOverlayStyle: utilitySystemBars(context),
+            foregroundColor: palette.bodyText,
+            leadingWidth: 48,
+            leading: BackButton(
+              onPressed: () {
+                if (searching) {
+                  _toggleSearch();
+                } else if (Navigator.of(context).canPop()) {
+                  Navigator.pop(context);
+                } else {
+                  SystemNavigator.pop();
+                }
+              },
+            ),
+            titleSpacing: 0,
+            title: _buildTitle(palette),
+            actions: [
+              if (!searching)
+                ActionIcon(
+                  tooltip: '搜索日志',
+                  icon: const Icon(Icons.search),
+                  width: 44,
+                  height: 48,
+                  onPressed: _toggleSearch,
+                ),
+              ActionIcon(
+                tooltip: '复制显示日志',
+                icon: const Icon(Icons.content_copy_outlined, size: 20),
+                width: 44,
+                height: 48,
+                onPressed: visibleLines.isEmpty ? null : _copyAll,
+              ),
+              if (!searching)
+                ActionIcon(
+                  tooltip: '清空日志显示',
+                  icon: const Icon(Icons.delete_outline),
+                  width: 44,
+                  height: 48,
+                  onPressed: !ready || clearingLive ? null : _clearDisplay,
+                ),
+              ActionIcon(
+                tooltip: '分享显示日志',
+                icon: const Icon(Icons.share_outlined, size: 21),
+                width: 44,
+                height: 48,
+                onPressed: visibleLines.isEmpty ? null : _shareLogs,
+              ),
+              if (searching)
+                ActionIcon(
+                  tooltip: '关闭搜索',
+                  icon: const Icon(Icons.close),
+                  width: 44,
+                  height: 48,
+                  onPressed: _toggleSearch,
+                ),
+            ],
+          ),
+          body: Column(
+            children: [
+              _buildLogControls(palette),
               if (error != null)
                 Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 8, 4, 0),
-                    child: Row(children: [
+                  padding: const EdgeInsets.fromLTRB(12, 8, 4, 0),
+                  child: Row(
+                    children: [
                       Expanded(
-                          child: Text(
-                              ready ? '读取日志失败，保留上次日志：$error' : '读取日志失败：$error',
-                              style: TextStyle(
-                                  fontSize: 12, color: palette.errorText))),
-                      TextButton(
-                          onPressed: _refresh,
-                          child:  const Text('重试')),
-                    ])),
+                        child: Text(
+                          ready ? '读取日志失败，保留上次日志：$error' : '读取日志失败：$error',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: palette.errorText,
+                          ),
+                        ),
+                      ),
+                      TextButton(onPressed: _refresh, child: const Text('重试')),
+                    ],
+                  ),
+                ),
               if (truncated)
                 Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 4, 4, 0),
-                    child: Row(children: [
+                  padding: const EdgeInsets.fromLTRB(12, 4, 4, 0),
+                  child: Row(
+                    children: [
                       Expanded(
-                          child: Text(
-                              '显示最近 ${logWindowBytes ~/ 1024} KB；可往回翻，完整日志保留在本机',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                  fontSize: 12, color: palette.secondaryText))),
-                      TextButton(
-                          onPressed: loadingEarlier ? null : loadEarlier,
-                          child: Text(loadingEarlier ? '读取中…' : '加载更早')),
-                    ])),
-              // 窄屏 360dp 下 AppBar 放不下第 6 个 action（5 项 = task-25 真机验证可放下）：
-              // 实时/历史切换挪到内容区上方，普通页与任务页都常显；回退/空态提示合并到同一行。
-              Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 2, 6, 0),
-                  child: Row(children: [
-                    Expanded(
                         child: Text(
-                            liveHint ?? (historyMode ? '历史：运行日志文件' : '实时日志'),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                                fontSize: 12, color: palette.secondaryText))),
-                    if (ready && visibleLines.isNotEmpty) ...[
-                      const SizedBox(width: 6),
-                      Text('${visibleLines.length} 条',
-                          key: const ValueKey('log-visible-count'),
+                          '显示最近 ${logWindowBytes ~/ 1024} KB；可往回翻，完整日志保留在本机',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                              fontSize: 11, color: palette.secondaryText)),
+                            fontSize: 12,
+                            color: palette.secondaryText,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: loadingEarlier ? null : loadEarlier,
+                        child: Text(loadingEarlier ? '读取中…' : '加载更早'),
+                      ),
                     ],
-                    const SizedBox(width: 2),
-                    ActionIcon(
-                        tooltip: historyMode ? '切换到实时日志' : '切换到运行日志文件（历史）',
-                        icon: Icon(historyMode ? Icons.sensors : Icons.history,
-                            size: 20),
-                        onPressed: toggleHistory,
-                        width: 36,
-                        height: 36),
-                  ])),
+                  ),
+                ),
               Expanded(
-                  key: const ValueKey('log-content-area'),
-                  child: _buildContent(context, palette)),
-            ]),
-            // 上翻查看旧日志时新行不抢滚动；按钮提示有新日志并一键回到底部。
-            floatingActionButton: !followTail && visibleLines.isNotEmpty
-                ? FloatingActionButton.extended(
-                    key: const ValueKey('log-follow-latest'),
-                    heroTag: 'log-follow-latest',
-                    tooltip: unseenLogs ? '有新日志，回到最新' : '回到最新日志',
-                    elevation: 2,
-                    onPressed: _jumpToLatest,
-                    icon: const Icon(Icons.arrow_downward, size: 18),
-                    label: Text(unseenLogs ? '有新日志' : '回到最新',
-                        style: const TextStyle(fontSize: 12)),
-                  )
-                : null));
+                key: const ValueKey('log-content-area'),
+                child: _buildContent(context, palette),
+              ),
+            ],
+          ),
+          // 上翻查看旧日志时新行不抢滚动；按钮提示有新日志并一键回到底部。
+          floatingActionButton: !followTail && visibleLines.isNotEmpty
+              ? FloatingActionButton.extended(
+                  key: const ValueKey('log-follow-latest'),
+                  heroTag: 'log-follow-latest',
+                  tooltip: unseenLogs ? '有新日志，回到最新' : '回到最新日志',
+                  elevation: 2,
+                  onPressed: _jumpToLatest,
+                  icon: const Icon(Icons.arrow_downward, size: 18),
+                  label: Text(
+                    unseenLogs ? '有新日志' : '回到最新',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                )
+              : null,
+        ),
+      ),
+    );
   }
 
   // ---- 内容渲染（调色板 + 搜索高亮） ------------------------------------
@@ -1414,44 +1523,58 @@ class _LogPageState extends State<LogPage>
   Widget _buildContent(BuildContext context, LogPalette palette) {
     if (!ready && !loaded) {
       return _stateView(
-          palette,
-          error == null
-              ? CircularProgressIndicator(color: palette.refreshIndicator)
-              : Text('日志暂不可读，点刷新重试',
-                  style: TextStyle(color: palette.secondaryText)));
+        palette,
+        error == null
+            ? CircularProgressIndicator(color: palette.refreshIndicator)
+            : Text(
+                '日志暂不可读，点刷新重试',
+                style: TextStyle(color: palette.secondaryText),
+              ),
+      );
     }
     if (!ready) {
       if (!historyMode) {
         return _stateView(
-            palette,
-            Text(liveHint ?? (taskMode ? '该任务暂无日志' : '暂无实时日志（脚本还没有输出）'),
-                textAlign: TextAlign.center,
-                style: TextStyle(color: palette.secondaryText)));
+          palette,
+          Text(
+            liveHint ?? (taskMode ? '该任务暂无日志' : '暂无实时日志（脚本还没有输出）'),
+            textAlign: TextAlign.center,
+            style: TextStyle(color: palette.secondaryText),
+          ),
+        );
       }
       if (taskMode) {
         return _stateView(
-            palette,
-            Text(liveHint ?? '该任务暂无运行日志',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: palette.secondaryText)));
+          palette,
+          Text(
+            liveHint ?? '该任务暂无运行日志',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: palette.secondaryText),
+          ),
+        );
       }
       return _stateView(
-          palette,
-          Text(liveHint ?? '暂无运行日志',
-              textAlign: TextAlign.center,
-              style: TextStyle(color: palette.secondaryText)));
+        palette,
+        Text(
+          liveHint ?? '暂无运行日志',
+          textAlign: TextAlign.center,
+          style: TextStyle(color: palette.secondaryText),
+        ),
+      );
     }
     if (visibleLines.isEmpty) {
       return _stateView(
-          palette,
-          Text(
-              searchText != null && searchText!.isNotEmpty
-                  ? '没有匹配“$searchText”的日志'
-                  : levelFilter != null
-                      ? '没有达到 ${logLevelNames[levelFilter]} 级别的日志'
-                      : '暂无日志',
-              textAlign: TextAlign.center,
-              style: TextStyle(color: palette.secondaryText)));
+        palette,
+        Text(
+          searchText != null && searchText!.isNotEmpty
+              ? '没有匹配“$searchText”的日志'
+              : levelFilter != null
+              ? '没有达到 ${logLevelNames[levelFilter]} 级别的日志'
+              : '暂无日志',
+          textAlign: TextAlign.center,
+          style: TextStyle(color: palette.secondaryText),
+        ),
+      );
     }
     final theme = Theme.of(context);
     // P1：Pro 的 SwipeRefreshLayout（global_console_view.xml）→ RefreshIndicator + ListView.builder。
@@ -1471,25 +1594,44 @@ class _LogPageState extends State<LogPage>
           color: palette.refreshIndicator,
           backgroundColor: palette.refreshBackground,
           onRefresh: _refresh,
-          child: ListView.builder(
+          child: CustomScrollView(
             key: const ValueKey('log-scroll'),
             controller: scroll,
             reverse: true,
             physics: const AlwaysScrollableScrollPhysics(),
-            padding: const EdgeInsets.all(12),
-            itemCount: visibleLines.length,
-            itemBuilder: (context, index) {
-              final item = visibleLines[visibleLines.length - 1 - index];
-              return SelectableText.rich(
-                _logLineSpan(item, palette),
-                style: const TextStyle(
-                    fontFamily: 'monospace',
-                    // 日志正文以中文为主；回退列表见 mono_font.dart。
-                    fontFamilyFallback: monoFontFallback,
-                    fontSize: 12,
-                    height: 1.5),
-              );
-            },
+            slivers: [
+              // Keep short logs at the top and retain a virtual list as they grow.
+              if (visibleLines.length <= 8 &&
+                  visibleLines.every((item) => item.text.length <= 512))
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Align(
+                      alignment: AlignmentDirectional.topStart,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          for (final item in visibleLines)
+                            _logRow(item, palette),
+                        ],
+                      ),
+                    ),
+                  ),
+                )
+              else
+                SliverPadding(
+                  padding: const EdgeInsets.all(12),
+                  sliver: SliverList.builder(
+                    itemCount: visibleLines.length,
+                    itemBuilder: (context, index) => _logRow(
+                      visibleLines[visibleLines.length - 1 - index],
+                      palette,
+                    ),
+                  ),
+                ),
+            ],
           ),
         ),
       ),
@@ -1497,25 +1639,64 @@ class _LogPageState extends State<LogPage>
   }
 
   Widget _stateView(LogPalette palette, Widget child) => Container(
-        color: palette.background,
-        child: Center(child: child),
-      );
+    color: palette.background,
+    child: Center(child: child),
+  );
 
-  /// 一条日志的富文本：时间戳/级别前缀用次级色，正文用等级色；搜索时命中片段加高亮背景。
-  /// 颜色全部来自调色板，不再用固定 Color(0x...) 直接画字（换主题后仍可读）。
+  Widget _logRow(LogItem item, LogPalette palette) => Padding(
+    padding: const EdgeInsets.only(bottom: 3),
+    child: SelectableText.rich(
+      _logLineSpan(item, palette),
+      style: const TextStyle(
+        fontFamily: 'monospace',
+        fontFamilyFallback: monoFontFallback,
+        fontSize: 13,
+        height: 1.45,
+      ),
+    ),
+  );
+
   TextSpan _logLineSpan(LogItem item, LogPalette palette) {
     final text = item.text;
-    final levelColor = palette.levelColor(item.level);
-    // 行格式由 parseLogItems 生成：「时间戳/级别缩写: 正文」；RAW/文件头行没有该前缀。
-    final match = RegExp(r'^([^\n]*?/[A-Z]: )').firstMatch(text);
-    final prefix = match == null ? '' : match.group(1)!;
-    final body = match == null ? text : text.substring(prefix.length);
+    final match = item.level == null
+        ? null
+        : _displayLogPrefix.firstMatch(text);
+    final prefix = match?.group(0) ?? '';
+    var body = text.substring(prefix.length);
     final spans = <TextSpan>[];
     if (prefix.isNotEmpty) {
       spans.addAll(_highlightSpans(prefix, palette.timestamp, palette));
     }
+
+    // Shorten live source paths in the preview. Keep the original for search,
+    // copy and sharing, and show it whenever a search matches the hidden path.
+    if (match != null &&
+        !historyMode &&
+        !liveShowingFile &&
+        body.startsWith('/')) {
+      final delimiter = body.indexOf(': ');
+      if (delimiter > 0) {
+        final source = body.substring(0, delimiter);
+        final separator = source.lastIndexOf('/');
+        if (separator > 0 &&
+            separator < source.length - 1 &&
+            !source.contains('\n')) {
+          final name = source.substring(separator + 1);
+          final message = body.substring(delimiter + 2);
+          final keyword = searchText;
+          if (keyword == null || '$prefix$name: $message'.contains(keyword)) {
+            spans.addAll(
+              _highlightSpans('$name: ', palette.secondaryText, palette),
+            );
+            body = message;
+          }
+        }
+      }
+    }
     if (body.isNotEmpty || prefix.isEmpty) {
-      spans.addAll(_highlightSpans(body, levelColor, palette));
+      spans.addAll(
+        _highlightSpans(body, palette.levelColor(item.level), palette),
+      );
     }
     return TextSpan(children: spans);
   }

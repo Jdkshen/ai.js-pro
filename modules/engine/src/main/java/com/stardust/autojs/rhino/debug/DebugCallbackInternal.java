@@ -7,9 +7,7 @@ package com.stardust.autojs.rhino.debug;
 
 
 import com.stardust.autojs.engine.RhinoJavaScriptEngine;
-import com.stardust.autojs.engine.ScriptEngine;
-
-import org.mozilla.javascript.Context;
+import java.util.function.BooleanSupplier;
 
 /**
  * Interface for communication between the debugger and its GUI.  This
@@ -36,11 +34,12 @@ interface DebugCallbackInternal {
      */
     boolean isGuiEventThread();
 
-    /**
-     * Processes the next GUI event.  This manual pumping of GUI events
-     * is necessary when the GUI event thread itself has been stopped.
-     */
-    void dispatchNextGuiEvent() throws InterruptedException;
+    boolean canPauseGuiThread();
+
+    void awaitGuiCommand(RhinoJavaScriptEngine engine, Dim.StackFrame frame,
+                         String message, BooleanSupplier done);
+
+    void wakeGuiThread();
 
     /**
      * Returns whether the debugger should attach to this engine or not.

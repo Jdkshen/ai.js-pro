@@ -14,7 +14,6 @@ import com.stardust.autojs.engine.JavaScriptEngine;
 import com.stardust.autojs.engine.LoopBasedJavaScriptEngine;
 import com.stardust.autojs.engine.ScriptEngine;
 import com.stardust.autojs.engine.ScriptEngineManager;
-import com.stardust.autojs.engine.TemplateLiteralPreprocessor;
 import com.stardust.autojs.execution.ExecutionConfig;
 import com.stardust.autojs.execution.LoopedBasedJavaScriptExecution;
 import com.stardust.autojs.execution.RunnableScriptExecution;
@@ -24,6 +23,7 @@ import com.stardust.autojs.execution.ScriptExecutionListener;
 import com.stardust.autojs.execution.ScriptExecutionObserver;
 import com.stardust.autojs.execution.ScriptExecutionTask;
 import com.stardust.autojs.execution.SimpleScriptExecutionListener;
+import com.stardust.autojs.rhino.debug.Debugger;
 import com.stardust.autojs.runtime.ScriptRuntime;
 import com.stardust.autojs.runtime.api.Console;
 import com.stardust.autojs.runtime.exception.ScriptInterruptedException;
@@ -218,13 +218,31 @@ public class ScriptEngineService {
         return executeInternal(task);
     }
 
+    /** Attach in this process before creating the Rhino engine. */
+    public ScriptExecution executeRhinoDebug(ScriptExecutionTask task, Debugger debugger) {
+        ScriptSource source = task.getSource();
+        if (!(source instanceof JavaScriptSource)
+                || !JavaScriptSource.ENGINE_RHINO.equals(source.getEngineName())) {
+            throw new IllegalArgumentException("断点调试需要 Rhino 脚本");
+        }
+        if (debugger == null) throw new IllegalArgumentException("debugger == null");
+        return executeInternal(task, false, debugger);
+    }
+
     private ScriptExecution executeInternal(ScriptExecutionTask task) {
         return executeInternal(task, sHeadlessUiMode);
     }
 
     private ScriptExecution executeInternal(ScriptExecutionTask task, boolean headlessUi) {
+        return executeInternal(task, headlessUi, null);
+    }
+
+    private ScriptExecution executeInternal(ScriptExecutionTask task, boolean headlessUi,
+            Debugger debugger) {
         ExecutionTransport transport=mExecutionTransport;
-        if (transport!=null && task.getSource() instanceof JavaScriptSource) return transport.execute(task);
+        if (debugger == null && transport != null && task.getSource() instanceof JavaScriptSource) {
+            return transport.execute(task);
+        }
         prepareTaskListener(task);
         ScriptSource source = task.getSource();
         switchEngineWhenTheChosenOneCannotParse(source);
@@ -256,7 +274,15 @@ public class ScriptEngineService {
                 // 这里持同一把锁完成「启动 + 登记」：onCreate 的 getScriptExecution() 会等待锁，
                 // 等价于先登记再让 UI 读取，且不需要改 ScriptExecuteActivity。
                 synchronized (mScriptExecutions) {
-                    ScriptExecution execution = ScriptExecuteActivity.execute(mContext, mScriptEngineManager, task);
+                    if (debugger != null) {
+                        for (ScriptExecution active : mScriptExecutions.snapshot()) {
+                            if (ScriptExecuteActivity.isDebugExecution(active)) {
+                                throw new IllegalStateException("请先结束正在调试的 Rhino UI 脚本");
+                            }
+                        }
+                    }
+                    ScriptExecution execution = ScriptExecuteActivity.execute(
+                            mContext, mScriptEngineManager, task, debugger);
                     mScriptExecutions.register(execution);
                     return execution;
                 }
@@ -273,8 +299,10 @@ public class ScriptEngineService {
         // 已经结束的执行留成幽灵项，任务列表/超级岛就会多算一个。
         mScriptExecutions.register(r);
         try {
+            if (debugger != null) debugger.attach(r, false);
             new ThreadCompat(r).start();
         } catch (Throwable error) {
+            if (debugger != null) debugger.detach();
             // 线程都没起来时不会有 engine，也不会再触发 onEngineRemove，按 executionId 清表。
             mScriptExecutions.unregister(r.getId());
             throw error;
@@ -400,14 +428,14 @@ public class ScriptEngineService {
      * 只 forceStop 引擎会让主 Looper 上的执行状态留在半路；普通后台执行返回 false，
      * 由调用方按原逻辑 forceStop 引擎。
      *
-     * @return true 表示已处理（主线程 UI 执行），false 表示不是主线程执行
+     * @return true 表示已处理主线程 UI 执行，false 表示交由调用方走常规停止路径
      */
     public boolean stopExecution(ScriptExecution execution) {
         if (execution instanceof MainThreadUiExecution) {
             ((MainThreadUiExecution) execution).forceStop();
             return true;
         }
-        return false;
+        return ScriptExecuteActivity.stopDebugExecution(execution);
     }
 
     private static boolean isAsyncEngine(JavaScriptSource source) {
@@ -417,46 +445,22 @@ public class ScriptEngineService {
     }
 
     /**
-     * 两个引擎各有一处「对方能跑、它连解析都过不去」的死角（详见 {@link EngineFallbacks}）。
-     * 与其只丢一句 {@code illegal character} / {@code unexpected token '<'}，不如换到能跑的
-     * 那个引擎，并在控制台把原因写清楚。
-     *
-     * <p>两边都换不成（目标引擎也编译不过）时保持原样，不做来回倒腾。
+     * 经典 XML 界面脚本可以从 QuickJS 切到 Rhino。Rhino 自行处理现代语法兼容。
      */
     private void switchEngineWhenTheChosenOneCannotParse(ScriptSource source) {
         if (!(source instanceof JavaScriptSource)) {
             return;
         }
         JavaScriptSource scriptSource = (JavaScriptSource) source;
-        if (JavaScriptSource.ENGINE_NODE24.equals(scriptSource.getEngineName())) {
-            // Node24 是三引擎之一，不参与 Rhino/QuickJS 的解析兜底互换。
+        if (!JavaScriptSource.ENGINE_QUICKJS.equals(scriptSource.getEngineName())) {
             return;
         }
         String script = scriptSource.getScript();
         String name = scriptSource.toString();
-        if (JavaScriptSource.ENGINE_QUICKJS.equals(scriptSource.getEngineName())) {
-            // QuickJS 没有 E4X：ui.layout(<xml>) 这种写法它解析不了。
-            if (EngineFallbacks.shouldSwitchToRhinoForXmlLayout(script, name)) {
-                scriptSource.setForcedEngine(JavaScriptSource.ENGINE_RHINO);
-                mGlobalConsole.warn(mContext.getString(
-                        R.string.text_switched_to_rhino_for_xml_layout));
-            }
-            return;
-        }
-        // 兜底：含反引号的脚本若 Rhino 编译不过（新版 Rhino 1.7.14.1 已原生支持模板字符串，
-        // 多半是命中了它尚不支持的其它新语法），交给 QuickJS 试跑。
-        if (EngineFallbacks.shouldSwitchToQuickJs(script, name)) {
-            // 但先看能不能把模板字符串降级成 ES5 字符串拼接（TemplateLiteralPreprocessor）。
-            // 可转换的默认脚本继续由 Rhino 执行，保持旧脚本的引擎选择。
-            // QuickJS Canvas 由其 JS 事件循环调度，不再要求绘制线程直接回调 JS。
-            if (TemplateLiteralPreprocessor.canApply(script)) {
-                mGlobalConsole.warn(mContext.getString(
-                        R.string.text_downgraded_template_literals_for_rhino));
-                return;
-            }
-            scriptSource.setForcedEngine(JavaScriptSource.ENGINE_QUICKJS);
+        if (EngineFallbacks.shouldSwitchToRhinoForXmlLayout(script, name)) {
+            scriptSource.setForcedEngine(JavaScriptSource.ENGINE_RHINO);
             mGlobalConsole.warn(mContext.getString(
-                    R.string.text_switched_to_quickjs_for_template_string));
+                    R.string.text_switched_to_rhino_for_xml_layout));
         }
     }
 
@@ -476,6 +480,8 @@ public class ScriptEngineService {
         for (ScriptExecution execution : mScriptExecutions.snapshot()) {
             if (execution instanceof MainThreadUiExecution) {
                 ((MainThreadUiExecution) execution).forceStop();
+                count++;
+            } else if (execution.getEngine() == null && ScriptExecuteActivity.stopDebugExecution(execution)) {
                 count++;
             }
         }

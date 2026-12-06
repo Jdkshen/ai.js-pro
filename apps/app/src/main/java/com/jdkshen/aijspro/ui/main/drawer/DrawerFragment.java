@@ -37,7 +37,6 @@ import com.jdkshen.aijspro.tool.Observers;
 import com.jdkshen.aijspro.tool.WifiTool;
 import com.jdkshen.aijspro.ui.BaseActivity;
 import com.jdkshen.aijspro.ui.common.NotAskAgainDialog;
-import com.jdkshen.aijspro.ui.floating.CircularMenu;
 import com.jdkshen.aijspro.ui.floating.FloatyWindowManger;
 import com.jdkshen.aijspro.ui.main.MainActivity;
 import com.jdkshen.aijspro.ui.settings.SettingsActivity;
@@ -55,23 +54,12 @@ import io.reactivex.android.schedulers.AndroidSchedulers;
 import io.reactivex.disposables.Disposable;
 import io.reactivex.schedulers.Schedulers;
 
-/**
- * 抽屉宿主（主界面的侧栏）。
- *
- * <p>界面已统一到 Miuix：{@link MiuixDrawerHost#createView(DrawerFragment)} 返回 Compose 视图，
- * 这里的 public 方法就是 Miuix 抽屉回调的整套接口（读取状态 / 切换开关 / 打开页面）。
- * 旧的 XML 抽屉（{@code fragment_drawer}、DrawerMenuAdapter、菜单项与主题色入口）已随 UI 统一删除。
- *
- * <p>仍留在本类里的是"动作与状态"部分：无障碍开启（含 Shizuku/Root 快速通道）、悬浮窗、
- * 前台服务、通知/使用情况权限、夜间模式、远程连接、检查更新与退出——这些与视图无关，
- * 换界面不必重写。
- */
+/** 原生主界面抽屉的兼容占位和动作入口。 */
 public class DrawerFragment extends androidx.fragment.app.Fragment {
 
     private static final String URL_PROJECT_HOME = "https://github.com/Jdkshen/ai.js-pro";
 
     private Disposable mConnectionStateDisposable;
-    private View mMiuixDrawerView;
 
     /** 抽屉里显示的用户名（未登录为 null）。 */
     private String mDrawerUserName;
@@ -93,15 +81,11 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
     @NonNull
     @Override
     public View onCreateView(@NonNull LayoutInflater inflater, ViewGroup container, Bundle savedInstanceState) {
-        // task-177：Miuix 抽屉宿主已从构建排除，旧的 XML 抽屉此前也已删除。
-        // 历史主界面不再可达（唯一入口是 Flutter 玻璃界面），这里返回一个占位空容器，
-        // 保证仍被实例化时不会崩溃 / 不会去加载已退役的 Compose 界面。
         android.widget.FrameLayout placeholder = new android.widget.FrameLayout(inflater.getContext());
         android.widget.TextView notice = new android.widget.TextView(inflater.getContext());
         notice.setText("旧抽屉已退役，请使用 Flutter 玻璃界面");
         notice.setGravity(android.view.Gravity.CENTER);
         placeholder.addView(notice);
-        mMiuixDrawerView = placeholder;
         return placeholder;
     }
 
@@ -112,7 +96,6 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
         if (Pref.isFloatingMenuShown() && !FloatyWindowManger.isCircularMenuShowing()) {
             FloatyWindowManger.showCircularMenuIfNeeded();
         }
-        refreshMiuixDrawer();
     }
 
     @Override
@@ -123,8 +106,6 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
         }
         EventBus.getDefault().unregister(this);
     }
-
-    // ---- Miuix 抽屉回调（MiuixDrawerHost 调用的就是这些）----
 
     public String getDrawerUserName() {
         return mDrawerUserName;
@@ -395,11 +376,9 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(user -> {
                             mDrawerUserName = user == null ? null : user.getUsername();
-                            refreshMiuixDrawer();
                         },
                         error -> {
                             mDrawerUserName = null;
-                            refreshMiuixDrawer();
                         });
     }
 
@@ -430,7 +409,6 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
                                 Toast.LENGTH_SHORT).show();
                         AccessibilityServiceTool.goToAccessibilitySetting();
                     }
-                    refreshMiuixDrawer();
                 }, error -> {
                     if (getContext() == null) return;
                     Toast.makeText(getContext(), R.string.text_enable_accessibility_service_fast_failed,
@@ -448,7 +426,6 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
                         Toast.makeText(getContext(), R.string.text_enable_accessibitliy_service_by_root_failed, Toast.LENGTH_SHORT).show();
                         AccessibilityServiceTool.goToAccessibilitySetting();
                     }
-                    refreshMiuixDrawer();
                 });
     }
 
@@ -494,14 +471,6 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
         return AccessibilityServiceTool.isAccessibilityServiceEnabled(getActivity());
     }
 
-    private void refreshMiuixDrawer() {
-        if (mMiuixDrawerView == null) return;
-        Object refresh = mMiuixDrawerView.getTag();
-        if (refresh instanceof Runnable) {
-            ((Runnable) refresh).run();
-        }
-    }
-
     private void showMessage(CharSequence text) {
         if (getContext() == null)
             return;
@@ -510,18 +479,9 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
 
     // ---- 事件 ----
 
-    @Subscribe
-    public void onCircularMenuStateChange(CircularMenu.StateChangeEvent event) {
-        refreshMiuixDrawer();
-    }
-
     @Subscribe(threadMode = ThreadMode.MAIN)
     public void onLoginStateChange(UserService.LoginStateChange change) {
         refreshDrawerUserName();
     }
 
-    @Subscribe(threadMode = ThreadMode.MAIN)
-    public void onDrawerOpen(MainActivity.DrawerOpenEvent event) {
-        refreshMiuixDrawer();
-    }
 }

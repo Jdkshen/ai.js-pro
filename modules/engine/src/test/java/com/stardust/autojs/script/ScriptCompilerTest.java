@@ -52,6 +52,23 @@ public class ScriptCompilerTest {
         return ScriptCompiler.compile(source, "main.js", factory, sink);
     }
 
+    private static Object execute(ScriptCompiler.CompiledClass compiled) throws Exception {
+        Class<?> clazz = new RecordingLoader(new HashMap<String, byte[]>())
+                .defineClass(compiled.className, compiled.bytes);
+        Object instance = clazz.newInstance();
+        assertTrue("生成物必须实现 Rhino 的 Script 接口", instance instanceof Script);
+
+        Context context = Context.enter();
+        try {
+            context.setLanguageVersion(Context.VERSION_ES6);
+            context.setOptimizationLevel(ScriptCompiler.OPTIMIZATION_LEVEL);
+            Scriptable scope = context.initStandardObjects();
+            return ((Script) instance).exec(context, scope);
+        } finally {
+            Context.exit();
+        }
+    }
+
     @Test
     public void compiledScriptRunsAndKeepsResult() throws Exception {
         String source = "var out = [];"
@@ -69,20 +86,16 @@ public class ScriptCompilerTest {
         assertEquals((byte) 0xBA, bytecode[2]);
         assertEquals((byte) 0xBE, bytecode[3]);
 
-        Class<?> clazz = new RecordingLoader(new HashMap<String, byte[]>())
-                .defineClass(compiled.className, bytecode);
-        Object instance = clazz.newInstance();
-        assertTrue("生成物必须实现 Rhino 的 Script 接口", instance instanceof Script);
+        assertEquals("编译后行为必须与源码一致", "0,2,4", String.valueOf(execute(compiled)));
+    }
 
-        Context context = Context.enter();
-        try {
-            context.setOptimizationLevel(ScriptCompiler.OPTIMIZATION_LEVEL);
-            Scriptable scope = context.initStandardObjects();
-            Object result = ((Script) instance).exec(context, scope);
-            assertEquals("编译后行为必须与源码一致", "0,2,4", String.valueOf(result));
-        } finally {
-            Context.exit();
-        }
+    @Test
+    public void compiledEntryKeepsEs6AndLegacyXml() throws Exception {
+        String source = "const size = 24;"
+                + "const config = {size};"
+                + "const layout = <frame width={config.size}/>;"
+                + "`width=${layout.@width}`;";
+        assertEquals("width=24", String.valueOf(execute(compile(source))));
     }
 
     @Test

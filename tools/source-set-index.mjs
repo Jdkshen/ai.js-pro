@@ -2,7 +2,7 @@
 // 源集同名类索引 + 同名检查（P1-4，2026-11-12 W3）。
 //
 // 口径（Definition A，可复算）：
-//   根 = apps/app/src/main · apps/app/src/miuix · apps/app/src/flutterpoc · apps/inrt/src/main · modules/**
+//   根 = apps/** · modules/**，扫描源集和生成的源码。
 //   比较单位 = **文件 basename**（.kt/.java 一起算）；同一 basename 出现在 >=2 个文件即「碰撞」。
 //   分类：GEN = 路径含 /build/（生成物）；TEST = /src/test/ 或 /src/androidTest；其余 = SRC。
 //   （Lead 的口径 B 更窄：只比「apps 各源集 vs modules」⇒ 得 6 处；两者差在 GEN/TEST 与 modules 内部对撞，见索引文档。）

@@ -347,8 +347,6 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                           Text(task.path,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              // 对齐 FusionIDE MiuixTaskManagerFragment.kt:304 ——
-                              // 筛选时第三行为路径，字号与次级一致（12.sp），原为 11
                               style: TextStyle(
                                   fontSize: 12,
                                   color: Theme.of(context)

@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'glass.dart';
+
 /// One palette for the host's controls, including dialogs and nested routes.
 class AppTheme {
   AppTheme._();
@@ -30,6 +32,8 @@ class AppTheme {
     );
     final disabled = scheme.onSurface.withValues(alpha: .38);
     final disabledBackground = scheme.onSurface.withValues(alpha: .12);
+    final glassPanel = GlassStyle.panelColor(dark);
+    final glassShape = GlassStyle.shape(dark);
     // M2 RawChip ignores ChipThemeData.color and paints Ink over canvasColor.
     // Supply its legacy fields too, with an opaque tint so the canvas behind
     // a glass card cannot change the selected color.
@@ -102,12 +106,42 @@ class AppTheme {
       ),
       cardTheme: CardThemeData(
         elevation: 0,
-        color: scheme.surface,
+        color: glassPanel,
         margin: const EdgeInsets.symmetric(vertical: 6),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(18),
-          side: BorderSide(color: scheme.outlineVariant.withValues(alpha: .55)),
+        shape: glassShape,
+      ),
+      dialogTheme: DialogThemeData(
+        backgroundColor: glassPanel,
+        surfaceTintColor: Colors.transparent,
+        shape: glassShape,
+        clipBehavior: Clip.antiAlias,
+      ),
+      bottomSheetTheme: BottomSheetThemeData(
+        backgroundColor: glassPanel,
+        modalBackgroundColor: glassPanel,
+        surfaceTintColor: Colors.transparent,
+        shape: GlassStyle.shape(
+          dark,
+          borderRadius: const BorderRadius.vertical(
+            top: Radius.circular(GlassStyle.panelRadius),
+          ),
         ),
+        clipBehavior: Clip.antiAlias,
+      ),
+      drawerTheme: DrawerThemeData(
+        backgroundColor: glassPanel,
+        surfaceTintColor: Colors.transparent,
+        shape: GlassStyle.shape(
+          dark,
+          borderRadius: const BorderRadiusDirectional.horizontal(
+            end: Radius.circular(GlassStyle.panelRadius),
+          ),
+        ),
+      ),
+      popupMenuTheme: PopupMenuThemeData(
+        color: glassPanel,
+        surfaceTintColor: Colors.transparent,
+        shape: glassShape,
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,

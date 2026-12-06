@@ -50,6 +50,29 @@ declare const files: {
 interface ImageWrapper {
     getWidth(): number; getHeight(): number; getBitmap(): any; recycle(): void; [name: string]: any;
 }
+interface ScriptPaint {
+    setColor(color: number): void;
+    getColor(): number;
+    [name: string]: any;
+}
+interface ScriptCanvas {
+    drawColor(color: number): void;
+    drawRect(left: number, top: number, right: number, bottom: number, paint: ScriptPaint): void;
+    getWidth(): number;
+    getHeight(): number;
+    toImage(): ImageWrapper;
+    [name: string]: any;
+}
+declare const Paint: {
+    new (flagsOrPaint?: number | ScriptPaint): ScriptPaint;
+    [name: string]: any;
+};
+declare const Canvas: {
+    new (): ScriptCanvas;
+    new (width: number, height: number): ScriptCanvas;
+    new (imageOrBitmap: ImageWrapper | object): ScriptCanvas;
+    [name: string]: any;
+};
 declare const images: {
     read(path: string): ImageWrapper; load(url: string): ImageWrapper;
     captureScreen(): ImageWrapper; requestScreenCapture(landscape?: boolean): boolean;
@@ -57,6 +80,7 @@ declare const images: {
     save(image: ImageWrapper, path: string, format?: string, quality?: number): void;
     findImage(image: ImageWrapper, template: ImageWrapper, options?: any): { x: number; y: number } | null;
     findColor(image: ImageWrapper, color: string | number, options?: any): { x: number; y: number } | null;
+    findColorEquals(image: ImageWrapper, color: string | number, x?: number, y?: number, width?: number, height?: number): { x: number; y: number } | null;
     clip(image: ImageWrapper, x: number, y: number, width: number, height: number): ImageWrapper;
     resize(image: ImageWrapper, size: number[], interpolation?: string): ImageWrapper; [name: string]: any;
 };

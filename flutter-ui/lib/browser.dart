@@ -32,7 +32,6 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
   int request = 0, optionsRevision = 0;
   BrowserOptions options = const BrowserOptions();
   final scroll = ScrollController(keepScrollOffset: false);
-  final breadcrumbScroll = ScrollController();
   final directoryOffsets = <String, double>{};
   final running = <String>{};
   bool restoreOffset = false;
@@ -75,7 +74,6 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     request++;
     scroll.dispose();
-    breadcrumbScroll.dispose();
     super.dispose();
   }
 
@@ -175,6 +173,16 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     await refresh;
   }
 
+  bool sameDirectorySnapshot(List<Map<String, dynamic>> next) {
+    final previous = files;
+    if (previous == null || previous.length != next.length) return false;
+    // The bridge and the pending sample rows both return scalar metadata.
+    for (var index = 0; index < next.length; index++) {
+      if (!mapEquals(previous[index], next[index])) return false;
+    }
+    return true;
+  }
+
   Future<void> load({bool automatic = false}) async {
     reloadWhenActive = false;
     searchTimer?.cancel();
@@ -221,9 +229,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       final next = List<Map<String, dynamic>>.from(
           (value as List).map((x) => Map<String, dynamic>.from(x)));
       if (widget.readOnly) applySampleUnits(next, library);
-      if (!automatic ||
-          error != null ||
-          jsonEncode(files) != jsonEncode(next)) {
+      if (!automatic || error != null || !sameDirectorySnapshot(next)) {
         setState(() {
           files = next;
           error = null;
@@ -275,7 +281,9 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
   void navigate(String destination) {
     if (destination == path) return;
     searchTimer?.cancel();
-    if (scroll.hasClients) directoryOffsets[path] = scroll.position.pixels;
+    if (search.trim().isEmpty && scroll.hasClients) {
+      directoryOffsets[path] = scroll.position.pixels;
+    }
     FocusScope.of(context).unfocus();
     setState(() {
       path = destination;
@@ -287,11 +295,6 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       restoreOffset = true;
     });
     load();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && breadcrumbScroll.hasClients) {
-        breadcrumbScroll.jumpTo(breadcrumbScroll.position.maxScrollExtent);
-      }
-    });
   }
 
   void parent() {
@@ -330,6 +333,14 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       await run(file);
       return;
     }
+    if (previewableImage(file)) {
+      await openImage(file);
+      return;
+    }
+    if (previewableMarkdown(file)) {
+      await openMarkdown(file);
+      return;
+    }
     if (!editable(file)) {
       await mutation(() =>
           LocalBridge.call('openWith', {'path': file['path']}).then((_) {}));
@@ -341,6 +352,24 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     // both the file name and its contents.
     await openNativeEditor(file);
     if (mounted) load();
+  }
+
+  Future<void> openImage(Map<String, dynamic> file) async {
+    try {
+      await LocalBridge.call('previewImage', {'path': file['path']});
+    } catch (error) {
+      if (mounted) message(context, '无法预览图片：${BridgeCall.readable(error)}');
+    }
+  }
+
+  Future<void> openMarkdown(Map<String, dynamic> file) async {
+    try {
+      await LocalBridge.call('previewMarkdown', {'path': file['path']});
+    } catch (error) {
+      if (mounted) {
+        message(context, '无法预览 Markdown：${BridgeCall.readable(error)}');
+      }
+    }
   }
 
   /// Opens the file in the packaged Ace editor (the editor used by every "open" path).
@@ -356,7 +385,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     var launched = false;
     try {
       // 示例文件走原生「示例」入口：编辑器带 sample_asset_path，工具栏会出现「重置」，
-      // 可以直接从内置 assets 恢复（与 MiuixSampleFragment.view 一致）。
+      // 可以直接从内置 assets 恢复。
       final reply = widget.readOnly
           ? await LocalBridge.call(
               'sampleAction', {'action': 'view', 'path': full})
@@ -500,7 +529,8 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       }
       sampleUnits = units;
     }
-    if (search.trim().isNotEmpty) return;
+    if (search.trim().isNotEmpty || sampleUnits.isEmpty) return;
+    final existingCount = items.length;
     final names = items.map((item) => item['name']?.toString() ?? '').toSet();
     for (final unit in sampleUnits) {
       if (unit['downloaded'] == true) continue;
@@ -524,6 +554,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
         'sampleDescription': unit['description']?.toString() ?? '',
       });
     }
+    if (items.length == existingCount) return;
     items.sort((a, b) {
       final aDirectory = a['directory'] == true;
       final bDirectory = b['directory'] == true;
@@ -613,7 +644,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       selecting = true;
       selected
         ..clear()
-        ..addAll((files ?? [])
+        ..addAll(sortedFiles
             .map((file) => file['path']?.toString() ?? '')
             .where((full) => full.isNotEmpty));
     });
@@ -743,24 +774,16 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     });
   }
 
-  Future<_WorkspaceName?> nameDialog(String title,
+  Future<String?> nameDialog(String title,
           {String initial = '',
           String? original,
-          bool script = false,
-          bool chooseEngine = false,
-          String initialEngine = 'rhino',
-          bool engineLocked = false,
           String confirm = '创建'}) =>
-      showDialog<_WorkspaceName>(
+      showDialog<String>(
           context: context,
           builder: (_) => _WorkspaceNameDialog(
               title: title,
               initialName: initial,
               original: original,
-              script: script,
-              chooseEngine: chooseEngine,
-              initialEngine: initialEngine,
-              engineLocked: engineLocked,
               existing:
                   (files ?? []).map((file) => file['name'].toString()).toList(),
               confirm: confirm));
@@ -775,11 +798,14 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
           if (mounted) message(context, '文件已导入当前目录');
           return;
         }
+        final directory = path;
+        final folder = kind == 'folder';
+        final project = kind == 'project';
         var engine = 'rhino';
         var engineLocked = false;
         if (kind == 'file') {
           final value =
-              await LocalBridge.call('workspaceContext', {'path': path});
+              await LocalBridge.call('workspaceContext', {'path': directory});
           if (value is! Map ||
               !['node', 'rhino'].contains(value['engine']) ||
               value['locked'] is! bool) {
@@ -787,46 +813,47 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
           }
           engine = value['engine'] as String;
           engineLocked = value['locked'] as bool;
-          if (!mounted) return;
+          if (!mounted || directory != path) return;
         }
-        final title = kind == 'folder'
-            ? '新建文件夹'
-            : kind == 'project'
-                ? '新建项目'
-                : '新建文件';
-        final value = await nameDialog(title,
-            initial: kind == 'folder'
-                ? '新文件夹'
-                : kind == 'project'
-                    ? '新项目'
-                    : engine == 'node'
-                        ? '新脚本.node.js'
-                        : '新脚本.js',
-            script: kind == 'file',
-            initialEngine: engine,
-            engineLocked: engineLocked,
-            chooseEngine: kind != 'folder' && !engineLocked);
-        if (!mounted || value == null) return;
+        final String? name;
+        if (folder) {
+          name = await nameDialog('新建文件夹', initial: '新文件夹');
+        } else {
+          final existing = (files ?? []).where((file) {
+            final fullPath = file['path'];
+            return fullPath is String && File(fullPath).parent.path == directory;
+          }).map((file) => file['name'].toString()).toList();
+          final value = await showDialog<_WorkspaceCreation>(
+              context: context,
+              builder: (_) => _WorkspaceCreateDialog(
+                  project: project,
+                  directory: directory,
+                  existing: existing,
+                  initialEngine: engine,
+                  engineLocked: engineLocked));
+          name = value?.name;
+          if (value != null) engine = value.engine;
+        }
+        if (!mounted || name == null) return;
+        if (directory != path) {
+          message(context, '当前目录已切换，请重新打开新建窗口');
+          return;
+        }
         final result = await LocalBridge.call(
-            kind == 'folder'
-                ? 'createFolder'
-                : kind == 'project'
-                    ? 'createProject'
-                    : 'createFile',
+            folder ? 'createFolder' : project ? 'createProject' : 'createFile',
             {
-              'path': path,
-              'name': value.name,
-              if (kind != 'folder') 'engine': value.engine
+              'path': directory,
+              'name': name,
+              if (!folder) 'engine': engine
             });
         if (!mounted) return;
         await load();
         if (!mounted) return;
-        if (kind == 'folder') {
+        if (folder) {
           message(context, '文件夹已创建');
           return;
         }
-        final full =
-            result is Map ? result['path'] as String : '$path/${value.name}';
+        final full = result is Map ? result['path'] as String : '$directory/$name';
         await openNativeEditor({'path': full});
         if (mounted) await load();
       });
@@ -834,9 +861,9 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
   Future<void> rename(Map<String, dynamic> file) => mutation(() async {
         final value = await nameDialog('重命名',
             initial: file['name'], original: file['name'], confirm: '保存名称');
-        if (!mounted || value == null || value.name == file['name']) return;
+        if (!mounted || value == null || value == file['name']) return;
         await LocalBridge.call(
-            'rename', {'path': file['path'], 'name': value.name});
+            'rename', {'path': file['path'], 'name': value});
         if (mounted) {
           await load();
           if (mounted) message(context, '名称已更新');
@@ -901,7 +928,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
         await openProjectPage(value['path'] as String);
       });
 
-  /// 项目配置与打包统一走原生打包页（MiuixBuildActivity：配置、签名、进度都在那一页）。
+  /// 在项目工作区打开配置与打包页面。
   Future<void> projectSettings(String directory) async {
     if (busy) return;
     await openProjectPage(directory);
@@ -1029,164 +1056,260 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     }
     if (createExpanded) setState(() => createExpanded = false);
     final action = await showModalBottomSheet<String>(
-        context: context,
-        isScrollControlled: true,
-        constraints:
-            BoxConstraints(maxHeight: MediaQuery.of(context).size.height * .85),
-        backgroundColor: Colors.transparent,
-        builder: (sheet) => GlassSurface(
-            radius: 24,
-            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
-            child: SafeArea(
-                top: false,
-                child: SingleChildScrollView(
-                    child: Column(mainAxisSize: MainAxisSize.min, children: [
-                  ListTile(
-                      title: Text(file['name'],
-                          maxLines: 2, overflow: TextOverflow.ellipsis),
-                      subtitle: Text(fileType(file))),
-                  if (file['directory'] == true || editable(file))
-                    ListTile(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      constraints: BoxConstraints(
+        maxWidth: 480,
+        maxHeight: MediaQuery.sizeOf(context).height * .76,
+      ),
+      backgroundColor: Colors.transparent,
+      shape: const RoundedRectangleBorder(),
+      builder: (sheet) {
+        final theme = Theme.of(sheet);
+        return SafeArea(
+          top: false,
+          minimum: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+          child: GlassSurface(
+            blur: true,
+            padding: const EdgeInsets.fromLTRB(6, 4, 6, 6),
+            child: ListTileTheme(
+              data: ListTileThemeData(
+                dense: true,
+                minTileHeight: 48,
+                minVerticalPadding: 6,
+                minLeadingWidth: 24,
+                horizontalTitleGap: 12,
+                contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                titleTextStyle: theme.textTheme.bodyLarge,
+              ),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Semantics(
+                      header: true,
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              file['name'],
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.titleMedium,
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              fileType(file),
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    if (previewableImage(file))
+                      ListTile(
+                        leading: const Icon(Icons.image_outlined),
+                        title: const Text('预览图片'),
+                        onTap: () => Navigator.pop(sheet, 'previewImage'),
+                      ),
+                    if (previewableMarkdown(file))
+                      ListTile(
+                        leading: const Icon(Icons.article_outlined),
+                        title: const Text('预览 Markdown'),
+                        onTap: () => Navigator.pop(sheet, 'previewMarkdown'),
+                      ),
+                    if (file['directory'] == true || editable(file))
+                      ListTile(
                         leading: const Icon(Icons.open_in_new_rounded),
-                        title: Text(file['directory'] == true
-                            ? '打开文件夹'
-                            : widget.readOnly
-                                ? '查看示例'
-                                : '编辑文件'),
-                        onTap: () => Navigator.pop(sheet, 'open')),
-                  if (runnable(file) || file['project'] == true)
-                    ListTile(
+                        title: Text(
+                          file['directory'] == true
+                              ? '打开文件夹'
+                              : widget.readOnly
+                              ? '查看示例'
+                              : '编辑文件',
+                        ),
+                        onTap: () => Navigator.pop(sheet, 'open'),
+                      ),
+                    if (runnable(file) || file['project'] == true)
+                      ListTile(
                         leading: const Icon(Icons.play_arrow_rounded),
-                        title: Text(file['project'] == true
-                            ? '运行项目'
-                            : widget.readOnly
-                                ? '运行示例'
-                                : '运行脚本'),
-                        onTap: () => Navigator.pop(sheet, 'run')),
-                  if (floatable(file))
-                    ListTile(
-                        leading:
-                            const Icon(Icons.picture_in_picture_alt_rounded),
+                        title: Text(
+                          file['project'] == true
+                              ? '运行项目'
+                              : widget.readOnly
+                              ? '运行示例'
+                              : '运行脚本',
+                        ),
+                        onTap: () => Navigator.pop(sheet, 'run'),
+                      ),
+                    if (floatable(file))
+                      ListTile(
+                        leading: const Icon(
+                          Icons.picture_in_picture_alt_rounded,
+                        ),
                         title: const Text('悬浮运行'),
-                        onTap: () => Navigator.pop(sheet, 'floatRun')),
-                  if ((file['directory'] == true || editable(file)) &&
-                      !widget.readOnly)
-                    ListTile(
+                        onTap: () => Navigator.pop(sheet, 'floatRun'),
+                      ),
+                    if ((file['directory'] == true || editable(file)) &&
+                        !widget.readOnly)
+                      ListTile(
                         leading: const Icon(Icons.code_rounded),
                         title: const Text('打开工作区'),
-                        onTap: () => Navigator.pop(sheet, 'workspace')),
-                  if (!widget.readOnly && file['directory'] == true)
-                    ListTile(
+                        onTap: () => Navigator.pop(sheet, 'workspace'),
+                      ),
+                    if (!widget.readOnly && file['directory'] == true)
+                      ListTile(
                         leading: const Icon(Icons.terminal_rounded),
                         title: const Text('终端'),
-                        onTap: () => Navigator.pop(sheet, 'terminal')),
-                  if (!widget.readOnly && file['project'] == true)
-                    ListTile(
+                        onTap: () => Navigator.pop(sheet, 'terminal'),
+                      ),
+                    if (!widget.readOnly && file['project'] == true)
+                      ListTile(
                         leading: const Icon(Icons.android_rounded),
                         title: const Text('项目配置与打包'),
-                        onTap: () => Navigator.pop(sheet, 'project')),
-                  // R3-1：项目组 / 文件组 分隔
-                  const Divider(height: 1),
-                  if (!widget.readOnly) ...[
-                    ListTile(
+                        onTap: () => Navigator.pop(sheet, 'project'),
+                      ),
+                    // R3-1：项目组 / 文件组 分隔
+                    const Divider(height: 1, indent: 12, endIndent: 12),
+                    if (!widget.readOnly) ...[
+                      ListTile(
                         leading: const Icon(Icons.copy_rounded),
                         title: const Text('复制'),
-                        onTap: () => Navigator.pop(sheet, 'copy')),
-                    ListTile(
+                        onTap: () => Navigator.pop(sheet, 'copy'),
+                      ),
+                      ListTile(
                         leading: const Icon(Icons.content_cut_rounded),
                         title: const Text('剪切'),
-                        onTap: () => Navigator.pop(sheet, 'cut')),
-                    if (file['directory'] == true && clipboardPaths.isNotEmpty)
-                      ListTile(
+                        onTap: () => Navigator.pop(sheet, 'cut'),
+                      ),
+                      if (file['directory'] == true &&
+                          clipboardPaths.isNotEmpty)
+                        ListTile(
                           leading: const Icon(Icons.content_paste_rounded),
                           title: const Text('粘贴到此处'),
-                          onTap: () => Navigator.pop(sheet, 'pasteHere')),
-                    ListTile(
-                        leading:
-                            const Icon(Icons.drive_file_rename_outline_rounded),
+                          onTap: () => Navigator.pop(sheet, 'pasteHere'),
+                        ),
+                      ListTile(
+                        leading: const Icon(
+                          Icons.drive_file_rename_outline_rounded,
+                        ),
                         title: const Text('重命名'),
-                        onTap: () => Navigator.pop(sheet, 'rename')),
-                  ],
-                  if (!widget.readOnly)
-                    ListTile(
+                        onTap: () => Navigator.pop(sheet, 'rename'),
+                      ),
+                    ],
+                    if (!widget.readOnly)
+                      ListTile(
                         leading: const Icon(Icons.share_outlined),
                         title: Text(
-                            file['directory'] == true ? '压缩并发送文件夹' : '发送文件'),
-                        onTap: () => Navigator.pop(sheet, 'share')),
-                  if (file['directory'] != true) ...[
-                    if (packable(file) && !widget.readOnly) ListTile(
-                        leading: const Icon(Icons.add_to_home_screen_rounded),
-                        title: const Text('快捷方式'),
-                        onTap: () => Navigator.pop(sheet, 'shortcut')),
-                    ListTile(
+                          file['directory'] == true ? '压缩并发送文件夹' : '发送文件',
+                        ),
+                        onTap: () => Navigator.pop(sheet, 'share'),
+                      ),
+                    if (file['directory'] != true) ...[
+                      if (packable(file) && !widget.readOnly)
+                        ListTile(
+                          leading: const Icon(Icons.add_to_home_screen_rounded),
+                          title: const Text('快捷方式'),
+                          onTap: () => Navigator.pop(sheet, 'shortcut'),
+                        ),
+                      ListTile(
                         leading: const Icon(Icons.open_in_browser_rounded),
                         title: const Text('其他应用打开'),
-                        onTap: () => Navigator.pop(sheet, 'openWith')),
-                  ],
-                  if (packable(file) && !widget.readOnly) ...[
-                    ListTile(
+                        onTap: () => Navigator.pop(sheet, 'openWith'),
+                      ),
+                    ],
+                    if (packable(file) && !widget.readOnly) ...[
+                      ListTile(
                         leading: const Icon(Icons.schedule_rounded),
                         title: const Text('设置任务'),
-                        onTap: () => Navigator.pop(sheet, 'timedTask')),
-                    ListTile(
+                        onTap: () => Navigator.pop(sheet, 'timedTask'),
+                      ),
+                      ListTile(
                         leading: const Icon(Icons.android_rounded),
                         title: const Text('打包单文件'),
-                        onTap: () => Navigator.pop(sheet, 'singleFileBuild')),
-                  ],
-                  if (widget.readOnly) ...[
-                    if (packable(file))
-                      ListTile(
+                        onTap: () => Navigator.pop(sheet, 'singleFileBuild'),
+                      ),
+                    ],
+                    if (widget.readOnly) ...[
+                      if (packable(file))
+                        ListTile(
                           leading: const Icon(Icons.android_rounded),
                           title: const Text('打包'),
-                          onTap: () => Navigator.pop(sheet, 'sampleBuild')),
-                    if (file['directory'] != true)
-                      ListTile(
+                          onTap: () => Navigator.pop(sheet, 'sampleBuild'),
+                        ),
+                      if (file['directory'] != true)
+                        ListTile(
                           leading: const Icon(Icons.save_alt_rounded),
                           title: const Text('导入到我的脚本'),
-                          onTap: () => Navigator.pop(sheet, 'sampleImport')),
-                    if (file['directory'] == true && file['project'] == true)
-                      ListTile(
+                          onTap: () => Navigator.pop(sheet, 'sampleImport'),
+                        ),
+                      if (file['directory'] == true && file['project'] == true)
+                        ListTile(
                           leading: const Icon(Icons.android_rounded),
                           title: const Text('打包（项目）'),
                           onTap: () =>
-                              Navigator.pop(sheet, 'sampleBuildProject')),
-                    if (!isDownloadedSamplePath(file['path']?.toString() ?? ''))
-                      ListTile(
+                              Navigator.pop(sheet, 'sampleBuildProject'),
+                        ),
+                      if (!isDownloadedSamplePath(
+                        file['path']?.toString() ?? '',
+                      ))
+                        ListTile(
                           leading: const Icon(Icons.restore_rounded),
                           title: const Text('重置示例'),
-                          onTap: () => Navigator.pop(sheet, 'resetSample')),
-                    if (file['directory'] == true)
-                      ListTile(
+                          onTap: () => Navigator.pop(sheet, 'resetSample'),
+                        ),
+                      if (file['directory'] == true)
+                        ListTile(
                           leading: const Icon(Icons.settings_backup_restore),
                           title: const Text('重置所有示例'),
-                          onTap: () => Navigator.pop(sheet, 'sampleResetAll')),
-                  ],
-                  // R3-1：详情组分隔
-                  const Divider(height: 1),
-                  if (!widget.readOnly) ...[
-                    ListTile(
+                          onTap: () => Navigator.pop(sheet, 'sampleResetAll'),
+                        ),
+                    ],
+                    // R3-1：详情组分隔
+                    const Divider(height: 1, indent: 12, endIndent: 12),
+                    if (!widget.readOnly) ...[
+                      ListTile(
                         leading: const Icon(Icons.link_rounded),
                         title: const Text('复制路径'),
-                        onTap: () => Navigator.pop(sheet, 'path')),
-                    ListTile(
+                        onTap: () => Navigator.pop(sheet, 'path'),
+                      ),
+                      ListTile(
                         leading: const Icon(Icons.info_outline_rounded),
                         title: const Text('文件详情'),
-                        onTap: () => Navigator.pop(sheet, 'details')),
+                        onTap: () => Navigator.pop(sheet, 'details'),
+                      ),
+                    ],
+                    // R3-1：危险操作单独一组、放最后、危险色（二次确认在动作处理里）
+                    if (!widget.readOnly) ...[
+                      const Divider(height: 1, indent: 12, endIndent: 12),
+                      ListTile(
+                        leading: Icon(
+                          Icons.delete_outline_rounded,
+                          color: Theme.of(context).colorScheme.error,
+                        ),
+                        title: Text(
+                          '删除',
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.error,
+                          ),
+                        ),
+                        onTap: () => Navigator.pop(sheet, 'delete'),
+                      ),
+                    ],
                   ],
-                  // R3-1：危险操作单独一组、放最后、危险色（二次确认在动作处理里）
-                  if (!widget.readOnly) ...[
-                    const Divider(height: 1),
-                    ListTile(
-                        leading: Icon(Icons.delete_outline_rounded,
-                            color: Theme.of(context).colorScheme.error),
-                        title: Text('删除',
-                            style: TextStyle(
-                                color: Theme.of(context).colorScheme.error)),
-                        onTap: () => Navigator.pop(sheet, 'delete')),
-                  ],
-                  // R3-2：底部留白（长菜单不被系统栏压住）
-                  const SizedBox(height: 12),
-                ])))));
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
     if (!mounted || action == null) return;
     if (action == 'open') {
       if (file['directory'] == true) {
@@ -1194,6 +1317,14 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       } else {
         await openNativeEditor(file);
       }
+      return;
+    }
+    if (action == 'previewImage') {
+      await openImage(file);
+      return;
+    }
+    if (action == 'previewMarkdown') {
+      await openMarkdown(file);
       return;
     }
     if (action == 'run') {
@@ -1296,41 +1427,290 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     }
   }
 
-  Widget breadcrumbs() {
-    final relative = path == widget.root
-        ? <String>[]
-        : path.substring(widget.root.length + 1).split('/');
-    // 对齐 FusionIDE MiuixScriptListHost.kt:481-487 ——
-    // 分隔符用**文本** `›`（原为 chevron 图标），字号 14sp（原为 13）；
-    // 水平内边距 8（原为 4/段），与 FusionIDE 的 padding(horizontal = 8.dp) 一致。
-    const crumbStyle = TextStyle(fontSize: 14, fontWeight: FontWeight.w500);
-    const crumbPadding = EdgeInsets.symmetric(vertical: 14, horizontal: 8);
-    return SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        controller: breadcrumbScroll,
-        child: Row(children: [
-          InkWell(
-              onTap: path == widget.root ? null : () => navigate(widget.root),
-              onLongPress: () => copyBreadcrumb(widget.root),
-              child: Padding(
-                  padding: crumbPadding,
-                  child: Text(widget.title, style: crumbStyle))),
-          for (var i = 0; i < relative.length; i++) ...[
-            const Padding(
-                padding: EdgeInsets.symmetric(vertical: 14),
-                child: Text('›', style: crumbStyle)),
-            InkWell(
-                onTap: i == relative.length - 1
-                    ? null
-                    : () => navigate(
-                        '${widget.root}/${relative.take(i + 1).join('/')}'),
-                onLongPress: () => copyBreadcrumb(
-                    '${widget.root}/${relative.take(i + 1).join('/')}'),
+  Widget directoryLocation() {
+    final root = widget.root;
+    final current = path;
+    final atRoot = current == root;
+    final prefix = root.endsWith('/') ? root : '$root/';
+    final segments = current.startsWith(prefix)
+        ? current
+              .substring(prefix.length)
+              .split('/')
+              .where((name) => name.isNotEmpty)
+              .toList()
+        : const <String>[];
+    final name = atRoot
+        ? widget.title
+        : segments.isNotEmpty
+        ? segments.last
+        : current.split('/').last;
+    final parentName = segments.length > 1
+        ? segments[segments.length - 2]
+        : null;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+
+    return Row(
+      children: [
+        if (segments.length > 1)
+          ActionIcon(
+            tooltip: '返回根目录：${widget.title}',
+            width: 44,
+            height: 48,
+            icon: const Icon(Icons.home_outlined, size: 21),
+            onPressed: () => navigate(root),
+          ),
+        Expanded(
+          child: PopupMenuButton<String>(
+            key: const ValueKey('browser-location-menu'),
+            tooltip: '',
+            borderRadius: BorderRadius.circular(12),
+            onSelected: (destination) {
+              if (widget.root != root || path != current) return;
+              if (destination == current) {
+                copyBreadcrumb(current);
+              } else {
+                navigate(destination);
+              }
+            },
+            itemBuilder: (context) {
+              final parents = <(String, String)>[
+                if (!atRoot) (root, widget.title),
+              ];
+              var destination = root;
+              for (var index = 0; index + 1 < segments.length; index++) {
+                final segment = segments[index];
+                destination = destination.endsWith('/')
+                    ? '$destination$segment'
+                    : '$destination/$segment';
+                parents.add((destination, segment));
+              }
+              return [
+                for (final (destination, label) in parents)
+                  PopupMenuItem<String>(
+                    value: destination,
+                    child: Row(
+                      children: [
+                        Icon(
+                          destination == root
+                              ? Icons.home_outlined
+                              : Icons.folder_outlined,
+                          size: 19,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            label,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                if (parents.isNotEmpty) const PopupMenuDivider(),
+                PopupMenuItem<String>(
+                  value: current,
+                  child: const Row(
+                    children: [
+                      Icon(Icons.content_copy_outlined, size: 18),
+                      SizedBox(width: 10),
+                      Flexible(child: Text('复制当前路径')),
+                    ],
+                  ),
+                ),
+              ];
+            },
+            child: GestureDetector(
+              onLongPress: () => copyBreadcrumb(current),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
                 child: Padding(
-                    padding: crumbPadding,
-                    child: Text(relative[i], style: crumbStyle)))
-          ]
-        ]));
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  child: Row(
+                    children: [
+                      if (atRoot) ...[
+                        Icon(
+                          Icons.folder_open_rounded,
+                          size: 20,
+                          color: colors.primary,
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                      Expanded(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (parentName != null)
+                              Text(
+                                parentName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: colors.onSurfaceVariant,
+                                ),
+                              ),
+                            Text(
+                              name,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.titleSmall?.copyWith(
+                                color: colors.onSurface,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Icon(
+                        Icons.expand_more_rounded,
+                        size: 18,
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        if (!atRoot)
+          ActionIcon(
+            tooltip: '返回上级目录',
+            width: 44,
+            height: 48,
+            icon: const Icon(Icons.arrow_upward_rounded, size: 21),
+            onPressed: parent,
+          ),
+      ],
+    );
+  }
+
+  Widget directoryHeader(bool currentProject) {
+    const actionWidth = 44.0;
+    const actionHeight = 48.0;
+    final colors = Theme.of(context).colorScheme;
+    final actions = <Widget>[
+      if (!widget.readOnly && clipboardPaths.isNotEmpty)
+        ActionIcon(
+          tooltip: '粘贴 ${clipboardPaths.length} 项到当前目录',
+          width: actionWidth,
+          height: actionHeight,
+          icon: const Icon(Icons.content_paste_rounded, size: 21),
+          onPressed: busy || loading ? null : () => pasteInto(path),
+        ),
+      if (currentProject) ...[
+        ActionIcon(
+          tooltip: '运行项目',
+          width: actionWidth,
+          height: actionHeight,
+          icon: const Icon(Icons.play_arrow_rounded, size: 23),
+          onPressed: running.contains(path)
+              ? null
+              : () => run({'path': path, 'project': true}),
+        ),
+        ActionIcon(
+          tooltip: '项目配置与打包',
+          width: actionWidth,
+          height: actionHeight,
+          icon: const Icon(Icons.android_rounded, size: 21),
+          onPressed: busy ? null : () => projectSettings(path),
+        ),
+      ],
+      SizedBox(
+        width: actionWidth,
+        height: actionHeight,
+        child: PopupMenuButton<String>(
+          tooltip: '排序方式',
+          padding: EdgeInsets.zero,
+          icon: const Icon(Icons.sort_rounded, size: 21),
+          onSelected: (value) => setOptions(
+            options.copyWith(
+              sort: value == 'direction' ? options.sort : value,
+              descending: value == 'direction'
+                  ? !options.descending
+                  : value == 'modified',
+            ),
+          ),
+          itemBuilder: (_) => [
+            for (final item in BrowserOptions.sorts.entries)
+              PopupMenuItem<String>(
+                value: item.key,
+                child: Semantics(
+                  selected: options.sort == item.key,
+                  child: Row(
+                    children: [
+                      Icon(
+                        options.sort == item.key ? Icons.check_rounded : null,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 12),
+                      Text(item.value),
+                    ],
+                  ),
+                ),
+              ),
+            const PopupMenuDivider(),
+            PopupMenuItem(
+              value: 'direction',
+              child: Text(options.descending ? '改为升序 ↑' : '改为降序 ↓'),
+            ),
+          ],
+        ),
+      ),
+      ActionIcon(
+        tooltip: '筛选文件',
+        width: actionWidth,
+        height: actionHeight,
+        icon: Icon(
+          Icons.filter_alt_outlined,
+          size: 21,
+          color: options.allCategories && !options.showHidden
+              ? null
+              : colors.primary,
+        ),
+        onPressed: filterDialog,
+      ),
+      ActionIcon(
+        tooltip: loading ? '停止等待' : '刷新文件',
+        width: actionWidth,
+        height: actionHeight,
+        icon: Icon(
+          loading ? Icons.close_rounded : Icons.refresh_rounded,
+          size: 21,
+        ),
+        onPressed: loading ? cancelLoad : load,
+      ),
+    ];
+    return Padding(
+      padding: const EdgeInsetsDirectional.fromSTEB(12, 0, 4, 4),
+      child: LayoutBuilder(
+        builder: (context, bounds) {
+          final location = directoryLocation();
+          final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
+          final minimumPathWidth =
+              (path == widget.root ? 144 : 200) * textScale;
+          if (bounds.maxWidth >=
+              minimumPathWidth + actionWidth * actions.length) {
+            return Row(
+              children: [
+                Expanded(child: location),
+                ...actions,
+              ],
+            );
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              location,
+              Wrap(alignment: WrapAlignment.end, children: actions),
+            ],
+          );
+        },
+      ),
+    );
   }
 
   void toggleSearch() {
@@ -1425,8 +1805,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
         filter: 'all', categories: selected.toList(), showHidden: showHidden));
   }
 
-  /// 示例页行副标题对齐原生 MiuixSampleFragment.sampleDescription：
-  /// 文件夹 / JavaScript 示例 / Markdown 文档 / JSON 文件 / 安装包 / 示例资源。
+  /// 按文件类型生成示例列表的副标题。
   String sampleDescription(Map<String, dynamic> file) {
     final name = (file['name'] ?? '').toString().toLowerCase();
     if (file['directory'] == true) return '文件夹';
@@ -1434,107 +1813,199 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     if (name.endsWith('.js')) return 'JavaScript 示例';
     if (name.endsWith('.auto')) return '录制脚本 · 需要 Root';
     if (name.endsWith('.xml')) return 'XML 布局 · 可预览';
-    if (name.endsWith('.md')) return 'Markdown 文档';
+    if (previewableMarkdown(file)) return 'Markdown 文档';
     if (name.endsWith('.json')) return 'JSON 文件';
     if (name.endsWith('.apk')) return '安装包';
     return '示例资源';
   }
 
   Widget fileRow(Map<String, dynamic> file) {
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     final directory = file['directory'] == true;
     final project = file['project'] == true;
     final pending = file['pendingSample'] == true;
-    final extension = fileExtension(file);
     final full = file['path']?.toString() ?? '';
-    final date = modifiedDate(file['modified']);
-    final day = date.isEmpty ? '' : date.substring(0, 10);
-    final parentPath = full.isEmpty ? '' : File(full).parent.path;
-    final relativeParent = parentPath.startsWith('$path/')
-        ? parentPath.substring(path.length + 1) : '';
     final chosen = selected.contains(full);
-    final subtitle = pending ? pendingSampleText(file)
-        : widget.readOnly ? sampleDescription(file)
-        : directory ? (day.isEmpty ? '文件夹' : '更新于 $day')
-        : [fileType(file), formatSize(file['size']), if (day.isNotEmpty) day].join(' · ');
-    final shape = BorderRadius.circular(15);
+    final previewLayout = fileExtension(file) == 'xml';
+    final progress = pending ? downloadFraction(file) : null;
+    final shape = BorderRadius.circular(14);
+
+    String subtitle;
+    if (pending) {
+      subtitle = pendingSampleText(file);
+    } else if (widget.readOnly) {
+      subtitle = sampleDescription(file);
+    } else {
+      final date = modifiedDate(file['modified']);
+      subtitle = [
+        if (directory) (project ? '项目' : '文件夹') else fileType(file),
+        if (!directory) formatSize(file['size']),
+        if (date.isNotEmpty) date.substring(0, 10),
+      ].join(' · ');
+    }
+
+    var relativeParent = '';
+    if (search.isNotEmpty && full.isNotEmpty) {
+      final parentPath = File(full).parent.path;
+      final prefix = path.endsWith('/') ? path : '$path/';
+      if (parentPath.startsWith(prefix)) {
+        relativeParent = parentPath.substring(prefix.length);
+      }
+    }
+
     return Padding(
-        padding: EdgeInsets.symmetric(horizontal: project ? 12 : 6, vertical: project ? 4 : 0),
-        child: Material(
-            color: chosen ? scheme.primary.withValues(alpha: .10)
-                : project ? scheme.primary.withValues(alpha: .035) : Colors.transparent,
-            shape: RoundedRectangleBorder(borderRadius: shape,
-                side: project ? BorderSide(color: scheme.primary.withValues(alpha: .15)) : BorderSide.none),
-            child: InkWell(
-                borderRadius: shape,
-                onTap: () => selecting ? toggleSelection(file) : open(file),
-                onLongPress: () => selecting ? toggleSelection(file)
-                    : (widget.readOnly ? itemMenu(file) : startSelection(file)),
-                child: ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 76),
-                    child: Padding(
-                        padding: EdgeInsets.fromLTRB(project ? 12 : 10, 12, 2, 12),
-                        child: Row(children: [
-                          WorkspaceFileIcon(file: file),
-                          const SizedBox(width: 12),
-                          Expanded(child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Row(children: [
-                                  Expanded(child: Text(browserFileName(file),
-                                      maxLines: 1, overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(fontSize: 15, height: 1.3,
-                                          fontWeight: project ? FontWeight.w600 : FontWeight.w500,
-                                          color: scheme.onSurface))),
-                                  if (project) ...[
-                                    const SizedBox(width: 6),
-                                    const WorkspaceTag('项目')
-                                  ]
-                                ]),
-                                const SizedBox(height: 5),
-                                Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(fontSize: 11, height: 1.35,
-                                        color: scheme.onSurfaceVariant)),
-                                if (search.isNotEmpty && relativeParent.isNotEmpty)
-                                  Padding(padding: const EdgeInsets.only(top: 3),
-                                      child: Text(relativeParent, maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(fontSize: 10, color: scheme.onSurfaceVariant))),
-                                if (pending && downloadFraction(file) != null)
-                                  Padding(padding: const EdgeInsets.only(top: 7, right: 10),
-                                      child: LinearProgressIndicator(value: downloadFraction(file), minHeight: 3))
-                              ])),
-                          const SizedBox(width: 4),
-                          if (selecting)
-                            Padding(padding: const EdgeInsets.symmetric(horizontal: 12),
-                                child: Icon(chosen ? Icons.check_circle : Icons.radio_button_unchecked,
-                                    size: 22, color: scheme.primary))
-                          else if (pending) pendingSampleAction(file)
-                          else ...[
-                            if (editable(file))
-                              ActionIcon(
-                                  tooltip: '${widget.readOnly ? '查看源码' : '编辑'}：${file['name']}',
-                                  width: 40, height: 48,
-                                  icon: Icon(Icons.edit_outlined, size: 19, color: scheme.onSurfaceVariant),
-                                  onPressed: () => openNativeEditor(file)),
-                            if (runnable(file) || project)
-                              ActionIcon(
-                                  tooltip: '${project ? '运行项目' : extension == 'xml' ? '预览布局' : '运行'}：${file['name']}',
-                                  width: 44, height: 48,
-                                  icon: Container(width: 32, height: 32,
-                                      decoration: BoxDecoration(
-                                          color: scheme.primary.withValues(alpha: .10),
-                                          borderRadius: BorderRadius.circular(10)),
-                                      child: Icon(extension == 'xml' ? Icons.visibility_outlined : Icons.play_arrow_rounded,
-                                          size: 21, color: scheme.primary)),
-                                  onPressed: running.contains(file['path']) ? null : () => run(file)),
-                            ActionIcon(
-                                tooltip: '更多操作：${file['name']}', width: 36, height: 48,
-                                icon: Icon(Icons.more_vert_rounded, size: 21, color: scheme.onSurfaceVariant),
-                                onPressed: () => itemMenu(file))
-                          ]
-                        ]))))));
+      padding: EdgeInsets.symmetric(horizontal: 12, vertical: project ? 3 : 0),
+      child: Material(
+        color: chosen
+            ? colors.primary.withValues(alpha: .10)
+            : project
+            ? colors.primary.withValues(alpha: .035)
+            : Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: shape,
+          side: project
+              ? BorderSide(color: colors.primary.withValues(alpha: .15))
+              : BorderSide.none,
+        ),
+        child: InkWell(
+          borderRadius: shape,
+          onTap: () => selecting ? toggleSelection(file) : open(file),
+          onLongPress: () => selecting
+              ? toggleSelection(file)
+              : (widget.readOnly ? itemMenu(file) : startSelection(file)),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: project ? 68 : 64),
+            child: Padding(
+              padding: const EdgeInsetsDirectional.fromSTEB(8, 8, 0, 8),
+              child: Row(
+                children: [
+                  WorkspaceFileIcon(file: file, size: 38),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          browserFileName(file),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleSmall?.copyWith(
+                            color: colors.onSurface,
+                            fontWeight: project
+                                ? FontWeight.w600
+                                : FontWeight.w500,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: colors.onSurfaceVariant,
+                          ),
+                        ),
+                        if (relativeParent.isNotEmpty)
+                          Text(
+                            relativeParent,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                        if (progress != null)
+                          Padding(
+                            padding: const EdgeInsetsDirectional.only(
+                              top: 6,
+                              end: 8,
+                            ),
+                            child: LinearProgressIndicator(
+                              value: progress,
+                              minHeight: 3,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  if (selecting)
+                    SizedBox(
+                      width: 44,
+                      child: Icon(
+                        chosen
+                            ? Icons.check_circle
+                            : Icons.radio_button_unchecked,
+                        size: 22,
+                        color: colors.primary,
+                      ),
+                    )
+                  else if (pending)
+                    pendingSampleAction(file)
+                  else ...[
+                    if (editable(file))
+                      ActionIcon(
+                        tooltip:
+                            '${widget.readOnly ? '查看源码' : '编辑'}：${file['name']}',
+                        width: 44,
+                        height: 48,
+                        icon: Icon(
+                          Icons.edit_outlined,
+                          size: 19,
+                          color: colors.onSurfaceVariant,
+                        ),
+                        onPressed: () => openNativeEditor(file),
+                      ),
+                    if (runnable(file) || project)
+                      ActionIcon(
+                        tooltip:
+                            '${project
+                                ? '运行项目'
+                                : previewLayout
+                                ? '预览布局'
+                                : '运行'}：${file['name']}',
+                        width: 44,
+                        height: 48,
+                        icon: Container(
+                          width: 32,
+                          height: 32,
+                          decoration: BoxDecoration(
+                            color: colors.primary.withValues(alpha: .10),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Icon(
+                            previewLayout
+                                ? Icons.visibility_outlined
+                                : Icons.play_arrow_rounded,
+                            size: 21,
+                            color: colors.primary,
+                          ),
+                        ),
+                        onPressed: running.contains(file['path'])
+                            ? null
+                            : () => run(file),
+                      ),
+                    ActionIcon(
+                      tooltip: '更多操作：${file['name']}',
+                      width: 44,
+                      height: 48,
+                      icon: Icon(
+                        Icons.more_vert_rounded,
+                        size: 21,
+                        color: colors.onSurfaceVariant,
+                      ),
+                      onPressed: () => itemMenu(file),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   Widget selectionBar() => Padding(
@@ -1586,81 +2057,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
         if (selecting && !widget.readOnly)
           selectionBar()
         else
-          Padding(
-              // 示例页对齐 MiuixSampleFragment.kt:226-228（条高 48、start 8）；
-              // 文件页对齐 MiuixScriptListHost.kt:471-481（高 48、水平 8）。
-              padding: EdgeInsets.fromLTRB(widget.readOnly ? 8 : 12, 0, 4, 0),
-              child: Row(children: [
-                Expanded(child: breadcrumbs()),
-                if (!widget.readOnly && clipboardPaths.isNotEmpty)
-                  ActionIcon(
-                      tooltip: '粘贴 ${clipboardPaths.length} 项到当前目录',
-                      icon: const Icon(Icons.content_paste_rounded, size: 22),
-                      onPressed:
-                          busy || loading ? null : () => pasteInto(path)),
-                if (currentProject) ...[
-                  ActionIcon(
-                      tooltip: '运行项目',
-                      icon: const Icon(Icons.play_arrow_rounded, size: 24),
-                      onPressed: running.contains(path)
-                          ? null
-                          : () => run({'path': path, 'project': true})),
-                  ActionIcon(
-                      tooltip: '项目配置与打包',
-                      icon: const Icon(Icons.android_rounded, size: 23),
-                      onPressed: busy ? null : () => projectSettings(path)),
-                ],
-                ActionIcon(
-                    tooltip: '返回上级目录',
-                    icon: const Icon(Icons.arrow_upward_rounded, size: 24),
-                    onPressed: path != widget.root ? parent : null),
-                Semantics(
-                    label: '排序方式',
-                    button: true,
-                    child: PopupMenuButton<String>(
-                        tooltip: '排序方式',
-                        icon: const Icon(Icons.sort_rounded, size: 21),
-                        onSelected: (value) => setOptions(options.copyWith(
-                            sort: value == 'direction' ? options.sort : value,
-                            descending: value == 'direction'
-                                ? !options.descending
-                                : value == 'modified')),
-                        itemBuilder: (_) => [
-                              for (final item in BrowserOptions.sorts.entries)
-                                PopupMenuItem<String>(
-                                    value: item.key,
-                                    child: Semantics(
-                                        selected: options.sort == item.key,
-                                        child: Row(children: [
-                                          Icon(
-                                              options.sort == item.key
-                                                  ? Icons.check_rounded
-                                                  : null,
-                                              size: 20),
-                                          const SizedBox(width: 12),
-                                          Text(item.value)
-                                        ]))),
-                              const PopupMenuDivider(),
-                              PopupMenuItem(
-                                  value: 'direction',
-                                  child: Text(
-                                      options.descending ? '改为升序 ↑' : '改为降序 ↓'))
-                            ])),
-                ActionIcon(
-                    tooltip: '筛选文件',
-                    icon: Icon(Icons.filter_alt_outlined,
-                        size: 21,
-                        color: options.allCategories && !options.showHidden
-                            ? null
-                            : Theme.of(context).colorScheme.primary),
-                    onPressed: filterDialog),
-                ActionIcon(
-                    tooltip: loading ? '停止等待' : '刷新文件',
-                    icon: Icon(
-                        loading ? Icons.close_rounded : Icons.refresh_rounded,
-                        size: 22),
-                    onPressed: loading ? cancelLoad : load),
-              ])),
+          directoryHeader(currentProject),
         if (loading) const LinearProgressIndicator(minHeight: 2),
         if (searching)
           Padding(
@@ -1759,37 +2156,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
         Positioned(
             right: 16,
             bottom: 86,
-            child:
-                Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
-              for (final item in const [
-                ['file', '文件', Icons.description_outlined],
-                ['folder', '文件夹', Icons.folder_rounded],
-                ['project', '项目', Icons.architecture_rounded],
-                ['import', '导入', Icons.file_download_outlined]
-              ])
-                Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: GlassSurface(
-                        radius: 24,
-                        padding: EdgeInsets.zero,
-                        child: Material(
-                            color: Colors.transparent,
-                            child: InkWell(
-                                borderRadius: BorderRadius.circular(24),
-                                onTap: busy
-                                    ? null
-                                    : () => create(item[0] as String),
-                                child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 16, vertical: 12),
-                                    child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Text(item[1] as String),
-                                          const SizedBox(width: 16),
-                                          Icon(item[2] as IconData, size: 24)
-                                        ]))))))
-            ])),
+            child: _WorkspaceCreateMenu(onSelected: busy ? null : create)),
       if (!widget.readOnly)
         Positioned(
             right: 16,
@@ -1826,35 +2193,22 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
   }
 }
 
-class _WorkspaceName {
-  final String name, engine;
-  const _WorkspaceName(this.name, this.engine);
-}
-
 class _WorkspaceNameDialog extends StatefulWidget {
   final String title, initialName, confirm;
   final String? original;
   final List<String> existing;
-  final bool script, chooseEngine;
-  final String initialEngine;
-  final bool engineLocked;
   const _WorkspaceNameDialog(
       {required this.title,
       required this.initialName,
       required this.existing,
       required this.confirm,
-      this.original,
-      this.script = false,
-      this.initialEngine = 'rhino',
-      this.engineLocked = false,
-      this.chooseEngine = false});
+      this.original});
   @override
   State<_WorkspaceNameDialog> createState() => _WorkspaceNameDialogState();
 }
 
 class _WorkspaceNameDialogState extends State<_WorkspaceNameDialog> {
   late final input = TextEditingController(text: widget.initialName);
-  late String engine = widget.initialEngine;
   String? error;
   bool submitted = false;
   @override
@@ -1866,68 +2220,27 @@ class _WorkspaceNameDialogState extends State<_WorkspaceNameDialog> {
   void submit() {
     if (submitted) return;
     final problem = workspaceNameError(input.text, widget.existing,
-        original: widget.original, script: widget.script);
+        original: widget.original);
     if (problem != null) {
       setState(() => error = problem);
       return;
     }
     submitted = true;
-    Navigator.pop(context, _WorkspaceName(input.text.trim(), engine));
+    Navigator.pop(context, input.text.trim());
   }
 
   @override
   Widget build(BuildContext context) => AlertDialog(
           title: Text(widget.title),
-          content: Column(mainAxisSize: MainAxisSize.min, children: [
-            TextField(
+          content: TextField(
                 controller: input,
                 autofocus: true,
                 decoration: InputDecoration(
-                    labelText: widget.script ? '文件名' : '名称', errorText: error),
+                    labelText: '名称', errorText: error),
                 onChanged: (_) {
                   if (error != null) setState(() => error = null);
                 },
                 onSubmitted: (_) => submit()),
-            if (widget.engineLocked)
-              const Padding(
-                  padding: EdgeInsets.only(top: 12),
-                  child: Text('当前 Node 项目使用 Node.js，文件模板跟随项目引擎。',
-                      style: TextStyle(fontSize: 12))),
-            if (widget.chooseEngine)
-              DropdownButtonFormField<String>(
-                  // task-151：`value:` 已废弃；用 initialValue + 按引擎换 key ⇒ 引擎变化时重建，
-                  // 行为与原来的受控 value 等价（analyze 归零）。
-                  key: ValueKey('script-engine-$engine'),
-                  initialValue: engine,
-                  decoration: const InputDecoration(labelText: '脚本引擎'),
-                  items: const [
-                    DropdownMenuItem(value: 'rhino', child: Text('Rhino')),
-                    DropdownMenuItem(value: 'node', child: Text('Node.js'))
-                  ],
-                  onChanged: (value) {
-                    if (value == null) return;
-                    setState(() {
-                      engine = value;
-                      if (widget.script) {
-                        var name = input.text;
-                        if (value == 'node' &&
-                            name.endsWith('.js') &&
-                            !name.endsWith('.node.js')) {
-                          name =
-                              '${name.substring(0, name.length - 3)}.node.js';
-                        } else if (value == 'rhino' &&
-                            name.endsWith('.node.js')) {
-                          name = '${name.substring(0, name.length - 8)}.js';
-                        }
-                        input.value = TextEditingValue(
-                            text: name,
-                            selection:
-                                TextSelection.collapsed(offset: name.length));
-                      }
-                      error = null;
-                    });
-                  })
-          ]),
           actions: [
             TextButton(
                 onPressed: () => Navigator.pop(context),

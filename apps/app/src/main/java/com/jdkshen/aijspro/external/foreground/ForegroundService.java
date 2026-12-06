@@ -13,7 +13,6 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.util.Log;
-import java.util.concurrent.atomic.AtomicInteger;
 import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
 import androidx.core.app.NotificationCompat;
@@ -23,6 +22,7 @@ import com.jdkshen.aijspro.R;
 import com.jdkshen.aijspro.autojs.AutoJs;
 import com.jdkshen.aijspro.external.HostScripts;
 import com.jdkshen.aijspro.ui.main.MainActivity;
+import com.stardust.autojs.execution.ScriptProcessIdentity;
 
 public class ForegroundService extends Service {
 
@@ -33,10 +33,43 @@ public class ForegroundService extends Service {
     /** 通知栏「停止」按钮的 action：只停脚本，不动普通的前台保活启动流程。 */
     public static final String ACTION_STOP_ALL_SCRIPTS =
             ForegroundService.class.getName() + ".action.STOP_ALL_SCRIPTS";
+    private static final String ACTION_REQUEST_IDLE_STOP =
+            ForegroundService.class.getName() + ".action.REQUEST_IDLE_STOP";
+    private static final long IDLE_STOP_DELAY_MS = 2500L;
+    private static final Object LEASE_LOCK = new Object();
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final Runnable IDLE_STOP = ForegroundService::stopIfIdle;
+    private static int sExecutionLeases;
+    // These fields are only used in the service's owning (application) process.
+    private static ForegroundService sService;
+    private static boolean sStartPending;
+    private static boolean sExplicitIdleStop;
+    private static long sIdleStopGeneration;
     private RunningScriptNotifications runningNotifications;
-    private static final AtomicInteger sExecutionLeases = new AtomicInteger();
+    private int mLastStartId;
+    private boolean mPromoted;
 
     public static void start(Context context) {
+        if (!isServiceProcess(context)) {
+            requestStart(context);
+            return;
+        }
+        synchronized (LEASE_LOCK) {
+            MAIN.removeCallbacks(IDLE_STOP);
+            sExplicitIdleStop = false;
+            sIdleStopGeneration++;
+            if (sService != null || sStartPending) return;
+            sStartPending = true;
+            try {
+                requestStart(context);
+            } catch (RuntimeException error) {
+                sStartPending = false;
+                throw error;
+            }
+        }
+    }
+
+    private static void requestStart(Context context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             context.startForegroundService(new Intent(context, ForegroundService.class));
         } else {
@@ -45,16 +78,53 @@ public class ForegroundService extends Service {
     }
 
     public static void stop(Context context) {
-        if (sExecutionLeases.get() == 0) {
-            // Delay so the service can reach startForeground() first. Stopping a
-            // service started with startForegroundService() before it calls
-            // startForeground() triggers ForegroundServiceDidNotStartInTimeException
-            // and kills the whole process 5 seconds later (very fast scripts).
-            new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                if (sExecutionLeases.get() == 0) {
-                    context.stopService(new Intent(context, ForegroundService.class));
-                }
-            }, 2500);
+        if (isServiceProcess(context)) {
+            scheduleIdleStop(!(context instanceof ForegroundService));
+            return;
+        }
+        // An isolated process does not own the service or its start IDs.
+        try {
+            context.startService(new Intent(context, ForegroundService.class)
+                    .setAction(ACTION_REQUEST_IDLE_STOP));
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Cannot forward foreground idle-stop request", error);
+        }
+    }
+
+    private static boolean isServiceProcess(Context context) {
+        return ScriptProcessIdentity.suffix(context).isEmpty();
+    }
+
+    private static void scheduleIdleStop(boolean explicit) {
+        synchronized (LEASE_LOCK) {
+            if (sExecutionLeases != 0 || (sService == null && !sStartPending)) return;
+            sExplicitIdleStop |= explicit;
+            sIdleStopGeneration++;
+            MAIN.removeCallbacks(IDLE_STOP);
+            MAIN.postDelayed(IDLE_STOP, IDLE_STOP_DELAY_MS);
+        }
+    }
+
+    private static void stopIfIdle() {
+        long generation;
+        synchronized (LEASE_LOCK) {
+            if (sExecutionLeases != 0 || (!sExplicitIdleStop && Pref.isForegroundServiceEnabled())) return;
+            generation = sIdleStopGeneration;
+        }
+        boolean hasTasks = HostScripts.runningNotificationTasks().length() != 0;
+        synchronized (LEASE_LOCK) {
+            if (sExecutionLeases != 0 || generation != sIdleStopGeneration
+                    || (!sExplicitIdleStop && Pref.isForegroundServiceEnabled())) return;
+            ForegroundService service = sService;
+            if (service == null || !service.mPromoted) return;
+            // A newer start can be queued in Android before onStartCommand sees it.
+            // stopSelfResult leaves that request alive, unlike Context.stopService.
+            if (!hasTasks && service.stopSelfResult(service.mLastStartId)) {
+                sService = null;
+                sExplicitIdleStop = false;
+            } else {
+                scheduleIdleStop(sExplicitIdleStop);
+            }
         }
     }
 
@@ -65,19 +135,19 @@ public class ForegroundService extends Service {
      */
     public static boolean acquireExecutionLease(Context context) {
         ensureNotificationPermission(context);
-        if (sExecutionLeases.getAndIncrement() == 0) {
-            try {
-                start(context.getApplicationContext());
-            } catch (RuntimeException error) {
-                sExecutionLeases.decrementAndGet();
-                // Android 12+ may reject a service start triggered by a background-only timed
-                // task. The script must still run; QuickJS's raised thread priority remains the
-                // safe fallback on such devices.
-                Log.w(TAG, "Cannot acquire script foreground lease", error);
-                return false;
+        synchronized (LEASE_LOCK) {
+            if (sExecutionLeases == 0) {
+                try {
+                    start(context.getApplicationContext());
+                } catch (RuntimeException error) {
+                    // A background-only timed task can run even when Android rejects promotion.
+                    Log.w(TAG, "Cannot acquire script foreground lease", error);
+                    return false;
+                }
             }
+            sExecutionLeases++;
+            return true;
         }
-        return true;
     }
 
     /**
@@ -108,9 +178,13 @@ public class ForegroundService extends Service {
     }
 
     public static void releaseExecutionLease(Context context) {
-        int remaining = sExecutionLeases.updateAndGet(value -> Math.max(0, value - 1));
-        if (remaining == 0 && !com.jdkshen.aijspro.Pref.isForegroundServiceEnabled()) {
-            stop(context);
+        synchronized (LEASE_LOCK) {
+            if (sExecutionLeases == 0) return;
+            sExecutionLeases--;
+            // The main process also sees isolated runs through the notification task registry.
+            if (sExecutionLeases == 0 && isServiceProcess(context) && !Pref.isForegroundServiceEnabled()) {
+                scheduleIdleStop(false);
+            }
         }
     }
 
@@ -123,13 +197,10 @@ public class ForegroundService extends Service {
         // 系统 5 秒后判 ForegroundServiceDidNotStartInTime ⇒ 直接杀进程（crash buffer 那条 FATAL）。
         // 现在：先用**不碰 RemoteViews 的极简通知**占位，保证 5 秒内一定合法；
         // 正式通知失败只影响「通知好不好看」，服务照常跑，**绝不再 stopSelf()**。
-        try {
-            startForeground(NOTIFICATION_ID, minimalNotification());
-        } catch (Throwable error) {
-            Log.w(TAG, "minimal startForeground failed", error);
-        }
+        ensureForeground();
         try {
             startForeground(NOTIFICATION_ID, buildNotification());
+            mPromoted = true;
             runningNotifications=new RunningScriptNotifications(this);
             runningNotifications.start();
         } catch (Throwable error) {
@@ -146,6 +217,17 @@ public class ForegroundService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        ensureForeground();
+        synchronized (LEASE_LOCK) {
+            sService = this;
+            sStartPending = false;
+            mLastStartId = startId;
+        }
+        if (intent != null && ACTION_REQUEST_IDLE_STOP.equals(intent.getAction())) {
+            scheduleIdleStop(true);
+            return START_NOT_STICKY;
+        }
+        if (!Pref.isForegroundServiceEnabled()) scheduleIdleStop(false);
         if(runningNotifications!=null&&runningNotifications.handle(intent))return START_STICKY;
         if (intent != null && ACTION_STOP_ALL_SCRIPTS.equals(intent.getAction())) {
             stopAllScriptsFromNotification();
@@ -154,6 +236,16 @@ public class ForegroundService extends Service {
             return START_NOT_STICKY;
         }
         return super.onStartCommand(intent, flags, startId);
+    }
+
+    private void ensureForeground() {
+        if (mPromoted) return;
+        try {
+            startForeground(NOTIFICATION_ID, minimalNotification());
+            mPromoted = true;
+        } catch (Throwable error) {
+            Log.w(TAG, "minimal startForeground failed", error);
+        }
     }
 
     /**
@@ -262,6 +354,9 @@ public class ForegroundService extends Service {
 
     @Override
     public void onDestroy() {
+        synchronized (LEASE_LOCK) {
+            if (sService == this) sService = null;
+        }
         if(runningNotifications!=null)runningNotifications.close();
         stopForeground(true);
         super.onDestroy();

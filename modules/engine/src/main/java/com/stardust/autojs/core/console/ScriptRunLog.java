@@ -139,13 +139,13 @@ public final class ScriptRunLog {
         if (files == null || files.length == 0) {
             return Collections.emptyList();
         }
-        Arrays.sort(files, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        FileTimestamp[] sorted = newestFirst(files);
         List<File> result = new ArrayList<>();
-        for (File file : files) {
+        for (FileTimestamp entry : sorted) {
             if (result.size() >= max) {
                 break;
             }
-            result.add(file);
+            result.add(entry.file);
         }
         return result;
     }
@@ -216,10 +216,10 @@ public final class ScriptRunLog {
             }
             pruneOldFiles(dir);
             ScriptRunLog runLog = new ScriptRunLog(dir, scriptName);
-            runLog.writeRaw("════════ 脚本运行 " + runLog.mDateTime.format(new Date()) + " ════════\n");
-            runLog.writeRaw("脚本: " + (scriptName == null || scriptName.isEmpty() ? "?" : scriptName) + "\n");
-            runLog.writeRaw("引擎: " + (engineName == null || engineName.isEmpty() ? "?" : engineName) + "\n");
-            runLog.writeRaw("──────────────────────────────\n");
+            runLog.writeRaw("════════ 脚本运行 " + runLog.mDateTime.format(new Date()) + " ════════\n"
+                    + "脚本: " + (scriptName == null || scriptName.isEmpty() ? "?" : scriptName) + "\n"
+                    + "引擎: " + (engineName == null || engineName.isEmpty() ? "?" : engineName) + "\n"
+                    + "──────────────────────────────\n");
             return runLog;
         } catch (Throwable error) {
             warn("创建脚本运行日志失败：" + dir, error);
@@ -235,15 +235,36 @@ public final class ScriptRunLog {
             if (files == null || files.length == 0) {
                 return;
             }
-            Arrays.sort(files, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+            FileTimestamp[] sorted = newestFirst(files);
             long cutoff = System.currentTimeMillis() - KEEP_MILLIS;
-            for (int i = 0; i < files.length; i++) {
-                if (i >= KEEP_FILES || files[i].lastModified() < cutoff) {
+            for (int i = 0; i < sorted.length; i++) {
+                FileTimestamp entry = sorted[i];
+                if (i >= KEEP_FILES || entry.lastModified < cutoff) {
                     //noinspection ResultOfMethodCallIgnored
-                    files[i].delete();
+                    entry.file.delete();
                 }
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    private static FileTimestamp[] newestFirst(File[] files) {
+        FileTimestamp[] entries = new FileTimestamp[files.length];
+        // Read metadata once per file instead of calling stat during every comparison.
+        for (int i = 0; i < files.length; i++) {
+            entries[i] = new FileTimestamp(files[i]);
+        }
+        Arrays.sort(entries, (a, b) -> Long.compare(b.lastModified, a.lastModified));
+        return entries;
+    }
+
+    private static final class FileTimestamp {
+        final File file;
+        final long lastModified;
+
+        FileTimestamp(File file) {
+            this.file = file;
+            lastModified = file.lastModified();
         }
     }
 

@@ -1,8 +1,10 @@
 package com.stardust.view.accessibility;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
-/** Chooses the foreground application instead of an inspector overlay or input method. */
+/** Chooses a foreground application or interactive system window. */
 public final class LayoutCaptureSelector {
     private LayoutCaptureSelector() {}
 
@@ -15,15 +17,24 @@ public final class LayoutCaptureSelector {
         public final int id;
         public final boolean application, active, focused;
         public final int layer;
+        private final boolean interactiveSystem;
 
         public Window(T root, int id, boolean application, boolean active, boolean focused, int layer) {
+            this(root, id, application, active, focused, layer, false);
+        }
+
+        public Window(T root, int id, boolean application, boolean active, boolean focused, int layer,
+                      boolean interactiveSystem) {
             this.root = root;
             this.id = id;
             this.application = application;
             this.active = active;
             this.focused = focused;
             this.layer = layer;
+            this.interactiveSystem = interactiveSystem;
         }
+
+        public boolean isEligible() { return application || interactiveSystem; }
     }
 
     public static <T> T select(List<Window<T>> windows, T activeRoot, int activeId) {
@@ -31,16 +42,18 @@ public final class LayoutCaptureSelector {
     }
 
     public static <T> T select(List<Window<T>> windows, T activeRoot, int activeId, Readable<T> readable) {
-        Window<T> best = null;
+        ArrayList<Window<T>> ordered = new ArrayList<>(windows.size());
         boolean activeWindowKnown = false;
         for (Window<T> window : windows) {
-            if (window.id == activeId) activeWindowKnown = true;
-            if (!window.application) continue;
-            if (window.id == activeId && activeRoot != null && readable.isReadable(activeRoot)) return activeRoot;
-            if (window.root == null || !readable.isReadable(window.root)) continue;
-            if (best == null || compare(window, best) > 0) best = window;
+            if (window.id == activeId) {
+                activeWindowKnown = true;
+                if (window.isEligible() && activeRoot != null && readable.isReadable(activeRoot)) return activeRoot;
+            }
+            if (window.isEligible() && window.root != null) ordered.add(window);
         }
-        if (best != null) return best.root;
+        // Readability may require a bounded node traversal. Try the best-ranked window first.
+        Collections.sort(ordered, (a, b) -> compare(b, a));
+        for (Window<T> window : ordered) if (readable.isReadable(window.root)) return window.root;
         // Some ROMs do not expose getWindows(); an unknown active root is still usable.
         return !activeWindowKnown && activeRoot != null && readable.isReadable(activeRoot) ? activeRoot : null;
     }

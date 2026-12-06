@@ -3,6 +3,7 @@ package com.stardust.autojs.core.ui.attribute;
 import android.view.View;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import com.google.android.material.appbar.AppBarLayout;
@@ -41,6 +42,7 @@ public class ViewAttributesFactory {
         // 以前 attr('orientation','vertical') 这类写法是**静默无效**的（本表没注册这个名字）。
         // 按类层级查找，所以 RadioGroup/TableLayout/TableRow 等子类也一并覆盖。
         sViewAttributesCreators.put(LinearLayout.class, LinearLayoutAttributes::new);
+        sViewAttributesCreators.put(ProgressBar.class, ProgressBarAttributes::new);
     }
 
     public static void put(Class<? extends View> clazz, ViewAttributesCreator creator) {

@@ -60,6 +60,7 @@ dependencies {
     testImplementation 'org.json:json:20240303'
     api fileTree(dir: 'libs', include: ['*.jar'])
     api 'org.greenrobot:eventbus:3.0.0'
+    implementation 'org.ow2.asm:asm:9.7.1'
     // Node's image loader shares Glide's request lifecycle, bitmap pool and caches.
     api 'com.github.bumptech.glide:glide:4.8.0'
     // Dynamic Node adapters assemble directly to DEX, without an intermediate JAR.

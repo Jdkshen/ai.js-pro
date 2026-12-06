@@ -8,16 +8,22 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.InputType;
 import android.text.Spannable;
 import android.text.SpannableStringBuilder;
@@ -47,6 +53,8 @@ import android.widget.Toast;
 import androidx.activity.ComponentActivity;
 import androidx.annotation.Keep;
 import androidx.core.view.GravityCompat;
+import androidx.core.view.OneShotPreDrawListener;
+import androidx.core.view.ViewCompat;
 import androidx.core.content.ContextCompat;
 import androidx.drawerlayout.widget.DrawerLayout;
 
@@ -64,6 +72,7 @@ import com.stardust.util.ClipboardUtil;
 
 import org.apache.commons.io.FileUtils;
 import org.json.JSONArray;
+import org.json.JSONObject;
 import com.jdkshen.aijspro.Pref;
 import com.jdkshen.aijspro.R;
 import com.jdkshen.aijspro.autojs.AutoJs;
@@ -76,13 +85,14 @@ import com.jdkshen.aijspro.model.script.ProjectSharing;
 import com.jdkshen.aijspro.external.HostScripts;
 import com.jdkshen.aijspro.external.fileprovider.AppFileProvider;
 import com.jdkshen.aijspro.log.UnifiedConsoleLogBridge;
+import com.jdkshen.aijspro.log.UnifiedLogNavigation;
 import com.jdkshen.aijspro.ui.common.NotAskAgainDialog;
 import com.jdkshen.aijspro.ui.edit.ClassSearchDialogBuilder;
-import com.jdkshen.aijspro.ui.edit.debug.DebuggerSingleton;
 import com.jdkshen.aijspro.ui.edit.editor.CodeEditor;
 import com.jdkshen.aijspro.ui.edit.keyboard.FunctionsKeyboardView;
 import com.jdkshen.aijspro.ui.edit.theme.Theme;
 import com.jdkshen.aijspro.ui.floating.FloatyWindowManger;
+import com.jdkshen.aijspro.ui.log.LogActivity;
 import com.jdkshen.aijspro.ui.terminal.EmbeddedTerminalActivity;
 import com.jdkshen.aijspro.ui.project.BuildActivity;
 import com.jdkshen.aijspro.ui.project.ProjectConfigActivity;
@@ -95,7 +105,6 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -104,16 +113,13 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Pro-style multi-file script workspace used by the Miuix application shell.
- *
- * 继承 ComponentActivity（不再是裸 Activity）：Miuix 的 Compose 弹窗需要宿主提供
- * ViewTreeLifecycleOwner，ComponentActivity 是挂 ComposeView 弹窗（如长按 TAB 提示）的前提。
+ * Native multi-file script workspace opened from the Flutter application and floating tools.
  */
-public final class ProCodeEditorActivity extends ComponentActivity
-        implements DebugCallback, ActionMode.Callback {
+public final class ProCodeEditorActivity extends ComponentActivity implements ActionMode.Callback {
 
     private static final String EXTRA_PATH = "path";
     private static final String EXTRA_SAMPLE_ASSET_PATH = "sample_asset_path";
@@ -122,18 +128,22 @@ public final class ProCodeEditorActivity extends ComponentActivity
     private static final String PREF_ACTIVE_TAB = "active_tab";
     private static final String PREF_TEXT_SIZE = "text_size_sp";
     private static final int MAX_RESTORED_TABS = 12;
+    private static final long STOP_RETRY_MS = 2500L;
     private static final int TAB_INDICATOR_COLOR = com.aijs.editor.theme.WorkspaceColors.TAB_INDICATOR;
+    private static final int TAB_HEIGHT_DP = 40;
     private static final int ACTION_COPY = 0x5345;
     private static final int ACTION_CUT = 0x5346;
     private static final int ACTION_PASTE = 0x5347;
     private static final int ACTION_SELECT_ALL = 0x5348;
     private final List<EditorTab> mTabs = new ArrayList<>();
+    private final Set<File> mReadingFiles = ConcurrentHashMap.newKeySet();
+    private File mRequestedOpenFile;
     private final Set<String> mExpandedDirectories = new HashSet<>();
 
     private DrawerLayout mDrawerLayout;
     private LinearLayout mMainLayout;
     private View mToolRow;
-    private View mTabRow;
+    private HorizontalScrollView mTabRow;
     private LinearLayout mWorkspaceDrawer;
     private int mWorkspaceDrawerWidth;
     private LinearLayout mTabBar;
@@ -148,6 +158,7 @@ public final class ProCodeEditorActivity extends ComponentActivity
     private LinearLayout mLogPanel;
     private LinearLayout mDebugBar;
     private View mLogTool;
+    private LinearLayout mRunTool;
     private View mUndoTool;
     private View mRedoTool;
     private View mSaveTool;
@@ -169,10 +180,18 @@ public final class ProCodeEditorActivity extends ComponentActivity
     private boolean mUnifiedLogFlushScheduled;
     /** 上次收起面板时是否跟随底部；打开面板时沿用，避免用户查看历史后被强行拉到底。 */
     private boolean mUnifiedLogFollowOnOpen = true;
+    private boolean mUnifiedLogFollowEnabled = true;
     /** 当前 mUnifiedLogBuffer 的显示行数（含行内换行；用于裁剪时避免逐行扫描）。 */
     private int mUnifiedLogLineCount;
     private final Runnable mUnifiedLogFlush = this::flushUnifiedLog;
+    private LinearLayout mLogHeader;
     private TextView mLogLevelView;
+    private ImageView mLogRunAction;
+    private ImageView mLogExpandAction;
+    private boolean mEditorForeground;
+    private boolean mRunSnapshotPending;
+    private long mStopRequestDeadline;
+    private final Runnable mRefreshLogHostState = this::refreshLogHostState;
     private EditorTab mActiveTab;
     private File mWorkspaceRoot;
     private File mProjectRoot;
@@ -188,6 +207,9 @@ public final class ProCodeEditorActivity extends ComponentActivity
     private final AppThemeRepository.ThemeListener mThemeListener = this::applyThemePalette;
 
     private Debugger mDebugger;
+    private EditorTab mDebugTab;
+    private File mPausedFile;
+    private int mPausedLine = -1;
     private ScriptExecution mExecution;
     private AtomicBoolean mLocalStopRequested;
     private String mHostExecutionToken;
@@ -396,7 +418,7 @@ public final class ProCodeEditorActivity extends ComponentActivity
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
         mTabRow = buildTabRow();
         mMainLayout.addView(mTabRow, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(30)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(TAB_HEIGHT_DP)));
 
         mDebugBar = buildDebugBar();
         mDebugBar.setVisibility(View.GONE);
@@ -457,14 +479,13 @@ public final class ProCodeEditorActivity extends ComponentActivity
         row.addView(menuTool(R.drawable.ic_pro_editor_debug, "调试", v -> showDebugMenu(v)));
         row.addView(menuTool(R.drawable.ic_pro_editor_terminal, "终端", v -> openTerminal()));
         row.addView(menuTool(R.drawable.ic_pro_editor_more, "其他", v -> showOtherMenu(v)));
-        if (!TextUtils.isEmpty(mSampleAssetDirectory))
-            row.addView(tool(R.drawable.ic_pro_editor_refresh, "重置", 40, v -> confirmResetSample()));
         View spacer = new View(this);
-        spacer.setMinimumWidth(dp(24));
         row.addView(spacer, new LinearLayout.LayoutParams(0, dp(44), 1f));
         mLogTool = tool(R.drawable.ic_pro_editor_log, "日志", 32, v -> toggleLogPanel());
         row.addView(mLogTool);
-        row.addView(tool(R.drawable.ic_pro_editor_play, "运行", 32, v -> runCurrent()));
+        mRunTool = (LinearLayout) tool(R.drawable.ic_pro_editor_play, "运行", 32,
+                v -> toggleCurrentExecution());
+        row.addView(mRunTool);
         mUndoTool = tool(R.drawable.ic_pro_editor_undo, "撤销", 32, v -> {
             if (activeEditor() != null) activeEditor().undo();
             updateToolbarState();
@@ -482,7 +503,7 @@ public final class ProCodeEditorActivity extends ComponentActivity
         return scroll;
     }
 
-    private View buildTabRow() {
+    private HorizontalScrollView buildTabRow() {
         HorizontalScrollView scroll = new HorizontalScrollView(this);
         scroll.setHorizontalScrollBarEnabled(false);
         scroll.setBackgroundColor(mPalette.editorTabInactive);
@@ -547,7 +568,12 @@ public final class ProCodeEditorActivity extends ComponentActivity
                 mWorkspaceDrawerWidth, ViewGroup.LayoutParams.MATCH_PARENT);
         params.gravity = GravityCompat.START;
         mDrawerLayout.addView(mWorkspaceDrawer, params);
-        refreshFileTree();
+        mFileTreeDirty = true;
+        mDrawerLayout.addDrawerListener(new DrawerLayout.SimpleDrawerListener() {
+            @Override public void onDrawerSlide(View drawerView, float offset) {
+                if (offset > 0 && drawerView == mWorkspaceDrawer && mFileTreeDirty) refreshFileTree();
+            }
+        });
     }
 
     private LinearLayout buildDebugBar() {
@@ -570,28 +596,40 @@ public final class ProCodeEditorActivity extends ComponentActivity
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setBackgroundColor(mPalette.surfaceSecondary);
-        LinearLayout header = new LinearLayout(this);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(10), 0, dp(6), 0);
-        mLogLevelView = text("Verbose ▾", 14f, mPalette.textPrimary);
+        mUnifiedLogActive = UnifiedConsoleLogBridge.isAvailable();
+        mLogHeader = new LinearLayout(this);
+        mLogHeader.setGravity(Gravity.CENTER_VERTICAL);
+        mLogHeader.setPaddingRelative(dp(12), 0, dp(4), 0);
+        mLogHeader.setBackgroundColor(mPalette.editorToolbar);
+        mLogLevelView = text("", 13f, mPalette.textPrimary);
         mLogLevelView.setGravity(Gravity.CENTER_VERTICAL);
+        mLogLevelView.setSingleLine();
+        mLogLevelView.setEllipsize(TextUtils.TruncateAt.END);
+        mLogLevelView.setFocusable(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            mLogLevelView.setTooltipText("选择日志级别");
+        }
+        setLogLevelLabel("Verbose");
+        styleLogLevelButton();
         mLogLevelView.setOnClickListener(v -> showLogLevelMenu());
-        header.addView(mLogLevelView, new LinearLayout.LayoutParams(0, dp(42), 1f));
-        header.addView(smallIconAction(R.drawable.ic_pro_editor_stop, "停止", v -> stopCurrentExecution()),
-                new LinearLayout.LayoutParams(dp(42), dp(42)));
-        header.addView(smallIconAction(R.drawable.ic_pro_editor_delete, "清空日志", v -> clearLogPanel()),
-                new LinearLayout.LayoutParams(dp(42), dp(42)));
-        header.addView(smallIconAction(R.drawable.ic_pro_editor_minimize, "收起日志", v -> hideLogPanel()),
-                new LinearLayout.LayoutParams(dp(42), dp(42)));
-        header.addView(smallIconAction(R.drawable.ic_pro_editor_fullscreen, "展开日志", v -> toggleLogExpanded()),
-                new LinearLayout.LayoutParams(dp(42), dp(42)));
-        panel.addView(header, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
+        FrameLayout levelSlot = new FrameLayout(this);
+        levelSlot.addView(mLogLevelView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.START | Gravity.CENTER_VERTICAL));
+        mLogHeader.addView(levelSlot, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        mLogRunAction = addLogHeaderAction(R.drawable.ic_pro_editor_play, "运行当前脚本",
+                v -> toggleCurrentExecution());
+        addLogHeaderAction(R.drawable.ic_pro_editor_delete, "清空日志", v -> clearLogPanel());
+        addLogHeaderAction(R.drawable.ic_pro_editor_minimize, "收起日志", v -> hideLogPanel());
+        mLogExpandAction = addLogHeaderAction(R.drawable.ic_pro_editor_fullscreen, "最大化日志面板",
+                v -> toggleLogExpanded());
+        addLogHeaderAction(R.drawable.ic_pro_editor_more, "更多日志操作", this::showLogActions);
+        styleLogIconButton(mLogRunAction);
+        panel.addView(mLogHeader, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
         mConsole = AutoJs.getInstance().getGlobalConsole();
-        if (UnifiedConsoleLogBridge.isAvailable()) {
-            // 统一日志源（主进程 + :script + :native）：不再只盯主进程 GlobalConsole，
-            // 宿主进程脚本的实时日志也在同一份环里。flutterPoc 构建才有 HostConsoleSink。
-            mUnifiedLogActive = true;
+        if (mUnifiedLogActive) {
+            // 主进程、脚本进程和原生项目共享同一实时日志源。
             UnifiedConsoleLogBridge.ensureMainTap();
             mUnifiedLogBuffer = new SpannableStringBuilder();
             mUnifiedLogText = new TextView(this);
@@ -619,6 +657,112 @@ public final class ProCodeEditorActivity extends ComponentActivity
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         }
         return panel;
+    }
+
+    private ImageView addLogHeaderAction(int icon, String description, View.OnClickListener listener) {
+        ImageView action = smallIconAction(icon, description, listener);
+        action.setFocusable(true);
+        setLogActionDescription(action, description);
+        styleLogIconButton(action);
+        mLogHeader.addView(action, new LinearLayout.LayoutParams(dp(44), dp(48)));
+        return action;
+    }
+
+    private void setLogActionDescription(ImageView action, String description) {
+        action.setContentDescription(description);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) action.setTooltipText(description);
+    }
+
+    private void setLogLevelLabel(String level) {
+        mLogLevelView.setText(level);
+        mLogLevelView.setContentDescription("日志级别 " + level);
+    }
+
+    private void styleLogLevelButton() {
+        mLogLevelView.setBackground(logHeaderButtonBackground(mPalette.editorTabActive, 0));
+        mLogLevelView.setPaddingRelative(dp(8), 0, dp(8), 0);
+        Drawable caret = ContextCompat.getDrawable(this, R.drawable.ic_arrow_drop_down_black_36dp);
+        if (caret != null) {
+            caret = caret.mutate();
+            caret.setBounds(0, 0, dp(16), dp(16));
+            caret.setTint(mPalette.textSecondary);
+        }
+        mLogLevelView.setCompoundDrawablesRelative(null, null, caret, null);
+        mLogLevelView.setCompoundDrawablePadding(dp(2));
+    }
+
+    private void styleLogIconButton(ImageView action) {
+        boolean active = action.isSelected();
+        action.setBackground(logHeaderButtonBackground(active ? mPalette.accentMuted : Color.TRANSPARENT, 4));
+        action.setPadding(dp(11), dp(11), dp(11), dp(11));
+        action.setColorFilter(action == mLogRunAction && active
+                ? mPalette.danger : active || action == mLogRunAction ? mPalette.accent : mPalette.iconPrimary);
+    }
+
+    private Drawable logHeaderButtonBackground(int fill, int sideInsetDp) {
+        GradientDrawable content = new GradientDrawable();
+        content.setColor(fill);
+        content.setCornerRadius(dp(10));
+        GradientDrawable mask = new GradientDrawable();
+        mask.setColor(Color.WHITE);
+        mask.setCornerRadius(dp(10));
+        RippleDrawable ripple = new RippleDrawable(ColorStateList.valueOf(mPalette.rowPressed), content, mask);
+        return new InsetDrawable(ripple, dp(sideInsetDp), dp(7), dp(sideInsetDp), dp(7));
+    }
+
+    private void showLogActions(View anchor) {
+        List<String> items = new ArrayList<>(Arrays.asList("复制当前日志", "打开运行日志"));
+        if (mUnifiedLogActive) {
+            items.add(followsLatestUnifiedLog() ? "暂停跟随日志" : "跟随最新日志");
+        }
+        showAnchoredMenu(anchor, items.toArray(new String[0]), null, which -> {
+            if (which == 0) {
+                copyDisplayedLogs();
+            } else if (which == 1) {
+                if (!UnifiedLogNavigation.open(this)) {
+                    startActivity(new Intent(this, LogActivity.class));
+                }
+            } else if (which == 2) {
+                toggleLogFollow();
+            }
+        });
+    }
+
+    private void copyDisplayedLogs() {
+        CharSequence content;
+        if (mUnifiedLogActive) {
+            content = mUnifiedLogText.getText();
+        } else {
+            List<ConsoleImpl.LogEntry> logs = mConsole.snapshotLogs();
+            List<CharSequence> lines = new ArrayList<>();
+            int remaining = UNIFIED_LOG_MAX_CHARS;
+            for (int i = logs.size() - 1; i >= 0 && remaining > 0; i--) {
+                ConsoleImpl.LogEntry entry = logs.get(i);
+                if (entry.level < mLogLevel || entry.content == null) continue;
+                int end = entry.content.length();
+                int start = Math.max(0, end - remaining);
+                if (start < end && Character.isLowSurrogate(entry.content.charAt(start))) start++;
+                lines.add(entry.content.subSequence(start, end));
+                remaining -= end - start + 1;
+            }
+            Collections.reverse(lines);
+            content = TextUtils.join("\n", lines);
+        }
+        if (TextUtils.isEmpty(content)) {
+            toast("没有可复制的日志");
+            return;
+        }
+        ClipboardUtil.setClip(this, content.toString());
+        toast("已复制当前日志");
+    }
+
+    private boolean followsLatestUnifiedLog() {
+        return mUnifiedLogFollowEnabled && isUnifiedLogFollowingBottom();
+    }
+
+    private void toggleLogFollow() {
+        mUnifiedLogFollowEnabled = !followsLatestUnifiedLog();
+        if (mUnifiedLogFollowEnabled) scrollUnifiedLogToBottom();
     }
 
     /** 清空日志面板：统一流清环 + 清本地缓冲；非统一模式退回旧的 GlobalConsole.clear()。 */
@@ -666,10 +810,6 @@ public final class ProCodeEditorActivity extends ComponentActivity
      * 先渲染最近 2000 行历史（按当前等级过滤），之后靠 listener 合并追加。
      * 快照只在本地 buffer 里构造一次；面板隐藏时只留缓冲，打开面板时再一次性发布。
      */
-    private void renderUnifiedLogSnapshot() {
-        renderUnifiedLogSnapshot(true);
-    }
-
     private void renderUnifiedLogSnapshot(boolean follow) {
         if (!mUnifiedLogActive || mUnifiedLogBuffer == null || mUnifiedLogText == null) return;
         if (!isUnifiedLogPanelVisible()) {
@@ -715,7 +855,7 @@ public final class ProCodeEditorActivity extends ComponentActivity
             mPendingUnifiedLogLines.clear();
             return;
         }
-        boolean follow = visible && isUnifiedLogFollowingBottom();
+        boolean follow = followsLatestUnifiedLog();
         for (UnifiedConsoleLogBridge.Line line : mPendingUnifiedLogLines) {
             appendUnifiedLogLineToBuffer(line);
         }
@@ -786,10 +926,12 @@ public final class ProCodeEditorActivity extends ComponentActivity
     }
 
     private void scrollUnifiedLogToBottom() {
-        if (mUnifiedLogScroll == null) return;
+        if (mUnifiedLogScroll == null || !mUnifiedLogFollowEnabled) return;
         mUnifiedLogScroll.post(() -> {
-            if (mUnifiedLogScroll != null && isUnifiedLogPanelVisible()) {
-                mUnifiedLogScroll.fullScroll(View.FOCUS_DOWN);
+            if (!mUnifiedLogFollowEnabled || !isUnifiedLogPanelVisible()) return;
+            View content = mUnifiedLogScroll.getChildAt(0);
+            if (content != null) {
+                mUnifiedLogScroll.scrollTo(0, Math.max(0, content.getBottom() - mUnifiedLogScroll.getHeight()));
             }
         });
     }
@@ -846,9 +988,9 @@ public final class ProCodeEditorActivity extends ComponentActivity
         int[] levels = {Log.VERBOSE, Log.DEBUG, Log.INFO, Log.WARN, Log.ERROR, Log.ASSERT};
         showAnchoredMenu(mLogLevelView, names, null, which -> {
                     mLogLevel = levels[which];
-                    mLogLevelView.setText(names[which] + " ▾");
+                    setLogLevelLabel(names[which]);
                     if (mUnifiedLogActive) {
-                        renderUnifiedLogSnapshot();
+                        renderUnifiedLogSnapshot(followsLatestUnifiedLog());
                     } else {
                         mConsoleView.setMinimumLogLevel(mLogLevel);
                     }
@@ -1000,6 +1142,12 @@ public final class ProCodeEditorActivity extends ComponentActivity
         mTreeContainer.removeAllViews();
         addDirectoryChildren(mWorkspaceRoot, 0);
         mFileTreeDirty = false;
+    }
+
+    private void refreshVisibleFileTree() {
+        if (mFileTreeDirty && mWorkspaceDrawer != null && mDrawerLayout.isDrawerVisible(mWorkspaceDrawer)) {
+            refreshFileTree();
+        }
     }
 
     private void addDirectoryChildren(File directory, int depth) {
@@ -1198,7 +1346,8 @@ public final class ProCodeEditorActivity extends ComponentActivity
             mTreeRootLabel.setText("▾  " + mWorkspaceRoot.getName());
             tintTreePrefix(mTreeRootLabel, 3);
         }
-        refreshFileTree();
+        mFileTreeDirty = true;
+        refreshVisibleFileTree();
     }
 
     private void openProjectConfig(File directory) {
@@ -1240,27 +1389,44 @@ public final class ProCodeEditorActivity extends ComponentActivity
             toast("文件不存在");
             return;
         }
+        mRequestedOpenFile = file;
         for (EditorTab tab : mTabs) {
             if (tab.file.equals(file)) {
                 selectTab(tab);
                 return;
             }
         }
-        // Read the file off the main thread so large files do not block the first frame;
-        // build the editor UI back on the main thread.
-        Thread worker = new Thread(() -> {
-            String source;
-            try {
-                source = FileUtils.readFileToString(file, "UTF-8");
-            } catch (IOException error) {
-                runOnUiThread(() -> Toast.makeText(this,
-                        "读取失败：" + error.getMessage(), Toast.LENGTH_LONG).show());
-                return;
+        if (mReadingFiles.add(file)) {
+            new Thread(() -> readOpenFile(file, true), "pro-editor-open").start();
+        }
+    }
+
+    private void readOpenFile(File file, boolean refreshTabBar) {
+        try {
+            String source = FileUtils.readFileToString(file, "UTF-8");
+            runOnUiThread(() -> finishOpenFile(file, source, null, refreshTabBar));
+        } catch (IOException | SecurityException error) {
+            runOnUiThread(() -> finishOpenFile(file, null, error, refreshTabBar));
+        }
+    }
+
+    private void finishOpenFile(File file, String source, Exception error, boolean refreshTabBar) {
+        mReadingFiles.remove(file);
+        if (isFinishing() || isDestroyed()) return;
+        boolean requested = file.equals(mRequestedOpenFile);
+        if (error != null) {
+            if (requested) {
+                mRequestedOpenFile = null;
+                toast("读取失败：" + error.getMessage());
+                if (mActiveTab == null && !mTabs.isEmpty()) selectTab(mTabs.get(0));
             }
-            String finalSource = source;
-            runOnUiThread(() -> { if (!isFinishing() && !isDestroyed()) attachFileTab(file, finalSource); });
-        });
-        worker.start();
+            return;
+        }
+        if (requested) attachFileTab(file, source);
+        else {
+            attachFileTab(file, source, false);
+            if (refreshTabBar) refreshTabs();
+        }
     }
 
     private void restoreSessionAndOpen(File initial) {
@@ -1283,31 +1449,17 @@ public final class ProCodeEditorActivity extends ComponentActivity
         // The path carried by the launch intent is an explicit user selection. Restore the
         // previous tabs around it, but never let the previously active tab steal focus from
         // the file that was just tapped in the file list or search results.
+        mRequestedOpenFile = initial;
+        mReadingFiles.add(initial);
         Thread worker = new Thread(() -> {
             // Display the requested file without waiting for every historical file to be read.
-            try {
-                String source = FileUtils.readFileToString(initial, "UTF-8");
-                runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed()) attachFileTab(initial, source);
-                });
-            } catch (IOException error) {
-                runOnUiThread(() -> toast("读取失败：" + error.getMessage()));
-            }
-            List<File> loadedFiles = new ArrayList<>();
-            List<String> loadedSources = new ArrayList<>();
+            readOpenFile(initial, true);
             for (File file : files) {
-                if (file.equals(initial)) continue;
-                try {
-                    loadedSources.add(FileUtils.readFileToString(file, "UTF-8"));
-                    loadedFiles.add(file);
-                } catch (IOException ignored) { }
+                if (!file.equals(initial) && mReadingFiles.add(file)) readOpenFile(file, false);
             }
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                for (int i = 0; i < loadedFiles.size(); i++) {
-                    attachFileTab(loadedFiles.get(i), loadedSources.get(i), false);
-                }
-                if (mActiveTab == null && !mTabs.isEmpty()) selectTab(mTabs.get(0));
+                if (mRequestedOpenFile == null && mActiveTab == null && !mTabs.isEmpty()) selectTab(mTabs.get(0));
                 else refreshTabs();
             });
         }, "pro-editor-restore");
@@ -1403,6 +1555,7 @@ public final class ProCodeEditorActivity extends ComponentActivity
     }
 
     private void selectTab(EditorTab tab) {
+        mRequestedOpenFile = null;
         finishEditorSelectionActionMode();
         mActiveTab = tab;
         for (EditorTab candidate : mTabs) candidate.editor.setActive(candidate == tab);
@@ -1416,7 +1569,15 @@ public final class ProCodeEditorActivity extends ComponentActivity
         }
         applyBreakpointListener(tab);
         refreshTabs();
+        OneShotPreDrawListener.add(mTabRow, () -> {
+            if (mActiveTab != tab || tab.cell.getParent() != mTabBar) return;
+            Rect bounds = new Rect(tab.cell.getLeft(), tab.cell.getTop(), tab.cell.getRight(), tab.cell.getBottom());
+            mTabRow.requestChildRectangleOnScreen(mTabBar, bounds, true);
+        });
         restoreEditorViewState(tab);
+        if (tab.file.equals(mPausedFile)) {
+            tab.editor.getEditorView().post(() -> showPausedLocation(tab));
+        }
         updateToolbarState();
     }
 
@@ -1435,11 +1596,13 @@ public final class ProCodeEditorActivity extends ComponentActivity
             LinearLayout content = new LinearLayout(this);
             content.setOrientation(LinearLayout.HORIZONTAL);
             content.setGravity(Gravity.CENTER_VERTICAL);
-            TextView view = text(tab.file.getName() + (hasUnsavedChanges(tab) ? " •" : ""), 14f,
-                    tab == mActiveTab ? mPalette.textPrimary : mPalette.textSecondary);
-            view.setGravity(Gravity.CENTER);
+            TextView view = text(tab.file.getName(), 14f, mPalette.textSecondary);
+            view.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
             view.setSingleLine(true);
-            view.setPadding(dp(12), 0, dp(12), 0);
+            view.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            view.setMaxWidth(dp(164));
+            view.setPaddingRelative(dp(10), 0, dp(6), 0);
+            view.setFocusable(true);
             view.setOnClickListener(v -> selectTab(tab));
             view.setOnLongClickListener(v -> {
                 showTabMenu(view, tab);
@@ -1447,34 +1610,60 @@ public final class ProCodeEditorActivity extends ComponentActivity
             });
             content.addView(view, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            View dirtyMark = new View(this);
+            dirtyMark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            GradientDrawable dirtyDot = new GradientDrawable();
+            dirtyDot.setShape(GradientDrawable.OVAL);
+            dirtyMark.setBackground(dirtyDot);
+            content.addView(dirtyMark, new LinearLayout.LayoutParams(dp(6), dp(6)));
             TextView close = text("×", 18f, mPalette.textSecondary);
             close.setGravity(Gravity.CENTER);
-            close.setContentDescription("关闭 " + tab.file.getName());
+            close.setFocusable(true);
             close.setOnClickListener(v -> requestCloseTab(tab));
-            content.addView(close, new LinearLayout.LayoutParams(dp(30),
+            content.addView(close, new LinearLayout.LayoutParams(dp(40),
                     ViewGroup.LayoutParams.MATCH_PARENT));
             cell.addView(content, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, 0, 1f));
             View indicator = new View(this);
-            indicator.setBackgroundColor(tab == mActiveTab
-                    ? TAB_INDICATOR_COLOR : Color.TRANSPARENT);
+            indicator.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             cell.addView(indicator, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(2)));
-            cell.setTag(tab);tab.label = view;tab.closeButton = close;tab.indicator = indicator;
-            tab.indicatorColor = tab == mActiveTab ? TAB_INDICATOR_COLOR : Color.TRANSPARENT;
+            cell.setTag(tab);
+            tab.cell = cell;
+            tab.label = view;
+            tab.closeButton = close;
+            tab.indicator = indicator;
+            tab.dirtyMark = dirtyMark;
+            updateTabAppearance(tab);
             mTabBar.addView(cell, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)));
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(TAB_HEIGHT_DP)));
         }
     }
 
     private void updateTabAppearance(EditorTab tab) {
-        String label = tab.file.getName() + (hasUnsavedChanges(tab) ? " •" : "");
+        String label = tab.file.getName();
         if (!TextUtils.equals(tab.label.getText(), label)) tab.label.setText(label);
-        int textColor = tab == mActiveTab ? mPalette.textPrimary : mPalette.textSecondary;
+        boolean selected = tab == mActiveTab;
+        int textColor = selected ? mPalette.textPrimary : mPalette.textSecondary;
         if (tab.label.getCurrentTextColor() != textColor) tab.label.setTextColor(textColor);
         if (tab.closeButton.getCurrentTextColor() != textColor) tab.closeButton.setTextColor(textColor);
-        tab.closeButton.setContentDescription("关闭 " + tab.file.getName());
-        int indicator = tab == mActiveTab ? TAB_INDICATOR_COLOR : Color.TRANSPARENT;
+        String closeLabel = "关闭 " + label;
+        if (!TextUtils.equals(tab.closeButton.getContentDescription(), closeLabel)) {
+            tab.closeButton.setContentDescription(closeLabel);
+        }
+        tab.label.setSelected(selected);
+        int surface = selected ? mPalette.editorTabActive : Color.TRANSPARENT;
+        if (tab.surfaceColor != surface) {
+            tab.surfaceColor = surface;
+            tab.cell.setBackgroundColor(surface);
+        }
+        boolean dirty = hasUnsavedChanges(tab);
+        int dirtyVisibility = dirty ? View.VISIBLE : View.INVISIBLE;
+        if (tab.dirtyMark.getVisibility() != dirtyVisibility) tab.dirtyMark.setVisibility(dirtyVisibility);
+        CharSequence state = dirty ? "未保存" : null;
+        if (!TextUtils.equals(ViewCompat.getStateDescription(tab.label), state)) ViewCompat.setStateDescription(tab.label, state);
+        ((GradientDrawable) tab.dirtyMark.getBackground()).setColor(mPalette.accent);
+        int indicator = selected ? TAB_INDICATOR_COLOR : Color.TRANSPARENT;
         if (tab.indicatorColor != indicator) { tab.indicatorColor = indicator; tab.indicator.setBackgroundColor(indicator); }
     }
 
@@ -1487,6 +1676,7 @@ public final class ProCodeEditorActivity extends ComponentActivity
         setToolEnabled(mUndoTool, editor != null && editor.canUndo());
         setToolEnabled(mRedoTool, editor != null && editor.canRedo());
         setToolEnabled(mSaveTool, mActiveTab != null && hasUnsavedChanges(mActiveTab));
+        updateRunActions();
     }
 
     private void setToolEnabled(View tool, boolean enabled) {
@@ -1594,6 +1784,7 @@ public final class ProCodeEditorActivity extends ComponentActivity
     private void closeTab(EditorTab tab) {
         int index = mTabs.indexOf(tab);
         if (index < 0) return;
+        if (tab == mDebugTab) stopCurrentExecution();
         tab.editor.destroy();
         mTabs.remove(tab);
         if (mTabs.isEmpty()) {
@@ -1915,17 +2106,42 @@ public final class ProCodeEditorActivity extends ComponentActivity
     }
 
     private void startSavedDebugger() {
+        refreshLogHostState();
+        if (mRunSnapshotPending || hasEditorExecution()) {
+            toast("请先停止编辑器正在运行的脚本");
+            return;
+        }
         finishDebugSession(false);
         try {
-            mDebugger = DebuggerSingleton.get();
-            mDebugger.setWeakDebugCallback(new WeakReference<>(this));
-            applyBreakpointListener(mActiveTab);
-            mActiveTab.editor.setRedoUndoEnabled(false);
-            if (!startLocalExecution(mActiveTab.file)) {
-                toast("调试器启动失败");
-                return;
+            EditorTab tab = mActiveTab;
+            Set<Integer> breakpoints = new HashSet<>();
+            for (CodeEditor.Breakpoint breakpoint : tab.editor.getBreakpoints().values()) {
+                if (breakpoint.enabled) breakpoints.add(breakpoint.line + 1);
             }
-            mDebugger.attach(mExecution);
+            Debugger debugger = new Debugger(AutoJs.getInstance().getScriptEngineService(),
+                    org.mozilla.javascript.ContextFactory.getGlobal());
+            debugger.setDebugCallback(new DebugCallback() {
+                @Override public void updateSourceText(Dim.SourceInfo sourceInfo) {
+                    for (int line : breakpoints) {
+                        if (sourceInfo.breakableLine(line)) sourceInfo.breakpoint(line, true);
+                    }
+                }
+
+                @Override public void enterInterrupt(Dim.StackFrame frame, String threadName, String message) {
+                    onDebugPause(debugger, frame, threadName, message);
+                }
+
+                @Override public void leaveUiInterrupt() {
+                    if (mDebugger == debugger && !isFinishing() && !isDestroyed()) showDebugRunning();
+                }
+            });
+            mDebugger = debugger;
+            mDebugTab = tab;
+            tab.editor.setRedoUndoEnabled(false);
+            AtomicBoolean stopRequested = new AtomicBoolean();
+            mExecution = Scripts.INSTANCE.runWithDebugger(tab.file, stopRequested, debugger);
+            mLocalStopRequested = stopRequested;
+            updateRunActions();
             mDebugBar.setVisibility(View.VISIBLE);
             setDebugState("调试已启动 · 等待断点");
             showLogPanel();
@@ -1938,8 +2154,8 @@ public final class ProCodeEditorActivity extends ComponentActivity
     private void applyBreakpointListener(EditorTab tab) {
         tab.editor.setBreakpointChangeListener(new CodeEditor.BreakpointChangeListener() {
             @Override public void onBreakpointChange(int line, boolean enabled) {
-                if (mDebugger != null && mDebugger.isAttached() && tab == mActiveTab)
-                    mDebugger.breakpoint(line + 1, enabled);
+                if (mDebugger != null && mDebugger.isAttached() && tab == mDebugTab)
+                    mDebugger.breakpoint(tab.file.getPath(), line + 1, enabled);
             }
             @Override public void onAllBreakpointRemoved(int count) {
                 if (mDebugger != null && mDebugger.isAttached()) mDebugger.clearAllBreakpoints();
@@ -1952,24 +2168,32 @@ public final class ProCodeEditorActivity extends ComponentActivity
             toast("脚本尚未停在断点");
             return;
         }
-        mDebugInterrupted = false;
-        setDebugState("调试运行中");
+        showDebugRunning();
         if (type == 0) mDebugger.stepOver();
         else if (type == 1) mDebugger.stepInto();
         else if (type == 2) mDebugger.stepOut();
         else mDebugger.resume();
     }
 
+    private void showDebugRunning() {
+        mDebugInterrupted = false;
+        clearPausedLocation();
+        setDebugState("调试运行中");
+    }
+
     private void stopCurrentExecution() {
-        boolean stopped;
-        if (mHostExecutionToken != null) {
-            stopped = HostScripts.stopNotificationTask(mHostExecutionToken);
-            mHostExecutionToken = null;
-        } else {
-            stopped = stopLocalExecution();
+        if (mRunSnapshotPending || mStopRequestDeadline != 0) return;
+        boolean accepted = mHostExecutionToken != null
+                ? HostScripts.stopNotificationTask(mHostExecutionToken)
+                : stopLocalExecution();
+        if (accepted) {
+            mStopRequestDeadline = SystemClock.uptimeMillis() + STOP_RETRY_MS;
+            if (mHostExecutionToken == null && mDebugger != null) finishDebugSession(true);
         }
-        if (!stopped) toast("当前没有由编辑器启动的脚本");
-        finishDebugSession(false);
+        refreshLogHostState();
+        if (!accepted) {
+            toast(hasEditorExecution() ? "未能停止脚本，可重试" : "当前没有由编辑器启动的脚本");
+        }
     }
 
     private boolean stopLocalExecution() {
@@ -1985,10 +2209,15 @@ public final class ProCodeEditorActivity extends ComponentActivity
     }
 
     private void finishDebugSession(boolean detachOnly) {
-        if (mDebugger != null && mDebugger.isAttached()) mDebugger.detach();
-        if (mDebugger != null) mDebugger.setWeakDebugCallback(null);
+        Debugger debugger = mDebugger;
+        mDebugger = null;
+        mDebugTab = null;
+        clearPausedLocation();
+        if (debugger != null) {
+            debugger.setDebugCallback(null);
+            debugger.detach();
+        }
         for (EditorTab tab : mTabs) {
-            tab.editor.setDebuggingLine(-1);
             tab.editor.setRedoUndoEnabled(true);
         }
         mDebugInterrupted = false;
@@ -1996,7 +2225,9 @@ public final class ProCodeEditorActivity extends ComponentActivity
         if (!detachOnly) {
             mExecution = null;
             mLocalStopRequested = null;
+            if (mHostExecutionToken == null) mStopRequestDeadline = 0;
         }
+        updateRunActions();
     }
 
     private void setDebugState(String value) {
@@ -2004,32 +2235,43 @@ public final class ProCodeEditorActivity extends ComponentActivity
         if (state instanceof TextView) ((TextView) state).setText(value);
     }
 
-    @Override
-    public void updateSourceText(Dim.SourceInfo sourceInfo) {
-        if (mActiveTab == null) return;
-        sourceInfo.removeAllBreakpoints();
-        for (CodeEditor.Breakpoint breakpoint : mActiveTab.editor.getBreakpoints().values()) {
-            int line = breakpoint.line + 1;
-            if (sourceInfo.breakableLine(line)) sourceInfo.breakpoint(line, breakpoint.enabled);
-        }
-    }
-
-    @Override
-    public void enterInterrupt(Dim.StackFrame frame, String threadName, String message) {
+    private void onDebugPause(Debugger debugger, Dim.StackFrame frame, String threadName, String message) {
+        String url = frame.getUrl();
+        int line = frame.getLineNumber();
         runOnUiThread(() -> {
-            File sourceFile = fileFromDebuggerUrl(frame.getUrl());
-            if (sourceFile != null && sourceFile.isFile()) openFile(sourceFile);
-            if (activeEditor() != null) {
-                int line = Math.max(0, frame.getLineNumber() - 1);
-                activeEditor().setDebuggingLine(line);
-                activeEditor().jumpTo(line, 0);
+            if (mDebugger != debugger || isFinishing() || isDestroyed()) return;
+            clearPausedLocation();
+            File sourceFile = fileFromDebuggerUrl(url);
+            if (sourceFile != null && sourceFile.isFile() && line > 0) {
+                mPausedFile = sourceFile;
+                mPausedLine = line - 1;
             }
             mDebugInterrupted = true;
+            if (mPausedFile != null) {
+                if (mActiveTab != null && mActiveTab.file.equals(mPausedFile)) showPausedLocation(mActiveTab);
+                else openFile(mPausedFile);
+            }
             mDebugBar.setVisibility(View.VISIBLE);
             setDebugState("断点 · " + (sourceFile == null ? threadName : sourceFile.getName())
-                    + ":" + frame.getLineNumber());
+                    + ":" + line);
             if (message != null) toast(message);
         });
+    }
+
+    private void showPausedLocation(EditorTab tab) {
+        if (!mDebugInterrupted || tab != mActiveTab || !tab.file.equals(mPausedFile)) return;
+        tab.editor.setDebuggingLine(mPausedLine);
+        tab.editor.jumpTo(mPausedLine, 0);
+    }
+
+    private void clearPausedLocation() {
+        if (mPausedFile != null) {
+            for (EditorTab tab : mTabs) {
+                if (tab.file.equals(mPausedFile)) tab.editor.setDebuggingLine(-1);
+            }
+        }
+        mPausedFile = null;
+        mPausedLine = -1;
     }
 
     private File fileFromDebuggerUrl(String url) {
@@ -2044,11 +2286,8 @@ public final class ProCodeEditorActivity extends ComponentActivity
 
     private void floatingRun() {
         saveActiveThen(false, () -> {
-            boolean shown = FloatyWindowManger.showCircularMenu();
-            // 复用 runSavedCurrent：先走 HostScripts/PocRuntime 统一路由（task-46），
-            // 宿主不可用时它内部回退旧的 Scripts 主进程路径，悬浮运行与列表运行行为一致。
-            runSavedCurrent();
-            if (shown) moveTaskToBack(true);
+            if (!runSavedCurrent()) return;
+            if (FloatyWindowManger.showCircularMenu()) moveTaskToBack(true);
             else toast("悬浮窗权限未开启，脚本已在当前界面运行");
         });
     }
@@ -2070,6 +2309,11 @@ public final class ProCodeEditorActivity extends ComponentActivity
     private void showOtherMenu(View anchor) {
         String[] items = {"项目", "打包单文件", "搜索Java包/类", "信息", "字体大小",
                 "界面主题", "用其他应用打开", "设计", "另存为…"};
+        if (mActiveTab != null && !TextUtils.isEmpty(mSampleAssetDirectory)
+                && sampleAssetPathFor(mActiveTab.file) != null) {
+            items = Arrays.copyOf(items, items.length + 1);
+            items[items.length - 1] = "重置当前示例";
+        }
         showAnchoredMenu(anchor, items, null, which -> {
             if (mActiveTab == null) return;
             if (which == 0) openProjectConfig();
@@ -2080,7 +2324,8 @@ public final class ProCodeEditorActivity extends ComponentActivity
             else if (which == 5) selectTheme();
             else if (which == 6) Scripts.INSTANCE.openByOtherApps(mActiveTab.file);
             else if (which == 7) showDesigner();
-            else saveActiveAs();
+            else if (which == 8) saveActiveAs();
+            else confirmResetSample();
         });
     }
 
@@ -2309,7 +2554,10 @@ public final class ProCodeEditorActivity extends ComponentActivity
     }
 
     private void showLogPanel() {
-        if (mLogPanel.getVisibility() == View.VISIBLE) return;
+        if (mLogPanel.getVisibility() == View.VISIBLE) {
+            refreshLogHostState();
+            return;
+        }
         mLogExpanded = false;
         LinearLayout.LayoutParams editorParams = (LinearLayout.LayoutParams) mEditorContainer.getLayoutParams();
         editorParams.height = dp(135);
@@ -2322,6 +2570,8 @@ public final class ProCodeEditorActivity extends ComponentActivity
         mShortcutBar.setVisibility(View.GONE);
         setToolSelected(mLogTool, true);
         mLogPanel.setVisibility(View.VISIBLE);
+        updateLogExpandAction();
+        refreshLogHostState();
         // 隐藏期间只累积缓冲；打开时把待刷新行合并进来并一次性排版，原先在底部才贴底。
         if (mUnifiedLogActive) {
             if (mUnifiedLogSnapshotPending) renderUnifiedLogSnapshot(mUnifiedLogFollowOnOpen);
@@ -2338,7 +2588,7 @@ public final class ProCodeEditorActivity extends ComponentActivity
 
     private void hideLogPanel() {
         mLogExpanded = false;
-        if (mUnifiedLogActive) mUnifiedLogFollowOnOpen = isUnifiedLogFollowingBottom();
+        if (mUnifiedLogActive) mUnifiedLogFollowOnOpen = followsLatestUnifiedLog();
         if (mEditorShield.getParent() instanceof ViewGroup) {
             ((ViewGroup) mEditorShield.getParent()).removeView(mEditorShield);
         }
@@ -2366,7 +2616,9 @@ public final class ProCodeEditorActivity extends ComponentActivity
     }
 
     private void toggleLogExpanded() {
+        boolean follow = mUnifiedLogActive && followsLatestUnifiedLog();
         mLogExpanded = !mLogExpanded;
+        updateLogExpandAction();
         mEditorContainer.setVisibility(mLogExpanded ? View.GONE : View.VISIBLE);
         if (!mLogExpanded) {
             LinearLayout.LayoutParams editorParams =
@@ -2375,10 +2627,99 @@ public final class ProCodeEditorActivity extends ComponentActivity
             editorParams.weight = 0f;
             mEditorContainer.setLayoutParams(editorParams);
         }
+        if (follow) scrollUnifiedLogToBottom();
+    }
+
+    private void updateLogExpandAction() {
+        mLogExpandAction.setSelected(mLogExpanded);
+        mLogExpandAction.setImageResource(mLogExpanded
+                ? R.drawable.ic_pro_editor_fullscreen_exit : R.drawable.ic_pro_editor_fullscreen);
+        setLogActionDescription(mLogExpandAction, mLogExpanded ? "还原日志面板" : "最大化日志面板");
+        styleLogIconButton(mLogExpandAction);
+    }
+
+    private boolean hasEditorExecution() {
+        return mHostExecutionToken != null || mExecution != null;
+    }
+
+    private void toggleCurrentExecution() {
+        refreshLogHostState();
+        if (mRunSnapshotPending || mStopRequestDeadline != 0) return;
+        if (hasEditorExecution()) stopCurrentExecution();
+        else runCurrent();
+    }
+
+    private void updateRunActions() {
+        boolean running = hasEditorExecution();
+        boolean stopping = mStopRequestDeadline != 0;
+        boolean enabled = !mRunSnapshotPending && !stopping && (running || mActiveTab != null);
+        int icon = running ? R.drawable.ic_pro_editor_stop : R.drawable.ic_pro_editor_play;
+        String detail = mRunSnapshotPending ? "正在准备脚本"
+                : stopping ? "正在停止脚本" : running ? "停止当前脚本" : "运行当前脚本";
+
+        if (mRunTool != null) {
+            String description = running || mRunSnapshotPending ? detail : "运行";
+            if (!TextUtils.equals(description, mRunTool.getContentDescription())) {
+                mRunTool.setContentDescription(description);
+                ImageView image = (ImageView) mRunTool.getChildAt(0);
+                image.setImageResource(icon);
+                image.setColorFilter(running ? mPalette.danger : mPalette.iconPrimary);
+                ((TextView) mRunTool.getChildAt(1)).setText(mRunSnapshotPending ? "准备" : running ? "停止" : "运行");
+            }
+            if (mRunTool.isEnabled() != enabled) setToolEnabled(mRunTool, enabled);
+        }
+        if (mLogRunAction != null && !TextUtils.equals(detail, mLogRunAction.getContentDescription())) {
+            mLogRunAction.setSelected(running);
+            mLogRunAction.setImageResource(icon);
+            setLogActionDescription(mLogRunAction, detail);
+            styleLogIconButton(mLogRunAction);
+        }
+        if (mLogRunAction != null && mLogRunAction.isEnabled() != enabled) {
+            setToolEnabled(mLogRunAction, enabled);
+        }
+    }
+
+    private void refreshLogHostState() {
+        mUnifiedLogHandler.removeCallbacks(mRefreshLogHostState);
+        if (mHostExecutionToken != null) {
+            JSONArray tasks = HostScripts.runningNotificationTasks();
+            boolean found = false;
+            for (int i = 0; i < tasks.length(); i++) {
+                JSONObject task = tasks.optJSONObject(i);
+                if (task != null && mHostExecutionToken.equals(task.optString("token"))) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) mHostExecutionToken = null;
+        }
+        if (!hasEditorExecution()) {
+            mStopRequestDeadline = 0;
+        } else if (mStopRequestDeadline != 0 && SystemClock.uptimeMillis() >= mStopRequestDeadline) {
+            mStopRequestDeadline = 0;
+            toast("脚本仍在运行，可重试停止");
+        }
+        updateRunActions();
+        if (mEditorForeground && (mHostExecutionToken != null || mStopRequestDeadline != 0)) {
+            mUnifiedLogHandler.postDelayed(mRefreshLogHostState, 300);
+        }
     }
 
     private void runCurrent() {
-        saveActiveThen(false, this::runSavedCurrent);
+        EditorTab tab = mActiveTab;
+        if (tab == null || mRunSnapshotPending) return;
+        mRunSnapshotPending = true;
+        updateRunActions();
+        tab.editor.withSnapshot(() -> {
+            endRunSnapshot();
+            if (tab != mActiveTab || !mTabs.contains(tab) || isFinishing()) return;
+            if (saveTab(tab, false)) runSavedCurrent();
+        }, this::endRunSnapshot);
+    }
+
+    private void endRunSnapshot() {
+        mRunSnapshotPending = false;
+        updateRunActions();
     }
 
     private boolean startLocalExecution(File file) {
@@ -2388,13 +2729,17 @@ public final class ProCodeEditorActivity extends ComponentActivity
         mExecution = execution;
         mLocalStopRequested = stopRequested;
         mHostExecutionToken = null;
+        updateRunActions();
         return true;
     }
 
-    private void runSavedCurrent() {
+    private boolean runSavedCurrent() {
         EditorTab tab = mActiveTab;
-        if (tab == null) {
-            return;
+        if (tab == null) return false;
+        refreshLogHostState();
+        if (hasEditorExecution()) {
+            toast("请先停止编辑器正在运行的脚本");
+            return false;
         }
         String token = tab.file.isFile() ? HostScripts.runScriptWithToken(this, tab.file.getPath()) : null;
         if (token != null) {
@@ -2402,21 +2747,28 @@ public final class ProCodeEditorActivity extends ComponentActivity
             mHostExecutionToken = token;
             toast("已交由脚本宿主进程运行");
             showLogPanel();
-            return;
+            return true;
         }
         // 非 flutterPoc 构建 / 宿主不可用：保持原来的 Pro 主进程路径。
         try {
             if (startLocalExecution(tab.file)) {
                 toast("脚本已启动");
                 showLogPanel();
+                return true;
             }
+            toast("脚本未能启动，请重试");
         } catch (Exception error) {
             Toast.makeText(this, "运行失败：" + error.getMessage(), Toast.LENGTH_LONG).show();
         }
+        return false;
     }
 
     private void saveActive(boolean showToast) {
-        saveActiveThen(showToast, () -> { });
+        EditorTab tab = mActiveTab;
+        if (tab == null) return;
+        tab.editor.withSnapshot(() -> {
+            if (mTabs.contains(tab) && !isFinishing() && !isDestroyed()) saveTab(tab, showToast);
+        });
     }
 
     private void saveActiveThen(boolean showToast, Runnable action) {
@@ -2677,6 +3029,8 @@ public final class ProCodeEditorActivity extends ComponentActivity
     @Override
     protected void onResume() {
         super.onResume();
+        mEditorForeground = true;
+        refreshLogHostState();
         if (activeEditor() != null) activeEditor().setActive(true);
         mFileTreeDirty = true;
         AppThemeRepository repository = AppThemeRepository.get(this);
@@ -2691,6 +3045,8 @@ public final class ProCodeEditorActivity extends ComponentActivity
 
     @Override
     protected void onPause() {
+        mEditorForeground = false;
+        mUnifiedLogHandler.removeCallbacks(mRefreshLogHostState);
         saveEditorSession();
         if (activeEditor() != null) activeEditor().setActive(false);
         AppThemeRepository.get(this).removeListener(mThemeListener);
@@ -2714,6 +3070,9 @@ public final class ProCodeEditorActivity extends ComponentActivity
 
         recolorTextTree(mDrawerLayout, previous, palette);
         tintImageTree(mDrawerLayout, palette.iconPrimary);
+        if (mRunTool != null && hasEditorExecution()) {
+            ((ImageView) mRunTool.getChildAt(0)).setColorFilter(palette.danger);
+        }
         mDrawerLayout.setBackgroundColor(palette.editorBackground);
         mDrawerLayout.setScrimColor(palette.scrim);
         if (mMainLayout != null) mMainLayout.setBackgroundColor(palette.editorBackground);
@@ -2723,11 +3082,24 @@ public final class ProCodeEditorActivity extends ComponentActivity
         if (mTreeRootLabel != null) tintTreePrefix(mTreeRootLabel, 3);
         if (mDebugBar != null) mDebugBar.setBackgroundColor(palette.surfaceElevated);
         if (mLogPanel != null) mLogPanel.setBackgroundColor(palette.surfaceSecondary);
+        if (mLogHeader != null) {
+            mLogHeader.setBackgroundColor(palette.editorToolbar);
+            styleLogLevelButton();
+            for (int index = 0; index < mLogHeader.getChildCount(); index++) {
+                View child = mLogHeader.getChildAt(index);
+                if (child instanceof ImageView) styleLogIconButton((ImageView) child);
+            }
+        }
         if (mShortcutBar != null) mShortcutBar.setBackgroundColor(palette.editorToolbar);
         if (mFunctionsPanel != null) mFunctionsPanel.setBackgroundColor(palette.surfaceSecondary);
         if (mFunctionsKeyboard != null) mFunctionsKeyboard.setEditorPalette(palette);
         if (mConsoleView != null) ConsoleThemeHelper.apply(mConsoleView, palette);
-        if (mUnifiedLogText != null) mUnifiedLogText.setTextColor(palette.textPrimary);
+        if (mUnifiedLogText != null) {
+            mUnifiedLogText.setTextColor(palette.textPrimary);
+            if (previous != null && previous.isDark != palette.isDark) {
+                renderUnifiedLogSnapshot(followsLatestUnifiedLog());
+            }
+        }
 
         Theme editorTheme = Theme.fromAssetsJson(this, palette.isDark
                 ? "editor/theme/dark_plus.json" : "editor/theme/light_plus.json");
@@ -2735,7 +3107,8 @@ public final class ProCodeEditorActivity extends ComponentActivity
             for (EditorTab tab : mTabs) tab.editor.setTheme(editorTheme);
         }
         refreshTabs();
-        refreshFileTree();
+        if (previous != palette) mFileTreeDirty = true;
+        refreshVisibleFileTree();
         if (mLogPanel != null && mLogPanel.getVisibility() == View.VISIBLE) {
             setToolSelected(mLogTool, true);
         }
@@ -2781,22 +3154,28 @@ public final class ProCodeEditorActivity extends ComponentActivity
     @SuppressLint("MissingSuperCall")
     @Override
     public void onBackPressed() {
+        if (closeEditorPanel()) return;
         withAllSnapshots(new ArrayList<>(mTabs), 0, this::handleBackPressed);
     }
 
-    private void handleBackPressed() {
+    private boolean closeEditorPanel() {
         if (mFunctionsPanel != null && mFunctionsPanel.getVisibility() == View.VISIBLE) {
             mFunctionsPanel.setVisibility(View.GONE);
-            return;
+            return true;
         }
         if (mDrawerLayout != null && mDrawerLayout.isDrawerOpen(GravityCompat.START)) {
             mDrawerLayout.closeDrawer(GravityCompat.START);
-            return;
+            return true;
         }
         if (mLogPanel != null && mLogPanel.getVisibility() == View.VISIBLE) {
             hideLogPanel();
-            return;
+            return true;
         }
+        return false;
+    }
+
+    private void handleBackPressed() {
+        if (closeEditorPanel()) return;
         if (!hasAnyUnsavedChanges()) {
             super.onBackPressed();
             return;
@@ -2811,6 +3190,7 @@ public final class ProCodeEditorActivity extends ComponentActivity
 
     @Override
     protected void onDestroy() {
+        mUnifiedLogHandler.removeCallbacks(mRefreshLogHostState);
         detachUnifiedLog();
         // Activity 销毁后不再合并日志/排版，避免 Runnable 持有已销毁界面。
         cancelUnifiedLogFlush();
@@ -2818,6 +3198,7 @@ public final class ProCodeEditorActivity extends ComponentActivity
             unregisterReceiver(mExecutionFinishedReceiver);
             mExecutionFinishedReceiverRegistered = false;
         }
+        if (mDebugger != null && mExecution != null) stopLocalExecution();
         finishDebugSession(true);
         finishEditorSelectionActionMode();
         for (EditorTab tab : mTabs) tab.editor.destroy();
@@ -3009,7 +3390,8 @@ public final class ProCodeEditorActivity extends ComponentActivity
         if (rawParams instanceof DrawerLayout.LayoutParams) {
             rawParams.width = targetWidth;
             mWorkspaceDrawer.setLayoutParams(rawParams);
-            refreshFileTree();
+            mFileTreeDirty = true;
+            refreshVisibleFileTree();
         }
     }
 
@@ -3042,8 +3424,11 @@ public final class ProCodeEditorActivity extends ComponentActivity
         boolean viewStateRestored;
         TextView label;
         TextView closeButton;
+        View cell;
         View indicator;
+        View dirtyMark;
         int indicatorColor;
+        int surfaceColor;
 
         EditorTab(File file, AceCodeEditor editor, String savedText) {
             this.file = file;

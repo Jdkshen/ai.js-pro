@@ -60,7 +60,8 @@ bridges.asArray = function (list) {
         if (typeof (key) == 'number')
             continue;
         var v = list[key];
-        if (typeof (v) == 'function') {
+        // Rhino exposes the Java class property as callable metadata.
+        if (key !== 'class' && typeof (v) == 'function') {
             arr[key] = v.bind(list);
         } else {
             arr[key] = v;

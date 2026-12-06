@@ -1,6 +1,6 @@
 # 双引擎 API 与 UI 性能验证
 
-> **2026-10-19 时效说明**：本文只覆盖 Rhino / QuickJS。仓库现在还有 Node24 第三引擎（独立 `:node24` 进程）；Node24 的回归见 [三引擎 API 与示例核对](../reports/2026-10-19_三引擎API与示例核对.md)，当前三引擎基线为 QuickJS 227/227、Rhino 22/22、Node 21/21（dev-1103）。
+> **2026-10-19 时效说明**：本文只覆盖 Rhino / QuickJS。仓库现在还有 Node24 第三引擎（独立 `:node24` 进程）；Node24 的回归见 [三引擎 API 与示例核对](https://github.com/Jdkshen/ai.js-pro/blob/6afe3ec676f7d394bb0b67a0c7fc17b4c3399804/docs/reports/2026-10-19_%E4%B8%89%E5%BC%95%E6%93%8EAPI%E4%B8%8E%E7%A4%BA%E4%BE%8B%E6%A0%B8%E5%AF%B9.md)，当前三引擎基线为 QuickJS 227/227、Rhino 22/22、Node 21/21（dev-1103）。
 
 ## Miuix JVM 测试
 

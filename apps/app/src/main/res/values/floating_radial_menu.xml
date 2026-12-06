@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="text_floating_ball_menu">AI 悬浮菜单</string>
+    <string name="text_floating_tasks">任务</string>
+    <string name="text_floating_graphics">图色</string>
+    <string name="text_floating_stop_all">全部停止</string>
+</resources>

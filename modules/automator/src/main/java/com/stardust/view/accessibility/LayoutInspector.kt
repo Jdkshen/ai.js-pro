@@ -15,6 +15,7 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.IdentityHashMap
 import java.util.ArrayDeque
+import java.util.Collections
 import java.util.Date
 import java.util.Locale
 import java.text.SimpleDateFormat
@@ -50,6 +51,12 @@ class LayoutInspector(private val mContext: Context) {
     data class RemoteCapture(val root: NodeInfo?, val windows: List<CapturedWindow>)
 
     private data class CaptureResult(val root: NodeInfo?, val windows: List<CapturedWindow>)
+    private data class WindowSource(val metadata: CapturedWindow, val node: AccessibilityNodeInfo?) {
+        val application get() = metadata.type == AccessibilityWindowInfo.TYPE_APPLICATION
+        val interactiveSystem get() = metadata.type == AccessibilityWindowInfo.TYPE_SYSTEM &&
+            (metadata.active || metadata.focused)
+    }
+
     private inner class Job(val ticket: CaptureRequestGate.Ticket,
                             val listener: WindowsAvailableListener?,
                             val listeners: List<CaptureAvailableListener>,
@@ -129,49 +136,36 @@ class LayoutInspector(private val mContext: Context) {
             if (transport != null) {
                 val result = transport.capture(request.listener != null, request.budget)
                 request.budget.check()
-                finish(request, CaptureResult(result.root, result.windows), "SUCCESS")
+                val status = if (request.listener == null) rootStatus(result.root)
+                    else if (result.windows.isEmpty()) "NO_READABLE_ROOT" else "SUCCESS"
+                finish(request, CaptureResult(result.root, result.windows), status)
                 return
             }
             trace(request.details, newCaptureLog().toString())
             request.budget.check()
             val service = AccessibilityService.instance
                 ?: throw IllegalStateException("ACCESSIBILITY_SERVICE_NOT_CONNECTED")
+            val info = service.serviceInfo
+            trace(request.details, "service=${service.javaClass.name} id=${info?.id}")
+            trace(request.details, "flags=${info?.flags} feedback=${info?.feedbackType} capabilities=${info?.capabilities}")
+            if (Build.VERSION.SDK_INT >= 31) trace(request.details, "isAccessibilityTool=${info?.isAccessibilityTool}")
             if (request.listener != null) {
-                val result = ArrayList<CapturedWindow>()
                 service.clearNodeCache()
-                request.budget.check()
-                for (window in service.windows.take(MAX_WINDOWS)) {
-                    request.budget.check()
-                    try {
-                        val root = window.root ?: continue
-                        if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION &&
-                            root.packageName?.toString() == mContext.packageName) continue
-                        val snapshot = NodeInfo.capture(mContext, root, request.budget)
-                        result.add(CapturedWindow(window.id, window.type, window.isActive,
-                            window.isFocused, window.layer, snapshot))
-                    } catch (error: RuntimeException) {
-                        rethrowBudget(error, request.budget)
-                        Log.d(LOG_TAG, "Window disappeared during picker refresh", error)
-                    }
-                }
-                request.budget.check()
-                finish(request, CaptureResult(null, result.sortedByDescending { it.layer }), "SUCCESS")
+                val windows = captureWindowPicker(service, request.details, request.budget)
+                finish(request, CaptureResult(null, windows), if (windows.isEmpty()) "NO_READABLE_ROOT" else "SUCCESS")
             } else {
-                val info = service.serviceInfo
-                trace(request.details, "service=${service.javaClass.name} id=${info?.id}")
-                trace(request.details, "flags=${info?.flags} feedback=${info?.feedbackType} capabilities=${info?.capabilities}")
-                if (Build.VERSION.SDK_INT >= 31) trace(request.details, "isAccessibilityTool=${info?.isAccessibilityTool}")
                 var result = CaptureResult(null, emptyList())
                 for (attempt in 0..2) {
                     request.budget.check()
                     trace(request.details, "attempt=${attempt + 1}")
                     service.clearNodeCache()
-                    result = captureApplicationWindow(service, request.details, request.budget)
-                    if (result.root != null) break
+                    val current = captureForegroundWindow(service, request.details, request.budget)
+                    if (current.root != null) result = current
+                    if (result.root?.let { it.isReadable() || it.truncated } == true) break
                     if (attempt < 2) SystemClock.sleep(120)
                 }
                 request.budget.check()
-                finish(request, result, if (result.root == null) "NO_READABLE_ROOT" else "SUCCESS")
+                finish(request, result, rootStatus(result.root))
             }
         } catch (error: Exception) {
             trace(request.details, "exception=${error.javaClass.name}: ${error.message}")
@@ -197,6 +191,7 @@ class LayoutInspector(private val mContext: Context) {
                 }
                 trace(request.details, "status=$status elapsedMs=${SystemClock.uptimeMillis() - request.started} visited=${request.budget.visitedCount}")
                 if (status == "TIMEOUT") trace(request.details, "hint=抓取超时，已退出等待；系统节点调用尚未退出时请稍后重试。")
+                if (status == "ROOT_ONLY") trace(request.details, "hint=当前窗口仅公开根节点。自绘或受系统保护的控件可能没有无障碍节点。")
                 captureLog = synchronized(request.details) { request.details.toString() }
                 true
             }
@@ -228,13 +223,12 @@ class LayoutInspector(private val mContext: Context) {
         return mCaptureAvailableListeners.remove(l)
     }
 
-    private fun captureApplicationWindow(service: AccessibilityService, details: StringBuilder, budget: NodeCaptureBudget): CaptureResult {
-        budget.check()
-        val activeRoot = service.rootInActiveWindow
+    private fun captureForegroundWindow(service: AccessibilityService, details: StringBuilder,
+                                        budget: NodeCaptureBudget): CaptureResult = withLiveRoots(service, details, budget) { activeRoot, sources ->
+        val activeId = activeRoot?.windowId ?: -1
         val activePackage = activeRoot?.packageName?.toString()
-        trace(details, "activeRoot window=${activeRoot?.windowId} package=$activePackage")
         if (activeRoot != null) traceRoot(details, "activeRoot", activeRoot)
-        if (activePackage != null && !details.contains("targetApp=$activePackage ")) {
+        if (activePackage != null && !synchronized(details) { details.contains("targetApp=$activePackage ") }) {
             try {
                 val pkg = mContext.packageManager.getPackageInfo(activePackage, 0)
                 trace(details, "targetApp=$activePackage version=${pkg.versionName} code=${pkg.versionCode}")
@@ -242,78 +236,140 @@ class LayoutInspector(private val mContext: Context) {
                 trace(details, "targetApp=$activePackage version=UNKNOWN reason=${error.javaClass.simpleName}")
             }
         }
-        val candidates = ArrayList<LayoutCaptureSelector.Window<AccessibilityNodeInfo>>()
-        val windowMetadata = ArrayList<CapturedWindow>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            try {
-                for (window in service.windows.take(MAX_WINDOWS)) {
-                    budget.check()
-                    try {
-                        val root = window.root
-                        trace(details, "window id=${window.id} type=${window.type} active=${window.isActive} focused=${window.isFocused} layer=${window.layer} package=${root?.packageName} rawChildren=${root?.childCount}")
-                        if (root != null && window.type == AccessibilityWindowInfo.TYPE_APPLICATION) traceRoot(details, "windowRoot", root)
-                        candidates.add(LayoutCaptureSelector.Window(
-                            root, window.id, window.type == AccessibilityWindowInfo.TYPE_APPLICATION,
-                            window.isActive, window.isFocused, window.layer))
-                        windowMetadata.add(CapturedWindow(window.id, window.type, window.isActive,
-                            window.isFocused, window.layer, null))
-                    } catch (error: RuntimeException) {
-                    rethrowBudget(error, budget)
-                        trace(details, "windowException=${error.javaClass.name}: ${error.message}")
-                        Log.d(LOG_TAG, "Window unavailable during capture", error)
-                    }
-                }
-            } catch (error: RuntimeException) {
-                    rethrowBudget(error, budget)
-                trace(details, "windowsException=${error.javaClass.name}: ${error.message}")
-                Log.d(LOG_TAG, "Window enumeration unavailable", error)
-            }
+        val candidates = sources.map { source ->
+            val metadata = source.metadata
+            val packageName = source.node?.packageName?.toString()
+                ?: activePackage.takeIf { metadata.id == activeId }
+            LayoutCaptureSelector.Window<AccessibilityNodeInfo>(source.node, metadata.id, source.application, metadata.active,
+                metadata.focused, metadata.layer, source.interactiveSystem && packageName != mContext.packageName)
         }
-        // A translucent launcher or system overlay can sit above the target app.
-        // For a real target app, keep fallback roots within that package.
-        val activeWindow = candidates.firstOrNull { it.id == activeRoot?.windowId }
+        // Keep fallback content in the foreground package when we have a real target.
+        val activeWindow = candidates.firstOrNull { it.id == activeId }
         val targetPackage = activePackage?.takeIf {
-            it != mContext.packageName && (activeWindow == null || activeWindow.application)
+            it != mContext.packageName && (activeWindow == null || activeWindow.isEligible())
         }
         val snapshots = IdentityHashMap<AccessibilityNodeInfo, NodeInfo?>()
-        val selected = LayoutCaptureSelector.select(candidates, activeRoot, activeRoot?.windowId ?: -1) { root ->
+        fun snapshot(root: AccessibilityNodeInfo): NodeInfo? {
             if (!snapshots.containsKey(root)) {
-                snapshots[root] = try {
-                    if (targetPackage != null && root.packageName?.toString() != targetPackage) {
-                        trace(details, "skip window=${root.windowId} package=${root.packageName} reason=OTHER_APPLICATION")
-                        null
-                    } else {
-                        NodeInfo.capture(mContext, root, budget).takeIf { snapshot ->
-                            // A sized FrameLayout with no children or accessible content is only a shell.
-                            val readable = snapshot.getChildren().isNotEmpty() || snapshot.text.isNotBlank() ||
-                                !snapshot.desc.isNullOrBlank() || snapshot.clickable || snapshot.longClickable ||
-                                snapshot.scrollable || snapshot.editable
-                            trace(details, "snapshot window=${root.windowId} package=${snapshot.packageName} class=${snapshot.className} nodes=${countNodes(snapshot)} readable=$readable")
-                            readable
-                        }
-                    }
-                } catch (error: RuntimeException) {
-                    rethrowBudget(error, budget)
-                    trace(details, "rootException=${error.javaClass.name}: ${error.message}")
-                    Log.d(LOG_TAG, "Root unavailable during capture", error)
+                snapshots[root] = if (targetPackage == null || root.packageName?.toString() == targetPackage) {
+                    captureSnapshot(root, details, budget)
+                } else {
+                    trace(details, "skip window=${root.windowId} package=${root.packageName} reason=OTHER_APPLICATION")
                     null
                 }
             }
-            snapshots[root] != null
+            return snapshots[root]
+        }
+        val selected = LayoutCaptureSelector.select(candidates, activeRoot, activeId) {
+            snapshot(it)?.isReadable() == true
+        } ?: LayoutCaptureSelector.select(candidates, activeRoot, activeId) {
+            // A surface with no exposed descendants is still useful for inspection and diagnostics.
+            snapshot(it) != null
         }
         val result = snapshots[selected]
-        // Keep all windows from this capture, so the picker switches snapshots without Binder
-        // queries on the UI thread. Exclude our own inspector/menu overlays.
-        val windows = candidates.mapIndexed { index, candidate ->
+        val windows = if (selected == null || result == null) emptyList() else {
+            val metadata = sources.firstOrNull { it.metadata.id == selected.windowId }?.metadata
+                ?: activeMetadata(selected.windowId)
+            listOf(metadata.copy(root = result))
+        }
+        CaptureResult(result, windows)
+    }
+
+    private fun captureWindowPicker(service: AccessibilityService, details: StringBuilder,
+                                    budget: NodeCaptureBudget): List<CapturedWindow> = withLiveRoots(service, details, budget) { activeRoot, sources ->
+        val ordered = sources.sortedWith(compareByDescending<WindowSource> { it.metadata.active }
+            .thenByDescending { it.metadata.focused }.thenByDescending { it.metadata.layer })
+        val windows = ArrayList<CapturedWindow>(ordered.size + 1)
+        for ((metadata, windowRoot) in ordered) {
             budget.check()
-            val root = candidate.root
-            val snapshot = if (root == null || (!candidate.application && root.packageName?.toString() == mContext.packageName)) null
-                else snapshots[root] ?: try { NodeInfo.capture(mContext, root, budget) }
-                catch (error: RuntimeException) { rethrowBudget(error, budget); null }
-            windowMetadata[index].copy(root = snapshot)
-        }.filter { it.root != null }.toList()
+            if (budget.visitedCount >= MAX_CAPTURE_NODES) break
+            val active = activeRoot?.takeIf { it.windowId == metadata.id }
+            val root = if (metadata.active || windowRoot == null) active ?: windowRoot else windowRoot
+            if (root == null) continue
+            if (metadata.type != AccessibilityWindowInfo.TYPE_APPLICATION &&
+                root.packageName?.toString() == mContext.packageName) continue
+            val snapshot = captureSnapshot(root, details, budget) ?: continue
+            windows.add(metadata.copy(root = snapshot))
+            // The provider yielded a bounded partial tree. Keep it and the windows already read.
+            if (snapshot.truncated) return@withLiveRoots windows.sortedByDescending { it.layer }
+        }
+        if (activeRoot != null && budget.visitedCount < MAX_CAPTURE_NODES &&
+            sources.none { it.metadata.id == activeRoot.windowId }) {
+            captureSnapshot(activeRoot, details, budget)?.let { snapshot ->
+                windows.add(activeMetadata(activeRoot.windowId).copy(root = snapshot))
+            }
+        }
+        windows.sortedByDescending { it.layer }
+    }
+
+    private fun activeMetadata(id: Int) = CapturedWindow(id, 0, true, false, 0, null)
+
+    private fun rootStatus(root: NodeInfo?): String = when {
+        root == null -> "NO_READABLE_ROOT"
+        root.isReadable() -> "SUCCESS"
+        else -> "ROOT_ONLY"
+    }
+
+    private fun NodeInfo.isReadable(): Boolean = getChildren().isNotEmpty() || text.isNotBlank() ||
+        !desc.isNullOrBlank() || clickable || longClickable || scrollable || editable
+
+    private fun captureSnapshot(root: AccessibilityNodeInfo, details: StringBuilder, budget: NodeCaptureBudget): NodeInfo? {
+        return try {
+            val snapshot = NodeInfo.capture(mContext, root, budget)
+            trace(details, "snapshot window=${root.windowId} package=${snapshot.packageName} class=${snapshot.className} nodes=${countNodes(snapshot)} readable=${snapshot.isReadable()} truncated=${snapshot.truncated}")
+            snapshot
+        } catch (error: RuntimeException) {
+            rethrowBudget(error, budget)
+            trace(details, "rootException=${error.javaClass.name}: ${error.message}")
+            Log.d(LOG_TAG, "Root unavailable during capture", error)
+            null
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun <T> withLiveRoots(service: AccessibilityService, details: StringBuilder, budget: NodeCaptureBudget,
+                                  read: (AccessibilityNodeInfo?, List<WindowSource>) -> T): T {
+        val roots = Collections.newSetFromMap(IdentityHashMap<AccessibilityNodeInfo, Boolean>())
         budget.check()
-        return CaptureResult(result, windows)
+        val activeRoot = try {
+            service.rootInActiveWindow?.also { roots.add(it) }
+        } catch (error: RuntimeException) {
+            rethrowBudget(error, budget)
+            trace(details, "activeRootException=${error.javaClass.simpleName}: ${error.message}")
+            null
+        }
+        try {
+            val available = try {
+                service.windows
+            } catch (error: RuntimeException) {
+                rethrowBudget(error, budget)
+                trace(details, "windowsException=${error.javaClass.simpleName}: ${error.message}")
+                emptyList()
+            }
+            val sources = ArrayList<WindowSource>(minOf(available.size, MAX_WINDOWS))
+            try {
+                for (window in available.take(MAX_WINDOWS)) {
+                    budget.check()
+                    val metadata = CapturedWindow(window.id, window.type, window.isActive,
+                        window.isFocused, window.layer, null)
+                    val root = try {
+                        window.root?.also { roots.add(it) }
+                    } catch (error: RuntimeException) {
+                        rethrowBudget(error, budget)
+                        trace(details, "windowException id=${metadata.id} ${error.javaClass.simpleName}: ${error.message}")
+                        null
+                    }
+                    trace(details, "window id=${metadata.id} type=${metadata.type} active=${metadata.active} focused=${metadata.focused} layer=${metadata.layer} package=${root?.packageName} rawChildren=${root?.childCount}")
+                    sources.add(WindowSource(metadata, root))
+                }
+            } finally {
+                if (Build.VERSION.SDK_INT < 33) available.forEach { it.recycle() }
+            }
+            trace(details, "activeRoot window=${activeRoot?.windowId} package=${activeRoot?.packageName}")
+            return read(activeRoot, sources)
+        } finally {
+            if (Build.VERSION.SDK_INT < 33) roots.forEach { it.recycle() }
+        }
     }
 
     private fun traceRoot(details: StringBuilder, source: String, root: AccessibilityNodeInfo) {

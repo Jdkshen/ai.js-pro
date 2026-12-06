@@ -5,6 +5,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.Point;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Region;
@@ -14,6 +15,7 @@ import androidx.annotation.RequiresApi;
 import android.util.AttributeSet;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 
 import com.stardust.view.accessibility.NodeInfo;
 import com.stardust.util.ViewUtil;
@@ -25,6 +27,7 @@ import java.util.ArrayList;
 import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.function.Consumer;
 
 /**
  * Created by Stardust on 2017/3/10.
@@ -36,6 +39,7 @@ public class LayoutBoundsView extends View {
     private Paint mBoundsPaint;
     private Paint mFillingPaint;
     private OnNodeInfoSelectListener mOnNodeInfoSelectListener;
+    private Consumer<Point> mOnEmptyTapListener;
     private int mTouchedNodeBoundsColor;
     private int mNormalNodeBoundsColor;
     private final RectF mTouchedNodeBounds = new RectF();
@@ -44,6 +48,10 @@ public class LayoutBoundsView extends View {
     private InspectorHitIndex<NodeInfo> mHitIndex = new InspectorHitIndex<>(Collections.emptyList());
     private InspectorHitIndex.Item<NodeInfo> mTouchedGeometry;
     private boolean mTrackingTouch;
+    private boolean mMovedBeyondTap;
+    private int mTouchSlop;
+    private float mTouchStartX, mTouchStartY;
+    private Point mSelectionTouch;
 
     private final int[] mBoundsInScreen = new int[2];
     private int mWindowLeft;
@@ -75,6 +83,10 @@ public class LayoutBoundsView extends View {
         mOnNodeInfoSelectListener = onNodeInfoSelectListener;
     }
 
+    void setOnEmptyTapListener(Consumer<Point> listener) {
+        mOnEmptyTapListener = listener;
+    }
+
     public void setRootNode(NodeInfo rootNode) {
         mTouchedNode = null;
         mTouchedGeometry = null;
@@ -100,6 +112,7 @@ public class LayoutBoundsView extends View {
 
 
     private void init() {
+        mTouchSlop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
         AppThemePalette palette = FloatingUiStyle.palette(getContext());
         mTouchedNodeBoundsColor = palette.accent;
         mNormalNodeBoundsColor = androidx.core.graphics.ColorUtils.setAlphaComponent(palette.accent, 160);
@@ -174,19 +187,38 @@ public class LayoutBoundsView extends View {
     public boolean onTouchEvent(MotionEvent event) {
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_CANCEL) { mTrackingTouch = false; return true; }
-        if (action == MotionEvent.ACTION_DOWN) mTrackingTouch = true;
+        if (action == MotionEvent.ACTION_DOWN) {
+            mTrackingTouch = true;
+            mMovedBeyondTap = false;
+            mTouchStartX = event.getRawX();
+            mTouchStartY = event.getRawY();
+        }
         if (!mTrackingTouch) return true;
+        if (action == MotionEvent.ACTION_POINTER_DOWN) mMovedBeyondTap = true;
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_UP) {
+            if (!mMovedBeyondTap && action != MotionEvent.ACTION_DOWN) {
+                mMovedBeyondTap = Math.abs(event.getRawX() - mTouchStartX) > mTouchSlop
+                        || Math.abs(event.getRawY() - mTouchStartY) > mTouchSlop;
+            }
             setSelectedNode(mHitIndex.find((int) event.getRawX(), (int) event.getRawY()));
         }
-        if (action == MotionEvent.ACTION_UP) { mTrackingTouch = false; performClick(); }
+        if (action == MotionEvent.ACTION_UP) {
+            mTrackingTouch = false;
+            mSelectionTouch = new Point(Math.round(event.getRawX()), Math.round(event.getRawY()));
+            try { performClick(); }
+            finally { mSelectionTouch = null; }
+        }
         return true;
     }
+
+    @Nullable Point getSelectionTouch() { return mSelectionTouch; }
 
     @Override public boolean performClick() {
         super.performClick();
         if (mTouchedNode != null && mOnNodeInfoSelectListener != null)
             mOnNodeInfoSelectListener.onNodeSelect(mTouchedNode);
+        else if (mTouchedNode == null && !mMovedBeyondTap && mSelectionTouch != null && mOnEmptyTapListener != null)
+            mOnEmptyTapListener.accept(mSelectionTouch);
         return true;
     }
 

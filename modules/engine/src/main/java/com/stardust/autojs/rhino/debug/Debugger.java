@@ -1,5 +1,6 @@
 package com.stardust.autojs.rhino.debug;
 
+import android.app.Activity;
 import android.os.Handler;
 import android.os.Looper;
 import androidx.annotation.Nullable;
@@ -12,6 +13,7 @@ import com.stardust.autojs.execution.ScriptExecution;
 import org.mozilla.javascript.ContextFactory;
 
 import java.lang.ref.WeakReference;
+import java.util.function.BooleanSupplier;
 
 public class Debugger implements DebugCallbackInternal {
 
@@ -24,7 +26,8 @@ public class Debugger implements DebugCallbackInternal {
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private final Dim mDim = createDim();
 
-    private DebugCallback mDebugCallback;
+    private volatile DebugCallback mDebugCallback;
+    private volatile RhinoUiDebugPause mUiPause;
 
     private boolean mSkipOtherFileBreakpoint = false;
     @Nullable
@@ -42,12 +45,17 @@ public class Debugger implements DebugCallbackInternal {
     }
 
     public void attach(ScriptExecution execution) {
+        attach(execution, true);
+    }
+
+    public void attach(ScriptExecution execution, boolean breakOnEntry) {
         if(isAttached()){
             detach();
         }
         mScriptExecution = execution;
         mSkipOtherFileBreakpoint = true;
         mSourceUrl = execution.getSource().toString();
+        mDim.setBreakOnNextLine(breakOnEntry);
         mDim.attachTo(mScriptEngineService, mContextFactory);
     }
 
@@ -57,8 +65,9 @@ public class Debugger implements DebugCallbackInternal {
             return;
         }
         mCurrentSourceInfo = sourceInfo;
-        if(mDebugCallback != null){
-            mDebugCallback.updateSourceText(sourceInfo);
+        DebugCallback directCallback = mDebugCallback;
+        if (directCallback != null) {
+            directCallback.updateSourceText(sourceInfo);
         }
         DebugCallback callback = mWeakDebugCallback == null ? null : mWeakDebugCallback.get();
         if(callback != null){
@@ -71,13 +80,15 @@ public class Debugger implements DebugCallbackInternal {
         Log.d(LOG_TAG, "enterInterrupt: threadName = " + threadTitle + ", url = " + lastFrame.getUrl() + ", line = " + lastFrame.getLineNumber());
         //刚启动调试时会在init脚本的第一行自动停下，此时应该让脚本继续运行
         if (mSkipOtherFileBreakpoint && !lastFrame.getUrl().equals(mSourceUrl)) {
-            mHandler.post(this::resume);
+            if (isGuiEventThread()) resume();
+            else mHandler.post(this::resume);
             return;
         }
         mSkipOtherFileBreakpoint = false;
         mCurrentSourceInfo = lastFrame.sourceInfo();
-        if(mDebugCallback != null){
-            mDebugCallback.enterInterrupt(lastFrame, threadTitle, alertMessage);
+        DebugCallback directCallback = mDebugCallback;
+        if (directCallback != null) {
+            directCallback.enterInterrupt(lastFrame, threadTitle, alertMessage);
         }
         DebugCallback callback = mWeakDebugCallback == null ? null : mWeakDebugCallback.get();
         if(callback != null){
@@ -91,8 +102,48 @@ public class Debugger implements DebugCallbackInternal {
     }
 
     @Override
-    public void dispatchNextGuiEvent() {
+    public boolean canPauseGuiThread() {
+        return mUiPause != null;
+    }
 
+    @Override
+    public void awaitGuiCommand(RhinoJavaScriptEngine engine, Dim.StackFrame frame,
+                                String message, BooleanSupplier done) {
+        RhinoUiDebugPause pause = mUiPause;
+        if (pause != null && engine != null) {
+            pause.await(engine, frame, message, this, done);
+            DebugCallback directCallback = mDebugCallback;
+            if (directCallback != null) directCallback.leaveUiInterrupt();
+        }
+    }
+
+    @Override
+    public void wakeGuiThread() {
+        RhinoUiDebugPause pause = mUiPause;
+        if (pause != null) pause.wake();
+    }
+
+    public void bindUiHost(Activity activity, Runnable stop) {
+        mUiPause = new RhinoUiDebugPause(activity, stop);
+    }
+
+    public void clearUiHost(Activity activity) {
+        RhinoUiDebugPause pause = mUiPause;
+        if (pause != null && pause.activity == activity) {
+            resume();
+            mUiPause = null;
+        }
+    }
+
+    public boolean isUiPaused() {
+        RhinoUiDebugPause pause = mUiPause;
+        return pause != null && pause.isActive();
+    }
+
+    public void runAfterUiPause(Runnable action) {
+        RhinoUiDebugPause pause = mUiPause;
+        if (pause != null) pause.runAfterPause(action);
+        else mHandler.post(action);
     }
 
     @Override
@@ -108,9 +159,15 @@ public class Debugger implements DebugCallbackInternal {
         }
     }
 
+    public void breakpoint(String url, int line, boolean enabled) {
+        Dim.SourceInfo sourceInfo = mDim.sourceInfo(url);
+        if (sourceInfo != null && sourceInfo.breakableLine(line)) {
+            sourceInfo.breakpoint(line, enabled);
+        }
+    }
+
     private Dim createDim() {
         Dim dim = new Dim();
-        dim.setBreak();
         dim.setBreakOnExceptions(true);
         dim.setGuiCallback(this);
         return dim;

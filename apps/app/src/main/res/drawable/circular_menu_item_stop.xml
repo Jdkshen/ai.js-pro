@@ -1,11 +1,28 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- A solid stop button stays readable over arbitrary app content. -->
-<ripple xmlns:android="http://schemas.android.com/apk/res/android" android:color="#66FFFFFF">
+<ripple xmlns:android="http://schemas.android.com/apk/res/android" android:color="#44FFB8AE">
     <item>
-        <inset android:inset="3dp">
-            <shape android:shape="oval">
-                <solid android:color="#D9423D"/>
-            </shape>
-        </inset>
+        <layer-list android:paddingMode="stack">
+            <item>
+                <shape android:shape="oval">
+                    <gradient android:angle="315"
+                        android:startColor="#BE838E"
+                        android:centerColor="#99656F"
+                        android:endColor="#76424F" />
+                </shape>
+            </item>
+            <item android:left="1dp" android:top="1dp" android:right="1dp" android:bottom="1dp">
+                <shape android:shape="oval">
+                    <gradient android:angle="315"
+                        android:startColor="#4D2F3B"
+                        android:centerColor="#381D2A"
+                        android:endColor="#270F19" />
+                </shape>
+            </item>
+        </layer-list>
+    </item>
+    <item android:id="@android:id/mask">
+        <shape android:shape="oval">
+            <solid android:color="#FFFFFFFF" />
+        </shape>
     </item>
 </ripple>

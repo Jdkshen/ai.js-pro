@@ -4,7 +4,7 @@
 >
 > - Node24（`"nodejs";`，真实 Node v24.22.0）已作为第三引擎接入，Node 示例按引擎重排为 Rhino / QuickJS / Node 三类；
 > - `$work_manager`（含 inrt 定时任务）、`$zip`、`$crypto`、`sqlite`、`$ocr`、SIFT/特征匹配、WebSocket 均已有实现或桥接；Node 侧有 `media/ocr/zip/plugins/engines/threads` 等模块；
-> - 当前以 [三引擎 API 与示例核对](reports/2026-10-19_三引擎API与示例核对.md) 的逐文件台账为准；示例仍不应整目录复制进 APK，必须先按引擎标记与依赖审阅。
+> - 当前以 [三引擎 API 与示例核对](https://github.com/Jdkshen/ai.js-pro/blob/6afe3ec676f7d394bb0b67a0c7fc17b4c3399804/docs/reports/2026-10-19_%E4%B8%89%E5%BC%95%E6%93%8EAPI%E4%B8%8E%E7%A4%BA%E4%BE%8B%E6%A0%B8%E5%AF%B9.md) 的逐文件台账为准；示例仍不应整目录复制进 APK，必须先按引擎标记与依赖审阅。
 
 来源目录：`C:\Users\18101\Downloads\教程文档`
 

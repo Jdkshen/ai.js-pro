@@ -37,7 +37,7 @@ class WorkspaceFileIcon extends StatelessWidget {
     } else if (extension == 'auto') {
       icon = Icons.touch_app_outlined;
       tint = scheme.tertiary;
-    } else if (const {'png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp'}.contains(extension)) {
+    } else if (previewableImage(file) || extension == 'svg') {
       icon = Icons.image_outlined;
       tint = scheme.tertiary;
     } else if (const {'mp3', 'flac', 'wav', 'ogg', 'aac', 'm4a'}.contains(extension)) {

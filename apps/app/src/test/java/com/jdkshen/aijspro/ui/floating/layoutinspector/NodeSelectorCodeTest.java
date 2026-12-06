@@ -23,6 +23,18 @@ public class NodeSelectorCodeTest {
                 NodeSelectorCode.generate(values, Collections.singleton("bounds")));
         assertEquals("", NodeSelectorCode.generate(values, Collections.emptySet()));
     }
+    @Test public void inspectionDetailsDoNotBecomeSelectorCalls() {
+        Map<String, Object> values = new LinkedHashMap<>();
+        values.put("windowId", 12);
+        values.put("boundsInParent", "(0,0,50,60)");
+        values.put("stateDescription", "开启");
+        values.put("actionLabels", "点击 (16)");
+        values.put("capturedChildCount", 2);
+        values.put("truncated", true);
+        values.put("className", "android.widget.Switch");
+        assertEquals("className(\"android.widget.Switch\").findOne();",
+                NodeSelectorCode.generate(values, values.keySet()));
+    }
     @Test public void searchHandlesCaseNullAndEmptyQuery() {
         assertTrue(NodeSelectorCode.matches("WECHAT", false, null, "com.WeChat.mm"));
         assertFalse(NodeSelectorCode.matches("WECHAT", true, "com.WeChat.mm"));

@@ -2,8 +2,7 @@ part of 'main.dart';
 
 /// 首次启动权限引导（玻璃风格、一次性、不阻塞）。
 ///
-/// 新 Flutter 界面取代旧 Miuix 主页后，旧的首启权限弹窗不会再出现。这里在首帧后读一次
-/// `deviceState`，把「存储 / 悬浮窗 / 无障碍」状态列出来；缺什么就给「去开启」
+/// 首帧后读取 `deviceState`，列出存储、悬浮窗和无障碍权限，并提供设置入口
 /// （走已有桥 storagePermission / overlaySettings / accessibilitySettings）。
 ///
 /// 「只提示一次」的落点：
@@ -226,10 +225,11 @@ class _PermissionGuideDialogState extends State<_PermissionGuideDialog>
     return AlertDialog(
         backgroundColor: Colors.transparent,
         elevation: 0,
+        shape: const RoundedRectangleBorder(),
         contentPadding: EdgeInsets.zero,
         insetPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 24),
         content: GlassSurface(
-            radius: 22,
+            blur: true,
             padding: const EdgeInsets.fromLTRB(18, 16, 18, 10),
             child: Column(
                 mainAxisSize: MainAxisSize.min,

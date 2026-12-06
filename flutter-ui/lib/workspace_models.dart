@@ -96,6 +96,7 @@ String fileType(Map file) {
   if (name.endsWith('.js')) return 'JavaScript';
   if (name.endsWith('.auto')) return '录制脚本（需要 Root）';
   if (name.endsWith('.xml')) return 'XML 布局';
+  if (previewableMarkdown(file)) return 'Markdown 文档';
   final dot = name.lastIndexOf('.');
   return dot < 0 ? '文件' : name.substring(dot + 1).toUpperCase();
 }
@@ -106,6 +107,14 @@ String fileExtension(Map file) {
   return dot < 0 ? '' : name.substring(dot + 1);
 }
 
+bool previewableImage(Map file) =>
+    file['directory'] != true &&
+    const {'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'}.contains(fileExtension(file));
+
+bool previewableMarkdown(Map file) =>
+    file['directory'] != true &&
+    const {'md', 'markdown'}.contains(fileExtension(file));
+
 bool runnable(Map file) =>
     file['directory'] != true &&
     const {'js', 'mjs', 'auto', 'xml'}.contains(fileExtension(file));
@@ -114,11 +123,12 @@ bool packable(Map file) =>
     const {'js', 'mjs'}.contains(fileExtension(file));
 bool floatable(Map file) => runnable(file) && fileExtension(file) != 'xml';
 bool editable(Map file) =>
-    file['directory'] != true &&
-    RegExp(
-      r'\.(c|h|cpp|hpp|cc|css|html|htm|vue|java|js|mjs|json|kt|lua|md|py|sh|ts|xml|txt|ignore|gitignore|tsx|jsx|yaml|yml|gradle|properties|toml|ini|cfg|log|csv)$',
-      caseSensitive: false,
-    ).hasMatch(file['name'].toString());
+    previewableMarkdown(file) ||
+    (file['directory'] != true &&
+        RegExp(
+          r'\.(c|h|cpp|hpp|cc|css|html|htm|vue|java|js|mjs|json|kt|lua|py|sh|ts|xml|txt|ignore|gitignore|tsx|jsx|yaml|yml|gradle|properties|toml|ini|cfg|log|csv)$',
+          caseSensitive: false,
+        ).hasMatch(file['name'].toString()));
 
 // AJ Pro uses the extension initial, with R for recorded .auto files.
 String browserFileSymbol(Map file) {

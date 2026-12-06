@@ -56,7 +56,7 @@ bool fileComponentHasDownloadError(AutoProvisionStatus? status) =>
     status != null && !status.isBusy &&
         (status.code.isNotEmpty || status.state == provisionStateFailed || status.isTransientFailure);
 
-/// Keep the main card actionable; raw paths, codes and host diagnostics belong in details.
+/// Show extra guidance only when it adds to the card's status badge.
 String fileComponentSummaryHint(FileComponentEntry item, AutoProvisionStatus? status) {
   if (status?.isBusy == true) {
     if (status!.state == provisionStateInstalling) return '正在校验并安装组件包。';
@@ -83,7 +83,7 @@ String fileComponentSummaryHint(FileComponentEntry item, AutoProvisionStatus? st
     return '组件尚未就绪，请展开技术详情查看原因。';
   if (!item.installed) return '可下载组件包，或从 ZIP 文件安装。';
   if (status?.warnings.isNotEmpty == true) return '组件已就绪，安装提示可在详情查看。';
-  return '组件已就绪，可直接使用。';
+  return '';
 }
 
 /// 一个组件（= 打包链路里真实存在的一样东西：内建 OCR / OpenCV / Node 运行时 / 运行时模板）。

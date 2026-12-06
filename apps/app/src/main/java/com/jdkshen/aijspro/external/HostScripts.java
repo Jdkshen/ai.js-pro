@@ -201,16 +201,33 @@ public final class HostScripts {
 
     /** A token targets one live execution, including one Node worker, never a process. */
     public static boolean stopNotificationTask(String token) {
-        if(token==null||token.isEmpty()||token.startsWith("timed:")||token.startsWith("intent:"))return false;
-        resolve();
-        if(sStopNotificationTask!=null)try{return Boolean.TRUE.equals(sStopNotificationTask.invoke(null,token));}
-        catch(Throwable error){Log.w(TAG,"停止单个通知任务失败",error);return false;}
-        try{
-            com.stardust.autojs.ScriptEngineService service=com.stardust.autojs.ScriptEngineService.getInstance();
-            com.stardust.autojs.execution.ScriptExecution execution=service==null?null:service.getScriptExecution(Integer.parseInt(token));
-            if(execution!=null&&execution.getEngine()!=null){if(!service.stopExecution(execution))execution.getEngine().forceStop();return true;}
-        }catch(Throwable error){Log.w(TAG,"停止本地通知任务失败",error);}
-        return false;
+        if (token == null || token.isEmpty() || token.startsWith("timed:") || token.startsWith("intent:")) {
+            return false;
+        }
+        if (token.indexOf(':') >= 0) {
+            resolve();
+            if (sStopNotificationTask == null) return false;
+            try {
+                return Boolean.TRUE.equals(sStopNotificationTask.invoke(null, token));
+            } catch (ReflectiveOperationException error) {
+                Log.w(TAG, "停止宿主任务失败", error);
+                return false;
+            }
+        }
+        try {
+            com.stardust.autojs.ScriptEngineService service = com.stardust.autojs.ScriptEngineService.getInstance();
+            com.stardust.autojs.execution.ScriptExecution execution = service == null
+                    ? null : service.getScriptExecution(Integer.parseInt(token));
+            if (execution == null) return false;
+            if (service.stopExecution(execution)) return true;
+            com.stardust.autojs.engine.ScriptEngine<?> engine = execution.getEngine();
+            if (engine == null) return false;
+            engine.forceStop();
+            return true;
+        } catch (RuntimeException error) {
+            Log.w(TAG, "停止本地任务失败", error);
+            return false;
+        }
     }
 
     /** 一次性解析反射入口；解析失败（普通构建）只记一条日志，后续调用不再重试。 */

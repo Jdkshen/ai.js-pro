@@ -14,4 +14,6 @@ public interface DebugCallback {
                         String threadTitle,
                         String alertMessage);
 
+    default void leaveUiInterrupt() { }
+
 }

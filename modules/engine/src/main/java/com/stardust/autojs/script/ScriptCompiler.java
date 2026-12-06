@@ -1,6 +1,7 @@
 package com.stardust.autojs.script;
 
 import com.stardust.autojs.engine.EngineSyntaxHint;
+import com.stardust.autojs.engine.RhinoSourceCompiler;
 
 import org.mozilla.javascript.Context;
 import org.mozilla.javascript.ContextFactory;
@@ -71,13 +72,20 @@ public final class ScriptCompiler {
      */
     public static CompiledClass compile(String source, String scriptName,
             ContextFactory factory, Map<String, byte[]> sink) throws IOException {
+        return compile(null, source, scriptName, factory, sink);
+    }
+
+    /** Compiles a standalone APK entry, with modern syntax lowering available on Android. */
+    public static CompiledClass compile(android.content.Context androidContext, String source,
+            String scriptName, ContextFactory factory, Map<String, byte[]> sink) throws IOException {
         Context context = factory.enterContext();
         try {
+            context.setLanguageVersion(Context.VERSION_ES6);
             context.setOptimizationLevel(OPTIMIZATION_LEVEL);
             // 关键：生成 Java 字节码，而不是「解释模式的 AST + 源码副本」。
             // 关掉源码编码，避免产物里出现脚本原文（Rhino 默认会带上供堆栈显示用）。
             context.setGeneratingSource(false);
-            context.compileString(source, scriptName, 1, null);
+            RhinoSourceCompiler.compile(context, androidContext, source, scriptName, "");
         } catch (RhinoException e) {
             // 打包页会撞上和「运行」同一类语法错误（典型是反引号模板字符串），
             // 提示保持一致，不要在这里又变回一句干巴巴的 illegal character。

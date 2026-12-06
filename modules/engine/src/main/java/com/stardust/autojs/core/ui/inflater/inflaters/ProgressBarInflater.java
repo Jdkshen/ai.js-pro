@@ -55,16 +55,10 @@ public class ProgressBarInflater<V extends ProgressBar> extends BaseViewInflater
             case "interpolato":
                 Exceptions.unsupports(view, attr, value);
                 break;
-            case "max":
-                view.setMax(Integer.parseInt(value));
-                break;
             case "maxHeight":
                 Exceptions.unsupports(view, attr, value);
                 break;
             case "maxWidth":
-                Exceptions.unsupports(view, attr, value);
-                break;
-            case "min":
                 Exceptions.unsupports(view, attr, value);
                 break;
             case "minHeigh":
@@ -75,9 +69,6 @@ public class ProgressBarInflater<V extends ProgressBar> extends BaseViewInflater
                 break;
             case "mirrorForRtl":
                 Exceptions.unsupports(view, attr, value);
-                break;
-            case "progress":
-                view.setProgress(Integer.parseInt(value));
                 break;
             case "progressBackgroundTint":
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -101,9 +92,6 @@ public class ProgressBarInflater<V extends ProgressBar> extends BaseViewInflater
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                     view.setProgressTintMode(TINT_MODES.get(value));
                 }
-                break;
-            case "secondaryProgress":
-                view.setSecondaryProgress(Integer.parseInt(value));
                 break;
             case "secondaryProgressTint":
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {

@@ -1,20 +1,28 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  悬浮环形菜单项底色 —— 主操作（运行脚本 / 布局分析 / 设置）。
-  用主题属性而不是写死颜色，浅色/深色自动跟随（原来五个球是硬编码的绿/红/蓝/黄/灰）。
-
-  2026-09-17：改成自带 ripple 的按钮。真机反馈「点起来不跟手、没反馈」——
-  原来靠 `android:foreground="?selectableItemBackgroundBorderless"`，在 overlay 悬浮窗里反馈很弱。
-  ripple 颜色用白色 40%：叠在实心主色上，深浅两档都看得见。
-  `<inset>` 3dp：View 做成 48dp（触摸最小尺寸），视觉圆仍是 42dp。
--->
-<ripple xmlns:android="http://schemas.android.com/apk/res/android"
-        android:color="#66FFFFFF">
+<ripple xmlns:android="http://schemas.android.com/apk/res/android" android:color="#369CCEF4">
     <item>
-        <inset android:inset="3dp">
-            <shape android:shape="oval">
-                <solid android:color="?attr/colorPrimary"/>
-            </shape>
-        </inset>
+        <layer-list android:paddingMode="stack">
+            <item>
+                <shape android:shape="oval">
+                    <gradient android:angle="315"
+                        android:startColor="#84878D"
+                        android:centerColor="#5C606A"
+                        android:endColor="#3B3F45" />
+                </shape>
+            </item>
+            <item android:left="0.9dp" android:top="0.9dp" android:right="0.9dp" android:bottom="0.9dp">
+                <shape android:shape="oval">
+                    <gradient android:angle="315"
+                        android:startColor="#2D333E"
+                        android:centerColor="#1B212B"
+                        android:endColor="#0F141A" />
+                </shape>
+            </item>
+        </layer-list>
+    </item>
+    <item android:id="@android:id/mask">
+        <shape android:shape="oval">
+            <solid android:color="#FFFFFFFF" />
+        </shape>
     </item>
 </ripple>

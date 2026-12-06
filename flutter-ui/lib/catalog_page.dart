@@ -1352,15 +1352,6 @@ class _CatalogPageState extends State<CatalogPage> {
                 ]);
           }));
 
-  /// 组件行。
-  ///
-  /// 对齐 FusionIDE `MiuixPluginFragment.kt:448-477` 的**行式列表**（原为网格卡片）：
-  ///   行高下限 `78.dp`、内边距 `start18/end18/top8/bottom8`、
-  ///   圆标 `50.dp`（内图标 `28.dp`）、名称 `18.sp`、次级（=状态）`14.sp`、
-  ///   包名 `12.sp`、分隔线缩进 `82.dp`、
-  ///   圆标底色 已装 `#2196F3` / 未装 `#009688`。
-  ///
-
   /// 详情对话框顶部封面 + 卡片式呈现（组件网格与对话框共用 [pluginCard]）。
   Widget unifiedLocalComponents() {
     return Column(children: [
@@ -1573,8 +1564,6 @@ class _CatalogPageState extends State<CatalogPage> {
   Widget resourceCard(Map item) => GlassSurface(
       blur: false,
       padding: EdgeInsets.zero,
-      // 对齐 FusionIDE MiuixResourceFragment.kt:738 —— Card 圆角用库默认 16（原为 13）
-      radius: 16,
       child: InkWell(
           onTap: () => details(item),
           child: Padding(
@@ -1583,7 +1572,6 @@ class _CatalogPageState extends State<CatalogPage> {
               child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                // 对齐 MiuixResourceFragment.kt:742 —— 图标位 38（原为 36）
                 SizedBox(
                     width: 38,
                     child: Icon(resourceIcon(item),
@@ -1594,7 +1582,6 @@ class _CatalogPageState extends State<CatalogPage> {
                     child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                      // 对齐 MiuixResourceFragment.kt:753 —— 标题 18sp（原为 16）
                       Text(name(item),
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
@@ -1895,8 +1882,6 @@ class _CatalogPageState extends State<CatalogPage> {
                     await refreshComponents();
                   },
                   child: LayoutBuilder(builder: (_, bounds) {
-                    // 组件页已改为行式列表（对齐 MiuixPluginFragment），
-                    // 不再需要原来的网格列数/封面高度计算。
                     return CustomScrollView(
                         key: PageStorageKey(
                             'catalog-${widget.plugin ? 'plugins' : mine ? 'imports' : 'resources'}'),

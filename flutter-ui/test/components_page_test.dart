@@ -1410,7 +1410,7 @@ void main() {
       await showPollingPage(tester);
       final action = find.byKey(const ValueKey('components-file-auto-retry-apkbuilder'));
       await tester.ensureVisible(action); await tester.tap(action); await tester.pump(); await tester.pump();
-      expect(tester.widget<OutlinedButton>(action).onPressed, isNull);
+      expect(tester.widget<ButtonStyleButton>(action).onPressed, isNull);
       expect(autoRequests.where((args) => args['retry'] == true).length, 1);
       filePayload = fileListPayload(items: [fileComponentJson(id: 'apkbuilder',
           installed: true, version: '1.0.9', dir: '$fileRoot/apkbuilder/1.0.9', sizeBytes: 75 * 1024 * 1024)]);
@@ -1419,7 +1419,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 810)); await tester.pump(); await tester.pump();
       final meta = tester.widget<Text>(find.byKey(const ValueKey('components-file-summary-meta-apkbuilder')));
       expect(meta.data, contains('1.0.9')); expect(meta.data, contains('75.0 MB'));
-      expect(tester.widget<OutlinedButton>(action).onPressed, isNotNull);
+      expect(tester.widget<ButtonStyleButton>(action).onPressed, isNotNull);
       expect(find.descendant(of: action, matching: find.text('检查更新')), findsOneWidget);
       expect(bridgeCalls.where((name) => name == 'componentsFileList').length, 2);
       final reads = autoRequests.length;
@@ -1826,6 +1826,8 @@ void main() {
       await tester.pumpAndSettle();
       final card = find.byKey(const ValueKey('components-file-card-apkbuilder'));
       expect(tester.getSize(card).height, lessThan(360));
+      final badge = find.byKey(const ValueKey('components-file-state-apkbuilder'));
+      expect(tester.getRect(badge).right, closeTo(tester.getRect(card).right - 16, 1));
       expect(find.byKey(const ValueKey('components-file-reason-apkbuilder')), findsNothing);
       expect(find.textContaining(tail), findsNothing);
       expect(find.textContaining('/data/user/0/'), findsNothing);
@@ -2246,7 +2248,7 @@ void main() {
         await tester.pumpAndSettle();
         final action = find.byKey(ValueKey('components-file-auto-retry-$id'));
         expect(find.descendant(of: action, matching: find.text('检查更新')), findsOneWidget);
-        expect(tester.widget<OutlinedButton>(action).onPressed, isNotNull);
+        expect(tester.widget<ButtonStyleButton>(action).onPressed, isNotNull);
         expect(autoRequests, [<String, dynamic>{}]);
         // Ordinary page refresh only reads snapshots; an update requires a tap.
         await tester.tap(find.byTooltip('刷新组件'));
@@ -2260,14 +2262,14 @@ void main() {
         expect(autoRequests.where((args) => args['retry'] == true).toList(), [
           {'id': id, 'retry': true},
         ]);
-        expect(tester.widget<OutlinedButton>(action).onPressed, isNull);
+        expect(tester.widget<ButtonStyleButton>(action).onPressed, isNull);
         expect(find.descendant(of: action, matching: find.text('处理中')), findsOneWidget);
         await tester.tap(action);
         await tester.pump();
         expect(autoRequests.where((args) => args['retry'] == true).length, 1);
         gate.complete();
         await tester.pumpAndSettle();
-        expect(tester.widget<OutlinedButton>(action).onPressed, isNull);
+        expect(tester.widget<ButtonStyleButton>(action).onPressed, isNull);
         expect(find.descendant(of: action, matching: find.text('处理中')), findsOneWidget);
         expect(fileInstallRequests, isEmpty);
         expect(apkActions, isEmpty);
@@ -2296,7 +2298,7 @@ void main() {
         find.byKey(const ValueKey('components-file-deactivate-confirm-ok')),
       );
       await tester.pumpAndSettle();
-      final button = tester.widget<OutlinedButton>(
+      final button = tester.widget<ButtonStyleButton>(
         find.byKey(
           const ValueKey('components-file-auto-retry-ocr'),
           skipOffstage: false,
@@ -2373,7 +2375,7 @@ void main() {
       );
       expect(catalog.data, '自动下载源：' + autoCatalogUrl);
       // 下载中不给可点的重试（宿主单飞）
-      final retry = tester.widget<OutlinedButton>(
+      final retry = tester.widget<ButtonStyleButton>(
         find.byKey(
           const ValueKey('components-file-auto-retry-ocr'),
           skipOffstage: false,
@@ -2502,7 +2504,7 @@ void main() {
       ]);
       await show(tester, size: const Size(393, 2600));
       final retry = find.byKey(const ValueKey('components-file-auto-retry-apkbuilder'));
-      expect(tester.widget<OutlinedButton>(retry).onPressed, isNotNull);
+      expect(tester.widget<ButtonStyleButton>(retry).onPressed, isNotNull);
       expect(find.text('重新检查清单'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('components-refresh')));
       await tester.pumpAndSettle();
@@ -2512,7 +2514,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(autoRequests.last, {'id': 'apkbuilder', 'retry': true});
       expect(find.byKey(const ValueKey('components-file-auto-progress-apkbuilder')), findsOneWidget);
-      expect(tester.widget<OutlinedButton>(retry).onPressed, isNull);
+      expect(tester.widget<ButtonStyleButton>(retry).onPressed, isNull);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
     });
@@ -2547,7 +2549,7 @@ void main() {
       expect(line.error, isTrue);
       expect(line.text.contains('[DOWNLOAD_SHA_MISMATCH]'), isTrue);
       expect(line.text.contains('重试无意义'), isTrue);
-      final button = tester.widget<OutlinedButton>(
+      final button = tester.widget<ButtonStyleButton>(
         find.byKey(
           const ValueKey('components-file-auto-retry-apkbuilder'),
           skipOffstage: false,

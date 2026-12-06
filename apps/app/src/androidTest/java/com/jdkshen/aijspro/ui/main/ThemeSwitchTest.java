@@ -7,224 +7,217 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.drawable.ColorDrawable;
-import android.graphics.Bitmap;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.preference.PreferenceManager;
-import android.util.Log;
-import android.view.ViewGroup;
 import android.view.View;
-import android.widget.TextView;
+import android.view.ViewGroup;
 import android.widget.EditText;
 
 import androidx.test.platform.app.InstrumentationRegistry;
-import androidx.viewpager.widget.ViewPager;
 
-import com.jdkshen.aijspro.R;
-import com.jdkshen.aijspro.theme.AijsMiuixThemeKt;
 import com.jdkshen.aijspro.theme.AppThemeRepository;
+import com.jdkshen.aijspro.theme.HostUiAppearance;
 import com.jdkshen.aijspro.ui.editor.ProCodeEditorActivity;
 import com.jdkshen.aijspro.ui.terminal.EmbeddedTerminalActivity;
-import com.jdkshen.aijspro.ui.log.MiuixLogActivity;
 
+import org.json.JSONObject;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.*;
+import static org.junit.Assume.assumeTrue;
 
-/** Real Activity and system configuration regressions, including recreation costs. */
+/** Appearance regressions across the Flutter host and the native editor and terminal. */
 public class ThemeSwitchTest {
+    private static final String FLUTTER_PACKAGE = "com.jdkshen.aijspro.flutterpoc.";
+    private static final String[] THEME_KEYS = {
+            "app_theme_mode", "follow_system_theme", "key_night_mode"
+    };
+
     private final Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
     private SharedPreferences prefs;
-    private boolean originalNight;
-    private boolean originalFollow;
+    private Map<String, ?> originalPrefs;
     private String originalSystemMode;
-    private MainActivity main;
-    private Activity editor;
+    private Activity activity;
     private File fixture;
     private Instrumentation.ActivityMonitor monitor;
 
-    @Before public void setUp() throws Exception {
-        Context context = instrumentation.getTargetContext();
-        prefs = PreferenceManager.getDefaultSharedPreferences(context);
-        originalNight = prefs.getBoolean("key_night_mode", false);
-        originalFollow = prefs.getBoolean("follow_system_theme", false);
-        originalSystemMode = shell("cmd uimode night").trim().replace("Night mode: ", "");
-        choose(false, false);
-        monitor = instrumentation.addMonitor(MainActivity.class.getName(), null, false);
-        main = (MainActivity) instrumentation.startActivitySync(new Intent(context, MainActivity.class)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
-        awaitDark(main, false);
+    @Before public void setUp() {
+        prefs = PreferenceManager.getDefaultSharedPreferences(instrumentation.getTargetContext());
+        originalPrefs = prefs.getAll();
+        choose(1);
     }
 
     @After public void tearDown() throws Exception {
-        if (originalSystemMode != null) shell("cmd uimode night " + originalSystemMode);
-        choose(originalFollow, originalNight);
         instrumentation.runOnMainSync(() -> {
-            if (editor != null) editor.finish();
-            if (main != null) main.finish();
+            if (activity != null) activity.finish();
+            SharedPreferences.Editor restore = prefs.edit();
+            for (String key : THEME_KEYS) {
+                Object value = originalPrefs.get(key);
+                if (value instanceof Integer) restore.putInt(key, (Integer) value);
+                else if (value instanceof Boolean) restore.putBoolean(key, (Boolean) value);
+                else restore.remove(key);
+            }
+            restore.apply();
+            AppThemeRepository.get(instrumentation.getTargetContext()).refreshFromLegacyTheme();
         });
+        if (originalSystemMode != null) shell("cmd uimode night " + originalSystemMode);
         if (monitor != null) instrumentation.removeMonitor(monitor);
         if (fixture != null) fixture.delete();
     }
 
-    @Test public void manualToggleKeepsPagerAndNativeRowsInPlace() {
-        ViewPager pager = main.findViewById(R.id.viewpager);
-        Object adapter = pager.getAdapter();
+    @Test public void flutterThemeToggleKeepsHostAliveAndRepaintsItsWindow() throws Exception {
+        launchFlutter("GlassFlutterActivity");
         int creations = monitor.getHits();
         for (int round = 0; round < 3; round++) {
-            long started = SystemClock.elapsedRealtime();
-            choose(false, true);
-            awaitDark(main, true);
-            assertRowColor(0xFFE6E6E6);
-            Log.i("ThemeSwitchTest", "dark settled ms=" + (SystemClock.elapsedRealtime() - started));
-            choose(false, false);
-            awaitDark(main, false);
-            assertRowColor(0xFF212121);
-            instrumentation.runOnMainSync(() -> {
-                assertSame(adapter, pager.getAdapter());
-                for (int page = 0; page < 5; page++) pager.setCurrentItem(page, false);
-                pager.setCurrentItem(0, false);
-            });
+            setFlutterTheme(true);
+            assertHostBackground(true);
+            setFlutterTheme(false);
+            assertHostBackground(false);
         }
-        assertFalse(main.isDestroyed());
-        assertEquals("theme toggles must not recreate the five cached pages", creations, monitor.getHits());
+        assertFalse(activity.isDestroyed());
+        assertEquals("theme toggles must not recreate the Flutter host", creations, monitor.getHits());
     }
 
-    @Test public void followingSystemUpdatesNativeAndComposeAndPreservesManualChoice() throws Exception {
-        choose(false, false);
-        shell("cmd uimode night yes");
-        awaitDark(main, false);
-        choose(true, false);
-        awaitDark(main, true);
-        assertComposeBarColor(0xFF000000);
-        assertRowColor(0xFFE6E6E6);
-        shell("cmd uimode night no");
-        awaitDark(main, false);
-        assertComposeBarColor(0xFFF7F7F7);
-        assertRowColor(0xFF212121);
-        shell("cmd uimode night yes");
-        awaitDark(main, true);
-        choose(false, false);
-        awaitDark(main, false);
+    @Test public void followingSystemPreservesTheManualChoice() throws Exception {
+        setSystemNight("yes");
+        assertFalse(AppThemeRepository.get(instrumentation.getTargetContext()).isDark());
+        choose(0);
+        await(() -> assertTrue(AppThemeRepository.get(instrumentation.getTargetContext()).isDark()));
+        setSystemNight("no");
+        await(() -> assertFalse(AppThemeRepository.get(instrumentation.getTargetContext()).isDark()));
+        setSystemNight("yes");
+        await(() -> assertTrue(AppThemeRepository.get(instrumentation.getTargetContext()).isDark()));
         assertFalse(prefs.getBoolean("key_night_mode", true));
+        choose(1);
+        assertFalse(AppThemeRepository.get(instrumentation.getTargetContext()).isDark());
     }
 
     @Test public void editorFollowsSystemDespiteSavedManualLightChoice() throws Exception {
-        shell("cmd uimode night yes");
-        choose(true, false);
-        awaitDark(main, true);
-        fixture = new File(instrumentation.getTargetContext().getCacheDir(), "theme-switch-regression.js");
+        setSystemNight("yes");
+        choose(0);
+        fixture = File.createTempFile("theme-switch-", ".js",
+                instrumentation.getTargetContext().getCacheDir());
         try (FileOutputStream output = new FileOutputStream(fixture)) {
             output.write("// theme regression\nconst value = 1;\n".getBytes(StandardCharsets.UTF_8));
         }
-        editor = instrumentation.startActivitySync(ProCodeEditorActivity.intent(
+        activity = instrumentation.startActivitySync(ProCodeEditorActivity.intent(
                 instrumentation.getTargetContext(), fixture).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-        awaitDark(editor, true);
-        assertEditorBackground(0xFF1E1E1E);
-        shell("cmd uimode night no");
-        awaitDark(editor, false);
-        assertEditorBackground(0xFFFFFFFF);
-        assertFalse(editor.isDestroyed());
+        assertNativeBackground(true, false);
+        setSystemNight("no");
+        assertNativeBackground(false, false);
+        assertFalse(activity.isDestroyed());
     }
 
     @Test public void terminalRepaintsWithoutLosingItsCommand() throws Exception {
-        editor = instrumentation.startActivitySync(new Intent(instrumentation.getTargetContext(),
+        activity = instrumentation.startActivitySync(new Intent(instrumentation.getTargetContext(),
                 EmbeddedTerminalActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-        assertEditorBackground(0xFFF7F7F7);
-        ViewGroup content = editor.findViewById(android.R.id.content);
-        ViewGroup root = (ViewGroup) content.getChildAt(0);
-        EditText command = (EditText) root.getChildAt(1);
-        instrumentation.runOnMainSync(() -> command.setText("echo theme-regression"));
-        choose(false, true);
-        assertEditorBackground(0xFF000000);
-        choose(false, false);
-        assertEditorBackground(0xFFF7F7F7);
-        shell("cmd uimode night yes");
-        choose(true, false);
-        assertEditorBackground(0xFF000000);
-        shell("cmd uimode night no");
-        assertEditorBackground(0xFFF7F7F7);
-        await(() -> assertEquals("echo theme-regression", command.getText().toString()));
-        assertFalse(editor.isDestroyed());
-    }
-
-    @Test public void existingNativeLogListRespondsToThemeChanges() {
-        editor = instrumentation.startActivitySync(new Intent(instrumentation.getTargetContext(),
-                MiuixLogActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-        assertLogBackground(0xFFF7F7F7);
-        choose(false, true);
-        assertLogBackground(0xFF000000);
-        choose(false, false);
-        assertLogBackground(0xFFF7F7F7);
-    }
-
-    private void assertLogBackground(int expected) {
+        assertNativeBackground(false, true);
+        AtomicReference<EditText> field = new AtomicReference<>();
         await(() -> {
-            View list = editor.findViewById(R.id.log_list);
-            assertNotNull(list);
-            assertEquals(expected, ((ColorDrawable) list.getBackground()).getColor());
+            EditText command = findEditText(activity.findViewById(android.R.id.content));
+            assertNotNull(command);
+            command.setText("echo theme-regression");
+            field.set(command);
+        });
+        choose(2);
+        assertNativeBackground(true, true);
+        choose(1);
+        assertNativeBackground(false, true);
+        setSystemNight("yes");
+        choose(0);
+        assertNativeBackground(true, true);
+        setSystemNight("no");
+        assertNativeBackground(false, true);
+        await(() -> assertEquals("echo theme-regression", field.get().getText().toString()));
+        assertFalse(activity.isDestroyed());
+    }
+
+    @Test public void unifiedLogHostRepaintsInPlace() throws Exception {
+        launchFlutter("UnifiedLogFlutterActivity");
+        int creations = monitor.getHits();
+        assertHostBackground(false);
+        setFlutterTheme(true);
+        assertHostBackground(true);
+        setFlutterTheme(false);
+        assertHostBackground(false);
+        assertEquals(creations, monitor.getHits());
+    }
+
+    private void launchFlutter(String name) {
+        Context context = instrumentation.getTargetContext();
+        String className = FLUTTER_PACKAGE + name;
+        Intent intent = new Intent().setClassName(context, className)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        assumeTrue("Requires a Flutter application variant",
+                intent.resolveActivity(context.getPackageManager()) != null);
+        monitor = instrumentation.addMonitor(className, null, false);
+        activity = instrumentation.startActivitySync(intent);
+        assertEquals(className, activity.getClass().getName());
+    }
+
+    private void setFlutterTheme(boolean dark) throws Exception {
+        Class<?> bridge = Class.forName(FLUTTER_PACKAGE + "PocBridge");
+        Method method = bridge.getDeclaredMethod("setTheme", Activity.class, JSONObject.class);
+        method.setAccessible(true);
+        JSONObject args = new JSONObject().put("dark", dark);
+        instrumentation.runOnMainSync(() -> {
+            try {
+                assertEquals(Boolean.TRUE, method.invoke(null, activity, args));
+            } catch (ReflectiveOperationException error) {
+                throw new AssertionError(error);
+            }
         });
     }
 
-    private void choose(boolean follow, boolean night) {
-        instrumentation.runOnMainSync(() -> prefs.edit()
-                .putBoolean("follow_system_theme", follow).putBoolean("key_night_mode", night).apply());
+    private void choose(int mode) {
+        instrumentation.runOnMainSync(() ->
+                AppThemeRepository.get(instrumentation.getTargetContext()).setThemeMode(mode));
     }
 
-    private void awaitDark(Activity activity, boolean expected) {
+    private void assertHostBackground(boolean dark) {
         await(() -> {
             assertFalse(activity.isDestroyed());
-            assertEquals(expected, (activity.getResources().getConfiguration().uiMode
+            assertEquals(dark, AppThemeRepository.get(activity).isDark());
+            assertEquals(HostUiAppearance.surface(dark),
+                    ((ColorDrawable) activity.getWindow().getDecorView().getBackground()).getColor());
+        });
+    }
+
+    private void assertNativeBackground(boolean dark, boolean terminal) {
+        await(() -> {
+            assertFalse(activity.isDestroyed());
+            assertEquals(dark, (activity.getResources().getConfiguration().uiMode
                     & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES);
-            assertEquals(expected, AijsMiuixThemeKt.isAijsDarkThemeResolved(activity));
-            assertEquals(expected, AppThemeRepository.get(activity).getPalette().isDark);
+            com.jdkshen.aijspro.theme.AppThemePalette palette = AppThemeRepository.get(activity).getPalette();
+            assertEquals(dark, palette.isDark);
+            ViewGroup content = activity.findViewById(android.R.id.content);
+            assertNotNull(content.getChildAt(0));
+            assertEquals(terminal ? palette.terminalBackground : palette.editorBackground,
+                    ((ColorDrawable) content.getChildAt(0).getBackground()).getColor());
         });
     }
 
-    private void assertRowColor(int expected) {
-        await(() -> {
-            TextView row = main.findViewById(R.id.name);
-            assertNotNull(row);
-            assertEquals(expected, row.getCurrentTextColor());
-        });
-    }
-
-    private void assertEditorBackground(int expected) {
-        await(() -> {
-            ViewGroup content = editor.findViewById(android.R.id.content);
-            assertEquals(expected, ((ColorDrawable) content.getChildAt(0).getBackground()).getColor());
-        });
-    }
-
-    private void assertComposeBarColor(int expected) {
-        int[] location = new int[2];
-        int[] height = new int[1];
-        instrumentation.runOnMainSync(() -> {
-            ViewGroup appBar = main.findViewById(R.id.app_bar);
-            View bar = appBar.getChildAt(0);
-            bar.getLocationOnScreen(location);
-            height[0] = bar.getHeight();
-        });
-        long deadline = SystemClock.elapsedRealtime() + 5000;
-        int actual;
-        do {
-            Bitmap screenshot = instrumentation.getUiAutomation().takeScreenshot();
-            assertNotNull(screenshot);
-            actual = screenshot.getPixel(location[0] + 3, location[1] + height[0] / 2);
-            screenshot.recycle();
-            if (actual == expected) return;
-            SystemClock.sleep(20);
-        } while (SystemClock.elapsedRealtime() < deadline);
-        assertEquals("Compose navigation must match the native night mode", expected, actual);
+    private static EditText findEditText(View view) {
+        if (view instanceof EditText) return (EditText) view;
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int index = 0; index < group.getChildCount(); index++) {
+                EditText found = findEditText(group.getChildAt(index));
+                if (found != null) return found;
+            }
+        }
+        return null;
     }
 
     private void await(Runnable assertions) {
@@ -242,6 +235,13 @@ public class ThemeSwitchTest {
             SystemClock.sleep(20);
         } while (SystemClock.elapsedRealtime() < deadline);
         throw last;
+    }
+
+    private void setSystemNight(String mode) throws Exception {
+        if (originalSystemMode == null) {
+            originalSystemMode = shell("cmd uimode night").trim().replace("Night mode: ", "");
+        }
+        shell("cmd uimode night " + mode);
     }
 
     private String shell(String command) throws Exception {

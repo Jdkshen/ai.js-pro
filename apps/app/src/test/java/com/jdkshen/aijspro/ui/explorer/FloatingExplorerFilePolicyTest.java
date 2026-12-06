@@ -6,10 +6,11 @@ import static org.junit.Assert.*;
 
 public class FloatingExplorerFilePolicyTest {
     @Test public void binaryAndTextDocumentsAreNeverMistakenForRunnableScripts() {
-        for (String name : new String[]{"photo.png", "music.mp3", "app.apk", "classes.dex", "backup.zip", "README.md", "project.json"}) {
+        for (String name : new String[]{"photo.png", "music.mp3", "app.apk", "classes.dex", "backup.zip", "README.md", "GUIDE.MARKDOWN", "project.json"}) {
             assertFalse(name, FloatingExplorerFilePolicy.runnable(name));
         }
         assertTrue(FloatingExplorerFilePolicy.editable("README.md"));
+        assertTrue(FloatingExplorerFilePolicy.editable("GUIDE.MARKDOWN"));
         assertFalse(FloatingExplorerFilePolicy.editable("app.apk"));
     }
 

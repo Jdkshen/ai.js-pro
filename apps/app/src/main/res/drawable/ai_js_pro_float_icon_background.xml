@@ -1,24 +1,28 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  FusionIDE 品牌悬浮球底盘（2026-11-22）。
-  · 外圈：青(#37E8FF)→蓝(#168BFF)→紫(#755BFF) 45° 渐变环；
-  · 内核：深海军蓝 #0B1526，让白色 F 标在浅色/深色主题下都清晰；
-  · <inset> 3dp：View 占 48dp（触点），视觉圆盘 42dp。
-  运行期 CircularMenu.refreshMenuPalette() 会按同一设计重绘（录制态换危险色）。
--->
-<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+<ripple xmlns:android="http://schemas.android.com/apk/res/android" android:color="#409FD5FD">
     <item>
+        <layer-list android:paddingMode="stack">
+            <item>
+                <shape android:shape="oval">
+                    <gradient android:angle="315"
+                        android:startColor="#C2ECF8"
+                        android:centerColor="#A2BDEB"
+                        android:endColor="#9189E2" />
+                </shape>
+            </item>
+            <item android:left="1.4dp" android:top="1.4dp" android:right="1.4dp" android:bottom="1.4dp">
+                <shape android:shape="oval">
+                    <gradient android:angle="315"
+                        android:startColor="#364258"
+                        android:centerColor="#222D40"
+                        android:endColor="#141A2B" />
+                </shape>
+            </item>
+        </layer-list>
+    </item>
+    <item android:id="@android:id/mask">
         <shape android:shape="oval">
-            <gradient android:angle="45"
-                android:startColor="#37E8FF"
-                android:centerColor="#168BFF"
-                android:endColor="#755BFF"
-                android:type="linear" />
+            <solid android:color="#FFFFFFFF" />
         </shape>
     </item>
-    <item android:left="2dp" android:top="2dp" android:right="2dp" android:bottom="2dp">
-        <shape android:shape="oval">
-            <solid android:color="#0B1526" />
-        </shape>
-    </item>
-</layer-list>
+</ripple>

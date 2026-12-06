@@ -72,6 +72,7 @@
     <string name="key_use_volume_control_record">key_use_volume_control_record</string>
     <string name="text_mobile_qq_not_installed">Not installed mobile QQ</string>
     <string name="text_edit">Edit</string>
+    <string name="text_preview_markdown">Preview Markdown</string>
     <string name="key_max_length_for_code_completion">key_max_length_for_code_completion</string>
     <string name="text_max_length_for_code_completion">Maximum file length of code complements</string>
     <string name="text_file_exists">The file exists</string>

@@ -104,10 +104,7 @@ public class SplashActivity extends BaseActivity {
             return;
         }
         mAlreadyEnterNextActivity = true;
-        // task-177「去掉 Miuix，统一 Flutter 界面」：唯一界面线，冷启动无条件直达 Flutter
-        // 玻璃界面，不再按开关回退 MainActivity/Miuix 主界面。
-        // 类名用字符串是为了让 main 源集不编译依赖只在 -PflutterPoc 调试源集里存在的
-        // GlassFlutterActivity；缺少 Flutter 源集的构建给明确提示，而不是回到 Miuix。
+        // The Flutter workspace is supplied by the Flutter-enabled source set.
         android.content.Intent next = new android.content.Intent().setClassName(this,
                 "com.jdkshen.aijspro.flutterpoc.GlassFlutterActivity");
         try {

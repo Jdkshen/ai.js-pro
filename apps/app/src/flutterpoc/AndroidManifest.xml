@@ -4,7 +4,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
           xmlns:tools="http://schemas.android.com/tools">
     <application>
-        <!-- 主入口：SplashActivity 依据 R.bool.flutter_main_entry 跳到本 Activity。 -->
+        <!-- Main Flutter workspace launched by SplashActivity. -->
         <activity
             android:name="com.jdkshen.aijspro.flutterpoc.GlassFlutterActivity"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density"

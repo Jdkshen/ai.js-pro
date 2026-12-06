@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Resources
 import android.graphics.Rect
+import android.os.Build
 import android.util.Log
 import androidx.annotation.Keep
 import android.view.accessibility.AccessibilityNodeInfo
@@ -84,6 +85,13 @@ class NodeInfo private constructor() {
     var focused: Boolean = false
     var visibleToUser: Boolean = false
     var indexInParent: Int = 0
+    var windowId: Int = -1
+    var reportedChildCount: Int = -1
+    var hintText: String? = null
+    var paneTitle: String? = null
+    var stateDescription: String? = null
+    var actionLabels: String? = null
+    var accessibilityDataSensitive: Boolean? = null
 
 
     constructor(resources: Resources?, node: UiObject, parent: NodeInfo?) : this() {
@@ -124,6 +132,14 @@ class NodeInfo private constructor() {
         node.getBoundsInParent(boundsInParent)
         bounds = boundsToString(boundsInScreen)
         indexInParent = node.indexInParent()
+        windowId = node.windowId
+        hintText = detailText(node.hintText)
+        paneTitle = detailText(node.paneTitle)
+        stateDescription = detailText(node.stateDescription)
+        actionLabels = describeActions(node)
+        if (Build.VERSION.SDK_INT >= 34) {
+            accessibilityDataSensitive = node.unwrap().isAccessibilityDataSensitive
+        }
     }
 
     private fun simplifyId(idResourceName: String?): String? {
@@ -181,6 +197,44 @@ class NodeInfo private constructor() {
     }
 
     companion object {
+        private const val MAX_DETAIL_LENGTH = 512
+        private const val MAX_ACTIONS = 24
+
+        private fun detailText(value: CharSequence?): String? =
+            value?.take(MAX_DETAIL_LENGTH)?.toString()?.takeIf { it.isNotBlank() }
+
+        private fun describeActions(node: UiObject): String? {
+            val actions = node.actionList
+            if (actions.isEmpty()) return null
+            val labels = actions.asSequence().take(MAX_ACTIONS).joinToString(" · ") { action ->
+                val label = action.label?.take(80)?.toString()?.takeIf { it.isNotBlank() } ?: when (action.id) {
+                    AccessibilityNodeInfo.ACTION_FOCUS -> "获取输入焦点"
+                    AccessibilityNodeInfo.ACTION_CLEAR_FOCUS -> "清除输入焦点"
+                    AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS -> "获取无障碍焦点"
+                    AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS -> "清除无障碍焦点"
+                    AccessibilityNodeInfo.ACTION_CLICK -> "点击"
+                    AccessibilityNodeInfo.ACTION_LONG_CLICK -> "长按"
+                    AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> "向前滚动"
+                    AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> "向后滚动"
+                    AccessibilityNodeInfo.ACTION_SET_TEXT -> "设置文本"
+                    AccessibilityNodeInfo.ACTION_SET_SELECTION -> "选择文本"
+                    AccessibilityNodeInfo.ACTION_EXPAND -> "展开"
+                    AccessibilityNodeInfo.ACTION_COLLAPSE -> "收起"
+                    AccessibilityNodeInfo.ACTION_DISMISS -> "关闭"
+                    android.R.id.accessibilityActionShowOnScreen -> "滚动到可见"
+                    android.R.id.accessibilityActionScrollToPosition -> "滚动到列表位置"
+                    android.R.id.accessibilityActionScrollUp -> "向上滚动"
+                    android.R.id.accessibilityActionScrollDown -> "向下滚动"
+                    android.R.id.accessibilityActionScrollLeft -> "向左滚动"
+                    android.R.id.accessibilityActionScrollRight -> "向右滚动"
+                    android.R.id.accessibilityActionSetProgress -> "设置进度"
+                    android.R.id.accessibilityActionContextClick -> "上下文点击"
+                    else -> "动作"
+                }
+                "$label (${action.id})"
+            }
+            return if (actions.size > MAX_ACTIONS) "$labels · …（共 ${actions.size} 项）" else labels
+        }
 
         @JvmStatic
         fun createSnapshot(): NodeInfo = NodeInfo()
@@ -268,6 +322,7 @@ class NodeInfo private constructor() {
                     Log.d("NodeInfo", "Invalid child count $childCount during capture")
                     continue
                 }
+                snapshot.reportedChildCount = childCount
                 // Providers can report corrupt or enormous child counts. Bound the queue against
                 // the shared node budget before requesting any child, rather than trusting it.
                 budget.checkChildCapacity(pending.size, childCount)

@@ -56,7 +56,7 @@ public class DocumentationActivity extends BaseActivity {
                 if (!DocumentationUrlPolicy.isExternalDocument(url)) { finish(); return; }
                 startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
             } catch (Throwable error) {
-                android.util.Log.w("MiuixRetired", "无法打开文档链接：" + url, error);
+                android.util.Log.w("DocumentationActivity", "无法打开文档链接：" + url, error);
             }
         }
         finish();

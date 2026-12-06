@@ -2,7 +2,10 @@ package com.jdkshen.aijspro.ui.floating.layoutinspector;
 
 import org.junit.Test;
 import com.google.gson.Gson;
+import com.stardust.view.accessibility.NodeInfo;
 import java.util.*;
+
+import static org.junit.Assert.*;
 
 public class LayoutSnapshotTest {
     private LayoutSnapshot.Document tree() {
@@ -17,6 +20,32 @@ public class LayoutSnapshotTest {
     }
     @Test public void acceptsFlatTreeAfterJsonRoundTrip() {
         LayoutSnapshot.validate(new Gson().fromJson(new Gson().toJson(tree()), LayoutSnapshot.Document.class));
+    }
+    @Test public void roundTripsInspectionDetailsThroughSnapshotProperties() {
+        NodeInfo original = NodeInfo.createSnapshot();
+        original.setWindowId(12);
+        original.setReportedChildCount(7);
+        original.setHintText("请输入");
+        original.setPaneTitle("开发者选项");
+        original.setStateDescription("开启");
+        original.setActionLabels("点击 (16)");
+        original.setAccessibilityDataSensitive(Boolean.TRUE);
+        original.setTruncated(true);
+        LayoutSnapshot.Document doc = tree();
+        doc.nodes.get(0).properties = NodeProperties.read(original);
+        LayoutSnapshot.Document decoded = new Gson().fromJson(new Gson().toJson(doc), LayoutSnapshot.Document.class);
+        LayoutSnapshot.validate(decoded);
+        NodeInfo restored = NodeInfo.createSnapshot();
+        NodeProperties.restore(restored, decoded.nodes.get(0).properties);
+
+        assertEquals(12, restored.getWindowId());
+        assertEquals(7, restored.getReportedChildCount());
+        assertEquals("请输入", restored.getHintText());
+        assertEquals("开发者选项", restored.getPaneTitle());
+        assertEquals("开启", restored.getStateDescription());
+        assertEquals("点击 (16)", restored.getActionLabels());
+        assertEquals(Boolean.TRUE, restored.getAccessibilityDataSensitive());
+        assertTrue(restored.getTruncated());
     }
     @Test(expected = IllegalArgumentException.class) public void rejectsCycle() {
         LayoutSnapshot.Document doc = tree(); doc.nodes.get(1).parent = 3; LayoutSnapshot.validate(doc);

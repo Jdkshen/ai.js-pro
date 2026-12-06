@@ -2,6 +2,8 @@
 <resources>
     <item name="rename" type="id"/>
     <item name="open_by_other_apps" type="id"/>
+    <item name="preview_markdown" type="id"/>
+    <item name="edit_markdown" type="id"/>
     <item name="create_shortcut" type="id"/>
     <item name="delete" type="id"/>
     <item name="package_name" type="id"/>

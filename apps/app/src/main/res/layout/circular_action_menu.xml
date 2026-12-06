@@ -1,80 +1,54 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  悬浮环形菜单（点悬浮球展开的那一圈按钮）。
+<com.jdkshen.aijspro.ui.floating.CircularActionMenu
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content"
+    app:cam_angle="165"
+    app:cam_radius="98.4dp">
 
-  CircularMenu 在首次创建和每次展开时，用 AppThemeRepository 当前 palette 更新底色和图标：
-    · 运行脚本 / 布局分析 / 更多 = 主色实心、高对比前景
-    · 录制 = 柔和危险色容器；录制中的主悬浮球改为危险色实心
-    · 运行 / 停止全部 = 同一按钮，运行后危险色实心，动作保持全进程停止
-  XML 背景是加载时的兜底；使用 framework tint，Service inflate 不依赖 AppCompat Factory。
--->
-<com.jdkshen.aijspro.ui.floating.CircularActionMenu xmlns:android="http://schemas.android.com/apk/res/android"
-                                                            xmlns:app="http://schemas.android.com/apk/res-auto"
-                                                            android:layout_width="wrap_content"
-                                                            android:layout_height="wrap_content"
-                                                            android:clickable="false"
-                                                            app:cam_angle="165"
-                                                            app:cam_radius="80dp">
-
-    <!--
-      尺寸 48dp = 推荐的最小可点区（原来 42dp，真机反馈「点起来不跟手」）；
-      视觉圆仍然是 42dp —— 靠 drawable 里的 <inset> 3dp 收进去，反馈改由 background 自带的 ripple 提供。
-      图标内容大小不变：48 - 2×11 = 26dp，与原来 42 - 2×8 一致。
-    -->
     <ImageView
-        android:id="@+id/floating_files"
-        android:contentDescription="@string/text_floating_file_manager"
+        android:id="@+id/floating_tasks"
         android:layout_width="48dp"
         android:layout_height="48dp"
-        android:layout_gravity="center"
         android:background="@drawable/circular_menu_item_primary"
-        android:padding="11dp"
-        android:src="@drawable/ic_folder_outline_24dp"
-        android:tint="?attr/colorOnPrimary"/>
+        android:contentDescription="@string/text_floating_tasks"
+        android:padding="12dp"
+        android:src="@drawable/ic_floating_tasks" />
 
     <ImageView
-        android:id="@+id/script_list"
-        android:contentDescription="@string/text_run_script"
+        android:id="@+id/floating_log"
         android:layout_width="48dp"
         android:layout_height="48dp"
-        android:layout_gravity="center"
         android:background="@drawable/circular_menu_item_primary"
-        android:padding="11dp"
-        android:src="@drawable/ic_pro_editor_play"
-        android:tint="?attr/colorOnPrimary"/>
+        android:contentDescription="@string/text_log"
+        android:padding="12dp"
+        android:src="@drawable/ic_floating_radial_log" />
 
     <ImageView
-        android:id="@+id/record"
-        android:contentDescription="@string/text_start_record"
+        android:id="@+id/floating_graphics"
         android:layout_width="48dp"
         android:layout_height="48dp"
-        android:layout_gravity="center"
-        android:background="@drawable/circular_menu_item_danger"
-        android:padding="11dp"
-        android:src="@drawable/ic_ali_record"
-        android:tint="?attr/colorOnError"/>
+        android:background="@drawable/circular_menu_item_primary"
+        android:contentDescription="@string/text_floating_graphics"
+        android:padding="12dp"
+        android:src="@drawable/ic_floating_graphics" />
 
     <ImageView
         android:id="@+id/layout_inspect"
-        android:contentDescription="@string/text_inspect_layout"
         android:layout_width="48dp"
         android:layout_height="48dp"
-        android:layout_gravity="center"
         android:background="@drawable/circular_menu_item_primary"
-        android:padding="11dp"
-        android:src="@drawable/ic_circular_menu_bounds"
-        android:tint="?attr/colorOnPrimary"/>
+        android:contentDescription="@string/text_inspect_layout"
+        android:padding="12dp"
+        android:src="@drawable/ic_floating_radial_layout" />
 
     <ImageView
-        android:id="@+id/settings"
-        android:contentDescription="@string/text_more"
+        android:id="@+id/floating_stop_all"
         android:layout_width="48dp"
         android:layout_height="48dp"
-        android:layout_gravity="center"
-        android:background="@drawable/circular_menu_item_primary"
-        android:padding="11dp"
-        android:src="@drawable/ic_circular_menu_settings"
-        android:tint="?attr/colorOnPrimary"/>
-
-
+        android:background="@drawable/circular_menu_item_stop"
+        android:contentDescription="@string/text_floating_stop_all"
+        android:padding="12dp"
+        android:src="@drawable/ic_floating_radial_stop" />
 </com.jdkshen.aijspro.ui.floating.CircularActionMenu>

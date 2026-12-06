@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.res.Resources;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.Looper;
 
 import androidx.appcompat.app.AppCompatActivity;
@@ -27,8 +28,11 @@ import com.stardust.autojs.engine.Node24JavaScriptEngine;
 import com.stardust.autojs.engine.QuickJsJavaScriptEngine;
 import com.stardust.autojs.engine.ScriptEngine;
 import com.stardust.autojs.engine.ScriptEngineManager;
+import com.stardust.autojs.rhino.debug.Debugger;
+import com.stardust.autojs.rhino.debug.RhinoUiDebugPause;
 import com.stardust.autojs.runtime.ScriptRuntime;
 import com.stardust.autojs.runtime.exception.ScriptException;
+import com.stardust.autojs.runtime.exception.ScriptInterruptedException;
 import com.stardust.autojs.script.ScriptSource;
 
 import org.mozilla.javascript.ContinuationPending;
@@ -49,12 +53,19 @@ public class ScriptExecuteActivity extends AppCompatActivity {
     private ScriptSource mScriptSource;
     private ActivityScriptExecution mScriptExecution;
     private ScriptRuntime mRuntime;
+    private Debugger mDebugger;
+    private boolean mDebugStopRequested;
 
 
     private EventEmitter mEventEmitter;
 
     public static ActivityScriptExecution execute(Context context, ScriptEngineManager manager, ScriptExecutionTask task) {
-        ActivityScriptExecution execution = new ActivityScriptExecution(manager, task);
+        return execute(context, manager, task, null);
+    }
+
+    public static ActivityScriptExecution execute(Context context, ScriptEngineManager manager,
+            ScriptExecutionTask task, Debugger debugger) {
+        ActivityScriptExecution execution = new ActivityScriptExecution(manager, task, debugger);
         String process = ScriptProcessIdentity.suffix(context);
         Class<? extends ScriptExecuteActivity> activityClass;
         if (":script".equals(process)) activityClass = ScriptExecuteActivity.class;
@@ -65,8 +76,27 @@ public class ScriptExecuteActivity extends AppCompatActivity {
                 .putExtra(EXTRA_EXECUTION_ID, execution.getId())
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 .addFlags(task.getConfig().getIntentFlags());
-        context.startActivity(i);
+        try {
+            if (debugger != null) debugger.attach(execution, false);
+            context.startActivity(i);
+        } catch (RuntimeException | Error failure) {
+            if (debugger != null) debugger.detach();
+            throw failure;
+        }
         return execution;
+    }
+
+    public static boolean isDebugExecution(ScriptExecution execution) {
+        return execution instanceof ActivityScriptExecution
+                && ((ActivityScriptExecution) execution).mDebugger != null;
+    }
+
+    public static boolean stopDebugExecution(ScriptExecution execution) {
+        if (!isDebugExecution(execution)) return false;
+        ActivityScriptExecution activityExecution = (ActivityScriptExecution) execution;
+        if (Looper.myLooper() == Looper.getMainLooper()) activityExecution.stopDebugExecution();
+        else new Handler(Looper.getMainLooper()).post(activityExecution::stopDebugExecution);
+        return true;
     }
 
     // FIXME: 2018/3/16 如果Activity被回收则得不到改进
@@ -84,6 +114,11 @@ public class ScriptExecuteActivity extends AppCompatActivity {
             return;
         }
         mScriptExecution = (ActivityScriptExecution) execution;
+        mDebugger = mScriptExecution.mDebugger;
+        if (mDebugger != null) {
+            mScriptExecution.mActivity = this;
+            mDebugger.bindUiHost(this, this::requestDebugStop);
+        }
         mScriptSource = mScriptExecution.getSource();
         mExecutionListener = mScriptExecution.getListener();
         try {
@@ -165,6 +200,10 @@ public class ScriptExecuteActivity extends AppCompatActivity {
             Log.d(LOG_TAG, "ignore exception after the activity was destroyed: " + e);
             return;
         }
+        if (mDebugger != null) {
+            finishDebug(e);
+            return;
+        }
         mExecutionListener.onException(mScriptExecution, e);
         super.finish();
     }
@@ -244,6 +283,10 @@ public class ScriptExecuteActivity extends AppCompatActivity {
         String message = error == null || error.getMessage() == null
                 ? "脚本无法在界面中启动" : error.getMessage();
         Log.w(LOG_TAG, "reject UI script: " + message, error);
+        if (mDebugger != null) {
+            finishDebug(error);
+            return;
+        }
         ScriptExecutionListener listener = mExecutionListener;
         ActivityScriptExecution execution = mScriptExecution;
         mScriptExecution = null;
@@ -265,6 +308,10 @@ public class ScriptExecuteActivity extends AppCompatActivity {
             return;
         }
         Throwable exception = mScriptEngine == null ? null : mScriptEngine.getUncaughtException();
+        if (mDebugger != null) {
+            finishDebug(exception);
+            return;
+        }
         if (exception != null) {
             onException(exception);
         } else {
@@ -276,7 +323,57 @@ public class ScriptExecuteActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (mDebugger != null && mDebugger.isUiPaused()) {
+            requestDebugStop();
+            mDebugger.runAfterUiPause(this::destroyExecution);
+            return;
+        }
+        destroyExecution();
+    }
+
+    private void requestDebugStop() {
+        if (mDebugStopRequested || mScriptExecution == null) return;
+        boolean alreadyStopping = isDebugStopRequested();
+        mDebugStopRequested = true;
+        try {
+            if (!alreadyStopping && mScriptEngine != null) mScriptEngine.forceStop();
+        } finally {
+            mDebugger.resume();
+            mDebugger.runAfterUiPause(this::finish);
+        }
+    }
+
+    private void finishDebug(Throwable error) {
+        if (mDebugger.isUiPaused()) {
+            requestDebugStop();
+            return;
+        }
+        try {
+            mScriptExecution.reportDebugResult(mResult, debugFailure(error));
+        } finally {
+            super.finish();
+        }
+    }
+
+    private Throwable debugFailure(Throwable failure) {
+        if (failure != null) return failure;
+        return isDebugStopRequested() ? new ScriptInterruptedException() : null;
+    }
+
+    private boolean isDebugStopRequested() {
+        return mDebugStopRequested || (mScriptEngine instanceof LoopBasedJavaScriptEngine
+                && ((LoopBasedJavaScriptEngine) mScriptEngine).isStopRequested());
+    }
+
+    private void destroyExecution() {
         Log.d(LOG_TAG, "onDestroy");
+        if (mDebugger != null && mScriptExecution != null) {
+            Throwable failure = mScriptEngine == null ? null : mScriptEngine.getUncaughtException();
+            mScriptExecution.reportDebugResult(mResult, debugFailure(failure));
+            mScriptExecution.mActivity = null;
+            mDebugger.clearUiHost(this);
+            mDebugger.detach();
+        }
         if (mScriptEngine != null) {
             Throwable failure = null;
             try {
@@ -414,9 +511,20 @@ public class ScriptExecuteActivity extends AppCompatActivity {
             // Node24 没有 ScriptRuntime/EventEmitter（task-59）：Activity 生命周期事件不派发。
             return;
         }
+        if (mDebugger != null && RhinoUiDebugPause.isPaused(mRuntime)) {
+            if ("pause".equals(event) || "resume".equals(event)) {
+                RhinoUiDebugPause.deferCallback(mRuntime, () -> emit(event));
+            }
+            return;
+        }
         try {
             mEventEmitter.emit(event, (Object[]) args);
         } catch (Exception e) {
+            if (mDebugger != null && mScriptExecution != null && isDebugStopRequested()
+                    && ScriptInterruptedException.causedByInterrupted(e)) {
+                finishDebug(e);
+                return;
+            }
             if (mRuntime == null) {
                 return;
             }
@@ -433,12 +541,40 @@ public class ScriptExecuteActivity extends AppCompatActivity {
 
     private static class ActivityScriptExecution extends ScriptExecution.AbstractScriptExecution {
 
-        private ScriptEngine mScriptEngine;
-        private ScriptEngineManager mScriptEngineManager;
+        private volatile ScriptEngine mScriptEngine;
+        private final ScriptEngineManager mScriptEngineManager;
+        private final Debugger mDebugger;
+        private ScriptExecuteActivity mActivity;
+        private boolean mDebugResultReported;
 
-        ActivityScriptExecution(ScriptEngineManager manager, ScriptExecutionTask task) {
+        ActivityScriptExecution(ScriptEngineManager manager, ScriptExecutionTask task, Debugger debugger) {
             super(task);
             mScriptEngineManager = manager;
+            mDebugger = debugger;
+        }
+
+        private void stopDebugExecution() {
+            if (mDebugResultReported) return;
+            if (mActivity != null) {
+                mActivity.requestDebugStop();
+            } else {
+                try {
+                    reportDebugResult(null, new ScriptInterruptedException());
+                } finally {
+                    mDebugger.detach();
+                }
+            }
+        }
+
+        private void reportDebugResult(Object result, Throwable failure) {
+            if (mDebugResultReported) return;
+            mDebugResultReported = true;
+            try {
+                if (failure == null) getListener().onSuccess(this, result);
+                else getListener().onException(this, failure);
+            } catch (RuntimeException error) {
+                Log.w(LOG_TAG, "report debug execution result failed", error);
+            }
         }
 
         @SuppressWarnings("unchecked")

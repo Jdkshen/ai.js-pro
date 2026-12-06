@@ -1,346 +1,459 @@
 package com.jdkshen.aijspro.ui.floating;
 
+import android.animation.ValueAnimator;
+import android.content.ComponentCallbacks;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
+import android.graphics.Insets;
+import android.graphics.PixelFormat;
+import android.graphics.Point;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.preference.PreferenceManager;
 import android.util.Log;
 import android.view.Gravity;
-import android.view.OrientationEventListener;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
+import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.view.WindowMetrics;
+import android.view.animation.DecelerateInterpolator;
 
+import com.jdkshen.aijspro.R;
+import com.jdkshen.aijspro.engine.NodeUiRenderService;
 import com.stardust.enhancedfloaty.FloatyService;
 import com.stardust.enhancedfloaty.FloatyWindow;
-import com.stardust.enhancedfloaty.WindowBridge;
-import com.stardust.util.ScreenMetrics;
 
-import com.jdkshen.aijspro.ui.floating.gesture.BounceDragGesture;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class CircularMenuWindow extends FloatyWindow {
-
     private static final String TAG = "CircularMenuWindow";
     private static final String KEY_POSITION_X = CircularMenuWindow.class.getName() + ".position.x";
     private static final String KEY_POSITION_Y = CircularMenuWindow.class.getName() + ".position.y";
+    private static final String KEY_DOCK_RIGHT = CircularMenuWindow.class.getName() + ".dockRight";
+    private static final long HIDE_DELAY_MS = 2000L;
+    private static final long HIDE_DURATION_MS = 300L;
+    private static final float HIDDEN_ALPHA = 0.55f;
+    private static volatile CircularMenuWindow nodeOverlayMenuOwner;
 
-    protected CircularMenuFloaty mFloaty;
-    protected CircularActionMenu mCircularActionMenu;
-    protected View mCircularActionView;
-    protected BounceDragGesture mDragGesture;
-    /** task-169：AI 球菜单是否展开（Node 浮窗在菜单展开期间必须让出触摸，否则叠在菜单上层会吞 ⏹）。 */
-    private static volatile boolean sNodeOverlayMenuExpanded;
+    private final Context context;
+    private final CircularMenuFloaty floaty;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Runnable hideWhenIdle = this::animateHide;
+    private final ComponentCallbacks displayChanges = new ComponentCallbacks() {
+        @Override public void onConfigurationChanged(Configuration configuration) {
+            main.post(CircularMenuWindow.this::repositionForDisplay);
+        }
 
-    protected OrientationAwareWindowBridge mActionViewWindowBridge;
-    protected WindowBridge mMenuWindowBridge;
-    protected WindowManager.LayoutParams mActionViewWindowLayoutParams;
-    protected WindowManager.LayoutParams mMenuWindowLayoutParams;
-    protected View.OnClickListener mActionViewOnClickListener;
-    protected float mKeepToSideHiddenWidthRadio;
-    protected float mActiveAlpha = 1.0F;
-    protected float mInactiveAlpha = 0.4F;
-    private Context mContext;
-    private OrientationEventListener mOrientationEventListener;
-    private boolean mTemporarilyHidden;
-    private boolean mClosed;
-    private Runnable mOnCloseListener;
+        @Override public void onLowMemory() { }
+    };
+    private View ball;
+    private CircularActionMenu menu;
+    private WindowManager.LayoutParams ballParams;
+    private WindowManager.LayoutParams menuParams;
+    private View.OnClickListener ballClick;
+    private Runnable onClose;
+    private ValueAnimator ballAnimator;
+    private int screenWidth;
+    private int safeTop;
+    private int safeBottom;
+    private int ballWidth;
+    private int ballHeight;
+    private int touchSlop;
+    private int toolHolds;
+    private int touchStartX;
+    private int touchStartY;
+    private float rawStartX;
+    private float rawStartY;
+    private boolean dockRight;
+    private boolean pressed;
+    private boolean dragging;
+    private boolean multiTouch;
+    private boolean temporarilyHidden;
+    private boolean callbacksRegistered;
+    private boolean closed;
 
     public CircularMenuWindow(Context context, CircularMenuFloaty floaty) {
-        mFloaty = floaty;
-        mContext = context;
+        this.context = context;
+        this.floaty = floaty;
     }
 
-    @Override
-    protected void onCreateWindow(Context context, WindowManager manager) {
-        mActionViewWindowLayoutParams = createWindowLayoutParams();
-        mMenuWindowLayoutParams = createWindowLayoutParams();
-        inflateWindowViews(context);
-        initWindowBridge();
-        initGestures();
-        setListeners();
-        setInitialState();
-        mOrientationEventListener = new OrientationEventListener(mContext) {
-            @Override
-            public void onOrientationChanged(int orientation) {
-                if (mActionViewWindowBridge.isOrientationChanged(mContext.getResources().getConfiguration().orientation)) {
-                    keepToSide();
-                }
-            }
-        };
-        if (mOrientationEventListener.canDetectOrientation()) {
-            mOrientationEventListener.enable();
-        }
-    }
+    @Override protected void onCreateWindow(Context service, WindowManager manager) {
+        if (closed) return;
+        updateDisplayBounds();
+        menu = floaty.inflateMenuItems(service, this);
+        ball = floaty.inflateActionView(service, this);
+        ball.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
+        ballWidth = Math.max(1, ball.getMeasuredWidth());
+        ballHeight = Math.max(1, ball.getMeasuredHeight());
+        touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
 
-    @Override
-    protected View onCreateView(Context context) {
-        return null;
-    }
+        menuParams = createParams(1, 1, false);
+        menuParams.setTitle("AI.js Pro radial menu");
+        menuParams.flags |= WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
+        ballParams = createParams(ballWidth, ballHeight, !temporarilyHidden);
+        ballParams.setTitle("AI.js Pro floating ball");
+        SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(context);
+        dockRight = preferences.getBoolean(KEY_DOCK_RIGHT,
+                preferences.getInt(KEY_POSITION_X, 0) > screenWidth / 2);
+        ballParams.x = dockX(false);
+        ballParams.y = clampBallY(preferences.getInt(KEY_POSITION_Y, (safeTop + safeBottom - ballHeight) / 2));
 
-    @Override
-    protected WindowManager.LayoutParams onCreateWindowLayoutParams() {
-        return null;
-    }
-
-    private void keepToSide() {
-        mDragGesture.keepToEdge();
-    }
-
-    private void setInitialState() {
-        SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(mContext);
-        int y = preferences.getInt(KEY_POSITION_Y, ScreenMetrics.getDeviceScreenHeight() / 2);
-        mActionViewWindowBridge.updatePosition(mActionViewWindowBridge.getX(), y);
-        keepToSide();
-    }
-
-    private void initGestures() {
-        mDragGesture = new BounceDragGesture(mActionViewWindowBridge, mCircularActionView);
-        mDragGesture.setKeepToSideHiddenWidthRadio(mKeepToSideHiddenWidthRadio);
-        mDragGesture.setPressedAlpha(mActiveAlpha);
-        mDragGesture.setUnpressedAlpha(mInactiveAlpha);
-        mDragGesture.setEnabled(!mTemporarilyHidden);
-    }
-
-    private void initWindowBridge() {
-        mActionViewWindowBridge = new OrientationAwareWindowBridge(mActionViewWindowLayoutParams, getWindowManager(), mCircularActionView, mContext);
-        mMenuWindowBridge = new WindowBridge.DefaultImpl(mMenuWindowLayoutParams, getWindowManager(), mCircularActionMenu);
-    }
-
-    public void setKeepToSideHiddenWidthRadio(float keepToSideHiddenWidthRadio) {
-        mKeepToSideHiddenWidthRadio = keepToSideHiddenWidthRadio;
-        if (mDragGesture != null) {
-            mDragGesture.setKeepToSideHiddenWidthRadio(mKeepToSideHiddenWidthRadio);
-        }
-    }
-
-    private WindowManager.LayoutParams createWindowLayoutParams() {
-        WindowManager.LayoutParams layoutParams = new WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
-                FloatyWindowManger.getWindowType(), 520, -3);
-        layoutParams.gravity = Gravity.LEFT | Gravity.TOP;
-        return layoutParams;
-    }
-
-    private void setListeners() {
-        setOnActionViewClickListener(v -> {
-            if (isExpanded()) {
-                collapse();
-            } else {
-                expand();
-            }
-
+        ball.setContentDescription(context.getString(R.string.text_floating_ball_menu));
+        ball.setVisibility(temporarilyHidden ? View.INVISIBLE : View.VISIBLE);
+        ball.setOnClickListener(this::onBallClick);
+        ball.setOnTouchListener(this::handleBallTouch);
+        menu.setTransitionListeners(() -> setTouchable(menu, menuParams, !temporarilyHidden), () -> {
+            setNodeOverlayMenuExpanded(false);
+            scheduleIdleHide();
         });
-        if (mActionViewOnClickListener != null) {
-            mDragGesture.setOnDraggedViewClickListener(mActionViewOnClickListener);
-        }
-
-        mCircularActionMenu.addOnStateChangeListener(new CircularActionMenu.OnStateChangeListenerAdapter() {
-            @Override
-            public void onExpanding(CircularActionMenu menu) {
-                sNodeOverlayMenuExpanded = true;
-                com.jdkshen.aijspro.engine.NodeUiRenderService.setOverlaysTouchable(mContext, false);
-                mDragGesture.setEnabled(false);
-                mCircularActionView.setAlpha(mActiveAlpha);
-                setMenuWindowTouchable(true);
-            }
-
-            public void onCollapsed(CircularActionMenu menu) {
-                sNodeOverlayMenuExpanded = false;
-                com.jdkshen.aijspro.engine.NodeUiRenderService.setOverlaysTouchable(mContext, true);
-                mDragGesture.setEnabled(!mTemporarilyHidden);
-                mCircularActionView.setAlpha(mInactiveAlpha);
-                setMenuWindowTouchable(false);
-            }
-
-            public void onExpanded(CircularActionMenu menu) {
-                mCircularActionView.setAlpha(mActiveAlpha);
-                setMenuWindowTouchable(true);
-            }
+        menu.setOnTouchListener((view, event) -> {
+            if (event.getActionMasked() == MotionEvent.ACTION_OUTSIDE) collapse();
+            return false;
         });
+
+        manager.addView(menu, menuParams);
+        manager.addView(ball, ballParams);
+        context.getApplicationContext().registerComponentCallbacks(displayChanges);
+        callbacksRegistered = true;
+        scheduleIdleHide();
+    }
+
+    @Override protected View onCreateView(Context context) { return null; }
+
+    @Override protected WindowManager.LayoutParams onCreateWindowLayoutParams() { return null; }
+
+    private WindowManager.LayoutParams createParams(int width, int height, boolean touchable) {
+        int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+        if (!touchable) flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        WindowManager.LayoutParams params = new WindowManager.LayoutParams(width, height,
+                FloatyWindowManger.getWindowType(), flags, PixelFormat.TRANSLUCENT);
+        params.gravity = Gravity.TOP | Gravity.LEFT;
+        if (Build.VERSION.SDK_INT >= 28) {
+            params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
+        if (Build.VERSION.SDK_INT >= 30) params.setFitInsetsTypes(0);
+        return params;
+    }
+
+    private void updateDisplayBounds() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowMetrics metrics = getWindowManager().getCurrentWindowMetrics();
+            Insets bars = metrics.getWindowInsets().getInsetsIgnoringVisibility(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            screenWidth = metrics.getBounds().width();
+            safeTop = bars.top;
+            safeBottom = Math.max(safeTop + 1, metrics.getBounds().height() - bars.bottom);
+        } else {
+            Point size = new Point();
+            getWindowManager().getDefaultDisplay().getRealSize(size);
+            screenWidth = size.x;
+            safeTop = androidDimension("status_bar_height");
+            safeBottom = Math.max(safeTop + 1, size.y - androidDimension("navigation_bar_height"));
+        }
+    }
+
+    private int androidDimension(String name) {
+        int id = context.getResources().getIdentifier(name, "dimen", "android");
+        return id == 0 ? 0 : context.getResources().getDimensionPixelSize(id);
+    }
+
+    private void repositionForDisplay() {
+        if (closed || ball == null) return;
+        cancelBallAnimation();
+        closeFanImmediately();
+        pressed = dragging = false;
+        ball.setPressed(false);
+        updateDisplayBounds();
+        updateBallPosition(dockX(false), clampBallY(ballParams.y));
+        ball.setAlpha(1f);
+        scheduleIdleHide();
     }
 
     public void setOnActionViewClickListener(View.OnClickListener listener) {
-        if (mDragGesture == null) {
-            mActionViewOnClickListener = listener;
-        } else {
-            mDragGesture.setOnDraggedViewClickListener(listener);
+        ballClick = listener;
+    }
+
+    private void onBallClick(View view) {
+        if (closed || temporarilyHidden) return;
+        revealBall();
+        if (ballClick != null) ballClick.onClick(view);
+        else if (isExpanded()) collapse();
+        else expand();
+        scheduleIdleHide();
+    }
+
+    private boolean handleBallTouch(View view, MotionEvent event) {
+        if (closed || temporarilyHidden) return false;
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                pressed = true;
+                dragging = false;
+                multiTouch = false;
+                view.setPressed(true);
+                main.removeCallbacks(hideWhenIdle);
+                cancelBallAnimation();
+                ball.setAlpha(1f);
+                touchStartX = visibleBallX(ballParams.x);
+                touchStartY = ballParams.y;
+                rawStartX = event.getRawX();
+                rawStartY = event.getRawY();
+                return true;
+            case MotionEvent.ACTION_MOVE:
+                if (!pressed || multiTouch) return true;
+                float dx = event.getRawX() - rawStartX;
+                float dy = event.getRawY() - rawStartY;
+                if (!dragging && (Math.abs(dx) > touchSlop || Math.abs(dy) > touchSlop)) {
+                    dragging = true;
+                    view.setPressed(false);
+                    closeFanImmediately();
+                }
+                if (dragging) {
+                    int x = visibleBallX(touchStartX + Math.round(dx));
+                    updateBallPosition(x, clampBallY(touchStartY + Math.round(dy)));
+                }
+                return true;
+            case MotionEvent.ACTION_UP:
+                boolean tap = pressed && !dragging && !multiTouch
+                        && event.getEventTime() - event.getDownTime() < ViewConfiguration.getLongPressTimeout();
+                finishTouch(view);
+                if (tap) view.performClick();
+                scheduleIdleHide();
+                return true;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                multiTouch = true;
+                return true;
+            case MotionEvent.ACTION_CANCEL:
+                finishTouch(view);
+                scheduleIdleHide();
+                return true;
+            default:
+                return true;
         }
+    }
+
+    private void finishTouch(View view) {
+        if (dragging) dockRight = ballParams.x + ballWidth / 2 >= screenWidth / 2;
+        pressed = dragging = false;
+        view.setPressed(false);
     }
 
     public void expand() {
-        if (mTemporarilyHidden) return;
-        setMenuPositionAtActionView();
-        if (mActionViewWindowBridge.getX() > mActionViewWindowBridge.getScreenWidth() / 2) {
-            mCircularActionMenu.expand(3);
-        } else {
-            mCircularActionMenu.expand(5);
-        }
-
-    }
-
-    public void setActiveAlpha(float activeAlpha) {
-        mActiveAlpha = activeAlpha;
-        if (mDragGesture != null) {
-            mDragGesture.setPressedAlpha(activeAlpha);
-        }
-
-    }
-
-    public void setInactiveAlpha(float inactiveAlpha) {
-        mInactiveAlpha = inactiveAlpha;
-        if (mDragGesture != null) {
-            mDragGesture.setUnpressedAlpha(mInactiveAlpha);
-        }
-
+        if (closed || temporarilyHidden || ball == null || menu.isExpanded()) return;
+        revealBall();
+        boolean inwardRight = ballParams.x + ballWidth / 2 < screenWidth / 2;
+        RadialMenuGeometry fan = RadialMenuGeometry.fit(screenWidth, safeTop, safeBottom,
+                ballParams.x + ballWidth / 2, ballParams.y + ballHeight / 2, inwardRight,
+                ballWidth, menu.getRadius(), menu.getArc(), menu.getChildCount());
+        menuParams.x = fan.left;
+        menuParams.y = fan.top;
+        menuParams.width = fan.width;
+        menuParams.height = fan.height;
+        updateLayout(menu, menuParams);
+        setNodeOverlayMenuExpanded(true);
+        menu.expand(fan, ballWidth);
     }
 
     public void collapse() {
-        setMenuPositionAtActionView();
-        mCircularActionMenu.collapse();
+        if (menu == null || !menu.isExpanded()) return;
+        setTouchable(menu, menuParams, false);
+        menu.collapse();
     }
 
-    public boolean isExpanded() {
-        return mCircularActionMenu.isExpanded();
-    }
+    public boolean isExpanded() { return menu != null && menu.isExpanded(); }
 
-    /** task-169：供 NodeUiBridgeService 判断当前是否应让出触摸。 */
-    public static boolean isNodeOverlayMenuExpanded() {
-        return sNodeOverlayMenuExpanded;
-    }
+    public static boolean isNodeOverlayMenuExpanded() { return nodeOverlayMenuOwner != null; }
 
-    private void setMenuPositionAtActionView() {
-        int y = mActionViewWindowBridge.getY() - mCircularActionMenu.getMeasuredHeight() / 2 + mCircularActionView.getMeasuredHeight() / 2;
-        int x;
-        if (mActionViewWindowBridge.getX() > mActionViewWindowBridge.getScreenWidth() / 2) {
-            x = mActionViewWindowBridge.getX() - mCircularActionMenu.getExpandedWidth() + mCircularActionView.getMeasuredWidth() / 2;
-        } else {
-            x = mActionViewWindowBridge.getX() - mCircularActionMenu.getExpandedWidth() + mCircularActionView.getMeasuredWidth();
+    private void setNodeOverlayMenuExpanded(boolean expanded) {
+        if (expanded) {
+            boolean wasOpen = nodeOverlayMenuOwner != null;
+            nodeOverlayMenuOwner = this;
+            if (!wasOpen) setNodeOverlaysTouchable(false);
+        } else if (nodeOverlayMenuOwner == this) {
+            nodeOverlayMenuOwner = null;
+            setNodeOverlaysTouchable(true);
         }
-
-        mMenuWindowBridge.updatePosition(x, y);
     }
 
-    private void inflateWindowViews(Context context) {
-        mCircularActionMenu = mFloaty.inflateMenuItems(context, this);
-        mCircularActionView = mFloaty.inflateActionView(context, this);
-        mCircularActionMenu.setVisibility(View.GONE);
-        mCircularActionView.setVisibility(mTemporarilyHidden ? View.GONE : View.VISIBLE);
-        // 参数别写反：菜单用菜单那份、球用球那份。两个桥对象各自持有自己的 LayoutParams，
-        // 而 setMenuWindowTouchable() 要改的正是菜单那一份。
-        setMenuWindowTouchable(false);   // 初始是收起态，窗口就不该吃触摸（参数存进去，addView 直接带上）
-        setActionWindowTouchable(!mTemporarilyHidden);
-        getWindowManager().addView(mCircularActionMenu, mMenuWindowLayoutParams);
-        getWindowManager().addView(mCircularActionView, mActionViewWindowLayoutParams);
+    private void setNodeOverlaysTouchable(boolean touchable) {
+        try {
+            NodeUiRenderService.setOverlaysTouchable(context, touchable);
+        } catch (SecurityException error) {
+            Log.w(TAG, "Could not update Node overlay touch state", error);
+        }
     }
 
     /**
-     * 菜单窗口是个 {@code 672×668} 的大矩形（环形菜单展开用）。收起后 View 虽然 GONE，
-     * **窗口矩形仍然吃触摸**，真机上的表现就是「悬浮窗挡住下面应用，点不到」和
-     * 「菜单关掉之后还要吞一会儿触摸」。收起时整窗 {@code FLAG_NOT_TOUCHABLE}、
-     * 展开时立刻恢复，触摸就能直接落到下层应用。
+     * Keeps the ball available while a tool is open. The returned release is safe to call
+     * from a dismiss listener, an asynchronous callback, or both.
      */
-    private void setMenuWindowTouchable(boolean touchable) {
-        setWindowTouchable(mMenuWindowLayoutParams, mCircularActionMenu, touchable && !mTemporarilyHidden);
+    public Runnable holdOpen() {
+        runOnMain(() -> {
+            if (closed) return;
+            toolHolds++;
+            revealBall();
+        });
+        AtomicBoolean released = new AtomicBoolean();
+        return () -> {
+            if (!released.compareAndSet(false, true)) return;
+            runOnMain(() -> {
+                if (closed) return;
+                toolHolds = Math.max(0, toolHolds - 1);
+                scheduleIdleHide();
+            });
+        };
     }
 
-    private void setActionWindowTouchable(boolean touchable) {
-        setWindowTouchable(mActionViewWindowLayoutParams, mCircularActionView, touchable);
+    private void runOnMain(Runnable operation) {
+        if (Looper.myLooper() == Looper.getMainLooper()) operation.run();
+        else main.post(operation);
     }
 
-    private void setWindowTouchable(WindowManager.LayoutParams params, View view, boolean touchable) {
-        if (params == null || view == null) {
-            return;
-        }
-        int notTouchable = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-        int flags = params.flags;
-        int newFlags = touchable ? (flags & ~notTouchable) : (flags | notTouchable);
-        if (newFlags == flags) {
-            return;
-        }
-        params.flags = newFlags;
-        if (view.isAttachedToWindow()) {
-            try {
-                getWindowManager().updateViewLayout(view, params);
-            } catch (IllegalArgumentException e) {
-                e.printStackTrace();
-            }
+    private boolean canHide() {
+        return ball != null && !closed && !temporarilyHidden && !pressed && toolHolds == 0
+                && !menu.isShowingFan();
+    }
+
+    private void scheduleIdleHide() {
+        main.removeCallbacks(hideWhenIdle);
+        if (canHide()) main.postDelayed(hideWhenIdle, HIDE_DELAY_MS);
+    }
+
+    private void revealBall() {
+        main.removeCallbacks(hideWhenIdle);
+        cancelBallAnimation();
+        if (ball == null || temporarilyHidden) return;
+        updateBallPosition(visibleBallX(ballParams.x), ballParams.y);
+        ball.setAlpha(1f);
+    }
+
+    private void animateHide() {
+        if (!canHide()) return;
+        cancelBallAnimation();
+        int start = ballParams.x;
+        int target = dockX(true);
+        float startAlpha = ball.getAlpha();
+        ballAnimator = ValueAnimator.ofFloat(0f, 1f);
+        ballAnimator.setDuration(HIDE_DURATION_MS);
+        ballAnimator.setInterpolator(new DecelerateInterpolator());
+        ballAnimator.addUpdateListener(animation -> {
+            float fraction = (float) animation.getAnimatedValue();
+            updateBallPosition(Math.round(start + (target - start) * fraction), ballParams.y);
+            ball.setAlpha(startAlpha + (HIDDEN_ALPHA - startAlpha) * fraction);
+        });
+        ballAnimator.start();
+    }
+
+    private void cancelBallAnimation() {
+        if (ballAnimator == null) return;
+        ballAnimator.removeAllUpdateListeners();
+        ballAnimator.cancel();
+        ballAnimator = null;
+    }
+
+    private int dockX(boolean hidden) {
+        return RadialMenuGeometry.dockX(screenWidth, ballWidth, dockRight, hidden);
+    }
+
+    private int visibleBallX(int x) {
+        return Math.max(0, Math.min(screenWidth - ballWidth, x));
+    }
+
+    private int clampBallY(int y) {
+        return Math.max(safeTop, Math.min(safeBottom - ballHeight, y));
+    }
+
+    private void updateBallPosition(int x, int y) {
+        if (ballParams.x == x && ballParams.y == y) return;
+        ballParams.x = x;
+        ballParams.y = y;
+        updateLayout(ball, ballParams);
+    }
+
+    private void setTouchable(View view, WindowManager.LayoutParams params, boolean touchable) {
+        int flag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        int flags = touchable ? params.flags & ~flag : params.flags | flag;
+        if (params.flags == flags) return;
+        params.flags = flags;
+        updateLayout(view, params);
+    }
+
+    private void updateLayout(View view, WindowManager.LayoutParams params) {
+        if (!view.isAttachedToWindow()) return;
+        try {
+            getWindowManager().updateViewLayout(view, params);
+        } catch (IllegalArgumentException error) {
+            Log.d(TAG, "Overlay was detached while updating layout", error);
         }
     }
 
-    /** Screenshot suppression keeps both windows attached and unable to intercept touches. */
+    private void closeFanImmediately() {
+        if (menu == null) return;
+        setTouchable(menu, menuParams, false);
+        menu.collapseImmediately();
+        setNodeOverlayMenuExpanded(false);
+    }
+
+    /** Keeps the windows attached while screenshots temporarily omit the menu. */
     public void setTemporarilyHidden(boolean hidden) {
-        if (mTemporarilyHidden == hidden) return;
-        mTemporarilyHidden = hidden;
-        if (mCircularActionView == null) return;
-        if (hidden) {
-            mDragGesture.cancel();
-            mCircularActionMenu.collapse();
+        if (closed || temporarilyHidden == hidden) return;
+        temporarilyHidden = hidden;
+        if (ball == null) return;
+        main.removeCallbacks(hideWhenIdle);
+        cancelBallAnimation();
+        pressed = dragging = false;
+        ball.setPressed(false);
+        closeFanImmediately();
+        ball.setVisibility(hidden ? View.INVISIBLE : View.VISIBLE);
+        setTouchable(ball, ballParams, !hidden);
+        if (!hidden) {
+            revealBall();
+            scheduleIdleHide();
         }
-        mDragGesture.setEnabled(!hidden);
-        mCircularActionMenu.setVisibility(View.GONE);
-        mCircularActionView.setVisibility(hidden ? View.GONE : View.VISIBLE);
-        setMenuWindowTouchable(false);
-        setActionWindowTouchable(!hidden);
     }
 
-    public void onServiceDestroy(FloatyService floatyService) {
-        close();
-    }
+    @Override public void onServiceDestroy(FloatyService service) { close(); }
 
-    public void setOnCloseListener(Runnable listener) {
-        mOnCloseListener = listener;
-    }
+    public void setOnCloseListener(Runnable listener) { onClose = listener; }
 
-    public void close() {
-        if (mClosed) return;
-        mClosed = true;
-        try {
-            SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(mContext);
-            preferences.edit()
-                    .putInt(KEY_POSITION_X, mActionViewWindowBridge.getX())
-                    .putInt(KEY_POSITION_Y, mActionViewWindowBridge.getY())
-                    .apply();
-            mDragGesture.cancel();
-            mOrientationEventListener.disable();
-        } catch (Exception e) {
-            Log.w(TAG, "close: saving state failed", e);
+    @Override public void close() {
+        if (closed) return;
+        closed = true;
+        main.removeCallbacksAndMessages(null);
+        cancelBallAnimation();
+        closeFanImmediately();
+        if (callbacksRegistered) {
+            context.getApplicationContext().unregisterComponentCallbacks(displayChanges);
+            callbacksRegistered = false;
         }
-        // 三步**各自独立**移除：以前它们串在同一个 try 里，只要第一步抛异常（例如菜单还没
-        // inflate/attach 时 removeView 会抛 IllegalArgumentException），后面两步就都不执行，
-        // 悬浮球留在屏幕上——用户看到的就是「悬浮窗关不掉」。
-        removeViewSafely(mCircularActionMenu);
-        removeViewSafely(mCircularActionView);
-        try {
-            FloatyService.removeWindow(this);
-        } catch (Exception e) {
-            Log.w(TAG, "close: FloatyService.removeWindow failed", e);
-        }
-        if (mOnCloseListener != null) {
+        removeViewSafely(menu);
+        removeViewSafely(ball);
+        FloatyService.removeWindow(this);
+        if (ballParams != null) {
             try {
-                mOnCloseListener.run();
-            } catch (Exception e) {
-                Log.w(TAG, "close: onClose listener failed", e);
+                PreferenceManager.getDefaultSharedPreferences(context).edit()
+                        .putInt(KEY_POSITION_X, ballParams.x)
+                        .putInt(KEY_POSITION_Y, ballParams.y)
+                        .putBoolean(KEY_DOCK_RIGHT, dockRight)
+                        .apply();
+            } catch (RuntimeException error) {
+                Log.w(TAG, "Could not save floating ball position", error);
             }
         }
+        if (onClose != null) onClose.run();
     }
 
-    /** 安全移除一个悬浮窗子视图：未 attach/父为空/重复移除都不算失败，也不再中断后续清理。 */
     private void removeViewSafely(View view) {
-        if (view == null) {
-            return;
-        }
+        if (view == null || view.getParent() == null) return;
         try {
-            if (view.getParent() != null || view.isAttachedToWindow()) {
-                getWindowManager().removeView(view);
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "removeView failed, fallback to immediate", e);
-            try {
-                if (view.getParent() != null) {
-                    getWindowManager().removeViewImmediate(view);
-                }
-            } catch (Exception ignored) {
-                Log.w(TAG, "removeViewImmediate also failed", ignored);
-            }
+            getWindowManager().removeViewImmediate(view);
+        } catch (IllegalArgumentException error) {
+            Log.d(TAG, "Overlay already detached", error);
         }
     }
-
 }

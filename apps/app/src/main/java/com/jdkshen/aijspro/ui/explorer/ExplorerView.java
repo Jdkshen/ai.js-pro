@@ -58,6 +58,7 @@ import com.jdkshen.aijspro.model.script.ScriptFile;
 import com.jdkshen.aijspro.model.script.Scripts;
 import com.jdkshen.aijspro.tool.Observers;
 import com.jdkshen.aijspro.ui.project.BuildActivity;
+import com.jdkshen.aijspro.ui.common.FileOpenRouter;
 import com.jdkshen.aijspro.ui.common.ScriptLoopDialog;
 import com.jdkshen.aijspro.ui.common.ScriptOperations;
 import com.jdkshen.aijspro.ui.viewmodel.ExplorerItemList;
@@ -69,6 +70,7 @@ import org.greenrobot.eventbus.Subscribe;
 
 import java.text.SimpleDateFormat;
 import java.io.File;
+import java.io.IOException;
 import java.util.Date;
 import java.util.Locale;
 import java.util.Stack;
@@ -130,6 +132,8 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
     private boolean mFloatingFileManager;
     private String mPreparedProjectPath;
     private Map<String, FloatingRow> mFloatingRows = Collections.emptyMap();
+    private ExplorerItemList mFloatingDirectoryItems;
+    private String mFloatingQuery = "";
     private final Runnable mFloatingReload = this::reload;
     private LinearLayout mFloatingStatus;
     private TextView mFloatingStatusTitle, mFloatingStatusDetail;
@@ -146,6 +150,18 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
 
     public void setFloatingFileManager(boolean manageFiles) {
         mFloatingFileManager = manageFiles;
+    }
+
+    /** Filter the current floating directory snapshot without reading from disk again. */
+    public void setFloatingQuery(String query) {
+        String normalized = query.trim().toLowerCase(Locale.ROOT);
+        if (!mFloatingFileManager || mFloatingQuery.equals(normalized)) return;
+        mFloatingQuery = normalized;
+        if (mFloatingDirectoryItems == null || mDisplayedPageState != mCurrentPageState || isRefreshing()) return;
+        mExplorerItemList = filterFloatingDirectory(mFloatingDirectoryItems);
+        mExplorerAdapter.notifyDataSetChanged();
+        mExplorerItemListView.scrollToPosition(0);
+        updateFloatingStatus(mFloatingDirectoryItems);
     }
     private final SimpleDateFormat mItemTimestampFormat =
             new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault());
@@ -206,11 +222,8 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
         mPreparedProjectPath = null;
         if (!mFloatingPresentation && mCurrentPageState.page instanceof ExplorerProjectPage) {
             mProjectToolbar.setProject(currentPageState.page.toScriptFile());
-            // Project actions are exposed from the fixed category bar in the Miuix layout.
-            mProjectToolbar.setVisibility(GONE);
-        } else {
-            mProjectToolbar.setVisibility(GONE);
         }
+        mProjectToolbar.setVisibility(GONE);
     }
 
     private void saveScrollPosition() {
@@ -434,6 +447,13 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
         body.addView(mFloatingStatus, new FrameLayout.LayoutParams(-1, -1));
         mFloatingStatus.setVisibility(GONE);
         mExplorerItemListView.setPadding(0, fdp(4), 0, fdp(8));
+        mExplorerItemListView.setItemAnimator(null);
+        View category = mPinnedCategoryHolder.itemView;
+        LinearLayout.LayoutParams categoryLayout = (LinearLayout.LayoutParams) category.getLayoutParams();
+        categoryLayout.setMarginStart(fdp(8));
+        categoryLayout.setMarginEnd(fdp(8));
+        categoryLayout.bottomMargin = fdp(2);
+        category.findViewById(R.id.title_container).setPaddingRelative(fdp(12), 0, 0, 0);
         mPinnedCategoryHolder.mGoBack.setContentDescription("返回上级目录");
         mPinnedCategoryHolder.mSort.setContentDescription("排序方式");
         mPinnedCategoryHolder.mSortOrder.setContentDescription("切换升降序");
@@ -450,6 +470,28 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
         mFloatingStatusDetail.setText(detail);
         mFloatingRetry.setVisibility(retry ? VISIBLE : GONE);
         mFloatingStatus.setVisibility(VISIBLE);
+    }
+
+    private ExplorerItemList filterFloatingDirectory(ExplorerItemList directory) {
+        if (mFloatingQuery.isEmpty()) return directory;
+        ExplorerItemList matching = directory.cloneConfig();
+        for (int i = 0; i < directory.groupCount(); i++) {
+            ExplorerItem item = directory.getItemGroup(i);
+            FloatingRow row = mFloatingRows.get(item.getPath());
+            if (row != null && row.searchName.contains(mFloatingQuery)) matching.add(item);
+        }
+        for (int i = 0; i < directory.itemCount(); i++) {
+            ExplorerItem item = directory.getItem(i);
+            FloatingRow row = mFloatingRows.get(item.getPath());
+            if (row != null && row.searchName.contains(mFloatingQuery)) matching.add(item);
+        }
+        return matching;
+    }
+
+    private void updateFloatingStatus(ExplorerItemList directory) {
+        if (directory.count() == 0) floatingStatus("此文件夹为空", mCurrentPageState.page.getPath(), false);
+        else if (mExplorerItemList.count() == 0) floatingStatus("没有匹配的文件", "可修改关键词或关闭搜索", false);
+        else mFloatingStatus.setVisibility(GONE);
     }
 
     public void setFilter(Function<ExplorerItem, Boolean> filter) {
@@ -478,9 +520,8 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
         boolean dark = com.jdkshen.aijspro.theme.AppThemeRepository.get(getContext()).isDark();
         AppThemePalette palette = FloatingUiStyle.palette(getContext());
         if (mFloatingPresentation) {
-            setBackgroundColor(palette.popupBackground);
-            mProjectToolbar.setCardBackgroundColor(palette.surfaceSecondary);
-            mFloatingStatus.setBackgroundColor(palette.popupBackground);
+            setBackgroundColor(android.graphics.Color.TRANSPARENT);
+            mFloatingStatus.setBackground(FloatingUiStyle.surface(getContext(), palette.surfaceSecondary, 12));
             mFloatingStatusTitle.setTextColor(palette.textPrimary);
             mFloatingStatusDetail.setTextColor(palette.textSecondary);
             mFloatingRetry.setTextColor(FloatingUiStyle.accentText(palette));
@@ -508,7 +549,10 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
         AppThemePalette palette = FloatingUiStyle.palette(getContext());
         int primary = mFloatingPresentation ? palette.textPrimary : dark ? 0xFFE6E6E6 : 0xFF212121;
         int secondary = mFloatingPresentation ? palette.textSecondary : dark ? 0xFFBDBDBD : 0xFF616161;
-        if (category) row.setBackgroundColor(mFloatingPresentation ? palette.surfaceSecondary : dark ? 0xFF1C1B1F : 0xFFFFFFFF);
+        if (category && mFloatingPresentation) {
+            row.setBackground(FloatingUiStyle.surface(getContext(), palette.surfaceSecondary, 12));
+            row.setClipToOutline(true);
+        } else if (category) row.setBackgroundColor(dark ? 0xFF1C1B1F : 0xFFFFFFFF);
         int[] textIds = {R.id.name, R.id.title, R.id.desc};
         for (int id : textIds) {
             TextView text = row.findViewById(id);
@@ -603,17 +647,14 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(loaded -> {
                     if (generation != mLoadGeneration || pageState != mCurrentPageState) return;
-                    ExplorerItemList list = loaded.items;
-                    mExplorerItemList = list;
                     mFloatingRows = loaded.rows;
+                    mFloatingDirectoryItems = mFloatingPresentation ? loaded.items : null;
+                    mExplorerItemList = mFloatingPresentation ? filterFloatingDirectory(loaded.items) : loaded.items;
                     mDisplayedPageState = pageState;
                     mExplorerAdapter.notifyDataSetChanged();
                     mPinnedCategoryHolder.bind(true, 0);
                     setRefreshing(false);
-                    if (mFloatingPresentation) {
-                        if (list.count() == 0) floatingStatus("此文件夹为空", pageState.page.getPath(), false);
-                        else mFloatingStatus.setVisibility(GONE);
-                    }
+                    if (mFloatingPresentation) updateFloatingStatus(loaded.items);
                     int scrollY = mCurrentPageState.scrollY;
                     Log.d(LOG_TAG, "loadItemList done, restore scrollY=" + scrollY);
                     // Queue the exact row AND pixel offset for the next layout. A delayed second
@@ -751,13 +792,17 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
         return performExplorerAction(item.getItemId());
     }
 
-    /** Shared action bridge used by the Miuix menu and the legacy PopupMenu fallback. */
-    public boolean performExplorerActionFromMiuix(int itemId) {
-        return performExplorerAction(itemId);
-    }
-
-    private boolean performExplorerAction(int itemId) {
+    public boolean performExplorerAction(int itemId) {
         switch (itemId) {
+            case R.id.preview_markdown:
+                if (FileOpenRouter.previewMarkdown(getContext(), mSelectedItem)) notifyOperated();
+                break;
+            case R.id.edit_markdown:
+                if (FileOpenRouter.editMarkdown(getContext(), mSelectedItem)) notifyOperated();
+                break;
+            case R.id.floating_file_edit:
+                openFloatingEditor(mSelectedItem);
+                break;
             case R.id.rename:
                 new ScriptOperations(getContext(), this, getCurrentPage())
                         .rename((ExplorerFileItem) mSelectedItem)
@@ -848,33 +893,14 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
                 }, Observers.toastMessage());
     }
 
-    private boolean showMiuixActionMenu(int[] ids, String[] labels, String title) {
-        if (mFloatingPresentation && mFloatingMenuPresenter != null)
-            return mFloatingMenuPresenter.show(ids, labels, title);
-        try {
-            Class<?> host = Class.forName("com.jdkshen.aijspro.ui.explorer.MiuixExplorerMenuHost");
-            host.getMethod("show", ExplorerView.class, int[].class, String[].class, String.class)
-                    .invoke(null, this, ids, labels, title);
-            return true;
-        } catch (ClassNotFoundException ignored) {
-            return false;
-        } catch (Exception e) {
-            Log.w(LOG_TAG, "Unable to show Miuix explorer menu", e);
-            return false;
-        }
+    private boolean showFloatingActionMenu(int[] ids, String[] labels, String title) {
+        return mFloatingPresentation && mFloatingMenuPresenter != null
+                && mFloatingMenuPresenter.show(ids, labels, title);
     }
 
     private void showProjectActions() {
         prepareCurrentProject();
-        try {
-            Class<?> host = Class.forName("com.jdkshen.aijspro.ui.explorer.MiuixProjectMenuHost");
-            host.getMethod("show", ExplorerView.class).invoke(null, this);
-        } catch (ClassNotFoundException ignored) {
-            mProjectToolbar.edit();
-        } catch (Exception e) {
-            Log.w(LOG_TAG, "Unable to show Miuix project menu", e);
-            mProjectToolbar.edit();
-        }
+        mProjectToolbar.edit();
     }
 
     private void prepareCurrentProject() {
@@ -885,15 +911,6 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
             mPreparedProjectPath = path;
         }
     }
-
-    public void runCurrentProjectFromMiuix() { prepareCurrentProject(); mProjectToolbar.run(); }
-    public void buildCurrentProjectFromMiuix() { prepareCurrentProject(); mProjectToolbar.build(); }
-    public void syncCurrentProjectFromMiuix() {
-        onRefresh();
-        android.widget.Toast.makeText(getContext(), "项目已同步", android.widget.Toast.LENGTH_SHORT).show();
-    }
-    public void editCurrentProjectFromMiuix() { prepareCurrentProject(); mProjectToolbar.edit(); }
-    public void shareCurrentProjectFromMiuix() { shareItem(getCurrentDirectory()); }
 
     private void shareItem(ScriptFile file) {
         Context context = getContext();
@@ -1045,19 +1062,21 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
     }
 
     private static final class FloatingRow {
-        final String name, description;
+        final String name, searchName, description;
         final boolean directory, project, editable, runnable;
         final FloatingExplorerFilePolicy.Icon icon;
 
         FloatingRow(ExplorerItem item, SimpleDateFormat dates) {
             name = ExplorerViewHelper.getDisplayName(item);
+            searchName = name.toLowerCase(Locale.ROOT);
             directory = item instanceof ExplorerPage;
             project = item instanceof ExplorerProjectPage;
             editable = !directory && FloatingExplorerFilePolicy.editable(name);
             runnable = project || (!directory && FloatingExplorerFilePolicy.runnable(name));
             long modified = item.lastModified();
-            description = FloatingExplorerFilePolicy.description(name, directory,
-                    directory ? 0 : item.getSize(), modified > 0 ? dates.format(new Date(modified)) : "");
+            String date = modified > 0 ? dates.format(new Date(modified)) : "";
+            description = directory ? (project ? "项目" : "文件夹") + (date.isEmpty() ? "" : " · " + date)
+                    : FloatingExplorerFilePolicy.description(name, false, item.getSize(), date);
             icon = FloatingExplorerFilePolicy.icon(name, directory, project);
         }
     }
@@ -1135,6 +1154,13 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
             actions.add(R.id.reset_all);
             labels.add(getResources().getString(R.string.text_reset_all_samples));
         } else {
+            if (!directory && mFloatingFileManager && MarkdownPreviewActivity.supports(item.getName())) {
+                addMarkdownActions(actions, labels);
+            } else if (!directory && mFloatingFileManager && FloatingExplorerFilePolicy.runnable(item.getName())
+                    && FloatingExplorerFilePolicy.editable(item.getName())) {
+                actions.add(R.id.floating_file_edit);
+                labels.add(getResources().getString(R.string.text_edit));
+            }
             if (!directory && FloatingExplorerFilePolicy.runnable(item.getName())) {
                 // These two legacy operations still create ScriptFile sources directly.
                 // Do not send mjs/XML/uppercase names into the recorded-script fallback.
@@ -1162,9 +1188,38 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
                 actions.add(R.id.reset); labels.add(getResources().getString(R.string.text_reset_to_initial_content));
             }
         }
+        showFileActionMenu(item, anchor, actions, labels);
+    }
+
+    private void openFloatingEditor(ExplorerItem item) {
+        if (item == null || !FloatingExplorerFilePolicy.editable(item.getName())) return;
+        if (MarkdownPreviewActivity.supports(item.getName())) {
+            if (FileOpenRouter.editMarkdown(getContext(), item)) notifyOperated();
+            return;
+        }
+        Intent intent = com.jdkshen.aijspro.ui.editor.ProCodeEditorActivity.intent(getContext(), new File(item.getPath()));
+        if (!(getContext() instanceof Activity)) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            getContext().startActivity(intent);
+            notifyOperated();
+        } catch (RuntimeException error) {
+            Log.w(LOG_TAG, "Unable to open floating editor", error);
+            android.widget.Toast.makeText(getContext(), "无法打开编辑器", android.widget.Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void addMarkdownActions(ArrayList<Integer> actions, ArrayList<String> labels) {
+        actions.add(R.id.preview_markdown);
+        labels.add(getResources().getString(R.string.text_preview_markdown));
+        actions.add(R.id.edit_markdown);
+        labels.add(getResources().getString(R.string.text_edit));
+    }
+
+    private void showFileActionMenu(ExplorerItem item, View anchor, ArrayList<Integer> actions,
+                                    ArrayList<String> labels) {
         int[] ids = new int[actions.size()];
         for (int i = 0; i < ids.length; i++) ids[i] = actions.get(i);
-        if (showMiuixActionMenu(ids, labels.toArray(new String[0]), ExplorerViewHelper.getDisplayName(item))) return;
+        if (showFloatingActionMenu(ids, labels.toArray(new String[0]), ExplorerViewHelper.getDisplayName(item))) return;
         PopupMenu menu = new PopupMenu(getContext(), anchor);
         for (int i = 0; i < ids.length; i++) menu.getMenu().add(0, ids[i], i, labels.get(i));
         menu.setOnMenuItemClickListener(ExplorerView.this);
@@ -1172,12 +1227,11 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
     }
 
     private class FloatingRowViewHolder extends BindableViewHolder<ExplorerItem> {
-        private final TextView name, description, badge;
+        private final TextView name, description;
         private final ImageView icon, edit, run, more;
         private final View iconContainer;
         private final GradientDrawable iconBackground = new GradientDrawable();
         private final GradientDrawable rowBackground = new GradientDrawable();
-        private final GradientDrawable badgeBackground = new GradientDrawable();
         private ExplorerItem item;
         private FloatingRow row;
         private AppThemePalette appliedPalette;
@@ -1187,17 +1241,14 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
             super(view);
             name = view.findViewById(R.id.name);
             description = view.findViewById(R.id.desc);
-            badge = view.findViewById(R.id.floating_project_badge);
             iconContainer = view.findViewById(R.id.floating_file_icon_container);
             icon = view.findViewById(R.id.icon);
             edit = view.findViewById(R.id.floating_file_edit);
             run = view.findViewById(R.id.run);
             more = view.findViewById(R.id.more);
             iconBackground.setCornerRadius(fdp(12));
-            rowBackground.setCornerRadius(fdp(15));
-            badgeBackground.setCornerRadius(fdp(6));
+            rowBackground.setCornerRadius(fdp(12));
             iconContainer.setBackground(iconBackground);
-            badge.setBackground(badgeBackground);
             view.setOnClickListener(ignored -> open());
             edit.setOnClickListener(ignored -> edit());
             run.setOnClickListener(ignored -> runFloatingItem(item));
@@ -1210,9 +1261,7 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
             if (row == null) return; // Rows and their immutable metadata are published together.
             name.setText(row.name);
             description.setText(row.description);
-            name.setTypeface(null, row.project ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
-            badge.setVisibility(row.project ? VISIBLE : GONE);
-            edit.setVisibility(row.editable ? VISIBLE : GONE);
+            edit.setVisibility(row.editable && (!mFloatingFileManager || !row.runnable) ? VISIBLE : GONE);
             run.setVisibility(row.runnable ? VISIBLE : GONE);
             int iconResource = floatingIcon(row.icon);
             if (appliedIcon != iconResource) {
@@ -1227,15 +1276,11 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
                 appliedPalette = palette;
                 name.setTextColor(palette.textPrimary);
                 description.setTextColor(palette.textSecondary);
-                int accent = FloatingUiStyle.accentText(palette);
-                badge.setTextColor(accent);
-                badgeBackground.setColor(ColorUtils.setAlphaComponent(palette.accent, 20));
                 for (ImageView action : new ImageView[]{edit, run, more}) {
                     action.setImageTintList(android.content.res.ColorStateList.valueOf(palette.textSecondary));
                     action.setBackground(FloatingUiStyle.actionBackground(getContext(), android.graphics.Color.TRANSPARENT, 12));
                 }
                 run.setImageTintList(android.content.res.ColorStateList.valueOf(palette.accent));
-                run.setBackground(FloatingUiStyle.actionBackground(getContext(), ColorUtils.setAlphaComponent(palette.accent, 20), 12));
                 viewBackground(palette);
             }
             int tint;
@@ -1250,15 +1295,7 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
             iconBackground.setColor(ColorUtils.compositeColors(ColorUtils.setAlphaComponent(tint, palette.isDark ? 31 : 18), FloatingUiStyle.workspaceSurface(palette.isDark)));
             iconBackground.setStroke(fdp(1), ColorUtils.setAlphaComponent(tint, 33));
             boolean highlighted = mPendingHighlightPath != null && samePath(mPendingHighlightPath, item.getPath());
-            rowBackground.setColor(highlighted ? palette.accentMuted : row.project
-                    ? ColorUtils.setAlphaComponent(palette.accent, 9) : android.graphics.Color.TRANSPARENT);
-            rowBackground.setStroke(fdp(1), row.project ? ColorUtils.setAlphaComponent(palette.accent, 38) : android.graphics.Color.TRANSPARENT);
-            RecyclerView.LayoutParams layout = (RecyclerView.LayoutParams) itemView.getLayoutParams();
-            int horizontal = fdp(row.project ? 12 : 6), vertical = fdp(row.project ? 4 : 0);
-            if (layout.leftMargin != horizontal || layout.topMargin != vertical) {
-                layout.setMargins(horizontal, vertical, horizontal, vertical);
-                itemView.setLayoutParams(layout);
-            }
+            rowBackground.setColor(highlighted ? palette.accentMuted : palette.surfaceSecondary);
         }
 
         private void viewBackground(AppThemePalette palette) {
@@ -1271,6 +1308,10 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
             if (row.directory) { enterDirectChildPage((ExplorerPage) item); return; }
             saveScrollPosition();
             mSelectedItem = item;
+            if (mFloatingFileManager && MarkdownPreviewActivity.supports(item.getName())) {
+                performExplorerAction(R.id.preview_markdown);
+                return;
+            }
             if (mFloatingFileManager && row.editable) {
                 if (mOnItemClickListener != null) mOnItemClickListener.onItemClick(itemView, item);
             } else if (row.runnable) {
@@ -1281,7 +1322,17 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
                     return;
                 }
             } else if (mFloatingFileManager) {
-                Scripts.INSTANCE.openByOtherApps(item.toScriptFile());
+                if (ImagePreviewActivity.supports(item.getName())) {
+                    try {
+                        ImagePreviewActivity.open(getContext(), new File(item.getPath()));
+                    } catch (IOException | android.content.ActivityNotFoundException error) {
+                        android.widget.Toast.makeText(getContext(), "无法预览图片：" + error.getMessage(),
+                                android.widget.Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                } else {
+                    Scripts.INSTANCE.openByOtherApps(item.toScriptFile());
+                }
             } else {
                 android.widget.Toast.makeText(getContext(), "此文件不能直接运行，请从文件管理打开", android.widget.Toast.LENGTH_SHORT).show();
                 return;
@@ -1292,10 +1343,7 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
         private void edit() {
             if (row == null || !row.editable) return;
             mSelectedItem = item;
-            Intent intent = com.jdkshen.aijspro.ui.editor.ProCodeEditorActivity.intent(getContext(), new File(item.getPath()));
-            if (!(getContext() instanceof Activity)) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            getContext().startActivity(intent);
-            notifyOperated();
+            openFloatingEditor(item);
         }
     }
 
@@ -1364,6 +1412,9 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
             mSelectedItem = mExplorerItem;
             java.util.ArrayList<Integer> actionIds = new java.util.ArrayList<>();
             java.util.ArrayList<String> labels = new java.util.ArrayList<>();
+            boolean markdown = mExplorer == Explorers.workspace()
+                    && MarkdownPreviewActivity.supports(mExplorerItem.getName());
+            if (markdown) addMarkdownActions(actionIds, labels);
             if (mExplorerItem.isExecutable()) {
                 addAction(actionIds, labels, R.id.run_repeatedly, R.string.text_run_repeatedly);
                 addAction(actionIds, labels, R.id.timed_task, R.string.text_timed_task);
@@ -1377,9 +1428,13 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
             if (mExplorerItem instanceof ExplorerSampleItem) {
                 addAction(actionIds, labels, R.id.reset, R.string.text_reset_to_initial_content);
             }
+            if (markdown) {
+                showFileActionMenu(mExplorerItem, mOptions, actionIds, labels);
+                return;
+            }
             int[] ids = new int[actionIds.size()];
             for (int i = 0; i < ids.length; i++) ids[i] = actionIds.get(i);
-            if (showMiuixActionMenu(ids, labels.toArray(new String[0]),
+            if (showFloatingActionMenu(ids, labels.toArray(new String[0]),
                     ExplorerViewHelper.getDisplayName(mExplorerItem).toString())) return;
             PopupMenu popupMenu = new PopupMenu(getContext(), mOptions);
             popupMenu.inflate(R.menu.menu_script_options);
@@ -1467,7 +1522,7 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
                 // 示例文件夹：只给「重置所有示例」，避免改名/删除把内置示例目录弄丢
                 int[] sampleIds = {R.id.reset_all};
                 String[] sampleLabels = {getResources().getString(R.string.text_reset_all_samples)};
-                if (showMiuixActionMenu(sampleIds, sampleLabels,
+                if (showFloatingActionMenu(sampleIds, sampleLabels,
                         ExplorerViewHelper.getDisplayName(mExplorerPage).toString())) return;
                 PopupMenu sampleMenu = new PopupMenu(getContext(), mOptions);
                 sampleMenu.inflate(R.menu.menu_dir_options);
@@ -1486,7 +1541,7 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
             String[] labels = project
                     ? new String[]{rename, delete, getResources().getString(R.string.text_share_project)}
                     : new String[]{rename, delete};
-            if (showMiuixActionMenu(ids, labels,
+            if (showFloatingActionMenu(ids, labels,
                     ExplorerViewHelper.getDisplayName(mExplorerPage).toString())) return;
             PopupMenu popupMenu = new PopupMenu(getContext(), mOptions);
             popupMenu.inflate(R.menu.menu_dir_options);
@@ -1575,7 +1630,7 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
                     getResources().getString(R.string.text_type),
                     getResources().getString(R.string.text_size)
             };
-            if (showMiuixActionMenu(ids, labels,
+            if (showFloatingActionMenu(ids, labels,
                     getResources().getString(R.string.text_sort))) return;
             PopupMenu popupMenu = new PopupMenu(getContext(), mSort);
             popupMenu.inflate(R.menu.menu_sort_options);

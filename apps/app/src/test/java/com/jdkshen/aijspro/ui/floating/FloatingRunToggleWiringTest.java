@@ -12,15 +12,17 @@ public class FloatingRunToggleWiringTest {
         return new String(Files.readAllBytes(Paths.get(path)), StandardCharsets.UTF_8);
     }
 
-    @Test public void circularMenuHasOneToggleWithLiveStateAndOwnedPollingLifetime() throws Exception {
+    @Test public void circularMenuUsesFiveActionsAndRetainsTheRealScriptLauncher() throws Exception {
         String menu = source("src/main/java/com/jdkshen/aijspro/ui/floating/CircularMenu.java");
         String layout = source("src/main/res/layout/circular_action_menu.xml");
-        assertTrue(menu.contains("R.id.script_list, CircularMenu.this::toggleScript"));
-        assertFalse(layout.contains("@+id/stop_all_scripts"));
-        assertTrue(menu.contains("HostScripts.runningNotificationTasks()"));
-        assertTrue(menu.contains("HostScripts.stopAllScripts(mContext)"));
-        assertTrue(menu.contains("displayedStop != mRunState.stopAction()"));
-        assertTrue(menu.contains("mRunHandler.removeCallbacks(mRunStatusTick)"));
+        assertEquals(5, layout.split("<ImageView", -1).length - 1);
+        assertTrue(menu.contains("R.id.floating_tasks, CircularMenu.this::showTasks"));
+        assertTrue(menu.contains("R.id.floating_log, CircularMenu.this::showLog"));
+        assertTrue(menu.contains("R.id.floating_graphics, CircularMenu.this::showGraphics"));
+        assertTrue(menu.contains("R.id.layout_inspect, CircularMenu.this::inspectLayout"));
+        assertTrue(menu.contains("R.id.floating_stop_all, CircularMenu.this::stopAllScripts"));
+        assertTrue(menu.contains("FloatingTaskPanel.stopAll(mContext)"));
+        assertTrue(menu.contains("}, this::showFileManager)"));
         assertTrue(menu.contains("accepted = HostScripts.runScript(mContext, item.getPath())"));
         assertTrue(menu.contains("if (!accepted)"));
         assertTrue(menu.contains("mRunState.startFailed()"));
@@ -38,7 +40,7 @@ public class FloatingRunToggleWiringTest {
         assertTrue(bar.contains("displayedStop != runState.stopAction()"));
         assertTrue(bar.contains("scriptFile == null || !scriptFile.isFile()"));
         assertEquals(2, bar.split("runState\\.launchReturned\\(isRunning\\(\\)\\)", -1).length - 1);
-        assertTrue(bar.contains("chip.setColor(stop ? 0xFFD32F2F"));
+        assertTrue(bar.contains("stop ? colors.danger : colors.accentMuted"));
         assertFalse(bar.contains("if (execution != null) {\r\n            return true;"));
         assertTrue(bar.indexOf("runState.update(running, now)") < bar.indexOf("if (status != null)"));
     }

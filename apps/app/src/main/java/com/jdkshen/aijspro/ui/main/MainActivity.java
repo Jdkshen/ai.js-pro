@@ -78,7 +78,6 @@ public class MainActivity extends BaseActivity implements OnActivityResultDelega
     ViewPager mViewPager;
 
     FloatingActionButton mFab;
-    View mMiuixFab;
 
     TabLayout mTabLayout;
 
@@ -118,7 +117,7 @@ public class MainActivity extends BaseActivity implements OnActivityResultDelega
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        // POC：旧的 Miuix 主页不再作为默认入口，直接进入 Flutter 玻璃界面。
+        // Forward compatible native entry points to the Flutter workspace.
         if (savedInstanceState == null && isGlassFlutterPocAvailable()) {
             startActivity(new android.content.Intent()
                     .setClassName(this, "com.jdkshen.aijspro.flutterpoc.GlassFlutterActivity"));
@@ -134,8 +133,6 @@ public class MainActivity extends BaseActivity implements OnActivityResultDelega
         setContentView(R.layout.activity_main);
         bindViews();
         setUpViews();
-        // task-177：Miuix 顶部导航/FAB 宿主已从构建排除，主界面保留原生 Toolbar + FAB 作为
-        // 历史兜底（Flutter 才是唯一入口，正常不会被走到）。
         // Match the familiar AI.js Pro startup flow: scripts are the primary
         // workspace. The service dashboard remains available from the drawer.
         showPage(0);
@@ -244,11 +241,6 @@ public class MainActivity extends BaseActivity implements OnActivityResultDelega
         });
     }
 
-    /** task-177：Miuix 顶部导航宿主已从构建排除，历史主界面直接使用原生 Toolbar。 */
-    private void installMiuixNavigationIfNeeded() {
-        // no-op：保留方法名给历史调用点/子类，不再安装 Compose 导航。
-    }
-
     private void applyMainNavigationTheme() {
         if (mTabLayout == null) return;
         boolean dark = com.jdkshen.aijspro.theme.AppThemeRepository.get(this).isDark();
@@ -275,9 +267,7 @@ public class MainActivity extends BaseActivity implements OnActivityResultDelega
     @Override
     public void onConfigurationChanged(android.content.res.Configuration configuration) {
         super.onConfigurationChanged(configuration);
-        // AppCompat can call this directly without ViewRoot dispatching uiMode to
-        // ComposeView. Keep Compose's LocalConfiguration current when opting out
-        // of Activity recreation (especially manual-light -> follow-system-dark).
+        // Apply uiMode to the native view hierarchy when AppCompat keeps this Activity alive.
         getWindow().getDecorView().dispatchConfigurationChanged(configuration);
         applyMainNavigationTheme();
         if (mPagerAdapter != null) {
@@ -288,145 +278,9 @@ public class MainActivity extends BaseActivity implements OnActivityResultDelega
         }
     }
 
-    /** task-177：Miuix FAB 宿主已从构建排除，mMiuixFab 保持 null（各处已有空判断）。 */
-    private void installMiuixFabIfNeeded() {
-        mMiuixFab = null;
-    }
-
-    public void performMainFabClickFromMiuix() {
-        mFab.performClick();
-    }
-
-    /** True only on the file page: there the Miuix FAB opens the create menu. */
-    public boolean isCurrentPageCreateMenu() {
-        Fragment fragment = mPagerAdapter == null ? null
-                : mPagerAdapter.getStoredFragment(mViewPager.getCurrentItem());
-        return fragment instanceof MyScriptListFragment;
-    }
-
-    public void updateMiuixFabVisibility(ViewPagerFragment fragment) {
-        if (mMiuixFab == null) {
-            return;
-        }
-        boolean visible = fragment != null && fragment.isShown() && !fragment.isFabRotationGone();
-        mMiuixFab.setVisibility(visible ? View.VISIBLE : View.GONE);
-        // 各页可自定义 FAB 图标（管理页 = ✕ 停止全部，其余 = ☰）；切页时顺便收起新建菜单，避免跨页残留。
-        int icon = fragment != null ? fragment.getFabIconRes() : R.drawable.ic_menu;
-        try {
-            Class<?> host = Class.forName("com.jdkshen.aijspro.ui.main.MiuixMainFabHost");
-            host.getMethod("updateFabIconRes", int.class).invoke(null, icon);
-            host.getMethod("collapseFabMenu").invoke(null);
-        } catch (Throwable ignored) {
-        }
-    }
-
-    /**
-     * 文件列表滚动时收起 Miuix FAB、停下再恢复。
-     * Compose 的 Miuix FAB 不在 CoordinatorLayout 里，不会随列表滚动自动隐藏。
-     */
     public void onMainListScrollStateChanged(boolean scrolling) {
-        if (mMiuixFab != null) {
-            mMiuixFab.animate().cancel();
-            if (scrolling) {
-                mMiuixFab.animate()
-                        .alpha(0f).scaleX(0.85f).scaleY(0.85f)
-                        .setDuration(140)
-                        .withEndAction(() -> {
-                            if (mMiuixFab != null) {
-                                mMiuixFab.setVisibility(View.INVISIBLE);
-                            }
-                        })
-                        .start();
-            } else {
-                mMiuixFab.setVisibility(View.VISIBLE);
-                mMiuixFab.animate()
-                        .alpha(1f).scaleX(1f).scaleY(1f)
-                        .setDuration(160)
-                        .start();
-            }
-        }
         if (mFab != null) {
-            // 普通版仍用原 Material FAB；hide/show 幂等，重复调用无害。
             if (scrolling) mFab.hide(); else mFab.show();
-        }
-    }
-
-    public void performMainCreateActionFromMiuix(int position) {
-        Fragment fragment = mPagerAdapter == null ? null
-                : mPagerAdapter.getStoredFragment(mViewPager.getCurrentItem());
-        if (fragment instanceof MyScriptListFragment) {
-            ((MyScriptListFragment) fragment).onClick(null, position);
-        }
-    }
-
-    public void openMainDrawerFromMiuix() {
-        mDrawerLayout.openDrawer(GravityCompat.START);
-    }
-
-    public void openLogFromMiuix() {
-        startActivity(new Intent(this, LogActivity.class));
-    }
-
-    public void openDocumentationFromMiuix() {
-        startActivity(new Intent(this, DocumentationActivity.class));
-    }
-
-    public void submitSearchFromMiuix(String query) {
-        submitQuery(query == null || query.trim().isEmpty() ? null : query.trim());
-    }
-
-    /** Returns true when the visible page owns and has opened its own search UI. */
-    public boolean openCurrentPageSearchFromMiuix() {
-        if (mPagerAdapter == null || mViewPager == null) return false;
-        Fragment fragment = mPagerAdapter.getStoredFragment(mViewPager.getCurrentItem());
-        if (!(fragment instanceof MainPageSearchHandler)) return false;
-        ((MainPageSearchHandler) fragment).openPageSearch();
-        return true;
-    }
-
-    /** Return from search to the file page and reveal the selected file or directory. */
-    public void revealScriptFileFromMiuix(String path) {
-        if (path == null || path.trim().isEmpty()) return;
-        hideKeyboardFromMiuixSearch();
-        showPage(0);
-        revealScriptFileInCurrentFragment(path, true);
-    }
-
-    private void hideKeyboardFromMiuixSearch() {
-        android.view.inputmethod.InputMethodManager keyboard =
-                (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-        if (keyboard != null) {
-            keyboard.hideSoftInputFromWindow(getWindow().getDecorView().getWindowToken(), 0);
-        }
-    }
-
-    private void revealScriptFileInCurrentFragment(String path, boolean retry) {
-        Fragment fragment = mPagerAdapter == null ? null : mPagerAdapter.getStoredFragment(0);
-        if (fragment instanceof MyScriptListFragment
-                && ((MyScriptListFragment) fragment).revealFileFromSearch(path)) {
-            return;
-        }
-        if (retry && mViewPager != null) {
-            mViewPager.postDelayed(() -> revealScriptFileInCurrentFragment(path, false), 120);
-        }
-    }
-
-    /** 资源页「打开文件夹」：切到文件页并**进入**该目录。 */
-    public void openScriptFolderFromMiuix(String path) {
-        if (path == null || path.trim().isEmpty()) return;
-        hideKeyboardFromMiuixSearch();
-        showPage(0);
-        openDirectoryInCurrentFragment(path, true);
-    }
-
-    private void openDirectoryInCurrentFragment(String path, boolean retry) {
-        Fragment fragment = mPagerAdapter == null ? null : mPagerAdapter.getStoredFragment(0);
-        if (fragment instanceof MyScriptListFragment
-                && ((MyScriptListFragment) fragment).openDirectoryFromSearch(path)) {
-            return;
-        }
-        if (retry && mViewPager != null) {
-            mViewPager.postDelayed(() -> openDirectoryInCurrentFragment(path, false), 120);
         }
     }
 
@@ -478,7 +332,6 @@ public class MainActivity extends BaseActivity implements OnActivityResultDelega
     }
 
     private ViewPagerFragment createManageFragment() {
-        // task-177：Miuix 管理页已从构建排除，历史主界面用原生任务管理页。
         return new TaskManagerFragment();
     }
 
@@ -509,17 +362,14 @@ public class MainActivity extends BaseActivity implements OnActivityResultDelega
     }
 
     private ViewPagerFragment createTutorialFragment() {
-        // task-177：Miuix 示例页已从构建排除，历史主界面用原生文档页。
         return new DocsFragment();
     }
 
     private ViewPagerFragment createMarketFragment() {
-        // task-177：Miuix 插件市场页已从构建排除，历史主界面用原生市场页。
         return new MarketFragment();
     }
 
     private ViewPagerFragment createCommunityFragment() {
-        // task-177：Miuix 资源页已从构建排除，历史主界面用原生社区页。
         return new CommunityFragment();
     }
 
@@ -530,7 +380,6 @@ public class MainActivity extends BaseActivity implements OnActivityResultDelega
         mViewPager.setVisibility(View.VISIBLE);
         mTabLayout.setVisibility(View.VISIBLE);
         mFab.setVisibility(View.VISIBLE);
-        if (mMiuixFab != null) mMiuixFab.setVisibility(position == 0 ? View.VISIBLE : View.GONE);
         mViewPager.setCurrentItem(position);
         Toolbar toolbar = findViewById(R.id.toolbar);
         toolbar.setTitle(R.string.app_name);
@@ -545,7 +394,6 @@ public class MainActivity extends BaseActivity implements OnActivityResultDelega
         if (mViewPager != null) mViewPager.setVisibility(View.GONE);
         if (mTabLayout != null) mTabLayout.setVisibility(View.GONE);
         if (mFab != null) mFab.setVisibility(View.GONE);
-        if (mMiuixFab != null) mMiuixFab.setVisibility(View.GONE);
         Toolbar toolbar = findViewById(R.id.toolbar);
         if (toolbar != null) toolbar.setTitle(R.string.app_name);
         updateHomeMenuState();
@@ -558,9 +406,6 @@ public class MainActivity extends BaseActivity implements OnActivityResultDelega
 
             @Override
             public void onPageSelected(int position) {
-                if (mMiuixFab != null) {
-                    mMiuixFab.setVisibility(position == 0 ? View.VISIBLE : View.GONE);
-                }
                 Fragment fragment = mPagerAdapter.getStoredFragment(position);
                 if (fragment == null)
                     return;

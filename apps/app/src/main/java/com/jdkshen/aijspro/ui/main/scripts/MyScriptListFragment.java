@@ -54,12 +54,6 @@ public class MyScriptListFragment extends ViewPagerFragment implements FloatingA
 
     private static final String TAG = "MyScriptListFragment";
 
-    /**
-     * 历史「S2 实验开关」的偏好键（task-177 去 Miuix 后列表统一用原生 `ExplorerView`）。
-     * 键名保留，避免旧版共享偏好/回退脚本读取时找不到键；新构建不再读它。
-     */
-    public static final String PREF_MIUIX_FILE_LIST = "aijspro.experimental.miuix_file_list";
-
     public MyScriptListFragment() {
         super(0);
     }
@@ -83,7 +77,6 @@ public class MyScriptListFragment extends ViewPagerFragment implements FloatingA
     @NonNull
     @Override
     public View onCreateView(@NonNull LayoutInflater inflater, ViewGroup container, Bundle savedInstanceState) {
-        // task-177：Miuix 文件列表宿主已从构建排除，历史主界面统一用原生 ExplorerView。
         View view = inflater.inflate(R.layout.fragment_my_script_list, container, false);
         mExplorerView = view.findViewById(R.id.script_file_list);
         setUpViews();
@@ -98,7 +91,7 @@ public class MyScriptListFragment extends ViewPagerFragment implements FloatingA
         ExplorerDirPage storageRoot = ExplorerDirPage.createRoot(storageDirectory.getPath());
         ExplorerDirPage scriptDirectory = new ExplorerDirPage(Pref.getScriptDirPath(), storageRoot);
         mExplorerView.setExplorer(Explorers.workspace(), storageRoot, scriptDirectory);
-        // 滚动时收起主界面悬浮按钮（Miuix FAB 不在 CoordinatorLayout 里，需要手动联动）。
+        // 滚动时收起主界面悬浮按钮。
         mExplorerView.setOnScrollStateChangedCallback(scrolling -> {
             if (getActivity() instanceof MainActivity) {
                 ((MainActivity) getActivity()).onMainListScrollStateChanged(scrolling);
@@ -177,16 +170,6 @@ public class MyScriptListFragment extends ViewPagerFragment implements FloatingA
         if (mFloatingActionMenu != null && mFloatingActionMenu.isExpanded()) {
             mFloatingActionMenu.collapse();
         }
-    }
-
-    /** 搜索浮层选中文件/目录后回到列表并定位（task-177：只剩原生 ExplorerView 一条路径）。 */
-    public boolean revealFileFromSearch(String path) {
-        return mExplorerView != null && mExplorerView.revealFile(path);
-    }
-
-    /** 资源页「打开文件夹」：进入该目录本身（不是只高亮它所在的行）。 */
-    public boolean openDirectoryFromSearch(String path) {
-        return mExplorerView != null && mExplorerView.openDirectory(path);
     }
 
     @Subscribe

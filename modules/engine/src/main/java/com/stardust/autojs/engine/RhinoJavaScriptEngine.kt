@@ -5,7 +5,7 @@ import android.view.View
 import com.stardust.autojs.core.ui.ViewExtras
 import com.stardust.autojs.engine.module.AssetAndUrlModuleSourceProvider
 import com.stardust.autojs.engine.module.PathAwareRequire
-import com.stardust.autojs.engine.module.TemplateLiteralModuleSourceProvider
+import com.stardust.autojs.engine.module.RhinoModuleScriptProvider
 import com.stardust.autojs.execution.ExecutionConfig
 import com.stardust.autojs.project.ScriptConfig
 import com.stardust.autojs.rhino.AijsNativeJavaClass
@@ -14,6 +14,7 @@ import com.stardust.autojs.rhino.PreferIntJavaObject
 import com.stardust.autojs.rhino.ReflectiveMethodObject
 import com.stardust.autojs.rhino.RhinoAndroidHelper
 import com.stardust.autojs.rhino.TopLevelScope
+import com.stardust.autojs.rhino.debug.Dim
 import com.stardust.autojs.overlay.OverlayRegistry
 import com.stardust.autojs.runtime.ScriptRuntime
 import com.stardust.autojs.script.CompiledJavaScriptSource
@@ -21,7 +22,6 @@ import com.stardust.autojs.script.JavaScriptSource
 import com.stardust.automator.UiObjectCollection
 import com.stardust.pio.UncheckedIOException
 import org.mozilla.javascript.*
-import org.mozilla.javascript.commonjs.module.provider.SoftCachingModuleScriptProvider
 import java.io.File
 import java.io.IOException
 import java.io.InputStreamReader
@@ -42,8 +42,10 @@ open class RhinoJavaScriptEngine(private val mAndroidContext: android.content.Co
 
     val context: Context
     private val mScriptable: TopLevelScope
-    lateinit var thread: Thread
+    @Volatile lateinit var thread: Thread
         private set
+
+    fun getThreadOrNull(): Thread? = if (::thread.isInitialized) thread else null
 
     private val initScript: Script
         get() {
@@ -84,28 +86,32 @@ open class RhinoJavaScriptEngine(private val mAndroidContext: android.content.Co
             applyRequireRootFor(source)
             return executeCompiledScript(source)
         }
-        var reader = source.nonNullScriptReader
         try {
-            reader = preprocess(reader)
-            // 先读完整份源码再编译：Rhino 只报「illegal character」不说原因，
-            // 编译失败时要回头看一眼源码才能给出「是反引号，加 // @engine quickjs」这种提示。
-            val text = reader.readText()
-            val preparedText = if ((source.executionMode and JavaScriptSource.EXECUTION_MODE_UI) != 0) {
-                UI_RESOURCE_PRELUDE + "\n" + text
-            } else {
-                text
-            }
-            val script = try {
-                context.compileReader(StringReader(preparedText), source.toString(), 1, null)
-            } catch (e: RhinoException) {
-                throw EngineSyntaxHint.decorate(e, text)
-            }
+            val text = source.nonNullScriptReader.use { it.readText() }
+            val uiMode = (source.executionMode and JavaScriptSource.EXECUTION_MODE_UI) != 0
+            val debugUi = uiMode && getTag(Dim.TAG) != null
+            val prelude = if (uiMode && !debugUi) UI_RESOURCE_PRELUDE + "\n" else ""
+            val script = RhinoSourceCompiler.compile(context, mAndroidContext, text, source.toString(), prelude).script
             applyRequireRootFor(source)
+            if (debugUi) runUiResourcePrelude()
             return runScript(script)
         } catch (e: IOException) {
             throw UncheckedIOException(e)
         }
 
+    }
+
+    /** Keep the UI bootstrap out of the entry's source coordinates and step sequence. */
+    private fun runUiResourcePrelude() {
+        val debugger = context.debugger
+        val debuggerData = context.debuggerContextData
+        context.setDebugger(null, null)
+        try {
+            context.compileString(UI_RESOURCE_PRELUDE, "<ui-resources>", 1, null)
+                .exec(context, mScriptable)
+        } finally {
+            context.setDebugger(debugger, debuggerData)
+        }
     }
 
     /**
@@ -144,7 +150,7 @@ open class RhinoJavaScriptEngine(private val mAndroidContext: android.content.Co
      * "Cannot capture continuation from JavaScript code not called directly by executeScriptWithContinuations"。
      */
     private fun runScript(script: Script): Any? {
-        return try {
+        val result = try {
             context.executeScriptWithContinuations(script, mScriptable)
         } catch (e: IllegalArgumentException) {
             if (e.message?.startsWith("Script argument was not a script") == true) {
@@ -153,6 +159,8 @@ open class RhinoJavaScriptEngine(private val mAndroidContext: android.content.Co
                 throw e
             }
         }
+        context.processMicrotasks()
+        return result
     }
 
     /**
@@ -199,7 +207,7 @@ open class RhinoJavaScriptEngine(private val mAndroidContext: android.content.Co
     override fun forceStop() {
         executionLifecycle().requestStop()
         executionLifecycle().cancelling()
-        val target = if (::thread.isInitialized) thread else null
+        val target = getThreadOrNull()
         Log.d(LOG_TAG, "forceStop: cancel Thread: $target")
         stopSignal.request(target, android.os.Looper.getMainLooper().thread)
     }
@@ -217,6 +225,9 @@ open class RhinoJavaScriptEngine(private val mAndroidContext: android.content.Co
     override fun init() {
         thread = Thread.currentThread()
         runtime?.setEngineId(id)
+        if (getTag(Dim.TAG) != null && getTag("activity") != null) {
+            com.stardust.autojs.rhino.RhinoJavaCallbacks.associateUiDebugEngine(mScriptable, this)
+        }
         ScriptableObject.putProperty(mScriptable, "__engine__", this)
         initRequireBuilder(context, mScriptable)
         try {
@@ -231,12 +242,12 @@ open class RhinoJavaScriptEngine(private val mAndroidContext: android.content.Co
     }
 
     internal fun initRequireBuilder(context: Context, scope: Scriptable) {
-        val provider = TemplateLiteralModuleSourceProvider(
+        val provider = RhinoModuleScriptProvider(
                 AssetAndUrlModuleSourceProvider(mAndroidContext, MODULES_PATH,
-                        listOf<URI>(File("/").toURI())))
+                        listOf<URI>(File("/").toURI())), mAndroidContext)
         // 留住实例：作用域不是 ModuleScope 时 Rhino 原生 require 不解析相对 ID，
         // 需要我们在每次执行前把「脚本自身目录」写进去（`.4` 报错的最后一层兜底）。
-        installedRequire = PathAwareRequire(context, scope, SoftCachingModuleScriptProvider(provider))
+        installedRequire = PathAwareRequire(context, scope, provider)
                 .also { it.install(scope) }
     }
 

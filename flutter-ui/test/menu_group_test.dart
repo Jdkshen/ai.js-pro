@@ -1,28 +1,122 @@
-import 'dart:io';
+import 'dart:convert';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-/// task-153（R3-1/R3-2）源码钉：文件/项目 ⋮ 菜单分组 + 分隔线 + 危险组（红、最后）+ 底部留白。
+import '../lib/app_theme.dart';
+import '../lib/bridge.dart';
+import '../lib/glass.dart';
+import '../lib/main.dart';
+
 void main() {
-  test('R3：菜单分组与危险操作置底', () {
-    final src = File('lib/browser.dart').readAsStringSync();
+  testWidgets('project actions stay grouped and scroll above the safe area', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 520);
+    tester.view.padding = const FakeViewPadding(bottom: 24);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetPadding);
 
-    // R3-1：至少两条分隔线（项目/文件/详情/危险 分组）
-    final dividers = RegExp(r'const Divider\(height: 1\)').allMatches(src).length;
-    expect(dividers >= 3, isTrue, reason: '分组分隔线不足：' + dividers.toString());
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockDecodedMessageHandler<String>(LocalBridge.channel, (
+      message,
+    ) async {
+      final request = jsonDecode(message!) as Map;
+      final data = switch (request['method']) {
+        'list' => [
+          {
+            'name': 'demo-project',
+            'path': '/scripts/demo-project',
+            'directory': true,
+            'project': true,
+            'size': 0,
+            'modified': 0,
+          },
+        ],
+        'fileClipboard' => {'paths': []},
+        _ => {},
+      };
+      return jsonEncode({'ok': true, 'data': data});
+    });
+    addTearDown(
+      () => messenger.setMockDecodedMessageHandler<String>(
+        LocalBridge.channel,
+        null,
+      ),
+    );
 
-    // 危险组：红色 + 在「复制路径/文件详情」之后
-    final dangerAt = src.indexOf("// R3-1：危险操作单独一组、放最后、危险色");
-    final detailsAt = src.indexOf("title: const Text('文件详情')");
-    expect(dangerAt > 0 && detailsAt > 0 && dangerAt > detailsAt, isTrue,
-        reason: '删除必须在详情之后（危险组最后）');
-    expect(src.contains('color: Theme.of(context).colorScheme.error'), isTrue);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.create(true),
+        home: const Scaffold(
+          body: FileBrowser(root: '/scripts', title: '脚本', revision: 0),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('更多操作：demo-project'));
+    await tester.pumpAndSettle();
 
-    // 文件组里不再直接出现「删除」的同级项（已挪到危险组）
-    expect(src.contains("title: Text('删除',"), isTrue,
-        reason: '删除已改成带危险色的样式');
+    final deleteLabel = find.text('删除');
+    final sheet = find.ancestor(
+      of: deleteLabel,
+      matching: find.byType(GlassSurface),
+    );
+    expect(sheet, findsOneWidget);
+    final entries = find.descendant(
+      of: sheet,
+      matching: find.byWidgetPredicate(
+        (widget) => widget is Divider || widget is ListTile,
+      ),
+    );
+    expect(
+      entries.evaluate().map((element) {
+        final widget = element.widget;
+        return widget is Divider
+            ? '|'
+            : ((widget as ListTile).title as Text).data;
+      }),
+      [
+        '打开文件夹',
+        '运行项目',
+        '打开工作区',
+        '终端',
+        '项目配置与打包',
+        '|',
+        '复制',
+        '剪切',
+        '重命名',
+        '压缩并发送文件夹',
+        '|',
+        '复制路径',
+        '文件详情',
+        '|',
+        '删除',
+      ],
+    );
+    expect(
+      tester.widget<Text>(deleteLabel).style?.color,
+      Theme.of(tester.element(deleteLabel)).colorScheme.error,
+    );
 
-    // R3-2：底部留白
-    expect(src.contains('// R3-2：底部留白（长菜单不被系统栏压住）'), isTrue);
+    final bounds = tester.getRect(sheet);
+    expect(bounds.left, greaterThan(0));
+    expect(bounds.right, lessThan(320));
+    expect(bounds.bottom, lessThanOrEqualTo(520 - 24));
+    expect(bounds.height, lessThan(520 * .8));
+    expect(deleteLabel.hitTestable(), findsNothing);
+    final scroll = find.descendant(
+      of: sheet,
+      matching: find.byType(SingleChildScrollView),
+    );
+    await tester.drag(scroll, const Offset(0, -520));
+    await tester.pumpAndSettle();
+    expect(deleteLabel.hitTestable(), findsOneWidget);
+    expect(tester.getRect(deleteLabel).bottom, lessThanOrEqualTo(bounds.bottom));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
   });
 }

@@ -355,6 +355,8 @@ final class PocBridge {
             case "share":
             case "shareFile":
             case "openWith":
+            case "previewImage":
+            case "previewMarkdown":
             case "aceOpenFile":
                 return new PocWorkspace(activity).execute(method, args);
 
@@ -607,7 +609,7 @@ final class PocBridge {
                 .put("storagePermission", storageState(activity))
                 .put("dark", AppThemeRepository.get(activity).isDark())
                 .put("frontend", "dart-glass-poc")
-                .put("runtime", "ai-js-pro / miuixCompat debug");
+                .put("runtime", "ai-js-pro / Flutter");
     }
 
     private static JSONObject storageState(Activity activity) throws JSONException {

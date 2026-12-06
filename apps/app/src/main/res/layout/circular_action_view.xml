@@ -4,15 +4,10 @@
               android:layout_height="wrap_content"
               android:orientation="vertical">
 
-    <!--
-      悬浮球本体：48dp 触点（视觉圆盘 42dp，靠背景 drawable 的 <inset> 3dp 收进去）。
-      渐变环底盘上的 AI 图标沿用原色。录制态的图标与颜色由 CircularMenu 设置。
-    -->
-    <com.makeramen.roundedimageview.RoundedImageView
+    <ImageView
         android:id="@+id/icon"
         android:layout_width="48dp"
         android:layout_height="48dp"
-        android:background="@drawable/ai_js_pro_float_icon_background"
-        android:padding="9dp"
-        android:src="@drawable/ai_js_pro_float_logo" />
+        android:padding="@dimen/padding_circular_menu_normal"
+        android:src="@drawable/ic_floating_ai_mark" />
 </LinearLayout>

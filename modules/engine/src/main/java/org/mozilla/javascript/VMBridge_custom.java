@@ -1,14 +1,19 @@
 package org.mozilla.javascript;
 
+import android.os.Build;
 import android.os.Looper;
 import android.util.Log;
 
+import androidx.annotation.RequiresApi;
+
 import com.stardust.autojs.core.looper.MainThreadCallback;
 import com.stardust.autojs.engine.RhinoJavaScriptEngine;
+import com.stardust.autojs.rhino.RhinoJavaCallbacks;
 
 // SPIKE(2026-10-05): 官方 Rhino 1.7.14.1 中 jdk15.VMBridge_jdk15 已更名为 jdk18.VMBridge_jdk18（钩子名 VMBridge_custom 不变）
 import org.mozilla.javascript.jdk18.VMBridge_jdk18;
 
+import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
@@ -25,7 +30,9 @@ public class VMBridge_custom extends VMBridge_jdk18 {
     protected Object newInterfaceProxy(Object proxyHelper, ContextFactory cf, InterfaceAdapter adapter, Object target, Scriptable topScope) {
         Context context = Context.getCurrentContext();
         InterfaceAdapterWrapper adapterWrapper = new InterfaceAdapterWrapper(adapter, context);
-        RhinoJavaScriptEngine engine = RhinoJavaScriptEngine.Companion.getEngineOfContext(context);
+        RhinoJavaScriptEngine debugEngine = RhinoJavaCallbacks.getUiDebugEngine(topScope);
+        RhinoJavaScriptEngine engine = debugEngine != null || context == null ? debugEngine
+                : RhinoJavaScriptEngine.Companion.getEngineOfContext(context);
         // --- The following code is copied from super class --
         Constructor<?> c = (Constructor) proxyHelper;
         InvocationHandler handler = (proxy, method, args) -> {
@@ -44,9 +51,21 @@ public class VMBridge_custom extends VMBridge_jdk18 {
                     return "Proxy[" + target.toString() + "]";
                 }
             }
+            // A SAM callback implements the abstract method. Optional Java default methods
+            // (such as Android's long-press haptic policy) must not invoke that callback again.
+            if (Build.VERSION.SDK_INT >= 33 && method.isDefault()
+                    && (target instanceof Callable
+                    || (target instanceof Scriptable
+                    && !ScriptableObject.hasProperty((Scriptable) target, method.getName())))) {
+                return DefaultMethodApi33.invoke(proxy, method, args);
+            }
             // Add thread check
             //Check if the current thread is ui thread
             if (Looper.myLooper() == Looper.getMainLooper()) {
+                Runnable deferred = method.getDeclaringClass() == Runnable.class && method.getName().equals("run")
+                        ? (Runnable) proxy : null;
+                if (RhinoJavaCallbacks.skipOrDefer(engine, deferred)) return defaultValue(method.getReturnType());
+                boolean nested = RhinoJavaCallbacks.withinScript();
                 // If so, catch any exception of invoking
                 // Because an exception on ui thread will cause the whole app to crash
                 try {
@@ -55,6 +74,10 @@ public class VMBridge_custom extends VMBridge_jdk18 {
                 } catch (ContinuationPending pending) {
                     return defaultValue(method.getReturnType());
                 } catch (Exception e) {
+                    if (RhinoJavaCallbacks.isStoppedAtJavaBoundary(engine, nested, e)) {
+                        return defaultValue(method.getReturnType());
+                    }
+                    if (engine == null || engine.getRuntime() == null) throw e;
                     // task-134：裸 printStackTrace 在 release 里只进 stdout ⇒ 改 Log.w，保留异常链（不改控制流）。
                     android.util.Log.w("VMBridge_custom", "protected Object newInterfaceProxy(Objec failed", e);
                     // notify the script thread to exit
@@ -114,6 +137,9 @@ public class VMBridge_custom extends VMBridge_jdk18 {
         if (type.equals(Byte.TYPE) || type.equals(Byte.class)) {
             return (byte) 0;
         }
+        if (type.equals(Short.TYPE) || type.equals(Short.class)) {
+            return (short) 0;
+        }
         if (type.equals(Character.TYPE) || type.equals(Character.class)) {
             return (char) 0;
         }
@@ -121,6 +147,16 @@ public class VMBridge_custom extends VMBridge_jdk18 {
             return "";
         }
         return null;
+    }
+
+    @RequiresApi(33)
+    private static final class DefaultMethodApi33 {
+        static Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            Class<?> owner = method.getDeclaringClass();
+            MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(owner, MethodHandles.lookup());
+            return lookup.unreflectSpecial(method, owner).bindTo(proxy)
+                    .invokeWithArguments(args == null ? Context.emptyArgs : args);
+        }
     }
 
     private class InterfaceAdapterWrapper {
@@ -143,7 +179,11 @@ public class VMBridge_custom extends VMBridge_jdk18 {
             //TODO null check
             cx.setWrapFactory(mCallerContext.getWrapFactory());
             try {
-                return action.run(cx);
+                Object result = action.run(cx);
+                // Timers and Java listeners can resolve promises. Drain after an external
+                // callback returns, leaving nested calls in the current JavaScript turn.
+                if (!ScriptRuntime.hasTopCall(cx)) cx.processMicrotasks();
+                return result;
             } finally {
                 Context.exit();
             }

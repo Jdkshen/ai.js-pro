@@ -31,6 +31,10 @@ final class QuickJsNativeBridge {
      */
     static native byte[] compileToBytecode(String source, String sourceName);
 
+    /** Runs the bundled compiler in a temporary context without script or host APIs. */
+    static native String[] transformRhinoSource(String compiler, String transformFunction,
+                                                String source, String sourceName);
+
     /** 执行 QuickJS 字节码（编译产物的载荷）。 */
     static native Object evaluateBytecode(long handle, byte[] code, String sourceName);
 

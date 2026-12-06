@@ -651,7 +651,7 @@ internal class McpTools(private val context: Context, private val event: (String
                 requireRhinoCompat(engine)
                 val name = args.stringOr("name", "mcp-syntax.js")
                 toolJson(if (engine == "nodejs") McpNodeSyntax.check(context, code, name)
-                    else McpSyntaxChecker.check(code, engine, name))
+                    else McpSyntaxChecker.check(code, engine, name, context))
             }
             "learn_aijspro_skill" -> structuredCall {
                     // 2026-11-14：这里原来用 tString（必填语义）⇒ 不传 section 直接抛「缺少 section」✗

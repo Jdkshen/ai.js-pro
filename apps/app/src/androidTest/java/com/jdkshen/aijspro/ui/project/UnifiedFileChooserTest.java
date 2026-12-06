@@ -3,122 +3,177 @@ package com.jdkshen.aijspro.ui.project;
 import android.app.Activity;
 import android.app.Instrumentation;
 import android.content.Intent;
-import android.graphics.Bitmap;
+import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.os.SystemClock;
-import android.view.accessibility.AccessibilityNodeInfo;
+import android.preference.PreferenceManager;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.TextView;
+
 import androidx.test.platform.app.InstrumentationRegistry;
-import com.jdkshen.aijspro.ui.common.MiuixFileChooserDialog;
-import com.jdkshen.aijspro.theme.AijsMiuixThemeState;
+import androidx.recyclerview.widget.RecyclerView;
+
+import com.afollestad.materialdialogs.DialogAction;
+import com.afollestad.materialdialogs.MaterialDialog;
+import com.jdkshen.aijspro.R;
+import com.jdkshen.aijspro.theme.AppThemeRepository;
+import com.jdkshen.aijspro.ui.filechooser.FileChooseListView;
+import com.jdkshen.aijspro.ui.filechooser.FileChooserDialogBuilder;
+import com.jdkshen.aijspro.ui.terminal.EmbeddedTerminalActivity;
+
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
+
 import java.io.File;
-import java.io.FileOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
+
 import static org.junit.Assert.*;
 
 public class UnifiedFileChooserTest {
     private final Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
-    private Activity launch(File root) {
-        return instrumentation.startActivitySync(new Intent(instrumentation.getTargetContext(), MiuixProjectConfigActivity.class)
-                .putExtra("new_project", true).putExtra("parent_directory", root.getPath()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+    private Activity activity;
+    private MaterialDialog dialog;
+    private File root;
+    private SharedPreferences prefs;
+    private Map<String, ?> originalPrefs;
+
+    @Before public void setUp() throws IOException {
+        root = Files.createTempDirectory(instrumentation.getTargetContext().getCacheDir().toPath(),
+                "chooser-qa-").toFile();
+        prefs = PreferenceManager.getDefaultSharedPreferences(instrumentation.getTargetContext());
+        originalPrefs = prefs.getAll();
+        activity = instrumentation.startActivitySync(new Intent(instrumentation.getTargetContext(),
+                EmbeddedTerminalActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
     }
-    private AccessibilityNodeInfo find(AccessibilityNodeInfo node, String text) {
-        if (node == null) return null;
-        if (node.getText() != null && node.getText().toString().contains(text)) return node;
-        for (int i = 0; i < node.getChildCount(); i++) {
-            AccessibilityNodeInfo result = find(node.getChild(i), text);
-            if (result != null) return result;
-        }
-        return null;
-    }
-    private AccessibilityNodeInfo await(String text) {
-        long end = SystemClock.uptimeMillis() + 8000;
-        while (SystemClock.uptimeMillis() < end) {
-            AccessibilityNodeInfo node = find(instrumentation.getUiAutomation().getRootInActiveWindow(), text);
-            if (node != null) return node;
-            SystemClock.sleep(100);
-        }
-        try {
-            Bitmap bitmap = instrumentation.getUiAutomation().takeScreenshot();
-            try (FileOutputStream out = new FileOutputStream(new File(instrumentation.getTargetContext().getCacheDir(), "chooser-failure.png"))) {
-                if (bitmap != null) bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
+
+    @After public void tearDown() throws IOException {
+        instrumentation.runOnMainSync(() -> {
+            if (dialog != null) dialog.dismiss();
+            if (activity != null) activity.finish();
+            if (prefs != null) {
+                SharedPreferences.Editor restore = prefs.edit();
+                for (String key : new String[]{"app_theme_mode", "follow_system_theme", "key_night_mode"}) {
+                    Object value = originalPrefs.get(key);
+                    if (value instanceof Integer) restore.putInt(key, (Integer) value);
+                    else if (value instanceof Boolean) restore.putBoolean(key, (Boolean) value);
+                    else restore.remove(key);
+                }
+                restore.apply();
+                AppThemeRepository.get(instrumentation.getTargetContext()).refreshFromLegacyTheme();
             }
-        } catch (Exception ignored) { }
-        dump(instrumentation.getUiAutomation().getRootInActiveWindow());
-        throw new AssertionError("Missing chooser text: " + text);
+        });
+        if (root != null) {
+            try (Stream<Path> paths = Files.walk(root.toPath())) {
+                Path[] entries = paths.sorted(Comparator.reverseOrder()).toArray(Path[]::new);
+                for (Path entry : entries) Files.deleteIfExists(entry);
+            }
+        }
     }
-    private void dump(AccessibilityNodeInfo node) {
-        if (node == null) return;
-        System.out.println("CHOOSER_NODE " + node.getText() + " / " + node.getContentDescription());
-        for (int i = 0; i < node.getChildCount(); i++) dump(node.getChild(i));
+
+    @Test public void chooserStartsInRequestedFolderAndSelectsMarkdownInBothThemes() throws Exception {
+        for (int mode : new int[]{1, 2}) {
+            File folder = new File(root, "项目文档-" + mode);
+            File markdown = new File(folder, "说明.MD");
+            assertTrue(folder.mkdir());
+            Files.write(markdown.toPath(), "# 说明\n".getBytes(StandardCharsets.UTF_8));
+
+            changeTheme(mode);
+            AtomicReference<String> selected = new AtomicReference<>();
+            instrumentation.runOnMainSync(() -> {
+                dialog = new FileChooserDialogBuilder(activity)
+                        .dir(root.getPath(), folder.getPath())
+                        .singleChoice(file -> selected.set(file.getPath())).show();
+                assertEquals(folder.getPath(), chooser().getCurrentDirectory().getPath());
+            });
+            clickRow(markdown.getName(), "theme mode " + mode);
+            confirm();
+            assertEquals(markdown.getPath(), selected.get());
+        }
     }
-    private void click(String text) {
-        AccessibilityNodeInfo node = findClickText(instrumentation.getUiAutomation().getRootInActiveWindow(), text);
-        while (node != null && !node.isClickable()) node = node.getParent();
-        assertNotNull(node);
-        assertTrue(node.performAction(AccessibilityNodeInfo.ACTION_CLICK));
+
+    @Test public void folderChooserNavigatesAndConfirmsTheActiveDirectory() {
+        File project = new File(root, "测试项目");
+        assertTrue(project.mkdir());
+        AtomicReference<String> selected = new AtomicReference<>();
+
+        instrumentation.runOnMainSync(() -> dialog = new FileChooserDialogBuilder(activity)
+                .dir(root.getPath()).chooseDir().singleChoice(file -> selected.set(file.getPath())).show());
+        clickRow(project.getName(), "directory chooser");
+        instrumentation.runOnMainSync(() ->
+                assertEquals(project.getPath(), chooser().getCurrentDirectory().getPath()));
+        assertNull(selected.get());
+        confirm();
+        assertEquals(project.getPath(), selected.get());
     }
-    private AccessibilityNodeInfo findClickText(AccessibilityNodeInfo node, String text) {
-        if (node == null) return null;
-        String value = node.getText() == null ? "" : node.getText().toString();
-        if (value.equals(text) || value.startsWith(text + "\n")) return node;
-        for (int i = 0; i < node.getChildCount(); i++) {
-            AccessibilityNodeInfo found = findClickText(node.getChild(i), text);
-            if (found != null) return found;
+
+    private FileChooseListView chooser() {
+        return (FileChooseListView) dialog.getCustomView();
+    }
+
+    private void confirm() {
+        instrumentation.runOnMainSync(() ->
+                assertTrue(dialog.getActionButton(DialogAction.POSITIVE).performClick()));
+        instrumentation.waitForIdleSync();
+    }
+
+    private void changeTheme(int mode) {
+        instrumentation.runOnMainSync(() -> AppThemeRepository.get(activity).setThemeMode(mode));
+        final int expected = mode == 2 ? Configuration.UI_MODE_NIGHT_YES : Configuration.UI_MODE_NIGHT_NO;
+        long deadline = SystemClock.uptimeMillis() + 5000;
+        int actual;
+        do {
+            instrumentation.waitForIdleSync();
+            actual = activity.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+            if (actual == expected) return;
+            SystemClock.sleep(50);
+        } while (SystemClock.uptimeMillis() < deadline);
+        assertEquals("Activity theme must settle before opening its chooser", expected, actual);
+    }
+
+    private void clickRow(String label, String context) {
+        long deadline = SystemClock.uptimeMillis() + 8000;
+        while (SystemClock.uptimeMillis() < deadline) {
+            AtomicReference<Boolean> clicked = new AtomicReference<>(false);
+            instrumentation.runOnMainSync(() -> {
+                RecyclerView list = chooser().findViewById(R.id.explorer_item_list);
+                View name = findText(list, label);
+                View row = name == null ? null : list.findContainingItemView(name);
+                if (row != null) clicked.set(row.performClick());
+            });
+            if (clicked.get()) {
+                instrumentation.waitForIdleSync();
+                return;
+            }
+            SystemClock.sleep(50);
+        }
+        AtomicReference<String> state = new AtomicReference<>();
+        instrumentation.runOnMainSync(() -> {
+            FileChooseListView chooser = chooser();
+            RecyclerView list = chooser.findViewById(R.id.explorer_item_list);
+            state.set("items=" + list.getAdapter().getItemCount() + ", bound=" + list.getChildCount()
+                    + ", height=" + list.getHeight() + ", showing=" + dialog.isShowing());
+        });
+        fail("Missing chooser row: " + label + " (" + context + "; " + state.get() + ")");
+    }
+
+    private static View findText(View view, String label) {
+        if (view instanceof TextView && label.contentEquals(((TextView) view).getText())) return view;
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int index = 0; index < group.getChildCount(); index++) {
+                View result = findText(group.getChildAt(index), label);
+                if (result != null) return result;
+            }
         }
         return null;
-    }
-    private void screenshot(Activity activity, String name) throws Exception {
-        instrumentation.waitForIdleSync();
-        SystemClock.sleep(600); // Allow the window enter/theme animation to finish before visual QA.
-        Bitmap bitmap = instrumentation.getUiAutomation().takeScreenshot();
-        try (FileOutputStream out = new FileOutputStream(new File(activity.getCacheDir(), name))) {
-            assertNotNull(bitmap); bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
-        }
-    }
-    @Test public void importStartsAtCurrentDirectoryAndSelectsMarkdownInBothThemes() throws Exception {
-        File root = new File(instrumentation.getTargetContext().getCacheDir(), "chooser-qa-" + SystemClock.uptimeMillis());
-        File folder = new File(root, "项目文档"), markdown = new File(folder, "说明.MD");
-        assertTrue(folder.mkdirs()); assertTrue(markdown.createNewFile());
-        Activity activity = launch(root);
-        AtomicReference<String> selected = new AtomicReference<>();
-        AijsMiuixThemeState theme = AijsMiuixThemeState.INSTANCE;
-        boolean dark = theme.getDark().getValue(), follow = theme.getFollowSystem().getValue();
-        try {
-            instrumentation.runOnMainSync(() -> {
-                theme.getFollowSystem().setValue(false); theme.getDark().setValue(false);
-                assertTrue(MiuixFileChooserDialog.showImport(activity, root.getPath(), folder.getPath(), selected::set));
-            });
-            await("说明.MD"); await("搜索当前文件夹");
-            screenshot(activity, "unified-import-light.png");
-            instrumentation.runOnMainSync(() -> theme.getDark().setValue(true));
-            SystemClock.sleep(300);
-            screenshot(activity, "unified-import-dark.png");
-            click("说明.MD"); await("已选择：说明.MD"); click("导入");
-            instrumentation.waitForIdleSync();
-            assertEquals(markdown.getPath(), selected.get());
-        } finally {
-            instrumentation.runOnMainSync(() -> { theme.getDark().setValue(dark); theme.getFollowSystem().setValue(follow); activity.finish(); });
-            markdown.delete(); folder.delete(); root.delete();
-        }
-    }
-    @Test public void projectChooserExplainsInvalidDirectoryThenOpensValidProject() throws Exception {
-        File root = new File(instrumentation.getTargetContext().getCacheDir(), "project-chooser-qa-" + SystemClock.uptimeMillis());
-        File project = new File(root, "测试项目"), config = new File(project, "project.json");
-        assertTrue(project.mkdirs());
-        Files.write(config.toPath(), "{\"name\":\"测试项目\",\"main\":\"main.js\",\"versionCode\":1,\"versionName\":\"1.0\",\"packageName\":\"test.chooser.project\"}".getBytes(StandardCharsets.UTF_8));
-        assertNotNull(com.stardust.autojs.project.ProjectConfig.fromProjectDir(project.getPath()));
-        Activity activity = launch(root);
-        AtomicReference<String> selected = new AtomicReference<>();
-        try {
-            instrumentation.runOnMainSync(() -> MiuixFileChooserDialog.showProject(activity, root.getPath(), root.getPath(), selected::set));
-            await("没有有效的 project.json");
-            assertNull(selected.get());
-            click("测试项目"); await("将打开当前目录的项目配置");
-            screenshot(activity, "unified-project.png");
-            click("打开此项目"); instrumentation.waitForIdleSync();
-            assertEquals(project.getPath(), selected.get());
-        } finally { instrumentation.runOnMainSync(activity::finish); config.delete(); project.delete(); root.delete(); }
     }
 }

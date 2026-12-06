@@ -10,9 +10,7 @@ import android.view.WindowManager;
  * 应用自己的页面（含脚本宿主页）的**系统栏**统一处理。
  *
  * 为什么需要单独一个类：
- * 1) 状态栏颜色必须跟 Miuix 页面同源 —— 深色判定的唯一出处是
- *    {@code AijsMiuixThemeState}（{@link AijsMiuixThemeKt}），在这里算一次就好，
- *    各处自己读 Pref 重算就会出现「黑状态栏配浅色页面」。
+ * 1) 状态栏和页面使用 {@link AppThemeRepository} 提供的同一套颜色。
  * 2) 顺手清掉残留的「隐藏系统栏」标记（见 {@link AppThemePalette#withoutHiddenSystemBars}）：
  *    一旦别处（历史实现：脚本画板 drawing.show()）留下 FULLSCREEN/IMMERSIVE，
  *    状态栏就再也不显示，只剩顶部一条黑条，而且不会自愈。

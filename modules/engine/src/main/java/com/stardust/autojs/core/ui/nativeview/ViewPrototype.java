@@ -13,6 +13,7 @@ import com.stardust.autojs.core.looper.MainThreadCallback;
 import com.stardust.autojs.core.ui.BaseEvent;
 import com.stardust.autojs.core.ui.attribute.ViewAttributes;
 import com.stardust.autojs.core.ui.widget.JsListView;
+import com.stardust.autojs.rhino.debug.RhinoUiDebugPause;
 import com.stardust.autojs.runtime.ScriptRuntime;
 
 import org.mozilla.javascript.Scriptable;
@@ -126,6 +127,7 @@ public class ViewPrototype {
             case "touch_up":
             case "touch": {
                 mView.setOnTouchListener((v, event) -> {
+                    if (RhinoUiDebugPause.isPaused(mRuntime)) return true;
                     BaseEvent e = new BaseEvent(mScope, event, event.getClass());
                     dispatch(() -> {
                     //Log.d(LOG_TAG, "this = " + NativeView.this + ", emitter = " + mEventEmitter + ", view = " + mView);
@@ -148,6 +150,7 @@ public class ViewPrototype {
             return true;
             case "long_click": {
                 mView.setOnLongClickListener(v -> {
+                    if (RhinoUiDebugPause.isPaused(mRuntime)) return true;
                     BaseEvent e = new BaseEvent(mScope, new NativeView.LongClickEvent(v));
                     dispatch(() -> emit("long_click", e, v));
                     return e.isConsumed();
@@ -156,6 +159,7 @@ public class ViewPrototype {
             return true;
             case "key": {
                 mView.setOnKeyListener((v, keyCode, event) -> {
+                    if (RhinoUiDebugPause.isPaused(mRuntime)) return true;
                     BaseEvent e = new BaseEvent(mScope, event, event.getClass());
                     dispatch(() -> {
                     if (event.getAction() == MotionEvent.ACTION_DOWN) {
@@ -171,10 +175,10 @@ public class ViewPrototype {
             return true;
             case "scroll_change": {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    mView.setOnScrollChangeListener((v, scrollX, scrollY, oldScrollX, oldScrollY) -> {
+                    mView.setOnScrollChangeListener((v, scrollX, scrollY, oldScrollX, oldScrollY) -> dispatch(() -> {
                         BaseEvent e = new BaseEvent(mScope, new NativeView.ScrollEvent(scrollX, scrollY, oldScrollX, oldScrollY));
-                        dispatch(() -> emit("scroll_change", e, v));
-                    });
+                        emit("scroll_change", e, v);
+                    }));
                     return true;
                 }
             }
@@ -196,6 +200,7 @@ public class ViewPrototype {
 
                         @Override
                         public boolean onItemLongClick(JsListView listView, View itemView, Object item, int pos) {
+                            if (RhinoUiDebugPause.isPaused(mRuntime)) return true;
                             BaseEvent e = new BaseEvent(mScope, new NativeView.LongClickEvent(itemView));
                             dispatch(() -> emit("item_long_click", e, item, pos, itemView, listView));
                             return e.isConsumed();
@@ -214,6 +219,7 @@ public class ViewPrototype {
     }
 
     private void dispatch(Runnable callback) {
+        if (RhinoUiDebugPause.isPaused(mRuntime)) return;
         if (Looper.myLooper() == Looper.getMainLooper()) {
             MainThreadCallback.run(callback, mRuntime::exit);
         } else {

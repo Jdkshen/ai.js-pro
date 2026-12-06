@@ -5,6 +5,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.util.SparseArray;
 
+import com.stardust.autojs.rhino.debug.RhinoUiDebugPause;
 import com.stardust.autojs.runtime.ScriptRuntime;
 import com.stardust.concurrent.VolatileBox;
 
@@ -47,10 +48,13 @@ public class Timer {
     public synchronized double setTimeout(final Object callback, final long delay, final Object... args) {
         if (mCallbackMaxId == Integer.MAX_VALUE) throw new IllegalStateException("Too many callbacks");
         final int id = ++mCallbackMaxId;
-        Runnable r = () -> {
-            synchronized (Timer.this) { if (mHandlerCallbacks.get(id) == null) return; }
-            try { callFunction(callback, null, args); }
-            finally { synchronized (Timer.this) { mHandlerCallbacks.remove(id); } }
+        Runnable r = new Runnable() {
+            @Override public void run() {
+                if (RhinoUiDebugPause.deferCallback(mRuntime, this)) return;
+                synchronized (Timer.this) { if (mHandlerCallbacks.get(id) == null) return; }
+                try { callFunction(callback, null, args); }
+                finally { synchronized (Timer.this) { mHandlerCallbacks.remove(id); } }
+            }
         };
         mHandlerCallbacks.put(id, r);
         schedule(r, delay);
@@ -84,6 +88,7 @@ public class Timer {
         final Runnable r = new Runnable() {
             @Override
             public void run() {
+                if (RhinoUiDebugPause.deferCallback(mRuntime, this)) return;
                 synchronized (Timer.this) {
                     if (mHandlerCallbacks.get(id) == null) return;
                 }
@@ -101,6 +106,7 @@ public class Timer {
     public synchronized void postDelayed(Runnable r, long interval) {
         Runnable tracked = new Runnable() {
             @Override public void run() {
+                if (RhinoUiDebugPause.deferCallback(mRuntime, this)) return;
                 synchronized (Timer.this) { if (!mDirectCallbacks.contains(this)) return; }
                 try { dispatch(r); }
                 finally { synchronized (Timer.this) { mDirectCallbacks.remove(this); } }
@@ -127,17 +133,8 @@ public class Timer {
         return clearCallback(TimerId.callbackId(id, mTimerId));
     }
 
-    public synchronized double setImmediate(final Object listener, final Object... args) {
-        if (mCallbackMaxId == Integer.MAX_VALUE) throw new IllegalStateException("Too many callbacks");
-        final int id = ++mCallbackMaxId;
-        Runnable r = () -> {
-            synchronized (Timer.this) { if (mHandlerCallbacks.get(id) == null) return; }
-            try { callFunction(listener, null, args); }
-            finally { synchronized (Timer.this) { mHandlerCallbacks.remove(id); } }
-        };
-        mHandlerCallbacks.put(id, r);
-        schedule(r, 0);
-        return TimerId.encode(mTimerId, id);
+    public double setImmediate(final Object listener, final Object... args) {
+        return setTimeout(listener, 0, args);
     }
 
     public synchronized boolean clearImmediate(double id) {

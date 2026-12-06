@@ -10,6 +10,8 @@ import android.view.ContextThemeWrapper;
 import android.view.Window;
 import android.view.WindowManager;
 
+import androidx.core.graphics.ColorUtils;
+
 import com.afollestad.materialdialogs.Theme;
 import com.jdkshen.aijspro.R;
 import com.jdkshen.aijspro.theme.AppThemePalette;
@@ -18,7 +20,8 @@ import com.jdkshen.aijspro.theme.dialog.ThemeColorMaterialDialogBuilder;
 
 /** Shared appearance for service-hosted tools, using the same application palette as the host UI. */
 public final class FloatingUiStyle {
-    public static final int PANEL_RADIUS_DP = 20;
+    public static final int PANEL_RADIUS_DP = 18;
+    public static final int INSPECTOR_PANEL_RADIUS_DP = 20;
     public static final int ROW_RADIUS_DP = 12;
     public static final int CONTENT_PADDING_DP = 16;
     public static final int TOUCH_TARGET_DP = 48;
@@ -91,6 +94,33 @@ public final class FloatingUiStyle {
 
     public static int accentText(AppThemePalette colors) { return textAccent(colors.accent, colors.popupBackground); }
 
+    public static GradientDrawable glassPanel(Context context) {
+        return inspectorPanel(context, PANEL_RADIUS_DP);
+    }
+
+    public static GradientDrawable inspectorPanel(Context context, float radiusDp) {
+        AppThemePalette colors = palette(context);
+        GradientDrawable drawable = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR, glassPanelColors(colors));
+        drawable.setCornerRadius(dp(context, radiusDp));
+        drawable.setStroke(dp(context, 1), glassPanelBorderColor(colors));
+        return drawable;
+    }
+
+    public static int[] glassPanelColors(AppThemePalette colors) {
+        // Match the detached Flutter panels, with a high-opacity tint for readability over other apps.
+        int base = colors.isDark ? 0xff262d30 : 0xfffbfcfc;
+        int highlight = ColorUtils.blendARGB(base, colors.accent, colors.isDark ? 0.05f : 0.025f);
+        return new int[] {
+                ColorUtils.setAlphaComponent(highlight, 250),
+                ColorUtils.setAlphaComponent(base, 246)
+        };
+    }
+
+    public static int glassPanelBorderColor(AppThemePalette colors) {
+        return colors.isDark ? 0x30ffffff : 0x38527478;
+    }
+
     public static GradientDrawable surface(Context context, int color, float radiusDp) {
         GradientDrawable drawable = new GradientDrawable();
         drawable.setColor(color);
@@ -138,18 +168,28 @@ public final class FloatingUiStyle {
     /** Configure before attaching the window, so the system does not start its default zoom transition. */
     public static void prepareDialog(Dialog dialog) {
         Window window = dialog.getWindow();
-        if (window != null) window.setWindowAnimations(R.style.FloatingToolsWindowAnimations);
+        if (window == null) return;
+        window.setWindowAnimations(R.style.FloatingToolsWindowAnimations);
+        if ((window.getAttributes().flags & WindowManager.LayoutParams.FLAG_DIM_BEHIND) != 0) {
+            window.setDimAmount(0.28f);
+        }
     }
 
-    /** Call after showing; this deliberately leaves overlay type, focus and dismissal ownership intact. */
+    /** Set the final surface and width before the first frame. Also used to repaint open dialogs. */
     public static void applyDialog(Dialog dialog) {
+        applyDialog(dialog, 560);
+    }
+
+    static void applyDialog(Dialog dialog, int maxWidthDp) {
         Window window = dialog.getWindow();
         if (window == null) return;
         Context context = dialog.getContext();
-        window.setBackgroundDrawable(surface(context, palette(context).popupBackground, PANEL_RADIUS_DP));
+        window.setBackgroundDrawable(glassPanel(context));
         window.getDecorView().setClipToOutline(true);
-        int width = Math.min(dp(context, 560),
+        int width = Math.min(dp(context, maxWidthDp),
                 context.getResources().getDisplayMetrics().widthPixels - dp(context, 32));
-        if (width > 0) window.setLayout(width, WindowManager.LayoutParams.WRAP_CONTENT);
+        if (width > 0 && window.getAttributes().width != width) {
+            window.setLayout(width, WindowManager.LayoutParams.WRAP_CONTENT);
+        }
     }
 }

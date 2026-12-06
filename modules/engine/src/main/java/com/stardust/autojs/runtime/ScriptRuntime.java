@@ -13,10 +13,15 @@ import com.stardust.autojs.annotation.ScriptVariable;
 import com.stardust.autojs.core.accessibility.AccessibilityBridge;
 import com.stardust.autojs.core.image.ColorMapping;
 import com.stardust.autojs.core.image.Colors;
+import com.stardust.autojs.core.looper.MainThreadCallback;
 import com.stardust.autojs.core.permission.Permissions;
+import com.stardust.autojs.engine.JavaScriptEngine;
+import com.stardust.autojs.engine.RhinoJavaScriptEngine;
 import com.stardust.autojs.rhino.AndroidClassLoader;
 import com.stardust.autojs.rhino.TopLevelScope;
 import com.stardust.autojs.rhino.continuation.Continuation;
+import com.stardust.autojs.rhino.debug.Dim;
+import com.stardust.autojs.rhino.debug.RhinoUiDebugPause;
 import com.stardust.autojs.runtime.api.AbstractShell;
 import com.stardust.autojs.runtime.api.AppUtils;
 import com.stardust.autojs.runtime.api.Console;
@@ -352,6 +357,24 @@ public class ScriptRuntime {
         return uiHandler;
     }
 
+    public void postToUi(Runnable action, long delay) {
+        JavaScriptEngine engine = engines == null ? null : engines.myEngine();
+        if (mThread != Looper.getMainLooper().getThread() || !(engine instanceof RhinoJavaScriptEngine)
+                || engine.getTag(Dim.TAG) == null) {
+            uiHandler.postDelayed(action, delay);
+            return;
+        }
+        uiHandler.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (engine.isDestroyed() || ((RhinoJavaScriptEngine) engine).isStopRequested()
+                        || RhinoUiDebugPause.deferCallback(ScriptRuntime.this, this)) return;
+                MainThreadCallback.run(action, failure -> {
+                    if (!ScriptInterruptedException.causedByInterrupted(failure)) exit(failure);
+                });
+            }
+        }, delay);
+    }
+
     public AccessibilityBridge getAccessibilityBridge() {
         return accessibilityBridge;
     }
@@ -466,7 +489,8 @@ public class ScriptRuntime {
     }
 
     public void exit() {
-        mThread.interrupt();
+        // Android's main thread is shared by every Activity and must remain usable after this script exits.
+        if (mThread != Looper.getMainLooper().getThread()) mThread.interrupt();
         engines.myEngine().forceStop();
         threads.exit();
         // task-162：headless 脚本在主 Looper 上执行时也必须中止后续代码（原来主线程分支

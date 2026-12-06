@@ -205,6 +205,14 @@
             android:configChanges="orientation|screenSize"/>
         <activity android:name=".ui.project.ProjectConfigActivity"/>
         <activity android:name=".ui.log.LogActivity" android:process=":script"/>
+        <activity
+            android:name=".ui.explorer.ImagePreviewActivity"
+            android:exported="false"
+            android:launchMode="singleTop"/>
+        <activity
+            android:name=".ui.explorer.MarkdownPreviewActivity"
+            android:exported="false"
+            android:launchMode="singleTop"/>
         <service android:name=".log.ConsoleLogService" android:exported="false"/>
         <service android:name=".ui.floating.layoutinspector.InspectorCaptureService"
             android:process=":script" android:exported="false"/>

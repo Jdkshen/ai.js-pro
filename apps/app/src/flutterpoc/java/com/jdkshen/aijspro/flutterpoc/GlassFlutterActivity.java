@@ -30,10 +30,7 @@ import io.flutter.plugin.common.StringCodec;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Flutter 玻璃界面的 POC 宿主（仅 {@code -PflutterPoc=true} 的 debug 变体）。
- *
- * <p>入口：SplashActivity 读 {@code R.bool.flutter_main_entry}（POC 调试源集覆盖为 true）
- * 后跳到本 Activity；Miuix 主界面保留为桌面第二个图标。
+ * Main Flutter workspace launched by SplashActivity in Flutter-enabled builds.
  *
  * <p>加载 runtime.json 锁定的引擎（libflutter.so）+ 配套 AOT（libapp.so）+ flutter_assets，
  * 注册 {@code autojs.local.bridge} 这一条 JSON 通道。

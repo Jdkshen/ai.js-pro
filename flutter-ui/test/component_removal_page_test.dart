@@ -325,7 +325,7 @@ void main() {
       final download = find.byKey(
         const ValueKey('components-file-auto-retry-ocr'),
       );
-      expect(tester.widget<OutlinedButton>(download).onPressed, isNotNull);
+      expect(tester.widget<ButtonStyleButton>(download).onPressed, isNotNull);
       expect(tester.takeException(), isNull);
     },
   );
