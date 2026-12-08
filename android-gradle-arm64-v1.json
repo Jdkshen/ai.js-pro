@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "android-gradle",
+  "version": "8.9-r1",
+  "abi": "arm64-v8a",
+  "minSdk": 26,
+  "url": "https://github.com/Jdkshen/ai.js-pro/releases/download/components/android-gradle-8.9-arm64-r1.zip",
+  "size": 136142701,
+  "sha256": "85dc8466180b6ca585d9a57f2d67b8477528226df5eb4671c5cb99af8fa5a36d",
+  "unpackedSize": 151056207,
+  "executables": [
+    "bin/gradle"
+  ],
+  "license": "Apache-2.0 and upstream third-party license/notice terms retained in the distribution",
+  "source": "https://github.com/gradle/gradle/tree/d536ef36a19186ccc596d8817123e5445f30fef8",
+  "upstreamSha256": "d725d707bfabd4dfdc958c624003b3c80accc03f7037b5122c4b1d0ef15cecab"
+}
