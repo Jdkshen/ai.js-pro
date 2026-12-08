@@ -12,7 +12,7 @@
     "bin/aapt2"
   ],
   "license": "Apache-2.0 and upstream dependency licenses (included); ECJ is EPL-2.0 (license, notices and source included); OpenJDK Java compiler APIs are GPL-2.0 with Classpath Exception (sources and notices included)",
-  "source": "https://github.com/termux/android-build-tools + Android SDK Platform 35 android.jar; Eclipse JDT ECJ 3.26.0 (R4_20, Maven Central); OpenJDK 8u504 Java compiler APIs (Zulu 8.96.0.205)",
+  "source": "https://github.com/termux/android-build-tools + Android SDK platform C:/Android/platforms/android-35/android.jar; Eclipse JDT ECJ 3.26.0 (R4_20, Maven Central); OpenJDK 8u504 Java compiler APIs (Zulu 8.96.0.205)",
   "mirrors": [
     "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-resources-arm64-v2.zip"
   ]
