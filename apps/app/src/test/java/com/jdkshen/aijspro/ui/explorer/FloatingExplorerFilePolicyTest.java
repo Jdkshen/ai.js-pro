@@ -2,6 +2,11 @@ package com.jdkshen.aijspro.ui.explorer;
 
 import org.junit.Test;
 
+import java.text.DateFormat;
+import java.time.Instant;
+import java.util.Locale;
+import java.util.TimeZone;
+
 import static org.junit.Assert.*;
 
 public class FloatingExplorerFilePolicyTest {
@@ -20,8 +25,6 @@ public class FloatingExplorerFilePolicyTest {
         assertTrue(FloatingExplorerFilePolicy.runnable("layout.xml"));
         assertTrue(FloatingExplorerFilePolicy.runnable("record.auto"));
         assertFalse(FloatingExplorerFilePolicy.editable("record.auto"));
-        assertEquals("Node.js", FloatingExplorerFilePolicy.type("main.node.js"));
-        assertEquals("XML 布局", FloatingExplorerFilePolicy.type("layout.xml"));
     }
 
     @Test public void projectStatusComesFromTheDirectoryModelRatherThanItsName() {
@@ -35,13 +38,21 @@ public class FloatingExplorerFilePolicyTest {
                 FloatingExplorerFilePolicy.icon("classes.dex", false, false));
     }
 
-    @Test public void metadataFitsOneLineAndKeepsUnknownDatesHonest() {
-        assertEquals("更新于 2026-11-17", FloatingExplorerFilePolicy.description("folder", true, 0, "2026-11-17"));
-        assertEquals("文件夹", FloatingExplorerFilePolicy.description("folder", true, 0, ""));
-        assertEquals("JavaScript · 1.5 KB · 2026-11-17",
-                FloatingExplorerFilePolicy.description("main.js", false, 1536, "2026-11-17"));
-        assertEquals("文件 · 0 B", FloatingExplorerFilePolicy.description("LICENSE", false, 0, ""));
+    @Test public void descriptionShowsDirectoryCategoryOrFileSize() {
+        assertEquals("文件夹", FloatingExplorerFilePolicy.description(true, false, 0));
+        assertEquals("项目", FloatingExplorerFilePolicy.description(true, true, 0));
+        assertEquals("1.5 KB", FloatingExplorerFilePolicy.description(false, false, 1536));
+        assertEquals("0 B", FloatingExplorerFilePolicy.description(false, false, 0));
         assertEquals("1.0 MB", FloatingExplorerFilePolicy.size(1024 * 1024));
+    }
+
+    @Test public void modificationTimeUsesLocalHoursAndSecondsAndOmitsUnknownValues() {
+        DateFormat dates = FloatingExplorerFilePolicy.modifiedDateFormat(Locale.CHINA);
+        dates.setTimeZone(TimeZone.getTimeZone("Asia/Shanghai"));
+        long itemTime = Instant.parse("2026-11-17T01:02:03Z").toEpochMilli();
+        assertEquals("2026-11-17 09:02:03", FloatingExplorerFilePolicy.modifiedDate(itemTime, dates));
+        assertEquals("", FloatingExplorerFilePolicy.modifiedDate(0, dates));
+        assertEquals("", FloatingExplorerFilePolicy.modifiedDate(-1, dates));
     }
 
     @Test public void sourceCodeUsesTheWorkspaceEditableSet() {

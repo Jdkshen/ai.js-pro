@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Rect
 import android.os.Build
 import android.util.Base64
+import android.view.Display
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.google.gson.JsonArray
@@ -15,112 +16,188 @@ import com.stardust.view.accessibility.LayoutCaptureSelector
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.lang.ref.WeakReference
+import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.util.Collections
 import java.util.IdentityHashMap
 
 internal object McpDeviceTools {
-    fun layout(windowId: Int?, maxNodes: Int, maxDepth: Int, timeoutMillis: Int,
-               includeXml: Boolean = false, attrs: Set<String>? = null,
-               classes: Set<String>? = null, fullAttributes: Boolean = false, maxBytes: Int? = null): JsonObject {
-        if (maxBytes != null) require(maxBytes in 1024..262144) { "maxBytes 必须在 1024..262144 之间" }
+    private var snapshotService = WeakReference<AccessibilityService>(null)
+    private var layoutSnapshots = McpUiSnapshotPages()
+
+    @Synchronized
+    private fun currentLayoutSnapshots(service: AccessibilityService?): McpUiSnapshotPages {
+        if (AccessibilityService.instance !== service) {
+            throw McpUiWindowException("UI_SNAPSHOT_EXPIRED", "无障碍服务已变更，请重新读取布局")
+        }
+        if (service == null || snapshotService.get() !== service) {
+            snapshotService = WeakReference(service)
+            layoutSnapshots = McpUiSnapshotPages()
+        }
+        return layoutSnapshots
+    }
+
+    fun layoutPage(cursor: String): JsonObject {
         val service = AccessibilityService.instance
-            ?: throw IllegalStateException("节点读取需要开启 AI.js Pro 无障碍服务")
-        service.clearNodeCache()
+        val snapshots = currentLayoutSnapshots(service)
+        if (service == null) throw McpUiWindowException("WINDOW_SERVICE_UNAVAILABLE", "布局快照需要开启 AI.js Pro 无障碍服务")
+        val page = snapshots.next(cursor)
+        if (AccessibilityService.instance !== service) {
+            throw McpUiWindowException("UI_SNAPSHOT_EXPIRED", "无障碍服务已重启，请重新读取布局")
+        }
+        return page
+    }
+
+    fun layout(target: McpUiWindowTarget?, maxNodes: Int = 3000, maxDepth: Int = 64, timeoutMillis: Int = 3000,
+               includeXml: Boolean = false, attrs: Set<String>? = null, classes: Set<String>? = null,
+               fullAttributes: Boolean = false, maxBytes: Int? = null, windowsOnly: Boolean = false,
+               pageSize: Int? = null): JsonObject {
+        val pageBudget = maxBytes ?: McpUiSnapshotPages.DEFAULT_PAGE_BYTES
+        if (pageSize != null) McpUiSnapshotPages.requirePageOptions(pageSize, pageBudget)
+        else if (!windowsOnly && maxBytes != null) require(maxBytes in 1024..262144) { "maxBytes 必须在 1024..262144 之间" }
+        val service = AccessibilityService.instance ?: if (target != null || windowsOnly || pageSize != null) {
+            throw McpUiWindowException("WINDOW_SERVICE_UNAVAILABLE", "节点读取需要开启 AI.js Pro 无障碍服务")
+        } else {
+            throw IllegalStateException("节点读取需要开启 AI.js Pro 无障碍服务")
+        }
+        if (!windowsOnly) service.clearNodeCache()
         val roots = Collections.newSetFromMap(IdentityHashMap<AccessibilityNodeInfo, Boolean>())
-        val candidates = mutableListOf<LayoutCaptureSelector.Window<AccessibilityNodeInfo>>()
         val windows = JsonArray()
         val diagnostic = JsonArray()
-        var active: AccessibilityNodeInfo? = null
         try {
-            active = service.rootInActiveWindow?.also { roots.add(it) }
-            runCatching { service.windows }.onSuccess { available ->
-                available.forEach { window ->
+            val active = if (target == null && !windowsOnly) service.rootInActiveWindow?.also { roots.add(it) } else null
+            val onEnumerationFailure: ((McpUiWindowException) -> Unit)? =
+                if (target == null && !windowsOnly) ({ error -> diagnostic.add("窗口枚举失败：${error.cause?.message}") }) else null
+            return McpUiWindows.withWindows(service, onEnumerationFailure) { available ->
+                val explicitWindow = target?.let { McpUiWindows.select(available, it) }
+                val explicitRoot = target?.let {
+                    McpUiWindows.open(requireNotNull(explicitWindow), it).also { resolved -> roots.add(resolved.node) }
+                }
+                val candidates = mutableListOf<LayoutCaptureSelector.Window<AccessibilityNodeInfo>>()
+                val listed = if (windowsOnly && explicitWindow != null) listOf(explicitWindow) else available
+                listed.forEach { entry ->
+                    val window = entry.info
                     try {
-                        val root = window.root?.also { roots.add(it) }
-                        candidates.add(LayoutCaptureSelector.Window(root, window.id,
-                            window.type == AccessibilityWindowInfo.TYPE_APPLICATION,
-                            window.isActive, window.isFocused, window.layer))
+                        val root = when {
+                            entry === explicitWindow -> explicitRoot?.node
+                            windowsOnly -> runCatching { window.root }
+                                .onFailure { diagnostic.add("窗口 ${entry.address.windowId} 根节点不可读：${it.message}") }
+                                .getOrNull()?.also { roots.add(it) }
+                            else -> window.root?.also { roots.add(it) }
+                        }
+                        if (!windowsOnly && entry.address.displayId == Display.DEFAULT_DISPLAY) {
+                            candidates.add(LayoutCaptureSelector.Window(root, window.id,
+                                window.type == AccessibilityWindowInfo.TYPE_APPLICATION,
+                                window.isActive, window.isFocused, window.layer))
+                        }
                         windows.add(JsonObject().apply {
                             addProperty("id", window.id); addProperty("type", window.type)
                             addProperty("active", window.isActive); addProperty("focused", window.isFocused)
                             addProperty("layer", window.layer); addProperty("packageName", root?.packageName?.toString())
                             addProperty("rawChildren", root?.childCount ?: 0)
-                            // task-76：Pro 的 WindowInfo.getTitle() 是 API>=24；低版本**给 null，不伪造**。
-                            // 放在最后，保持既有字段与顺序不变（客户端可能按字段名读）。
+                            addProperty("displayId", entry.address.displayId)
                             addProperty("title", if (Build.VERSION.SDK_INT >= 24) window.title?.toString() else null)
                         })
                     } catch (error: RuntimeException) { diagnostic.add(error.message.orEmpty()) }
-                    finally { window.recycle() }
                 }
-            }.onFailure { diagnostic.add("窗口枚举失败：${it.message}") }
-            val targetPackage = active?.packageName?.toString().takeIf {
-                candidates.firstOrNull { it.id == active?.windowId }?.application != false
-            }
-            val selected = if (windowId != null) {
-                candidates.firstOrNull { it.id == windowId }?.root
-                    ?: active?.takeIf { it.windowId == windowId }
-                    ?: throw IllegalArgumentException("找不到窗口 $windowId")
-            } else {
-                LayoutCaptureSelector.select(candidates, active, active?.windowId ?: -1) { root ->
+                if (windowsOnly) {
+                    return@withWindows JsonObject().apply {
+                        addProperty("success", true)
+                        addProperty("windowsOnly", true)
+                        addProperty("status", "WINDOWS_ONLY")
+                        addProperty("nodeCount", 0)
+                        add("nodes", JsonArray())
+                        add("windows", windows)
+                        add("diagnostics", layoutDiagnostics(service, null, diagnostic))
+                        explicitRoot?.addMetadata(this)
+                    }
+                }
+                val targetPackage = active?.packageName?.toString().takeIf {
+                    candidates.firstOrNull { it.id == active?.windowId }?.application != false
+                }
+                val selected = explicitRoot?.node ?: LayoutCaptureSelector.select(candidates, active, active?.windowId ?: -1) { root ->
                     root != null && (targetPackage == null || root.packageName?.toString() == targetPackage) &&
                         (root.childCount > 0 || !root.text.isNullOrBlank() || !root.contentDescription.isNullOrBlank() ||
                             root.isClickable || root.isLongClickable || root.isScrollable || root.isEditable)
                 } ?: active
-            }
-            val result = if (selected == null) JsonObject().apply {
-                addProperty("success", false); addProperty("readable", false)
-                addProperty("status", "NO_ROOT"); addProperty("nodeCount", 0)
-                if (includeXml) addProperty("xml", "<hierarchy/>"); add("nodes", JsonArray())
-            } else {
-                // Root ownership stays here; the serializer owns child handles only.
-                McpUiTree.capture(AndroidNode(selected, false), maxNodes, maxDepth, timeoutMillis, includeXml = includeXml).apply {
-                    addProperty("windowId", selected.windowId)
-                    addProperty("packageName", selected.packageName?.toString())
+                val result = if (selected == null) JsonObject().apply {
+                    addProperty("success", false); addProperty("readable", false)
+                    addProperty("status", "NO_ROOT"); addProperty("nodeCount", 0)
+                    if (includeXml) addProperty("xml", "<hierarchy/>"); add("nodes", JsonArray())
+                } else {
+                    // Root ownership stays here; the serializer owns child handles only.
+                    McpUiTree.capture(AndroidNode(selected, false), maxNodes, maxDepth, timeoutMillis,
+                        includeXml = includeXml,
+                        snapshotByteLimit = pageSize?.let { McpUiSnapshotPages.MAX_CAPTURE_BYTES }).apply {
+                        if (explicitRoot != null) {
+                            explicitRoot.addMetadata(this)
+                        } else {
+                            addProperty("windowId", selected.windowId)
+                            addProperty("packageName", selected.packageName?.toString())
+                            val display = available.singleOrNull { it.address.windowId == selected.windowId }?.address?.displayId
+                            addProperty("displayId", display)
+                        }
+                    }
                 }
-            }
-            McpUiTree.project(result, attrs, classes, fullAttributes)
-            if (maxBytes != null) McpUiTree.limitNodeBytes(result, maxBytes)
-            result.add("windows", windows)
-            result.add("diagnostics", JsonObject().apply {
-                addProperty("sdk", Build.VERSION.SDK_INT)
-                addProperty("service", service.javaClass.name)
-                addProperty("flags", service.serviceInfo?.flags ?: 0)
-                addProperty("capabilities", service.serviceInfo?.capabilities ?: 0)
-                if (Build.VERSION.SDK_INT >= 31) addProperty("isAccessibilityTool", service.serviceInfo?.isAccessibilityTool)
-                addProperty("activePackage", active?.packageName?.toString())
-                add("warnings", diagnostic)
-                if (result.get("readable")?.asBoolean != true) {
-                    addProperty("hint", "系统没有返回可读节点；请确认目标页面和无障碍权限，可使用 capture_screen 检查自绘或受保护页面")
+                McpUiTree.project(result, attrs, classes, fullAttributes)
+                if (pageSize != null) {
+                    if (result.get("success")?.asBoolean != true) {
+                        throw McpUiWindowException("WINDOW_ROOT_UNAVAILABLE", "当前窗口没有可读节点，未创建布局快照")
+                    }
+                    val snapshots = currentLayoutSnapshots(service)
+                    if (AccessibilityService.instance !== service) {
+                        throw McpUiWindowException("UI_SNAPSHOT_EXPIRED", "无障碍服务已重启，请重新读取布局")
+                    }
+                    return@withWindows snapshots.first(result, pageSize, pageBudget)
                 }
-            })
-            return result
-        } finally { roots.forEach { it.recycle() } }
+                if (maxBytes != null) McpUiTree.limitNodeBytes(result, maxBytes)
+                result.add("windows", windows)
+                result.add("diagnostics", layoutDiagnostics(service, active?.packageName?.toString(), diagnostic).apply {
+                    if (result.get("readable")?.asBoolean != true) {
+                        addProperty("hint", "系统没有返回可读节点；请确认目标页面和无障碍权限，可使用 capture_screen 检查自绘或受保护页面")
+                    }
+                })
+                result
+            }
+        } finally { roots.forEach { runCatching { it.recycle() } } }
     }
+
+    private fun layoutDiagnostics(service: AccessibilityService, activePackage: String?, warnings: JsonArray) =
+        JsonObject().apply {
+            addProperty("sdk", Build.VERSION.SDK_INT)
+            addProperty("service", service.javaClass.name)
+            val info = service.serviceInfo
+            addProperty("flags", info?.flags ?: 0)
+            addProperty("capabilities", info?.capabilities ?: 0)
+            if (Build.VERSION.SDK_INT >= 31) addProperty("isAccessibilityTool", info?.isAccessibilityTool)
+            addProperty("activePackage", activePackage)
+            add("warnings", warnings)
+        }
 
     /**
      * 截图。`mode` 提供三种预设：fast（快、小、够看）/ balanced（与旧默认一致）/ quality（原图无损）。
      * 调用方显式传的 format/quality/maxWidth/timeoutMillis 覆盖预设；返回里给出真实耗时与生效参数，
      * 便于调用方自己权衡「质量 vs 速度」，而不是猜。
      */
-    fun screenshot(mode: String, format: String?, quality: Int?, dataUri: Boolean,
+    fun screenshot(mode: String, format: String?, quality: Int?, plan: McpScreenshotOutput.Plan,
                    maxWidth: Int?, timeoutMillis: Int?, region: com.google.gson.JsonElement? = null,
                    savePath: String? = null, saveFormat: String? = null, organize: Boolean = true): JsonObject {
         if (!McpCapturePreset.isKnownMode(mode)) throw McpToolArgException("mode 必须是 fastest、fast、balanced 或 quality")
         val requestedRegion = McpCapturePreset.parseRegion(region)
         val requestedSaveTarget = McpCapturePreset.resolveSaveTarget(savePath)
-        val (saveTarget, organized) = McpCapturePreset.organizeSaveTarget(requestedSaveTarget, organize)
-        val resolvedSaveFormat = McpCapturePreset.resolveSaveFormat(saveFormat, saveTarget != null)
+        val resolvedSaveFormat = McpCapturePreset.resolveSaveFormat(saveFormat, requestedSaveTarget != null)
+        val rawRequested = resolvedSaveFormat == "raw"
+        if (rawRequested && requestedSaveTarget == null) throw McpToolArgException("saveFormat=raw 需要 savePath")
         // saveFormat 是**落盘格式**：只有真要写文件时才参与 inline 编码格式的决策。
         // ★ 之前它在「没给 savePath」时也返回 png（resolveSaveFormat 的缺省分支），
         //   于是 format ?: autoFormat 永远拿到 "png"，把 mode 预设想给的 jpg 覆盖掉
         //   ⇒ 表现为「quality/maxWidth 生效、format 不生效」（2026-11-13 真机 7 条验收暴露）。
         //   raw 仍独立（不看 format）；auto 仍按扩展名；没落盘目标时交给 preset。
         val autoFormat = when {
-            saveTarget == null -> null
-            resolvedSaveFormat == "raw" -> null
+            requestedSaveTarget == null || rawRequested -> null
             resolvedSaveFormat == "auto" ->
-                if (saveTarget.extension.lowercase() in setOf("jpg", "jpeg")) "jpg" else "png"
+                if (requestedSaveTarget.extension.lowercase() in setOf("jpg", "jpeg")) "jpg" else "png"
             else -> resolvedSaveFormat
         }
         val effective = McpCapturePreset.resolve(mode, format ?: autoFormat, quality, maxWidth, timeoutMillis)
@@ -130,6 +207,7 @@ internal object McpDeviceTools {
             throw McpToolArgException("quality 必须在 1～100、maxWidth 在 0～4096、timeoutMillis 在 500～15000")
         }
         if (Build.VERSION.SDK_INT < 30) throw IllegalStateException("直接无障碍截图需要 Android 11+；旧系统请通过 run_script 使用 requestScreenCapture/captureScreen")
+        val (saveTarget, organized) = McpCapturePreset.organizeSaveTarget(requestedSaveTarget, organize)
         val startedAt = System.currentTimeMillis()
         // W4 task-26：截图/裁剪/缩放抽成 captureFrame —— capture_screen 与 dev_screen_diff 共用同一条管线。
         val captured = captureFrame(effective.timeoutMillis, requestedRegion, effective.maxWidth)
@@ -137,33 +215,55 @@ internal object McpDeviceTools {
         val output = captured.output
         val captureMs = captured.captureMs
         try {
-            val rawRequested = resolvedSaveFormat == "raw"
             val mime = if (rawRequested) "application/octet-stream" else if (resolvedFormat == "png") "image/png" else "image/jpeg"
-            val encodeStartedAt = System.currentTimeMillis()
-            val bytes = if (rawRequested) {
-                // CV 流水线要的就是原始像素：RGBA8888 行优先、stride = width*4、无文件头，
-                // 与脚本侧 image.exportPixels / readFileSync 的布局一致；省掉 PNG/JPEG 编码（约 550ms）。
-                val buffer = ByteBuffer.allocate(output.width * output.height * 4)
-                output.copyPixelsToBuffer(buffer)
-                buffer.array()
-            } else {
-                ByteArrayOutputStream().use { out ->
-                    check(output.compress(if (resolvedFormat == "png") Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG, effective.quality, out)) { "截图编码失败" }
+            var encodeMs = 0L
+            fun encodeTo(destination: OutputStream): Int {
+                val encodeStartedAt = System.currentTimeMillis()
+                val limited = McpScreenshotOutput.LimitedStream(destination)
+                if (rawRequested) {
+                    // CV 流水线沿用 RGBA8888 行优先、stride = width*4、无文件头的原始像素布局。
+                    val size = output.width.toLong() * output.height * 4
+                    McpScreenshotOutput.checkSize(size)
+                    val buffer = ByteBuffer.allocate(size.toInt())
+                    output.copyPixelsToBuffer(buffer)
+                    limited.write(buffer.array())
+                } else {
+                    val compression = if (resolvedFormat == "png") Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+                    check(output.compress(compression, effective.quality, limited)) { "截图编码失败" }
+                }
+                encodeMs = System.currentTimeMillis() - encodeStartedAt
+                return limited.size
+            }
+            var writeMs = 0L
+            fun writeFile(file: File, writer: (OutputStream) -> Unit) {
+                file.parentFile?.mkdirs()
+                ToolkitIo.atomic(file) { temp -> FileOutputStream(temp).buffered().use(writer) }
+            }
+            val encoded: String?
+            val size: Int
+            if (plan.inline) {
+                val bytes = ByteArrayOutputStream().use { out ->
+                    encodeTo(out)
                     out.toByteArray()
                 }
-            }
-            val encodeMs = System.currentTimeMillis() - encodeStartedAt
-            var writeMs = 0L
-            if (saveTarget != null) {
+                if (saveTarget != null) {
+                    val writeStartedAt = System.currentTimeMillis()
+                    writeFile(saveTarget) { it.write(bytes) }
+                    writeMs = System.currentTimeMillis() - writeStartedAt
+                }
+                size = bytes.size
+                encoded = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            } else {
                 val writeStartedAt = System.currentTimeMillis()
-                saveTarget.parentFile?.mkdirs()
-                FileOutputStream(saveTarget).use { it.write(bytes) }
-                writeMs = System.currentTimeMillis() - writeStartedAt
+                var written = 0
+                writeFile(checkNotNull(saveTarget)) { written = encodeTo(it) }
+                // 编码器直接流式写入文件，encodeMs 包含这些写入，writeMs 记录其余文件开销。
+                writeMs = (System.currentTimeMillis() - writeStartedAt - encodeMs).coerceAtLeast(0)
+                size = written
+                encoded = null
             }
-            if (bytes.size > 16 * 1024 * 1024) throw McpToolArgException("截图过大，请使用 jpg 或 maxWidth 缩小尺寸")
             // W4 task-26：把这一帧记进进程内帧缓存（只留一帧），供 dev_screen_diff 的「上一帧」基线使用。
             val previousFrameRemembered = rememberFrame(output, "capture_screen", if (resolvedFormat == "png") "png" else "jpg")
-            val encoded = if (saveTarget == null || dataUri) Base64.encodeToString(bytes, Base64.NO_WRAP) else ""
             val metadata = JsonObject().apply {
                 addProperty("success", true); addProperty("width", output.width); addProperty("height", output.height)
                 addProperty("sourceWidth", bitmap.width); addProperty("sourceHeight", bitmap.height)
@@ -176,7 +276,7 @@ internal object McpDeviceTools {
                     addProperty("regionNote", "输出图内坐标 = 屏幕坐标 - 区域左上角，再乘 scale；用 get_ui_layout 的节点 bounds 可直接减区域左上角")
                 }
                 addProperty("mimeType", mime); addProperty("format", if (resolvedFormat == "png") "png" else "jpg")
-                addProperty("size", bytes.size); addProperty("method", "accessibility")
+                addProperty("size", size); addProperty("method", "accessibility")
                 addProperty("mode", effective.mode)
                 addProperty("modeNote", effective.note)
                 if (saveTarget != null) {
@@ -185,7 +285,7 @@ internal object McpDeviceTools {
                     if (organized != null) add("organized", organized)
                     addProperty("saveFormat", resolvedSaveFormat)
                     addProperty("writeMs", writeMs)
-                    if (rawRequested) addProperty("rawLayout", "RGBA8888 行优先，stride=width*4，无文件头（${output.width}x${output.height}，共 ${bytes.size} 字节）")
+                    if (rawRequested) addProperty("rawLayout", "RGBA8888 行优先，stride=width*4，无文件头（${output.width}x${output.height}，共 $size 字节）")
                 }
                 addProperty("captureMs", captureMs); addProperty("encodeMs", encodeMs)
                 addProperty("previousFrameRemembered", previousFrameRemembered)
@@ -195,21 +295,8 @@ internal object McpDeviceTools {
                     addProperty("quality", effective.quality); addProperty("maxWidth", effective.maxWidth)
                     addProperty("timeoutMillis", effective.timeoutMillis)
                 })
-                if (dataUri) addProperty("dataUri", "data:$mime;base64,$encoded")
             }
-            // 只落盘（savePath 且没显式要 dataUri）时不回传图像：省掉 base64 与 JSON 传输，
-            // 这正是逐帧 CV 循环想要的「给个路径就行」。
-            val embedImage = saveTarget == null || dataUri
-            return JsonObject().apply {
-                if (organized != null) add("organized", organized)
-                add("structuredContent", metadata)
-                add("content", JsonArray().apply {
-                    if (embedImage) {
-                        add(JsonObject().apply { addProperty("type", "image"); addProperty("data", encoded); addProperty("mimeType", mime) })
-                    }
-                    add(JsonObject().apply { addProperty("type", "text"); addProperty("text", metadata.toString()) })
-                })
-            }
+            return McpScreenshotOutput.response(plan, metadata, organized, mime, encoded)
         } finally {
             captured.recycle.forEach { runCatching { it.recycle() } }
         }

@@ -42,6 +42,7 @@ import com.stardust.autojs.core.io.ScriptFileObserver;
 import com.stardust.autojs.core.database.Database;
 import com.stardust.autojs.core.database.DatabaseResultSet;
 import com.stardust.autojs.core.image.ImageWrapper;
+import com.stardust.autojs.core.image.capture.ScreenCaptureFrameLease;
 import com.stardust.autojs.overlay.OverlayRegistry;
 import com.stardust.autojs.runtime.api.Images;
 import com.stardust.autojs.runtime.ScriptRuntime;
@@ -167,6 +168,8 @@ final class QuickJsHostBridge implements AutoCloseable,
     private volatile int mPikafishAnalyzeTid;
     private volatile boolean mScriptStopRequested;
     private ByteBuffer mAccessibilityPixels;
+    private ScreenCaptureFrameLease<Image> mProjectionFrame;
+    private long mProjectionFrameVersion;
     private boolean mLoggedAccessibilityPath;
     private boolean mObservingKeys;
     private boolean mObservingNotifications;
@@ -1156,6 +1159,7 @@ final class QuickJsHostBridge implements AutoCloseable,
         recyclePendingAsyncFrame();
         images().setRawImageCaptureListener(null);
         images().stopScreenCapture();
+        clearProjectionSnapshot();
     }
 
     private void recyclePendingAsyncFrame() {
@@ -1172,9 +1176,11 @@ final class QuickJsHostBridge implements AutoCloseable,
         if (engineHandle == 0) {
             throw new IllegalStateException("QuickJS engine is not attached");
         }
-        images().prepareAutoCapture();
-        if (images().isSharedScreenCapture()) {
-            ImageWrapper frame = images().captureScreen(fresh, timeoutMillis);
+        Images capture = images();
+        capture.prepareAutoCapture();
+        if (capture.isSharedScreenCapture()) {
+            clearProjectionSnapshot();
+            ImageWrapper frame = capture.captureScreen(fresh, timeoutMillis);
             try {
                 Bitmap bitmap = frame.getBitmap();
                 if (mAccessibilityPixels == null || mAccessibilityPixels.capacity() < bitmap.getByteCount()) {
@@ -1189,9 +1195,10 @@ final class QuickJsHostBridge implements AutoCloseable,
                 frame.recycle();
             }
         }
-        if (images().isAccessibilityScreenCapture()) {
+        if (capture.isAccessibilityScreenCapture()) {
+            clearProjectionSnapshot();
             try (com.stardust.autojs.core.image.capture.AccessibilityScreenCapturer.HardwareFrame frame
-                         = images().captureAccessibilityHardware(timeoutMillis)) {
+                         = capture.captureAccessibilityHardware(timeoutMillis)) {
                 long nativeFrame = QuickJsNativeBridge.createNativeFrameFromHardwareBuffer(
                         engineHandle, frame.getBuffer(), targetShortEdge);
                 if (nativeFrame != 0) {
@@ -1220,29 +1227,62 @@ final class QuickJsHostBridge implements AutoCloseable,
                 }
             }
         }
-        Image image;
         try {
-            image = images().captureScreenRaw(fresh, timeoutMillis);
+            Long frame = capture.withScreenCaptureFrame(fresh, timeoutMillis,
+                    lease -> lease.read(image -> snapshotProjectionFrame(
+                            engineHandle, lease, image, targetShortEdge)));
+            if (frame != null) return frame;
+            clearProjectionSnapshot();
+            Image image = capture.captureScreenRaw(fresh, timeoutMillis);
+            return copyCapturePlane(engineHandle, image, targetShortEdge, 0);
         } catch (RuntimeException error) {
-            if (!images().hasStoppedAutoProjection()) throw error;
+            if (!capture.hasStoppedAutoProjection()) throw error;
+            clearProjectionSnapshot();
             return captureScreenNative(targetShortEdge, fresh, timeoutMillis);
         }
+    }
+
+    private long snapshotProjectionFrame(long engineHandle, ScreenCaptureFrameLease<Image> lease,
+            Image image, int targetShortEdge) {
+        if (lease.isExposed()) {
+            clearProjectionSnapshot();
+            return copyCapturePlane(engineHandle, image, targetShortEdge, 0);
+        }
+        if (lease == mProjectionFrame) {
+            long retained = QuickJsNativeBridge.retainNativeProjectionFrame(
+                    engineHandle, mProjectionFrameVersion, targetShortEdge);
+            if (retained != 0) return retained;
+        } else {
+            ++mProjectionFrameVersion;
+        }
+        long handle = copyCapturePlane(engineHandle, image, targetShortEdge, mProjectionFrameVersion);
+        mProjectionFrame = lease;
+        return handle;
+    }
+
+    private static long copyCapturePlane(long engineHandle, Image image, int targetShortEdge,
+            long frameVersion) {
         Image.Plane[] planes = image.getPlanes();
         if (planes.length == 0) {
             throw new IllegalStateException("Screen capture returned no image planes");
         }
         Image.Plane plane = planes[0];
-        ByteBuffer buffer = plane.getBuffer().duplicate();
-        buffer.rewind();
-        return QuickJsNativeBridge.createNativeFrame(
-                engineHandle,
-                buffer,
-                image.getWidth(),
-                image.getHeight(),
-                plane.getRowStride(),
-                plane.getPixelStride(),
-                targetShortEdge
-        );
+        ByteBuffer buffer = plane.getBuffer();
+        int width = image.getWidth();
+        int height = image.getHeight();
+        if (frameVersion > 0) {
+            return QuickJsNativeBridge.createNativeProjectionFrame(engineHandle, frameVersion,
+                    buffer, width, height, plane.getRowStride(), plane.getPixelStride(),
+                    targetShortEdge);
+        }
+        return QuickJsNativeBridge.createNativeFrame(engineHandle, buffer, width, height,
+                plane.getRowStride(), plane.getPixelStride(), targetShortEdge);
+    }
+
+    private void clearProjectionSnapshot() {
+        if (mProjectionFrame == null) return;
+        mProjectionFrame = null;
+        QuickJsNativeBridge.clearNativeProjectionFrame(mEngineHandle);
     }
 
     public boolean isWindowCaptureAvailable() { return images().isWindowCaptureAvailable(); }
@@ -8424,6 +8464,7 @@ final class QuickJsHostBridge implements AutoCloseable,
         // 其它清理之前，保证即使后面的清理抛异常，全屏窗口也不会残留在屏幕上（残留=用户卡死）。
         uiClose();
         mAccessibilityPixels = null;
+        clearProjectionSnapshot();
         for (String name : new ArrayList<>(mSharedBusSubscriptions)) {
             sharedBusOff(name);
         }

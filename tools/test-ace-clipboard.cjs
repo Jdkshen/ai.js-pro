@@ -293,6 +293,7 @@ function editorPortSandbox() {
         },
         installAndroidEditorTouch(value) { value.actionMode = ''; },
         installEditorAppearance() {},
+        installEditorSearch() { return {close() {}}; },
         installEditorPinch() { return {setFontSize() {}, destroy() {}}; },
         EditorBridge: bridge
     };

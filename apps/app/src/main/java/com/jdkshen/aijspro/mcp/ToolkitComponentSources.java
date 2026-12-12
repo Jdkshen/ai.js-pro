@@ -53,6 +53,9 @@ public final class ToolkitComponentSources {
         entries.put("r2ghidra", "lib/core_ghidra.so"); entries.put("yara", "bin/aijs-yara");
         entries.put("unicorn", "bin/aijs-unicorn"); entries.put("frida", "bin/aijs-frida");
         entries.put("frida-gadget", "gadget/arm64-v8a/libfrida-gadget.so"); entries.put("cpp", "bin/clang");
+        entries.put("android-jdk", "bin/java");
+        entries.put("android-sdk", "platforms/android-35/android.jar");
+        entries.put("android-gradle", "bin/gradle");
         ENTRIES = Collections.unmodifiableMap(entries);
         LinkedHashMap<String,String> names = new LinkedHashMap<>(), descriptions = new LinkedHashMap<>();
         names.put("jadx", "JADX"); descriptions.put("jadx", "DEX / Java 反编译，独立子进程运行");
@@ -65,6 +68,9 @@ public final class ToolkitComponentSources {
         names.put("frida", "Frida Gadget 客户端"); descriptions.put("frida", "连接已运行的 Gadget 应用，支持令牌认证；无需 Root 或 Server");
         names.put("frida-gadget", "Frida Gadget"); descriptions.put("frida-gadget", "免 Root 应用插桩载荷，需集成到目标 APK");
         names.put("cpp", "C / C++ 工具链"); descriptions.put("cpp", "Clang、LLD 与 ARM64 Android 编译环境，使用终端原有仓库");
+        names.put("android-jdk", "Android JDK 17"); descriptions.put("android-jdk", "在 ARM64 Android 上运行的 Java、javac 和 jlink");
+        names.put("android-sdk", "Android SDK 35"); descriptions.put("android-sdk", "Android 35 平台与 Android ARM64 Build Tools 34.0.4");
+        names.put("android-gradle", "Gradle 8.9"); descriptions.put("android-gradle", "官方 Gradle 8.9 发行版，供匹配的项目 Wrapper 使用");
         NAMES = Collections.unmodifiableMap(names); DESCRIPTIONS = Collections.unmodifiableMap(descriptions);
     }
 
@@ -72,13 +78,22 @@ public final class ToolkitComponentSources {
     private final String customUpdateUrl;
     private final String githubBase;
     private final String cppGithubBase;
+    private final String androidToolchainFeed;
     public ToolkitComponentSources(File cache, String customUpdateUrl) {
-        this(cache, customUpdateUrl, GITHUB, CPP_GITHUB);
+        this(cache, customUpdateUrl, GITHUB, CPP_GITHUB, "");
+    }
+    public ToolkitComponentSources(File cache, String customUpdateUrl, String androidToolchainFeed) {
+        this(cache, customUpdateUrl, GITHUB, CPP_GITHUB, androidToolchainFeed);
     }
     /** Explicit endpoints permit deterministic local HTTP integration tests. */
     ToolkitComponentSources(File cache, String customUpdateUrl, String githubBase, String cppGithubBase) {
+        this(cache, customUpdateUrl, githubBase, cppGithubBase, "");
+    }
+    private ToolkitComponentSources(File cache, String customUpdateUrl, String githubBase, String cppGithubBase,
+                                    String androidToolchainFeed) {
         this.cache = cache; this.customUpdateUrl = customUpdateUrl == null ? "" : customUpdateUrl.trim();
         this.githubBase = githubBase; this.cppGithubBase = cppGithubBase;
+        this.androidToolchainFeed = androidToolchainFeed == null ? "" : androidToolchainFeed.trim();
     }
 
     public JSONArray sources(String id) throws Exception {
@@ -86,15 +101,22 @@ public final class ToolkitComponentSources {
         JSONArray result = new JSONArray();
         String file = id + "-arm64-v1.json";
         String defaultUrl = new URL(new URL(id.equals("cpp") ? cppGithubBase : githubBase), file).toString();
+        String selectedCustom = "";
         if (!customUpdateUrl.isEmpty()) {
             try {
                 URL base = requireHttp(new URL(customUpdateUrl));
                 String custom = new URL(base, (id.equals("cpp") ? "toolchains/" : "components/") + file).toString();
+                selectedCustom = custom;
                 if (!custom.equals(defaultUrl)) result.put(source("custom", "自定义源", custom));
             } catch (Exception error) {
                 result.put(new JSONObject().put("id", "custom").put("label", "自定义源")
                         .put("available", false).put("error", "更新源网址无效：" + error.getMessage()));
             }
+        }
+        if (id.startsWith("android-") && !androidToolchainFeed.isEmpty()) {
+            URL feed = requireHttp(new URL(androidToolchainFeed));
+            String url = new URL(feed, "components/" + file).toString();
+            if (!url.equals(selectedCustom) && !url.equals(defaultUrl)) result.put(source("lan-toolchain", "局域网工具链", url));
         }
         result.put(source("github", "GitHub 公网", defaultUrl));
         return result;

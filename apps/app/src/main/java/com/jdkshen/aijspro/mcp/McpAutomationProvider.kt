@@ -22,7 +22,8 @@ class McpAutomationProvider : ContentProvider() {
         check(permits.tryAcquire()) { "Automation host busy" }
         try {
             val app = requireNotNull(context)
-            val result = McpAutomationTransport.local(method, JsonParser().parse(request).asJsonObject).toString()
+            val result = McpAutomationTransport.local(method, JsonParser().parse(request).asJsonObject,
+                compact = extras?.getBoolean("compact") == true).toString()
             check(result.toByteArray(Charsets.UTF_8).size <= McpAutomationTransport.MAX_BYTES) { "Automation result too large" }
             app.cacheDir.listFiles { file -> file.name.startsWith("mcp-automation-") && file.name.endsWith(".json") }
                 ?.filter { System.currentTimeMillis() - it.lastModified() > 300_000L }?.forEach { it.delete() }
@@ -44,11 +45,12 @@ internal object McpAutomationTransport {
     private val names = setOf("get_ui_layout", "capture_screen", "dev_screen_diff", "dev_gesture_probe", "ui_find", "ui_click", "ui_long_click", "ui_node_action",
         "ui_input", "ui_swipe", "ui_global", "ui_wait", "ui_scroll")
     fun supports(name: String) = name in names
-    fun call(context: Context, name: String, args: JsonObject): JsonObject {
-        if (ScriptProcessIdentity.suffix(context) == ":script") return local(name, args)
+    fun call(context: Context, name: String, args: JsonObject, compact: Boolean = false): JsonObject {
+        if (ScriptProcessIdentity.suffix(context) == ":script") return local(name, args, compact)
         check(Looper.myLooper() != Looper.getMainLooper()) { "Automation IPC must run off the UI thread" }
         val result = context.contentResolver.call(Uri.parse("content://${context.packageName}.mcp.automation"), name, null,
-            Bundle().apply { putString("arguments", args.toString()) }) ?: error("Automation host unavailable")
+            Bundle().apply { putString("arguments", args.toString()); putBoolean("compact", compact) })
+            ?: error("Automation host unavailable")
         val token = result.getString("result") ?: error("Automation result missing")
         require(token.matches(Regex("mcp-automation-[a-f0-9-]{36}\\.json")))
         val file = File(context.cacheDir, token).canonicalFile
@@ -57,7 +59,7 @@ internal object McpAutomationTransport {
         finally { file.delete() }
     }
 
-    fun local(name: String, args: JsonObject): JsonObject {
+    fun local(name: String, args: JsonObject, compact: Boolean = false): JsonObject {
         fun str(key: String, fallback: String = "") = args.get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString ?: fallback
         fun int(key: String, fallback: Int) = args.get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asInt ?: fallback
         fun bool(key: String, fallback: Boolean) = args.get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean ?: fallback
@@ -86,47 +88,110 @@ internal object McpAutomationTransport {
             ))
         }
         if (name == "capture_screen") {
+            val savePath = str("savePath").takeIf { it.isNotBlank() }
+            val saveFormat = str("saveFormat").ifEmpty { null }
+            val plan = McpScreenshotOutput.select(args.get("output"), bool("dataUri", false),
+                savePath != null, saveFormat != null, compact)
             // 预设只决定「没传的参数」：显式传了就以调用方为准（int("-1"/0) 表示未传）。
             return McpDeviceTools.screenshot(
                 str("mode", McpCapturePreset.MODE_BALANCED).lowercase(),
                 str("format", "").lowercase().ifEmpty { null },
                 int("quality", 0).takeIf { it > 0 },
-                bool("dataUri", false),
+                plan,
                 int("maxWidth", -1).takeIf { it >= 0 },
                 int("timeoutMillis", 0).takeIf { it > 0 },
                 args.get("region"),
-                str("savePath", "").ifEmpty { null },
-                str("saveFormat", "").ifEmpty { null },
+                savePath,
+                saveFormat,
             )
         }
-        val value = when (name) {
-            "get_ui_layout" -> McpDeviceTools.layout(if (args.has("windowId")) int("windowId", -1) else null,
-                int("maxNodes", 3000), int("maxDepth", 64), int("timeoutMillis", 3000),
-                bool("includeXml", false), layoutStrings(args, "attrs"), layoutStrings(args, "classes"),
-                bool("fullAttributes", false), args.get("maxBytes")?.let {
-                    require(it.isJsonPrimitive && it.asJsonPrimitive.isNumber) { "maxBytes 必须是整数" }
-                    it.asInt
-                })
-            "ui_find" -> McpUiActions.find(args, int("limit", 20))
-            "ui_click" -> McpUiActions.click(args)
-            "ui_long_click" -> McpUiActions.longClick(args)
-            "ui_node_action" -> McpUiActions.nodeAction(args, str("action"), args.getAsJsonObject("args"))
-            "ui_input" -> McpUiActions.input(args, str("text"))
-            "ui_swipe" -> McpUiActions.swipe(args)
-            "ui_global" -> McpUiActions.global(str("action"))
-            "ui_wait" -> McpUiActions.waitFor(args, int("timeoutMillis", 3000), int("intervalMillis", 100))
-            "ui_scroll" -> McpUiActions.scroll(args)
-            else -> error("Unknown automation tool")
+        var scoped = false
+        val value = try {
+            val target = McpUiWindowTarget.parse(args)
+            scoped = target != null
+            if (scoped && (name == "ui_swipe" || name == "ui_global" || name == "ui_scroll")) {
+                throw McpUiWindowException("WINDOW_TARGET_UNSUPPORTED",
+                    "$name 无法保证作用于指定窗口；请使用该窗口中的节点及 ui_node_action")
+            }
+            when (name) {
+                "get_ui_layout" -> {
+                    val windowsOnlyArg = args.get("windowsOnly")
+                    if (windowsOnlyArg != null &&
+                        (!windowsOnlyArg.isJsonPrimitive || !windowsOnlyArg.asJsonPrimitive.isBoolean)) {
+                        throw McpUiWindowException("INVALID_TOOL_ARGS", "windowsOnly 必须是布尔值")
+                    }
+                    val cursor = args.get("cursor")
+                    val pageSize = layoutPageNumber(args, "pageSize")
+                    val windowsOnly = windowsOnlyArg?.asBoolean == true
+                    val includeXml = bool("includeXml", false)
+                    when {
+                        cursor != null -> {
+                            if (!cursor.isJsonPrimitive || !cursor.asJsonPrimitive.isString || cursor.asString.length !in 1..64) {
+                                throw McpUiWindowException("UI_SNAPSHOT_CURSOR_INVALID", "cursor 必须是有效的布局快照游标")
+                            }
+                            if (args.size() != 1) {
+                                throw McpUiWindowException("INVALID_TOOL_ARGS", "继续布局分页时仅传 cursor，初次请求已固定其它参数")
+                            }
+                            McpDeviceTools.layoutPage(cursor.asString)
+                        }
+                        pageSize != null && (windowsOnly || includeXml) ->
+                            throw McpUiWindowException("INVALID_TOOL_ARGS", "pageSize 不能与 windowsOnly:true 或 includeXml:true 一起使用")
+                        windowsOnly -> McpDeviceTools.layout(target, windowsOnly = true)
+                        else -> McpDeviceTools.layout(target,
+                            int("maxNodes", 3000), int("maxDepth", 64), int("timeoutMillis", 3000),
+                            includeXml, layoutStrings(args, "attrs"), layoutStrings(args, "classes"),
+                            bool("fullAttributes", false), if (pageSize != null) layoutPageNumber(args, "maxBytes") else args.get("maxBytes")?.let {
+                                require(it.isJsonPrimitive && it.asJsonPrimitive.isNumber) { "maxBytes 必须是整数" }
+                                it.asInt
+                            }, pageSize = pageSize)
+                    }
+                }
+                "ui_find" -> McpUiActions.find(args, int("limit", 20), target)
+                "ui_click" -> McpUiActions.click(args, target)
+                "ui_long_click" -> McpUiActions.longClick(args, target)
+                "ui_node_action" -> McpUiActions.nodeAction(args, str("action"), args.getAsJsonObject("args"), target)
+                "ui_input" -> {
+                    if (scoped && args.get("text")?.let { it.isJsonPrimitive && it.asJsonPrimitive.isString } != true) {
+                        throw McpUiWindowException("INVALID_TOOL_ARGS", "指定窗口输入时，text 必须是字符串")
+                    }
+                    McpUiActions.input(args, str("text"), target)
+                }
+                "ui_swipe" -> McpUiActions.swipe(args)
+                "ui_global" -> McpUiActions.global(str("action"))
+                "ui_wait" -> McpUiActions.waitFor(args, int("timeoutMillis", 3000), int("intervalMillis", 100), target)
+                "ui_scroll" -> McpUiActions.scroll(args)
+                else -> error("Unknown automation tool")
+            }
+        } catch (error: McpUiWindowException) {
+            scoped = true
+            error.toResult()
         }
         return JsonObject().apply {
+            val scopedFailure = scoped && value.get("success")?.asBoolean == false
+            if (scopedFailure) addProperty("isError", true)
             add("structuredContent", value)
             add("content", JsonArray().apply { add(JsonObject().apply {
                 addProperty("type", "text")
-                addProperty("text", if (name == "get_ui_layout" && !bool("includeXml", false))
-                    "界面节点 ${value.get("nodeCount")} 个；完整节点、窗口和诊断在 structuredContent。includeXml=true 可读取兼容 XML。"
-                    else value.toString())
+                addProperty("text", when {
+                    value.get("windowsOnly")?.asBoolean == true ->
+                        "无障碍窗口 ${value.getAsJsonArray("windows").size()} 个。窗口列表见 structuredContent。"
+                    value.has("snapshotId") ->
+                        "布局快照本页 ${value.get("nodeCount")} 个节点，节点和续页游标见 structuredContent。"
+                    !scopedFailure && name == "get_ui_layout" && !bool("includeXml", false) ->
+                        "界面节点 ${value.get("nodeCount")} 个；完整节点、窗口和诊断在 structuredContent。includeXml=true 可读取兼容 XML。"
+                    else -> value.toString()
+                })
             }) })
         }
+    }
+
+    private fun layoutPageNumber(args: JsonObject, key: String): Int? {
+        val value = args.get(key) ?: return null
+        if (!value.isJsonPrimitive || !value.asJsonPrimitive.isNumber) {
+            throw McpUiWindowException("INVALID_TOOL_ARGS", "$key 必须是整数")
+        }
+        return runCatching { value.asBigDecimal.intValueExact() }.getOrNull()
+            ?: throw McpUiWindowException("INVALID_TOOL_ARGS", "$key 必须是有效整数")
     }
 
     private fun layoutStrings(args: JsonObject, key: String): Set<String>? {

@@ -13,13 +13,14 @@ internal object McpUiTree {
 
     fun capture(root: Node, maxNodes: Int = 3000, maxDepth: Int = 64,
                 timeoutMillis: Int = 3000, now: () -> Long = { System.nanoTime() / 1_000_000 },
-                includeXml: Boolean = true): JsonObject {
+                includeXml: Boolean = true, snapshotByteLimit: Int? = null): JsonObject {
         require(maxNodes in 1..10000 && maxDepth in 0..128 && timeoutMillis in 100..15000)
         val started = now()
         val nodes = JsonArray()
         val xml = if (includeXml) StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<hierarchy>") else null
         var reason = ""
         var slots = 0
+        var remainingSnapshotBytes = snapshotByteLimit?.minus(2)
         var readable = false
         fun visit(node: Node, index: Int, parent: Int, depth: Int) {
             node.use {
@@ -33,12 +34,21 @@ internal object McpUiTree {
                 } || listOf("clickable", "long-clickable", "scrollable", "editable").any {
                     attributes[it] == "true"
                 }
-                nodes.add(JsonObject().apply {
+                val row = JsonObject().apply {
                     addProperty("nodeId", id); addProperty("parentId", parent)
                     addProperty("index", index); addProperty("depth", depth)
                     addProperty("childCount", children)
                     add("attributes", JsonObject().apply { attributes.forEach { (k, v) -> addProperty(k, v) } })
-                })
+                }
+                remainingSnapshotBytes?.let { remaining ->
+                    val rowBytes = row.toString().toByteArray(Charsets.UTF_8).size + if (nodes.size() == 0) 0 else 1
+                    if (rowBytes > remaining) {
+                        reason = "snapshotBytes"
+                        return
+                    }
+                    remainingSnapshotBytes = remaining - rowBytes
+                }
+                nodes.add(row)
                 xml?.apply {
                     append("<node index=\"").append(index).append('"')
                     attributes.forEach { (key, value) ->
@@ -48,6 +58,7 @@ internal object McpUiTree {
                 }
                 if (children > 0 && depth >= maxDepth) reason = "maxDepth"
                 else for (i in 0 until children) {
+                    if (reason == "snapshotBytes") break
                     if (nodes.size() >= maxNodes || ++slots > maxNodes * 2) { reason = "maxNodes"; break }
                     if (now() - started >= timeoutMillis) { reason = "timeout"; break }
                     val child = node.child(i) ?: continue

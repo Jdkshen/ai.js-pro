@@ -28,6 +28,17 @@ let documentTimer, languageTimer, initializingText=false, largeFile=false, plain
 let publishFrame=null;
 const sessions=new Map(), loadingSessions=new Map();
 let currentSessionId=null, activation=0, workspace='', languagePath=null, languageWorkspace='', idleWorkerTimer;
+const editorSearch=installEditorSearch(editor,{
+    enabled:()=>active && currentSessionId!==null && !destroyed,
+    visibility:visible=>{
+        if(window.EditorBridge?.searchVisibility && currentSessionId!==null)
+            EditorBridge.searchVisibility(currentSessionId,visible);
+    },
+    keyboard:()=>{
+        if(window.EditorBridge && currentSessionId!==null)
+            EditorBridge.showKeyboard(currentSessionId);
+    }
+});
 function configureFileSize() {
     const lines=editor.session.doc.$lines, characters=editor.getValue().length;
     largeFile=characters>256*1024 || lines.length>10000 || lines.some(line=>line.length>20000);
@@ -213,6 +224,7 @@ async function openSession(id,docPath,font,theme,root,select) {
         try{await loadingSessions.get(id);}catch(error){loadingSessions.delete(id);if(window.EditorBridge)EditorBridge.error('读取编辑器文件失败：'+error);return;}
     }
     if(select && token===activation) {
+        if(currentSessionId!==id)editorSearch.close(false);
         rememberSession();pauseLanguage();
         if(editor.completer)editor.completer.detach();
         const previous=sessions.get(currentSessionId);if(previous)previous.session.bgTokenizer.stop();
@@ -224,6 +236,8 @@ async function openSession(id,docPath,font,theme,root,select) {
 }
 window.port={snapshot:snapshot,
     openSession:openSession,
+    showSearch:(replace,id)=>id==null || currentSessionId===id ? editorSearch.show(replace) : false,
+    closeSearch:(restoreFocus,id)=>id==null || currentSessionId===id ? editorSearch.close(restoreFocus) : false,
     commitInitialFrame:function(id,ticket){
         if(destroyed || !active || currentSessionId!==id)return;
         editor.resize(true);editor.renderer.updateFull(true);
@@ -249,7 +263,7 @@ window.port={snapshot:snapshot,
             else{currentSessionId=null;editor.setSession(original);}active=oldActive;saved.session.bgTokenizer.stop();}
     },
     closeSession:function(id){const saved=sessions.get(id);if(!saved)return;
-        if(currentSessionId===id){pauseLanguage();active=false;currentSessionId=null;
+        if(currentSessionId===id){editorSearch.close(false);pauseLanguage();active=false;currentSessionId=null;
             editor.setSession(ace.createEditSession(''));}saved.session.destroy();sessions.delete(id);},
     showKeyboard:function(){if(active && currentSessionId!==null && window.EditorBridge)EditorBridge.showKeyboard(currentSessionId);},
     setActive:function(value){active=value;if(active){clearTimeout(idleWorkerTimer);editor.session.bgTokenizer.scheduleStart();
@@ -301,7 +315,7 @@ window.port={snapshot:snapshot,
         sessionId:currentSessionId,sessions:sessions.size,
         pending:requests.size,largeFile:largeFile,plainText:plainText};},
     destroy:function(){destroyed=true;cancelAnimationFrame(publishFrame);publishFrame=null;
-        stopLanguage();pinch.destroy();editor.destroy();}
+        editorSearch.close(false);stopLanguage();pinch.destroy();editor.destroy();}
 };
 new ResizeObserver(()=>editor.resize(true)).observe(document.getElementById('editor'));
 if(window.EditorBridge)EditorBridge.ready();

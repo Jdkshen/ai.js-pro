@@ -243,13 +243,16 @@ class ToolkitReverseGuideTest {
         val sectionIds = Regex("""(?m)^<!-- section:id=([a-z][a-z0-9-]{0,39}) -->$""")
             .findAll(guideText()).map { it.groupValues[1] }.toSet()
         assertEquals(8, workflows.getAsJsonArray("workflows").size())
-        val expectedComponents = setOf("jadx", "apk-resources", "apktool", "radare2", "r2ghidra", "yara", "unicorn", "frida", "frida-gadget", "cpp")
+        val expectedComponents = ToolkitComponentSources.ENTRIES.keys
         val statusSchema = schemas.getAsJsonObject("apk_component_status")
         assertEquals(setOf("refresh", "component", "background"), statusSchema.getAsJsonObject("properties").keySet())
         assertFalse(statusSchema.getAsJsonObject("properties").getAsJsonObject("refresh").get("default").asBoolean)
-        val installEnum = schemas.getAsJsonObject("apk_component_install").getAsJsonObject("properties")
-            .getAsJsonObject("component").getAsJsonArray("enum").map { it.asString }.toSet()
-        assertEquals(expectedComponents, installEnum)
+        for (tool in listOf("apk_component_status", "apk_component_install", "apk_component_remove")) {
+            val advertised = schemas.getAsJsonObject(tool).getAsJsonObject("properties")
+                .getAsJsonObject("component").getAsJsonArray("enum").map { it.asString }
+            assertEquals("$tool component IDs", expectedComponents, advertised.toSet())
+            assertEquals("$tool has no repeated IDs", expectedComponents.size, advertised.size)
+        }
         val placeholderTyped = linkedSetOf<String>()
         for (workflow in workflows.getAsJsonArray("workflows")) {
             val row = workflow.asJsonObject

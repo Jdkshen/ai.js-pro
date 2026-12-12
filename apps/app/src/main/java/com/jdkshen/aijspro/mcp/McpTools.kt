@@ -30,6 +30,8 @@ import java.io.IOException
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Help supplement kept in code because the bundled guide asset is owned by the integration pass. */
 internal object McpTerminalHelp {
@@ -67,6 +69,9 @@ internal class McpTools(private val context: Context, private val event: (String
     private val terminalBackend = McpAndroidTerminal(context)
     private val terminals = McpTerminalJobs(root, terminalBackend::launch)
     private val runs = ConcurrentHashMap<String, RunRecord>()
+    private val executionIdentity = McpExecutionIdentity()
+    private val shutdownStarted = AtomicBoolean(false)
+    @Volatile private var accepting = true
     private var nextRun = 1
     private val executionPages = McpExecutionPages()
     private val viewHost = McpViewHostBridge(context, root, toolkitStore)
@@ -79,9 +84,9 @@ internal class McpTools(private val context: Context, private val event: (String
     private val reverseGuide by lazy { ToolkitReverseGuide(reverseMarkdown,reverseWorkflows,McpToolCatalog.names.toSet()) }
     private val knowledge by lazy { ToolkitKnowledge(reverseMarkdown,reverseWorkflows) }
 
-    private class RunRecord(val sequence: Int, val path: String, val createdAt: Long) {
-        val id = "mcp-$sequence"
-        @Volatile var status = "QUEUED"
+    private class RunRecord(val id: String, val sequence: Int, val path: String, val createdAt: Long) {
+        val signal = McpExecutionSignal()
+        val status: String get() = signal.state
         @Volatile var startedAt = 0L
         @Volatile var finishedAt = 0L
         @Volatile var engineExecutionId = -1
@@ -92,8 +97,6 @@ internal class McpTools(private val context: Context, private val event: (String
         @Volatile var errorStack = ""
         @Volatile var logs: List<JsonObject>? = null
         @Volatile var execution: ScriptExecution? = null
-        /** 用户主动 stop（用于区分“正常停止”与“真出错”）。 */
-        @Volatile var stopRequested = false
         @Volatile var stopReason = ""
     }
     private data class CursorPage(val items: List<JsonObject>, var offset: Int, val createdAt: Long)
@@ -173,16 +176,41 @@ internal class McpTools(private val context: Context, private val event: (String
         }
     }
 
+    fun beginShutdown() {
+        synchronized(runs) { accepting = false }
+    }
+
     fun stopRuns() {
+        beginShutdown()
+        if (!shutdownStarted.compareAndSet(false, true)) return
         viewHost.closeAsync()
         terminals.close()
-        runs.values.filter { it.status in ACTIVE_STATES }.forEach { record ->
-            record.stopRequested = true; record.stopReason = "service_stopped"
-            record.status = "STOPPING"
-            record.logs = runLogs(record)
-            runCatching { record.execution?.engine?.forceStop() }
+        runs.values.forEach { record ->
+            if (requestRunStop(record, "service_stopped")) stopOwnedExecution(record, "mcp_service_stop")
         }
-        OverlayRegistry.closeAll("mcp_service_stop")
+    }
+
+    private fun requireAdmission() {
+        if (!accepting) throw ToolkitException("SERVICE_STOPPING", "MCP 服务正在停止，请重新连接后重试")
+    }
+
+    private fun execution(id: String): RunRecord {
+        runs[id]?.let { return it }
+        val code = executionIdentity.missingCode(id)
+        val message = if (code == "SERVICE_RESTARTED") "此脚本任务属于已关闭的 MCP 服务实例，请刷新任务列表"
+            else "找不到此 MCP 脚本任务，请刷新任务列表"
+        throw ToolkitException(code, message, "executionId")
+    }
+
+    private fun requestRunStop(record: RunRecord, reason: String): Boolean =
+        record.signal.requestStop { record.stopReason = reason }
+
+    private fun stopOwnedExecution(record: RunRecord, overlayReason: String): Int {
+        val engine = record.execution?.engine ?: return 0
+        runCatching { engine.forceStop() }
+        // A remote engine ID can coincide with a local one. Its own runtime owns its windows.
+        return if (engine.id >= 0 && engine.getTag("host.process") == null)
+            OverlayRegistry.closeByOwner(engine.id, overlayReason) else 0
     }
 
     fun toolNames(): List<String> = listTools().getAsJsonArray("tools")
@@ -324,8 +352,8 @@ internal class McpTools(private val context: Context, private val event: (String
             add(tool("workspace_mkdir", "在真实脚本目录下创建目录（含多级）", objSchema("path", required = arrayOf("path"))))
             add(tool("workspace_cancel", "取消工作区：PENDING（有待确认的应用请求）⇒ 撤销请求回到可编辑 OPEN；OPEN（已写过私有副本）⇒ **放弃该工作区**（state=rolledBack + 清空 changedFiles，**不还原已写入的私有副本内容**，随后可 workspace_cleanup 回收）", objSchema("workspaceId", required = arrayOf("workspaceId"))))
             add(tool("workspace_cleanup", "策略式清理工作区私有副本：默认 dryRun=true 只预览不动手；keepLatest 保留最近 N 个，olderThanHours 只清理更旧的，protectApplied 默认保护已应用（可在历史页回退）。只删除无修改的 OPEN 与已回退；applied/saved/被引用/未知 owner 一律保护并列出原因。旧参数 applied/keepAppliedHours 仍兼容。示例：{\"dryRun\":false,\"keepLatest\":20,\"olderThanHours\":24,\"protectApplied\":true}", objSchema("dryRun", "keepLatest", "olderThanHours", "protectApplied", "applied", "keepAppliedHours")))
-            add(tool("get_ui_layout", "读取界面节点、窗口和空树诊断（需无障碍）。窗口 title 需要 API 24 或更高版本，无法取得时为 null。默认紧凑属性，includeXml=true 时另带 XML。attrs 指定属性，classes 按完整类名筛选并保留祖先。maxNodes 限制遍历，maxBytes 限制 nodes 的 JSON 体积。截断时可调大上限，或使用 ui_find 定位目标节点。", McpToolSchema.uiLayoutSchema()))
-            add(tool("capture_screen", "截屏并返回图像。默认 balanced（宽 540，JPEG60），quality 返回无损图像。用 savePath 保存到文件，用 region 截取局部。预设和坐标说明见 learn_aijspro_skill 的截图章节。", objSchema("mode", "format", "quality", "dataUri", "maxWidth", "timeoutMillis", "region", "savePath", "saveFormat")))
+            add(tool("get_ui_layout", "读取界面节点、窗口和空树诊断（需无障碍）。传 windowId 可指定窗口，displayId/packageName 可校验目标。窗口 title 需要 API 24 或更高版本，无法取得时为 null。windowsOnly=true 只返回窗口列表。pageSize 启用同一快照翻页，后续用 cursor 传回 nextCursor。默认紧凑属性，includeXml=true 时另带 XML。attrs 指定属性，classes 按完整类名筛选并保留祖先。maxNodes 限制遍历，maxBytes 限制 nodes 的 JSON 体积。截断时可调大上限，或使用 ui_find 定位目标节点。", McpToolSchema.uiLayoutSchema()))
+            add(tool("capture_screen", "截屏。output=image 返回图片，output=dataUri 返回结构化数据，output=file 与 savePath 一起只保存文件。默认 balanced（宽 540，JPEG60）；用 region 截取局部。预设与旧调用兼容详见 learn_aijspro_skill。", McpToolSchema.captureScreenSchema()))
             add(tool("dev_screen_diff", "比较两次截图的像素差异。首次记录基线并返回 NO_BASELINE，同参数再调用后返回 ratio，尺寸不同时返回 SIZE_MISMATCH。详见 learn_aijspro_skill 的像素差异章节。", objSchema("baseline", "region", "mode", "tolerance", "saveDiffTo", "maxDims", "captureMode")))
             add(tool("dev_gesture_probe", "诊断手势回调表。action=report 读取表大小和跨进程计数，action=stress 派发 count 次短手势并比较 tableDelta。详见 learn_aijspro_skill。", McpToolSchema.gestureProbeSchema()))
             add(tool("coordinate_convert", "换算截图、显示和浮窗坐标。action=state 查询尺寸和系数，calibrate 保存标定点，convert 转换 point 或 rect，clear 清除标定。详见 learn_aijspro_skill。", objSchema("action", "measureScreenshot", "windowPoint1", "screenshotPoint1", "windowPoint2", "screenshotPoint2", "from", "to", "point", "rect")))
@@ -339,7 +367,7 @@ internal class McpTools(private val context: Context, private val event: (String
             add(tool("call_engine_api", "在指定真实引擎调用全局或模块函数，支持 JSON args 和 Promise；回调、UI、Java 对象组合使用 run_script", McpToolSchema.callApiSchema()))
             add(tool("vd_control", "虚拟屏。内置操作 vdstart/vdstop/vdstatus/vdgrab/vdshot/vdtap/vdswipe/vdkey/vdmulti 使用外部 Shizuku，启动后从 vdstatus 获取显示 ID。" +
                 "pip{on,w?,h?,dpi?,fullscreen?} 打开或请求关闭预览，已有 PiP 时复用。PiP 窗口触摸由 Android 管理，远程输入使用 vdtap/vdswipe。" +
-                "vdtap/vdswipe 使用虚拟屏像素坐标。vdshot 或 vdgrab{outPath} 成功后返回 path/bytes。虚拟屏窗口读取文字可使用离线 OCR。" +
+                "vdtap/vdswipe 使用虚拟屏像素坐标。vdshot 或 vdgrab{outPath} 成功后返回 path/bytes；includeFrame=true 同时返回本次导出帧的来源、ID 和缓存状态。虚拟屏窗口读取文字可使用离线 OCR。" +
                 "外部 dsh.vd/VD2 HTTP 操作含 status/start/stop/apps/uitree/shot/launch/appstop/tap/long/swipe/key/text/uiclick/uisettext/uiscroll/a11y/battery，" +
                 "默认本机端口 17801，可选 17802，需先安装并授权对应服务。详见 learn_aijspro_skill 的虚拟屏章节。", McpToolSchema.vdControlSchema()))
             add(tool("viewhost_control", "原生 View 托管浮窗：先 state → start → targets，再用精确 sessionId/targetId 操作 host/query/tap/setText/snap/resize/fit/restore/close。首版为 Rhino/:script 同进程脚本 Activity、Dialog、Popup；不是其他应用/Flutter/Node 跨进程 View 搬运。缩放走原生几何热路径，不在拖动时重挂控件；widthPx/heightPx 为物理像素，heightPx=0 自动。关闭先还原，仅清理本会话。state只读不自动启动，权限需手动；返回 acceptedRevision/appliedRevision 与 unknownOutcome，超时先查state再重试。详见 learn_aijspro_skill section=ViewHost。", McpToolSchema.viewhostControlSchema()))
@@ -361,11 +389,11 @@ internal class McpTools(private val context: Context, private val event: (String
             add(tool("app_open_url", "用系统浏览器/应用打开 http(s) 链接", McpToolSchema.appUrlSchema()))
             add(tool("apk_install", "打开系统 APK 安装器（需用户确认，不是静默安装）；path 必须是可读 APK", McpToolSchema.apkInstallSchema()))
             add(tool("apk_uninstall", "打开系统卸载确认页（需用户确认，不是静默卸载）", McpToolSchema.apkUninstallSchema()))
-            add(tool("ui_find", "按 text/resourceId/contentDesc/className/bounds 或坐标查找无障碍节点；返回 matches（含中心坐标）", McpToolSchema.uiFindSchema()))
-            add(tool("ui_click", "点击匹配节点或坐标；节点 ACTION_CLICK 失败时尝试可点击祖先", McpToolSchema.uiClickSchema()))
+            add(tool("ui_find", "按 text/resourceId/contentDesc/className/bounds 或坐标查找无障碍节点；windowId 可限定窗口，返回 matches、扫描数量和截断提示", McpToolSchema.uiFindSchema()))
+            add(tool("ui_click", "点击匹配节点或坐标；指定 windowId 时仅通过该窗口中的节点及其可点击祖先执行", McpToolSchema.uiClickSchema()))
             add(tool("ui_long_click", "长按匹配节点或坐标", McpToolSchema.uiLongClickSchema()))
             add(tool("ui_node_action", "对匹配节点执行通用 UiObject 动作（copy/cut/paste/select/collapse/expand/dismiss/show/scroll*/contextClick/focus/accessibilityFocus/setSelection/scrollTo/setProgress）；需无障碍服务", McpToolSchema.uiNodeActionSchema()))
-            add(tool("ui_input", "向匹配的 editable 节点写入文本；text 为要写入的内容", McpToolSchema.uiInputSchema()))
+            add(tool("ui_input", "向匹配的 editable 节点写入文本；text 为内容。传 windowId 时在指定窗口内执行节点设置文本动作", McpToolSchema.uiInputSchema()))
             add(tool("ui_swipe", "在屏幕上滑动，坐标单位为屏幕像素", McpToolSchema.uiSwipeSchema()))
             add(tool("ui_global", "全局动作：back/home/recents/notifications", McpToolSchema.uiGlobalSchema()))
             add(tool("ui_wait", "等待匹配节点出现（阻塞轮询，上限 15s）", McpToolSchema.uiWaitSchema()))
@@ -472,6 +500,7 @@ internal class McpTools(private val context: Context, private val event: (String
     }
 
     private fun call(invocation: McpToolCall, profile: McpDiscoveryProfile): JsonObject {
+        requireAdmission()
         val name = invocation.canonicalName
         val compact = profile == McpDiscoveryProfile.CORE
         val args = if (compact) McpCompactResponses.arguments(name, invocation.arguments) else invocation.arguments
@@ -498,13 +527,14 @@ internal class McpTools(private val context: Context, private val event: (String
                 }
             }
         }
-        if (McpAutomationTransport.supports(name)) return McpAutomationTransport.call(context, name, args)
+        if (McpAutomationTransport.supports(name)) return McpAutomationTransport.call(context, name, args, compact = compact)
         return when (name) {
             "tool_schema" -> toolJson(toolSchema(args, profile))
             "get_baseline" -> toolJson(baselineSnapshot(force = args.booleanOr("refresh", false)))
             "get_status" -> toolJsonSummary(JsonObject().apply {
                 // P1-9：直接回答「这是哪个 build、有多少工具、更新了什么」，不用再去 app_info 绕。
                 add("toolCatalog", toolCatalogStatus())
+                addProperty("executionServiceInstance", executionIdentity.instance.toString())
                 // `.4` P1-G：把 MCP 服务自身状态也报出来（监听地址/端口/心跳/最后错误/恢复建议）。
                 // W4 task-10 A/B：把进程内监听侧健康（accept 循环是否还活着 / 失败次数 / 最近失败）带进状态，
                 // 顶层 running/listening 由它决定，避免「服务实例在、accept 循环已死」被报成健康。
@@ -594,11 +624,11 @@ internal class McpTools(private val context: Context, private val event: (String
                 runs.values.sortedByDescending { it.createdAt }.take(100).forEach { add(runJson(it)) }
             }) })
             "get_execution" -> {
-                val record = runs[args.string("executionId")] ?: throw ToolError("找不到此 MCP 任务")
+                val record = execution(args.string("executionId"))
                 toolJson(executionResult(record, args, compact))
             }
             "wait_execution" -> {
-                val record = runs[args.string("executionId")] ?: throw ToolError("找不到此 MCP 任务")
+                val record = execution(args.string("executionId"))
                 toolJson(waitFor(record, args.intOr("timeoutSeconds", 60), args, compact))
             }
             "read_apk_logs" -> toolJson(readApkLogs(args))
@@ -832,6 +862,7 @@ internal class McpTools(private val context: Context, private val event: (String
             // Initialization failures can happen before the listener receives onStart.
             val engineName = (source as? JavaScriptSource)?.let { McpEngines.actual(it) }.orEmpty()
             synchronized(runs) {
+                requireAdmission()
                 if (runs.values.count { it.status in ACTIVE_STATES } >= 16) {
                     throw ToolError("活动脚本过多，请先停止部分脚本")
                 }
@@ -840,7 +871,8 @@ internal class McpTools(private val context: Context, private val event: (String
                         ?.let { runs.remove(it.id, it) }
                 }
                 // Sequence order matches publication order so keyset paging never skips a late insertion.
-                RunRecord(nextRun++, path, System.currentTimeMillis()).apply {
+                val sequence = nextRun++
+                RunRecord(executionIdentity.id(sequence), sequence, path, System.currentTimeMillis()).apply {
                     engine = engineName
                     runs[id] = this
                 }
@@ -854,7 +886,8 @@ internal class McpTools(private val context: Context, private val event: (String
             override fun onStart(execution: ScriptExecution) {
                 record.execution = execution; record.engineExecutionId = execution.id
                 record.engine = (execution.source as? JavaScriptSource)?.let { McpEngines.actual(it) }.orEmpty()
-                if (record.stopRequested) throw ScriptInterruptedException()
+                if (!accepting) requestRunStop(record, "service_stopped")
+                if (record.status != "QUEUED") throw ScriptInterruptedException()
                 // Rhino's legacy engines module copies top-level values only. JSON maps/lists
                 // must be native JS containers to support nested property access and Array APIs.
                 val argumentTarget = (execution.engine as? JavaScriptEngine)?.execArgv as? Scriptable
@@ -863,61 +896,79 @@ internal class McpTools(private val context: Context, private val event: (String
                     @Suppress("UNCHECKED_CAST")
                     McpRhinoArguments.install(rhinoContext, argumentTarget, config.arguments as Map<String, Any?>)
                 }
-                record.status = "RUNNING"; record.startedAt = System.currentTimeMillis()
+                if (!accepting) requestRunStop(record, "service_stopped")
+                if (!record.signal.start { record.startedAt = System.currentTimeMillis() }) {
+                    throw ScriptInterruptedException()
+                }
                 event("$key · 开始 · ${record.path}")
                 // task-50：MCP 走自己的 runner，不经过引擎全局监听 —— 这里补发同名的 taskChanged。
                 McpTaskEventSink.emit("script_started", record.path, "running")
             }
             override fun onSuccess(execution: ScriptExecution, result: Any?) {
                 try {
-                    record.result = result?.toString().orEmpty().take(4096)
-                    record.logs = runLogs(record, execution)
-                    record.finishedAt = System.currentTimeMillis()
-                    // 先保存结果和日志，再发布结束状态，避免等待方拿到空日志。
-                    record.status = if (record.stopRequested) "STOPPED" else "SUCCEEDED"
-                    event("$key · ${record.status.lowercase()} · ${record.path}")
+                    val value = runCatching { result?.toString().orEmpty().take(4096) }.getOrDefault("")
+                    val logs = runCatching { runLogs(record, execution) }.getOrDefault(emptyList())
+                    val status = record.signal.finish("SUCCEEDED") {
+                        record.result = value
+                        record.logs = logs
+                        record.finishedAt = System.currentTimeMillis()
+                    } ?: return
+                    event("$key · ${status.lowercase()} · ${record.path}")
                     McpTaskEventSink.emit("script_finished", record.path,
-                        if (record.status == "STOPPED") "stopped" else "finished")
+                        if (status == "STOPPED") "stopped" else "finished")
                 } finally { cleanup() }
             }
             override fun onException(execution: ScriptExecution, error: Throwable) {
                 try {
-                    // 主动停止造成的中断按 STOPPED 上报；等待超时本身不会中止脚本。
-                    if (record.stopRequested || isInterrupt(error)) {
-                        record.stopReason = record.stopReason.ifEmpty { if (record.stopRequested) "user_stopped" else "interrupted" }
-                        record.errorType = ""; record.errorMessage = ""; record.errorStack = ""
+                    val logs = runCatching { runLogs(record, execution) }.getOrDefault(emptyList())
+                    val outcome = if (isInterrupt(error)) "STOPPED" else "FAILED"
+                    val status = record.signal.finish(outcome) { terminal ->
+                        if (terminal == "STOPPED") {
+                            if (record.stopReason.isEmpty()) record.stopReason = "interrupted"
+                        } else {
+                            record.errorType = execution.engine.getTag("host.errorType") as? String ?: error.javaClass.name
+                            record.errorMessage = error.localizedMessage.orEmpty().take(2000)
+                            record.errorStack = (execution.engine.getTag("host.errorStack") as? String
+                                ?: Log.getStackTraceString(error)).take(16 * 1024)
+                        }
                         record.finishedAt = System.currentTimeMillis()
-                        record.logs = runLogs(record, execution)
-                        record.status = "STOPPED"
-                        event("$key · stopped · ${record.path}")
+                        record.logs = logs
+                    } ?: return
+                    if (status == "STOPPED") {
                         McpTaskEventSink.emit("script_finished", record.path, "stopped")
-                        return
-                    }
-                    record.errorType = execution.engine.getTag("host.errorType") as? String ?: error.javaClass.name
-                    record.errorMessage = error.localizedMessage.orEmpty().take(2000)
-                    record.errorStack = (execution.engine.getTag("host.errorStack") as? String
-                        ?: Log.getStackTraceString(error)).take(16 * 1024)
-                    record.finishedAt = System.currentTimeMillis()
-                    record.logs = runLogs(record, execution)
-                    if (record.status != "STOPPED") {
-                        record.status = "FAILED"
+                    } else {
                         McpTaskEventSink.emit("script_failed", record.path, "failed")
                         McpEngineDiagnostics.recordFailure(record.engine, record.id, record.finishedAt, record.errorType)
                     }
-                    event("$key · ${record.status.lowercase()} · ${record.errorMessage.take(100)}")
+                    event("$key · ${status.lowercase()} · ${record.path} · ${record.errorMessage.take(100)}")
                 } finally { cleanup() }
             }
+        }
+        // A queued record can be stopped while the launch inputs are being prepared.
+        if (!accepting) requestRunStop(record, "service_stopped")
+        if (record.status != "QUEUED") {
+            cleanup()
+            record.signal.finish("STOPPED") { record.finishedAt = System.currentTimeMillis() }
+            return toolJson(executionResult(record, logArgs, compact))
         }
         try {
             val execution = com.jdkshen.aijspro.external.HostScripts.execute(
                 com.stardust.app.GlobalAppContext.get(), source, listener, config)
             record.execution = execution; record.engineExecutionId = execution.id
-            if (record.stopRequested) execution.engine.forceStop()
+            if (!accepting) requestRunStop(record, "service_stopped")
+            // If shutdown took its snapshot while launch was returning the remote handle, cancel it now.
+            if (record.status == "STOPPING") stopOwnedExecution(record, "mcp_late_stop")
         } catch (error: Exception) {
             cleanup()
-            record.status = "FAILED"; record.finishedAt = System.currentTimeMillis()
-            record.errorType = error.javaClass.name; record.errorMessage = error.localizedMessage.orEmpty()
-            record.errorStack = Log.getStackTraceString(error).take(16 * 1024)
+            val status = record.signal.finish("FAILED") { terminal ->
+                record.finishedAt = System.currentTimeMillis()
+                if (terminal == "FAILED") {
+                    record.errorType = error.javaClass.name
+                    record.errorMessage = error.localizedMessage.orEmpty()
+                    record.errorStack = Log.getStackTraceString(error).take(16 * 1024)
+                }
+            }
+            if (status == "STOPPED") return toolJson(executionResult(record, logArgs, compact))
             McpEngineDiagnostics.recordFailure(record.engine, record.id, record.finishedAt, record.errorType)
             throw ToolError("脚本启动失败：${record.errorMessage}")
         }
@@ -1069,17 +1120,10 @@ internal class McpTools(private val context: Context, private val event: (String
     }
 
     private fun stopScript(args: JsonObject): JsonObject {
-        val record = runs[args.string("executionId")] ?: throw ToolError("找不到此 MCP 任务")
-        if (record.status !in ACTIVE_STATES) throw ToolError("任务已结束：${record.status}")
-        val engineId = record.execution?.engine?.id ?: -1
-        record.stopRequested = true; record.stopReason = "user_stopped"
-        record.status = "STOPPING"
-        record.errorType = ""; record.errorMessage = ""; record.errorStack = ""
-        record.logs = runLogs(record)
-        record.execution?.engine?.forceStop()
-        // 本进程兜底；其它进程由各自 engine.destroy()/closeUiAfterExecution() 清理。
-        val overlayClosed = if (engineId >= 0 && record.execution?.engine?.getTag("host.process") == null)
-            OverlayRegistry.closeByOwner(engineId, "mcp_stop_script") else 0
+        val record = execution(args.string("executionId"))
+        val requested = requestRunStop(record, "user_stopped")
+        if (!requested && record.status != "STOPPING") throw ToolError("任务已结束：${record.status}")
+        val overlayClosed = if (requested) stopOwnedExecution(record, "mcp_stop_script") else 0
         event("${record.id} · stopped · ${record.path} · overlay=$overlayClosed")
         return toolJson(runJson(record).apply { addProperty("overlayClosed", overlayClosed) })
     }
@@ -1091,12 +1135,17 @@ internal class McpTools(private val context: Context, private val event: (String
         // P3-1 A 类归一：边界照抄原处（1..600），行为逐字不变；夹紧事实带进信封顶层。
         val timeoutClamp = McpArgClamp.clampInt(timeoutSeconds, timeoutSeconds, 1, 600)
         val timeout = timeoutClamp.value
-        val deadline = System.currentTimeMillis() + timeout * 1000L
-        while (record.status in ACTIVE_STATES && System.currentTimeMillis() < deadline) {
-            try { Thread.sleep(200) } catch (_: InterruptedException) { break }
+        var interrupted = false
+        val completed = try {
+            record.signal.await(timeout.toLong(), TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            interrupted = true
+            false
         }
         return executionResult(record, args, compact).apply {
-            addProperty("timedOut", record.status in ACTIVE_STATES)
+            addProperty("timedOut", !completed && !interrupted && record.status in ACTIVE_STATES)
+            if (interrupted) addProperty("waitInterrupted", true)
             addProperty("clamped", timeoutClamp.clamped)
             if (timeoutClamp.clamped) add("clamps", JsonArray().apply {
                 add(ToolkitIo.json("argument" to "timeoutSeconds", "requested" to timeoutClamp.requested, "effective" to timeoutClamp.effective))
@@ -1198,7 +1247,7 @@ internal class McpTools(private val context: Context, private val event: (String
     }
 
     /** task-118：MCP 服务开启即授权读写/运行（安全边界在网络层：局域网需 Bearer token）。 */
-    private fun requireExecution() { /* no-op：不再要求额外运行授权 */ }
+    private fun requireExecution() = requireAdmission()
 
     private fun listOverlays(): JsonObject = toolJson(OverlayStateReader.toJson(context))
 
@@ -1206,7 +1255,7 @@ internal class McpTools(private val context: Context, private val event: (String
         val executionId = args.stringOr("executionId", "")
         var stopped = 0
         if (executionId.isNotEmpty()) {
-            val record = runs[executionId] ?: throw ToolError("找不到此 MCP 任务")
+            val record = execution(executionId)
             val engineId = record.execution?.engine?.id ?: -1
             if (record.status in ACTIVE_STATES) {
                 stopScript(JsonObject().apply { addProperty("executionId", executionId) })
@@ -1244,11 +1293,7 @@ internal class McpTools(private val context: Context, private val event: (String
 
     private fun stopAllScripts(): JsonObject {
         requireExecution()
-        runs.values.filter { it.status in ACTIVE_STATES }.forEach { record ->
-            record.stopRequested = true; record.stopReason = "all_scripts_stopped"
-            record.logs = runLogs(record)
-            record.status = "STOPPING"
-        }
+        runs.values.forEach { record -> requestRunStop(record, "all_scripts_stopped") }
         val stopped = com.jdkshen.aijspro.external.HostScripts.runningNotificationTasks().length()
         com.jdkshen.aijspro.external.HostScripts.stopAllScripts(context)
         val overlayClosed = OverlayRegistry.closeAll("mcp_stop_all")
@@ -1263,7 +1308,7 @@ internal class McpTools(private val context: Context, private val event: (String
         val channel = args.stringOr("channel", "script").also { require(it in setOf("script", "service", "all")) { "channel 必须是 script、service 或 all" } }
         val executionId = args.stringOr("executionId", "")
         val scriptText = if (executionId.isNotEmpty()) {
-            val record = runs[executionId] ?: throw ToolError("找不到此 MCP 任务")
+            val record = execution(executionId)
             McpLogText.tailResult((record.logs ?: runLogs(record)).map {
                 "${it.get("level").asString}: ${it.get("content").asString}"
             }, maxChars) { it }
@@ -1577,7 +1622,7 @@ internal class McpTools(private val context: Context, private val event: (String
         addProperty("changedFiles", ws.changedFiles)
     }
     /** task-118：MCP 服务开启即授权读写/运行。 */
-    private fun requireWrite() { /* no-op：不再要求额外写入授权 */ }
+    private fun requireWrite() = requireAdmission()
     /** 章节标题（## 开头）；用于目录与按节取。 */
     private fun guideSections(text: String): List<Pair<String, IntRange>> {
         val lines = text.split("\n")
@@ -2059,7 +2104,7 @@ internal class McpTools(private val context: Context, private val event: (String
 
     companion object {
         private val SUPPORTED_PROTOCOLS = setOf("2024-11-05", "2025-03-26", "2025-06-18")
-        private val ACTIVE_STATES = setOf("QUEUED", "RUNNING", "STOPPING")
+        private val ACTIVE_STATES = McpExecutionSignal.ACTIVE_STATES
         private val TEXT_EXTENSIONS = setOf("js", "json", "txt", "md", "xml", "css", "html", "c", "h", "cc", "cpp", "hpp", "java", "kt", "smali", "gradle", "kts", "properties", "cmake", "sh")
         private const val MAX_READ_FILE_BYTES = 8L * 1024 * 1024
         private const val MAX_SEARCH_FILES = 2000

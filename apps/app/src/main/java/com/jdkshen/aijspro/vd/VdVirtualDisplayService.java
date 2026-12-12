@@ -1,22 +1,34 @@
 package com.jdkshen.aijspro.vd;
 
 import android.content.Context;
-import android.graphics.Bitmap;
 import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
-import android.media.Image;
 import android.media.ImageReader;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 
+import com.jdkshen.aijspro.vd.VdFrameMetadata.Disposition;
+import com.jdkshen.aijspro.vd.VdFrameMetadata.Source;
+
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -29,7 +41,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  *
  * HTTP（默认 :17802，跟 dsh.vd 的 17801 错开）：
  *   GET  /status        {ok,displayId,width,height,dpi,port,frames,lastFrameAgoMs}
- *   GET  /shot          image/jpeg（最近一帧；无帧 503）
+ *   GET  /shot          image/jpeg（后台屏刷新；外部 Surface 读缓存；无帧 503）
  *   GET  /display/stop  销毁
  *   POST /input/tap     {x,y}
  *   POST /input/swipe   {x1,y1,x2,y2,ms}
@@ -41,11 +53,17 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
     private final int width, height, dpi, port;
 
     private volatile VirtualDisplay vd;
-    private static final long SNAPSHOT_INTERVAL_MS = 700L;
-    private long lastSnapshotUptime;
+    private static final String SHOT_CACHE_HEADERS =
+            "Cache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\n";
+    private final VdImageSnapshotter.Options snapshotOptions;
     private ImageReader reader;
-    private volatile byte[] lastJpeg;
-    private volatile long lastFrameAt;
+    private volatile VdImageSnapshotter imageSnapshots;
+    // Guarded by the service monitor. Each source attachment has its own epoch.
+    private String sourceEpoch;
+    private long externalSequence;
+    private ExportFrame externalFrame;
+    private int lastFrameBytes;
+    private long lastFrameAt;
     private final AtomicInteger frames = new AtomicInteger();
 
     private ServerSocket server;
@@ -101,40 +119,48 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
         this.height = args != null ? args.getInt("height", 1591) : 1591;
         this.dpi = args != null ? args.getInt("dpi", 320) : 320;
         this.port = args != null ? args.getInt("port", 17802) : 17802;
+        VdImageSnapshotter.Options options;
+        try {
+            options = readSnapshotOptions(args == null ? Bundle.EMPTY : args);
+        } catch (IllegalArgumentException invalidOptions) {
+            android.util.Log.w("VdDisplay", "VD_FRAME_INVALID_OPTIONS", invalidOptions);
+            options = null;
+        }
+        snapshotOptions = options;
+    }
+
+    private static VdImageSnapshotter.Options readSnapshotOptions(Bundle args) {
+        long interval = args.containsKey("snapshotIntervalMs") ? args.getLong("snapshotIntervalMs", -1L)
+                : VdImageSnapshotter.Options.DEFAULT_INTERVAL_MILLIS;
+        long readTimeout = args.containsKey("snapshotReadTimeoutMs") ? args.getLong("snapshotReadTimeoutMs", -1L)
+                : VdImageSnapshotter.Options.DEFAULT_READ_TIMEOUT_MILLIS;
+        int quality = args.containsKey("snapshotJpegQuality") ? args.getInt("snapshotJpegQuality", -1)
+                : VdImageSnapshotter.Options.DEFAULT_JPEG_QUALITY;
+        int maxReads = args.containsKey("snapshotMaxConcurrentReads") ? args.getInt("snapshotMaxConcurrentReads", -1)
+                : VdImageSnapshotter.Options.DEFAULT_MAX_CONCURRENT_READS;
+        return new VdImageSnapshotter.Options(interval, readTimeout, quality, maxReads);
     }
 
     /**
      * createVirtualDisplay 与 ImageReader 的回调都要 Handler，而 shell 进程的主线程没有 Looper
      * （真机报 handler is null but the current thread is not a looper）。这里起一个专用 Looper 线程。
      */
-    private android.os.Handler ensureLooper() {
-        if (looperHandler != null) return looperHandler;
-        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-        final android.os.Handler[] holder = new android.os.Handler[1];
-        Thread thread = new Thread(new Runnable() {
-            @Override public void run() {
-                android.os.Looper.prepare();
-                holder[0] = new android.os.Handler();
-                latch.countDown();
-                android.os.Looper.loop();
-            }
-        }, "vd-looper");
-        thread.setDaemon(true);
-        thread.start();
-        try { latch.await(3, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignored) { }
-        if (holder[0] != null) {
-            looperHandler = holder[0];
-            return looperHandler;
+    private Handler ensureLooper() {
+        Handler active = looperHandler;
+        if (active != null && active.getLooper().getThread().isAlive()) return active;
+
+        HandlerThread worker = new HandlerThread("vd-looper");
+        worker.setDaemon(true);
+        worker.start();
+        Looper owner = worker.getLooper();
+        if (owner == null || owner == Looper.getMainLooper()) {
+            throw new IllegalStateException("VD_FRAME_OWNER_UNAVAILABLE");
         }
-        // 兜底（实测曾拿回 null ⇒ createVirtualDisplay 报 "handler is null but the current thread is not a looper"）：
-        // 给**调用线程自己** prepare 一个 Looper，至少满足这些 API 的「handler 非空 / 当前线程有 looper」检查。
-        android.util.Log.w("VdDisplay", "looper 线程未就绪，回退到调用线程 Looper");
-        if (android.os.Looper.myLooper() == null) android.os.Looper.prepare();
-        looperHandler = new android.os.Handler();
+        looperHandler = new Handler(owner);
         return looperHandler;
     }
 
-    private volatile android.os.Handler looperHandler;
+    private Handler looperHandler;
 
     /**
      * 建虚拟屏。优先走「修法 C」（.4 交接文档 §8.10，实测唯一可行）：
@@ -183,18 +209,27 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
     public synchronized String start() throws android.os.RemoteException {
         try {
             if (vd != null) return "OK " + vd.getDisplay().getDisplayId();
+            if (snapshotOptions == null) return "ERR VD_FRAME_INVALID_OPTIONS";
             // shell 进程的 binder 线程没有 Looper，而 createVirtualDisplay 会检查它 ⇒ 这里先 prepare。
-            if (android.os.Looper.myLooper() == null) android.os.Looper.prepare();
-            android.util.Log.i("VdDisplay", "start: thread looper=" + android.os.Looper.myLooper() + " handler=" + ensureLooper());
+            if (Looper.myLooper() == null) Looper.prepare();
+            Handler owner = ensureLooper();
             DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
-            reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3);
-            reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
-                @Override public void onImageAvailable(ImageReader r) { grab(r); }
-            }, ensureLooper());
-            vd = createVirtualDisplayCompat(dm, reader);
+            ImageReader boundReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3);
+            reader = boundReader;
+            resetFrameSourceLocked(UUID.randomUUID().toString());
+            imageSnapshots = new VdImageSnapshotter(sourceEpoch, boundReader, owner,
+                    snapshotOptions, snapshot -> {
+                        synchronized (VdVirtualDisplayService.this) {
+                            if (running && reader == boundReader && externalSurface == null) {
+                                lastFrameBytes = snapshot.jpegBytes();
+                                lastFrameAt = System.currentTimeMillis();
+                                frames.incrementAndGet();
+                            }
+                        }
+                    });
+            vd = createVirtualDisplayCompat(dm, boundReader);
             if (vd == null) { releaseDisplayOnly(); return "ERR createVirtualDisplay=null"; }
             attachedWidth=width; attachedHeight=height; attachedDpi=dpi;
-            lastSnapshotUptime=0;
             running = true;
             // HTTP 只是**可选**（给 viewhost / 外部客户端用）。端口被占（真机踩过 EADDRINUSE）
             // 不能让整个 start() 失败 —— Binder 路径才是主通路，虚拟屏已经建好了。
@@ -246,10 +281,10 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
                     android.view.Surface previous=externalSurface;
                     vd.setSurface(surface);
                     if(previous!=null && previous!=surface) previous.release();
-                    if (reader!=null) { reader.close(); reader=null; }
+                    retireImageSourceLocked();
                     externalSurface = surface; surfaceOwner=owner;
                     attachedWidth=w; attachedHeight=h; attachedDpi=dpi;
-                    lastJpeg=null; lastFrameAt=0;
+                    resetFrameSourceLocked(UUID.randomUUID().toString());
                     running = true;
                     startTaskRedirector(vd.getDisplay().getDisplayId());
                     android.util.Log.i("VdDisplay", "attachSurface 复用 displayId=" + vd.getDisplay().getDisplayId());
@@ -262,6 +297,7 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
             vd = createVirtualDisplayOnSurface(surface, w, h, dpi);
             if (vd == null) { releaseIncoming(surface); return "ERR createVirtualDisplay=null"; }
             externalSurface = surface; surfaceOwner=owner;
+            resetFrameSourceLocked(UUID.randomUUID().toString());
             attachedWidth=w; attachedHeight=h; attachedDpi=dpi;
             running = true;
             android.util.Log.i("VdDisplay", "attachSurface ok displayId=" + vd.getDisplay().getDisplayId() + " " + w + "x" + h + "@" + dpi);
@@ -289,9 +325,21 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
         }
     }
     public synchronized String pushOwnedJpeg(String owner,byte[] jpeg) throws android.os.RemoteException {
-        if(!surfaceOwner.equals(owner)) return "ERR owner-expired";
-        pushJpeg(jpeg); return "OK";
+        if (externalSurface == null || !surfaceOwner.equals(owner)) return "ERR owner-expired";
+        return publishExternalJpeg(jpeg, Source.EXTERNAL_JPEG, SystemClock.uptimeMillis()) != null
+                ? "OK" : "ERR VD_FRAME_NO_FRAME";
     }
+    @Override public synchronized Bundle pushOwnedJpegFrame(String owner, byte[] jpeg, long observedUptimeMs) {
+        Bundle result = new Bundle();
+        if (externalSurface == null || !surfaceOwner.equals(owner)) return result;
+        VdFrameMetadata published = publishExternalJpeg(jpeg, Source.PIXEL_COPY, observedUptimeMs);
+        if (published != null) {
+            result.putString("epoch", published.epoch);
+            result.putLong("sequence", published.sequence);
+        }
+        return result;
+    }
+
     private void releaseIncoming(android.view.Surface surface) {
         if(surface!=null && surface!=externalSurface) try { surface.release(); } catch(Throwable ignored) { }
     }
@@ -307,23 +355,56 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
 
     /** PixelCopy 推回来的帧：让 /shot 与 vdgrab 在直通模式下依然可用。 */
     public synchronized void pushJpeg(byte[] jpeg) throws android.os.RemoteException {
-        if (jpeg == null || jpeg.length == 0 || !running || externalSurface == null) return;
-        lastJpeg = jpeg;
+        if ("legacy".equals(surfaceOwner)) {
+            publishExternalJpeg(jpeg, Source.EXTERNAL_JPEG, SystemClock.uptimeMillis());
+        }
+    }
+
+    private VdFrameMetadata publishExternalJpeg(byte[] jpeg, Source source, long observedUptimeMs) {
+        if (jpeg == null || jpeg.length == 0 || !running || vd == null || externalSurface == null
+                || sourceEpoch == null) return null;
+        VdFrameMetadata metadata = new VdFrameMetadata(sourceEpoch, ++externalSequence,
+                vd.getDisplay().getDisplayId(), source, observedUptimeMs, 0);
+        externalFrame = new ExportFrame(jpeg, metadata, Disposition.EXTERNAL_CACHED);
+        lastFrameBytes = jpeg.length;
         lastFrameAt = System.currentTimeMillis();
         frames.incrementAndGet();
+        return metadata;
+    }
+
+    private void resetFrameSourceLocked(String epoch) {
+        sourceEpoch = epoch;
+        externalSequence = 0;
+        externalFrame = null;
+        lastFrameBytes = 0;
+        lastFrameAt = 0;
+    }
+
+    /** Revoke the reader now and leave ImageReader cleanup to its owner. */
+    private void retireImageSourceLocked() {
+        VdImageSnapshotter retired = imageSnapshots;
+        ImageReader retiredReader = reader;
+        imageSnapshots = null;
+        reader = null;
+        try {
+            if (retired != null) retired.close();
+            else if (retiredReader != null) retiredReader.close();
+        } catch (RuntimeException error) {
+            android.util.Log.w("VdDisplay", "snapshot cleanup failed", error);
+        }
     }
 
     /** 只释放屏幕，不动 HTTP（attachSurface 里用；stop() 才连 HTTP 一起关）。 */
     private void releaseDisplayOnly() {
+        running = false;
+        retireImageSourceLocked();
         try { if (vd != null) vd.release(); } catch (Throwable ignored) { }
         vd = null;
-        try { if (reader != null) reader.close(); } catch (Throwable ignored) { }
-        reader = null;
         android.view.Surface oldSurface=externalSurface;
         externalSurface=null; surfaceOwner="";
         try { if(oldSurface!=null) oldSurface.release(); } catch(Throwable ignored) { }
         attachedWidth=0; attachedHeight=0; attachedDpi=0;
-        lastJpeg = null; lastFrameAt=0; lastSnapshotUptime=0;
+        resetFrameSourceLocked(null);
         touchDownTime=0; touchDisplay=-1;
     }
 
@@ -536,10 +617,96 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
         }
         eventDisplayMethod.invoke(event,displayId);
     }
+    private static final class ExportFrame {
+        final byte[] jpeg;
+        final VdFrameMetadata metadata;
+        final Disposition disposition;
+
+        ExportFrame(byte[] jpeg, VdFrameMetadata metadata, Disposition disposition) {
+            this.jpeg = jpeg;
+            this.metadata = metadata;
+            this.disposition = disposition;
+        }
+    }
+
+    /**
+     * null epoch permits external cache (HTTP and legacy Binder).
+     * An empty epoch requires ImageReader; a specific epoch requires a recent PiP receipt.
+     */
+    private ExportFrame readJpegForExport(String expectedEpoch, long minimumSequence) throws IOException {
+        final VdImageSnapshotter selected;
+        synchronized (this) {
+            if (!running || vd == null) throw new IOException("VD_FRAME_SOURCE_CHANGED");
+            boolean needsPreviewReceipt = expectedEpoch != null && !expectedEpoch.isEmpty();
+            if (needsPreviewReceipt && (externalSurface == null || !expectedEpoch.equals(sourceEpoch))) {
+                throw new IOException("VD_FRAME_SOURCE_CHANGED");
+            }
+            if (externalSurface != null) {
+                if ("".equals(expectedEpoch)) throw new IOException("VD_FRAME_PREVIEW_NOT_READY");
+                ExportFrame frame = externalFrame;
+                if (frame == null) throw new IOException("VD_FRAME_NO_FRAME");
+                if (expectedEpoch == null) return frame;
+                if (!frame.metadata.isAtLeast(expectedEpoch, minimumSequence)) {
+                    throw new IOException("VD_FRAME_SOURCE_CHANGED");
+                }
+                // A concurrent copy from the same lease may have published a newer JPEG.
+                // Only the exact receipt is marked as this request's PixelCopy result.
+                Disposition disposition = frame.metadata.sequence == minimumSequence
+                        ? Disposition.PIXEL_COPY_COMPLETED : Disposition.EXTERNAL_CACHED;
+                return new ExportFrame(frame.jpeg, frame.metadata, disposition);
+            }
+            selected = imageSnapshots;
+            if (selected == null) throw new IOException("VD_FRAME_NO_FRAME");
+        }
+
+        VdImageSnapshotter.Read read = selected.readLatest();
+        if (read.error != null) throw new IOException(read.error);
+        LatestFramePump.Snapshot snapshot = read.snapshot;
+        byte[] jpeg = snapshot.copyJpeg();
+        synchronized (this) {
+            if (!running || vd == null || selected != imageSnapshots || !snapshot.epoch.equals(sourceEpoch)) {
+                throw new IOException("VD_FRAME_SOURCE_CHANGED");
+            }
+            VdFrameMetadata metadata = new VdFrameMetadata(snapshot.epoch, snapshot.sequence,
+                    vd.getDisplay().getDisplayId(), Source.IMAGE_READER,
+                    snapshot.observedUptimeMillis, snapshot.sourceTimestampNanos);
+            return new ExportFrame(jpeg, metadata, Disposition.valueOf(read.disposition));
+        }
+    }
+
+    @Override public Bundle exportJpeg(String path, String expectedEpoch, long minimumSequence) {
+        Bundle result = new Bundle();
+        try {
+            ExportFrame frame = readJpegForExport(expectedEpoch == null ? "" : expectedEpoch, minimumSequence);
+            String savedPath = path == null || path.isEmpty() ? null : writeExport(frame, path);
+            result.putString("result", success(frame, savedPath));
+            Bundle fields = new Bundle();
+            for (Map.Entry<String, Object> item : frame.metadata.fields(frame.disposition).entrySet()) {
+                Object value = item.getValue();
+                String key = item.getKey();
+                if (value instanceof Long) fields.putLong(key, (Long) value);
+                else if (value instanceof Integer) fields.putInt(key, (Integer) value);
+                else if (value instanceof Boolean) fields.putBoolean(key, (Boolean) value);
+                else fields.putString(key, (String) value);
+            }
+            result.putBundle("frame", fields);
+        } catch (IOException error) {
+            result.putString("result", "ERR " + error.getMessage());
+        }
+        return result;
+    }
+
+    private static String success(ExportFrame frame, String path) {
+        return "OK " + frame.jpeg.length + (path == null ? "" : " " + path);
+    }
+
     /** AIDL 里的 grab()：只回一帧的字节数（不传数据，省 Binder 缓冲）。 */
     public String grab() throws android.os.RemoteException {
-        byte[] jpeg=lastJpeg;
-        return jpeg == null ? "no-frame" : ("OK " + jpeg.length);
+        try {
+            return success(readJpegForExport(null, 0), null);
+        } catch (IOException error) {
+            return "ERR " + error.getMessage();
+        }
     }
 
     /**
@@ -556,7 +723,7 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
             json.put("height", attachedHeight > 0 ? attachedHeight : height);
             json.put("dpi", attachedDpi > 0 ? attachedDpi : dpi);
             json.put("frames", frames.get());
-            json.put("frameBytes", lastJpeg == null ? 0 : lastJpeg.length);
+            json.put("frameBytes", lastFrameBytes);
             json.put("lastFrameAgoMs", lastFrameAt == 0 ? -1 : (System.currentTimeMillis() - lastFrameAt));
             return json.toString();
         } catch (Throwable t) {
@@ -566,22 +733,48 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
 
     /** 把最近一帧 JPEG 落盘（Binder 直传，不经 HTTP）。返回 "OK <bytes> <path>" 或 "ERR …"。 */
     public String saveJpeg(String path) throws android.os.RemoteException {
-        byte[] jpeg = lastJpeg;
-        if (jpeg == null) return "no-frame";
         try {
-            java.io.File target = new java.io.File(path);
-            java.io.File parent = target.getParentFile();
-            if (parent != null && !parent.exists()) parent.mkdirs();
-            java.io.FileOutputStream out = new java.io.FileOutputStream(target);
-            try { out.write(jpeg); } finally { out.close(); }
-            // 服务跑在 Shizuku 的 shell/root 身份下（实测落盘属主是 root:everybody 且 660）✗
-            // ⇒ App 自己读不到。改成 644，让 app uid 也能读（否则 vdshot 出来的图用不了）。
-            boolean chmodOk = target.setReadable(true, false);
+            ExportFrame frame = readJpegForExport(null, 0);
+            return success(frame, writeExport(frame, path));
+        } catch (IOException error) {
+            return "ERR " + error.getMessage();
+        }
+    }
+
+    private String writeExport(ExportFrame frame, String path) throws IOException {
+        File temporary = null;
+        try {
+            File target = new File(path).getAbsoluteFile();
+            File parent = target.getParentFile();
+            if (parent == null || (!parent.isDirectory() && !parent.mkdirs() && !parent.isDirectory())) {
+                throw new IOException("cannot create screenshot output directory");
+            }
+            temporary = File.createTempFile(".vd-shot-", ".jpg.part", parent);
+            try (FileOutputStream out = new FileOutputStream(temporary)) {
+                out.write(frame.jpeg);
+            }
+            // 文件由 shell 进程创建，应用 UID 也需要读取权限。
+            boolean chmodOk = temporary.setReadable(true, false);
+            synchronized (this) {
+                if (!running || !frame.metadata.epoch.equals(sourceEpoch)) {
+                    throw new IOException("VD_FRAME_SOURCE_CHANGED");
+                }
+                Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            }
+            temporary = null;
             android.util.Log.i("VdDisplay", "saveJpeg chmod-readable=" + chmodOk + " " + target.getAbsolutePath());
-            return "OK " + jpeg.length + " " + target.getAbsolutePath();
-        } catch (Throwable t) {
-            android.util.Log.e("VdDisplay", "saveJpeg failed: " + path, t);
-            return "ERR " + t;
+            return target.getAbsolutePath();
+        } catch (Exception error) {
+            android.util.Log.e("VdDisplay", "saveJpeg failed: " + path, error);
+            if ("VD_FRAME_SOURCE_CHANGED".equals(error.getMessage())) {
+                throw new IOException("VD_FRAME_SOURCE_CHANGED", error);
+            }
+            throw new IOException("VD_FRAME_WRITE_FAILED: " + error.getMessage(), error);
+        } finally {
+            if (temporary != null && !temporary.delete()) {
+                android.util.Log.w("VdDisplay", "could not remove screenshot temporary file");
+            }
         }
     }
 
@@ -597,40 +790,6 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
     /** Shizuku 销毁钩子：stop() 现在声明了 RemoteException，这里兜住（销毁失败不影响进程退出）。 */
     public void destroy() {
         try { stop(); } catch (Throwable ignored) { }
-    }
-
-    /* ---------------- 帧 ---------------- */
-
-    private void grab(ImageReader source) {
-        Bitmap bitmap=null;
-        try {
-            synchronized(this) {
-                if(source!=reader || !running || externalSurface!=null) return;
-                Image image=source.acquireLatestImage();
-                if(image==null) return;
-                try {
-                    long now=SystemClock.uptimeMillis();
-                    if(now-lastSnapshotUptime<SNAPSHOT_INTERVAL_MS) return;
-                    lastSnapshotUptime=now;
-                    Image.Plane plane=image.getPlanes()[0];
-                    int w=image.getWidth(),h=image.getHeight();
-                    int stride=plane.getPixelStride();
-                    int padding=plane.getRowStride()-stride*w;
-                    Bitmap padded=Bitmap.createBitmap(w+padding/stride,h,Bitmap.Config.ARGB_8888);
-                    try {
-                        padded.copyPixelsFromBuffer(plane.getBuffer());
-                        bitmap=padding==0?padded:Bitmap.createBitmap(padded,0,0,w,h);
-                    } finally { if(bitmap!=padded) padded.recycle(); }
-                } finally { image.close(); }
-            }
-            ByteArrayOutputStream bytes=new ByteArrayOutputStream();
-            if(bitmap.compress(Bitmap.CompressFormat.JPEG,70,bytes)) synchronized(this) {
-                if(source==reader && running && externalSurface==null) {
-                    lastJpeg=bytes.toByteArray(); lastFrameAt=System.currentTimeMillis(); frames.incrementAndGet();
-                }
-            }
-        } catch(Throwable error) { android.util.Log.w("VdDisplay","snapshot failed: "+error); }
-        finally { if(bitmap!=null) bitmap.recycle(); }
     }
 
     /* ---------------- 输入注入：走 shell `input -d <displayId>` ---------------- */
@@ -708,7 +867,7 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
             InputStream in = s.getInputStream();
             ByteArrayOutputStream head = new ByteArrayOutputStream();
             int c, last = 0;
-            while ((c = in.read()) >= 0 && last != 0x0d0a0d0a) {
+            while (last != 0x0d0a0d0a && (c = in.read()) >= 0) {
                 head.write(c); last = (last << 8) | c;
             }
             String h = new String(head.toByteArray(), "UTF-8");
@@ -730,9 +889,7 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
             }
             String js = new String(body, "UTF-8");
             if (path.startsWith("/shot")) {
-                byte[] j = lastJpeg;
-                if (j == null) reply(s, 503, "application/json", "{\"error\":\"no-frame\"}".getBytes("UTF-8"));
-                else reply(s, 200, "image/jpeg", j);
+                serveShot(s);
             } else if (path.startsWith("/status")) {
                 reply(s,200,"application/json",status().getBytes("UTF-8"));
             } else if (path.startsWith("/display/stop")) {
@@ -754,11 +911,40 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
         }
     }
 
+    private void serveShot(Socket socket) {
+        try {
+            ExportFrame frame = readJpegForExport(null, 0);
+            String headers = SHOT_CACHE_HEADERS + frame.metadata.httpHeaders(frame.disposition);
+            reply(socket, 200, "image/jpeg", frame.jpeg, headers);
+        } catch (IOException error) {
+            String code = error.getMessage();
+            int status;
+            switch (code) {
+                case "VD_FRAME_NO_FRAME":
+                case "VD_FRAME_SOURCE_CHANGED":
+                case "VD_FRAME_BUSY":
+                    status = 503;
+                    break;
+                case "VD_FRAME_TIMEOUT":
+                    status = 504;
+                    break;
+                default:
+                    status = 500;
+            }
+            byte[] body = ("{\"error\":" + org.json.JSONObject.quote(code) + "}").getBytes(StandardCharsets.UTF_8);
+            reply(socket, status, "application/json", body, SHOT_CACHE_HEADERS);
+        }
+    }
+
     private static void reply(Socket s, int code, String type, byte[] data) {
+        reply(s, code, type, data, "");
+    }
+
+    private static void reply(Socket s, int code, String type, byte[] data, String headers) {
         try {
             OutputStream o = s.getOutputStream();
             String head = "HTTP/1.1 " + code + " X\r\nContent-Type: " + type
-                    + "\r\nContent-Length: " + data.length + "\r\nConnection: close\r\n\r\n";
+                    + "\r\nContent-Length: " + data.length + "\r\n" + headers + "Connection: close\r\n\r\n";
             o.write(head.getBytes("UTF-8"));
             o.write(data);
             o.flush();

@@ -365,11 +365,13 @@ final class FloatingGraphicsPanel {
         details.setLongClickable(!busy && hasSelection && !needsPermission);
         boolean showSwatch = !busy && !choosingRegion && hasSelection && message == null;
         swatch.setVisibility(showSwatch ? View.VISIBLE : View.GONE);
-        previewButton.setVisibility(choosingRegion && preview.frame() != null ? View.VISIBLE : View.GONE);
+        previewButton.setVisibility(choosingRegion && !needsPermission && preview.frame() != null
+                ? View.VISIBLE : View.GONE);
         previewButton.setText(preview.isShowingSelectionPreview() ? "调整选区" : "预览选区");
         previewButton.setEnabled(!busy && hasSelection);
         previewButton.setAlpha(previewButton.isEnabled() ? 1 : .5f);
-        primaryButton.setText(needsPermission ? "打开无障碍设置" : choosingRegion ? "保存 PNG" : "复制色值");
+        primaryButton.setText(needsPermission ? "授权设置" : choosingRegion ? "保存 PNG" : "复制色值");
+        primaryButton.setContentDescription(needsPermission ? "打开无障碍设置" : null);
         primaryButton.setEnabled(!busy && (hasSelection || needsPermission));
         primaryButton.setAlpha(primaryButton.isEnabled() ? 1 : .5f);
         if (capturing || saving) {

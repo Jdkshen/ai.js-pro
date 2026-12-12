@@ -264,11 +264,13 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
         panel.addView(item, new LinearLayout.LayoutParams(-1, dp(CONTEXT_MENU_ROW_DP)));
         return item;
     }
-    final void showMenuAtPosition(int x, int y) {
+    final void showMenuBelow(View anchor) {
         menuTapPoint = null;
         int[] origin = new int[2];
-        content.getLocationOnScreen(origin);
-        showMenu(origin[0] + x, origin[1] + y, null);
+        anchor.getLocationOnScreen(origin);
+        int right = origin[0] + anchor.getWidth();
+        int bottom = origin[1] + anchor.getHeight();
+        showMenu(right - dp(CONTEXT_MENU_WIDTH_DP), bottom + dp(CONTEXT_MENU_GAP_DP), null, true);
     }
     final void showEmptyBoundsMenu(Point touch) {
         menuTapPoint = null;
@@ -276,6 +278,10 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
         showMenu(touch.x, touch.y, null);
     }
     private void showMenu(int screenX, int screenY, Rect nodeBounds) {
+        showMenu(screenX, screenY, nodeBounds, false);
+    }
+
+    private void showMenu(int screenX, int screenY, Rect nodeBounds, boolean preferBelow) {
         int[] origin = new int[2];
         content.getLocationOnScreen(origin);
         Rect visible = hierarchy ? usableScreenBounds() : new Rect();
@@ -300,7 +306,10 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
             overlapMenuItem.setVisibility(hasOverlaps ? View.VISIBLE : View.GONE);
             if (!hasOverlaps) desiredHeight -= dp(CONTEXT_MENU_ROW_DP);
         }
-        int height = Math.min(desiredHeight, visible.height());
+        int availableBelow = visible.bottom - Math.max(visible.top, screenY);
+        int heightBudget = preferBelow && availableBelow >= dp(CONTEXT_MENU_ROW_DP + CONTEXT_MENU_PADDING_DP)
+                ? availableBelow : visible.height();
+        int height = Math.min(desiredHeight, heightBudget);
         int x = InspectorNodeMenuPlacement.clamp(screenX, visible.left, visible.right - width);
         int y = InspectorNodeMenuPlacement.clamp(screenY, visible.top, visible.bottom - height);
         int tailHeight = 0;

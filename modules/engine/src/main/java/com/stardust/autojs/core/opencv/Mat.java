@@ -9,6 +9,7 @@ import org.opencv.core.Scalar;
 import org.opencv.core.Size;
 
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class Mat extends org.opencv.core.Mat implements ResourceMonitor.Resource {
@@ -41,6 +42,11 @@ public class Mat extends org.opencv.core.Mat implements ResourceMonitor.Resource
 
     public Mat(int rows, int cols, int type) {
         super(rows, cols, type);
+        ResourceMonitor.onOpen(this);
+    }
+
+    public Mat(int rows, int cols, int type, ByteBuffer pixels, long rowStride) {
+        super(rows, cols, type, pixels, rowStride);
         ResourceMonitor.onOpen(this);
     }
 

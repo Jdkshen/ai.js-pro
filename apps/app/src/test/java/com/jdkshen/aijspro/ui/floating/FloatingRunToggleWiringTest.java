@@ -34,14 +34,29 @@ public class FloatingRunToggleWiringTest {
     @Test public void floatingBarUsesTheSameLiveStateInsteadOfStickyExecutionAndSeparateStop() throws Exception {
         String bar = source("src/flutterpoc/java/com/jdkshen/aijspro/flutterpoc/PocFloatingBar.java");
         assertTrue(bar.contains("view -> toggleRun()"));
-        assertFalse(bar.contains("addCollapsible(actions, action(context, \"⏹\""));
         assertTrue(bar.contains("HostScripts.runningNotificationTasks()"));
         assertTrue(bar.contains("PocRuntime.stopAllScripts(appContext)"));
         assertTrue(bar.contains("displayedStop != runState.stopAction()"));
         assertTrue(bar.contains("scriptFile == null || !scriptFile.isFile()"));
         assertEquals(2, bar.split("runState\\.launchReturned\\(isRunning\\(\\)\\)", -1).length - 1);
-        assertTrue(bar.contains("stop ? colors.danger : colors.accentMuted"));
+        assertTrue(bar.contains("stop ? colors.danger : colors.accent"));
         assertFalse(bar.contains("if (execution != null) {\r\n            return true;"));
         assertTrue(bar.indexOf("runState.update(running, now)") < bar.indexOf("if (status != null)"));
+    }
+
+    @Test public void collapsingKeepsTheWindowAndRunState() throws Exception {
+        String bar = source("src/flutterpoc/java/com/jdkshen/aijspro/flutterpoc/PocFloatingBar.java");
+        int start = bar.indexOf("private static void setCollapsed(");
+        int end = bar.indexOf("private static void applyCollapsed(", start);
+        assertTrue(start >= 0 && end > start);
+        String collapse = bar.substring(start, end);
+        assertTrue(collapse.contains("applyCollapsed()"));
+        assertTrue(collapse.contains("resizeWindow()"));
+        assertFalse(collapse.contains("install("));
+        assertFalse(collapse.contains("removeView("));
+        assertFalse(collapse.contains("new FloatingRunState"));
+        assertTrue(bar.contains("int optional = collapsed ? View.GONE : View.VISIBLE"));
+        assertTrue(bar.contains("actionRow.setVisibility(optional)"));
+        assertTrue(bar.contains("width = arrow.width + arrow.leftMargin + arrow.rightMargin"));
     }
 }

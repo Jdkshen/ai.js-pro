@@ -25,8 +25,8 @@ import com.stardust.autojs.runtime.exception.ScriptInterruptedException;
 import com.stardust.lang.ThreadCompat;
 import com.stardust.util.ScreenMetrics;
 
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 
 /**
  * Created by Stardust on 2017/5/17.
@@ -67,9 +67,9 @@ public class ScreenCapturer {
     private MediaProjection.Callback mProjectionCallback;
     private VirtualDisplay mVirtualDisplay;
     private HandlerThread mImageAcquireThread;
-    private volatile Image mUnderUsingImage;
-    private final AtomicReference<Image> mCachedImage = new AtomicReference<>();
-    private final Object mImageAvailableLock = new Object();
+    private ScreenCaptureFrameLease<Image> mUnderUsingFrame;
+    private Image mCachedImage;
+    private boolean mDemandListenerArmed;
     private volatile Exception mException;
     private final int mScreenDensity;
     private Handler mHandler;
@@ -149,6 +149,14 @@ public class ScreenCapturer {
                         return;
                     }
                     discardCachedImage();
+                    if (!mAsyncStream && mImageReader != null) {
+                        // Visibility changes invalidate frames queued for the previous window state.
+                        try (Image stale = mImageReader.acquireLatestImage()) {
+                            // Closing the newest image also drains the earlier queued ones.
+                        } catch (RuntimeException error) {
+                            mException = error;
+                        }
+                    }
                     Log.i(LOG_TAG, "Captured content visible: " + isVisible);
                     notifyImageWaiters();
                 }
@@ -181,6 +189,7 @@ public class ScreenCapturer {
                         // task-134：裸 printStackTrace 在 release 里只进 stdout ⇒ 改 Log.w，保留异常链（不改控制流）。
                         android.util.Log.w("ScreenCapturer", "public void onOrientationChanged(int o) failed", e);
                         mException = e;
+                        notifyImageWaiters();
                     }
                 }
             }
@@ -239,6 +248,7 @@ public class ScreenCapturer {
         if (oldReader != null) {
             oldReader.setOnImageAvailableListener(null, null);
         }
+        mDemandListenerArmed = false;
         discardCachedImage();
 
         ImageReader newReader = ImageReader.newInstance(
@@ -261,7 +271,7 @@ public class ScreenCapturer {
         } catch (RuntimeException error) {
             newReader.close();
             if (oldReader != null) {
-                setImageListener(mHandler);
+                setAsyncImageListener(mHandler);
             }
             throw error;
         }
@@ -276,13 +286,14 @@ public class ScreenCapturer {
                 oldReader.close();
             }
         }
-        setImageListener(mHandler);
+        setAsyncImageListener(mHandler);
         Log.i(LOG_TAG, "Capture surface: " + screenWidth + "x" + screenHeight
                 + ", captured bounds: " + capturedContent);
         notifyImageWaiters();
     }
 
-    private void setImageListener(Handler handler) {
+    private void setAsyncImageListener(Handler handler) {
+        if (!mAsyncStream) return;
         mImageReader.setOnImageAvailableListener(reader -> {
             synchronized (ScreenCapturer.this) {
                 // An old reader may still have a queued callback after resize/release.
@@ -304,7 +315,7 @@ public class ScreenCapturer {
                         listener.onCaptureAvailable(image);
                     } else {
                         discardCachedImage();
-                        mCachedImage.set(image);
+                        mCachedImage = image;
                     }
                 } catch (Exception e) {
                     mException = e;
@@ -313,6 +324,22 @@ public class ScreenCapturer {
             }
 
         }, handler);
+    }
+
+    // The synchronous path takes the latest Image itself. Arm a notification only when it has
+    // no adequate frame to return. At most one notification is delivered per wait registration.
+    private boolean armDemandListener() {
+        if (mAsyncStream || mDemandListenerArmed || mImageReader == null) return false;
+        mImageReader.setOnImageAvailableListener(reader -> {
+            synchronized (ScreenCapturer.this) {
+                if (reader != mImageReader || mReleased || !mDemandListenerArmed) return;
+                reader.setOnImageAvailableListener(null, null);
+                mDemandListenerArmed = false;
+                notifyImageWaiters();
+            }
+        }, mHandler);
+        mDemandListenerArmed = true;
+        return true;
     }
 
     /** async 流开关：true 表示本会话用 {@link ScreenCaptureListener} 逐帧deliver。 */
@@ -325,16 +352,13 @@ public class ScreenCapturer {
     }
 
     private void discardCachedImage() {
-        Image image = mCachedImage.getAndSet(null);
-        if (image != null) {
-            image.close();
-        }
+        Image image = mCachedImage;
+        mCachedImage = null;
+        if (image != null) image.close();
     }
 
-    private void notifyImageWaiters() {
-        synchronized (mImageAvailableLock) {
-            mImageAvailableLock.notifyAll();
-        }
+    private synchronized void notifyImageWaiters() {
+        notifyAll();
     }
 
     @Nullable
@@ -350,69 +374,85 @@ public class ScreenCapturer {
      */
     @Nullable
     public Image capture(boolean fresh, long timeoutMillis) {
+        return capture(fresh, timeoutMillis, ScreenCaptureFrameLease::expose);
+    }
+
+    /** Returns a borrowed lease for a synchronous copy; the capture session owns its lifetime. */
+    public ScreenCaptureFrameLease<Image> captureFrame(boolean fresh, long timeoutMillis) {
+        return capture(fresh, timeoutMillis, Function.identity());
+    }
+
+    private synchronized <T> T capture(boolean fresh, long timeoutMillis,
+                          Function<ScreenCaptureFrameLease<Image>, T> access) {
         Thread thread = ThreadCompat.currentThread();
-        long boundedTimeout;
-        synchronized (this) {
-            boundedTimeout = ScreenCaptureState.timeoutForCapture(timeoutMillis,
-                    mUnderUsingImage != null
-                            && mCaptureState.canReuseFrame(mUnderUsingImageGeneration));
-        }
-        long deadlineNanos = SystemClock.elapsedRealtimeNanos() + boundedTimeout * 1_000_000L;
+        long boundedTimeout = 0;
+        long deadlineNanos = 0;
         while (!thread.isInterrupted()) {
-            long remainingNanos = deadlineNanos - SystemClock.elapsedRealtimeNanos();
-            synchronized (this) {
-                if (mReleased) {
-                    throw new ScriptException(new SecurityException(
-                            "截图会话已被系统停止（可能是启动了其他录屏或锁屏）；请停止其他录屏后重新授权截图"));
-                }
-                Exception e = mException;
-                if (e != null) {
-                    mException = null;
-                    throw new ScriptException(e);
-                }
-                if (!mCaptureState.isVisible()) {
-                    throw new ScriptException(new IllegalStateException(
-                            "单应用截图的目标当前不可见；请打开授权时选中的应用，或重新授权整个屏幕"));
-                }
-                Image cachedImage = mCachedImage.getAndSet(null);
-                if (cachedImage != null) {
-                    if (mUnderUsingImage != null) {
-                        mUnderUsingImage.close();
-                    }
-                    if (mRetiredImageReader != null) {
-                        mRetiredImageReader.close();
-                        mRetiredImageReader = null;
-                    }
-                    mUnderUsingImage = cachedImage;
-                    mUnderUsingImageReader = mImageReader;
-                    mUnderUsingImageGeneration = mCaptureState.generation();
-                    return cachedImage;
-                }
-                Image latestImage = mCaptureState.canReuseFrame(mUnderUsingImageGeneration)
-                        ? mUnderUsingImage : null;
-                if (latestImage != null && (!fresh || remainingNanos <= 0L)) {
-                    return latestImage;
-                }
-                if (remainingNanos <= 0L) {
-                    throw new ScriptException(new TimeoutException(
-                            "等待有效截图帧超时（" + boundedTimeout
-                                    + " ms）；请确认授权时选中的应用可见且未开启其他录屏"));
-                }
+            if (mReleased) {
+                throw new ScriptException(new SecurityException(
+                        "截图会话已被系统停止（可能是启动了其他录屏或锁屏）；请停止其他录屏后重新授权截图"));
             }
-            synchronized (mImageAvailableLock) {
-                if (mCachedImage.get() == null && mException == null && !mReleased) {
-                    try {
-                        long waitMillis = Math.max(1L,
-                                Math.min(50L, (remainingNanos + 999_999L) / 1_000_000L));
-                        mImageAvailableLock.wait(waitMillis);
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                        throw new ScriptInterruptedException();
-                    }
-                }
+            Exception e = mException;
+            if (e != null) {
+                mException = null;
+                throw new ScriptException(e);
+            }
+            if (!mCaptureState.isVisible()) {
+                throw new ScriptException(new IllegalStateException(
+                        "单应用截图的目标当前不可见；请打开授权时选中的应用，或重新授权整个屏幕"));
+            }
+            if (takeLatestFrame()) return access.apply(mUnderUsingFrame);
+            boolean canReuse = mUnderUsingFrame != null
+                    && mCaptureState.canReuseFrame(mUnderUsingImageGeneration);
+            if (!fresh && canReuse) return access.apply(mUnderUsingFrame);
+
+            long now = SystemClock.elapsedRealtimeNanos();
+            if (deadlineNanos == 0) {
+                boundedTimeout = ScreenCaptureState.timeoutForCapture(timeoutMillis, canReuse);
+                deadlineNanos = now + boundedTimeout * 1_000_000L;
+            }
+            long remainingNanos = deadlineNanos - now;
+            if (remainingNanos <= 0) {
+                if (canReuse) return access.apply(mUnderUsingFrame);
+                throw new ScriptException(new TimeoutException(
+                        "等待有效截图帧超时（" + boundedTimeout
+                                + " ms）；请确认授权时选中的应用可见且未开启其他录屏"));
+            }
+            // A buffer may have arrived between the first acquire and registration.
+            if (armDemandListener() && takeLatestFrame()) return access.apply(mUnderUsingFrame);
+            try {
+                wait(Math.max(1L, (remainingNanos + 999_999L) / 1_000_000L));
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new ScriptInterruptedException();
             }
         }
         throw new ScriptInterruptedException();
+    }
+
+    private boolean takeLatestFrame() {
+        Image latest;
+        if (mAsyncStream) {
+            latest = mCachedImage;
+            mCachedImage = null;
+        } else {
+            latest = mImageReader == null ? null : mImageReader.acquireLatestImage();
+        }
+        if (latest == null) return false;
+        try {
+            retireInUseFrame();
+        } catch (RuntimeException | Error failure) {
+            try {
+                latest.close();
+            } catch (RuntimeException closeFailure) {
+                failure.addSuppressed(closeFailure);
+            }
+            throw failure;
+        }
+        mUnderUsingFrame = new ScreenCaptureFrameLease<>(latest, Image::close);
+        mUnderUsingImageReader = mImageReader;
+        mUnderUsingImageGeneration = mCaptureState.generation();
+        return true;
     }
 
     public synchronized Options getOptions() {
@@ -436,9 +476,7 @@ public class ScreenCapturer {
             return;
         }
         mReleased = true;
-        synchronized (mImageAvailableLock) {
-            mImageAvailableLock.notifyAll();
-        }
+        notifyImageWaiters();
         if (mOrientationEventListener != null) {
             mOrientationEventListener.disable();
         }
@@ -459,9 +497,7 @@ public class ScreenCapturer {
             return;
         }
         mReleased = true;
-        synchronized (mImageAvailableLock) {
-            mImageAvailableLock.notifyAll();
-        }
+        notifyImageWaiters();
         mMediaProjection = null;
         mException = new SecurityException("Screen capture permission was revoked");
         if (mOrientationEventListener != null) {
@@ -479,29 +515,33 @@ public class ScreenCapturer {
             mVirtualDisplay.release();
             mVirtualDisplay = null;
         }
+        if (!preserveUnderUsingFrame) {
+            retireInUseFrame();
+        }
+        discardCachedImage();
+        mDemandListenerArmed = false;
         if (mImageReader != null) {
             mImageReader.setOnImageAvailableListener(null, null);
-            if (preserveUnderUsingFrame && mImageReader == mUnderUsingImageReader) {
+            if (mImageReader == mUnderUsingImageReader) {
                 mRetiredImageReader = mImageReader;
             } else {
                 mImageReader.close();
             }
             mImageReader = null;
         }
-        if (!preserveUnderUsingFrame) {
-            if (mUnderUsingImage != null) {
-                mUnderUsingImage.close();
-                mUnderUsingImage = null;
-            }
-            mUnderUsingImageReader = null;
-            if (mRetiredImageReader != null) {
-                mRetiredImageReader.close();
-                mRetiredImageReader = null;
-            }
+    }
+
+    // The capture monitor is held, and readers do not call back into the session from a lease.
+    private void retireInUseFrame() {
+        ScreenCaptureFrameLease<Image> previous = mUnderUsingFrame;
+        mUnderUsingFrame = null;
+        mUnderUsingImageReader = null;
+        if (previous != null) {
+            previous.close();
         }
-        Image cachedImage = mCachedImage.getAndSet(null);
-        if (cachedImage != null) {
-            cachedImage.close();
+        if (mRetiredImageReader != null) {
+            mRetiredImageReader.close();
+            mRetiredImageReader = null;
         }
     }
 

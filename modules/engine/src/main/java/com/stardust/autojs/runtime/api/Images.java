@@ -32,6 +32,7 @@ import com.stardust.autojs.core.image.SiftMatcher;
 import com.stardust.autojs.core.image.ImageWrapper;
 import com.stardust.autojs.core.image.ObjectFrame;
 import com.stardust.autojs.core.image.TemplateMatching;
+import com.stardust.autojs.core.image.capture.ScreenCaptureFrameLease;
 import com.stardust.autojs.core.image.capture.ScreenCaptureRequester;
 import com.stardust.autojs.core.image.capture.ScreenCapturer;
 import com.stardust.autojs.core.image.capture.AccessibilityScreenCapturer;
@@ -68,6 +69,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.function.Function;
 import com.stardust.autojs.core.image.capture.SharedCaptureRegistry;
 
 /**
@@ -101,7 +103,7 @@ public class Images {
         void onCaptureAvailable(ImageWrapper image);
     }
     private Context mContext;
-    private Image mPreCapture;
+    private ScreenCaptureFrameLease<Image> mPreCapture;
     private ImageWrapper mPreCaptureImage;
     private ScreenMetrics mScreenMetrics;
     private volatile boolean mOpenCvInitialized = false;
@@ -572,6 +574,17 @@ public class Images {
         return mScreenCapturer.capture(fresh, timeoutMillis);
     }
 
+    /** Internal native bridge. Use a local frame synchronously, or select the caller's other backend. */
+    @RequiresApi(api = Build.VERSION_CODES.LOLLIPOP)
+    public synchronized <T> T withScreenCaptureFrame(boolean fresh, long timeoutMillis,
+            Function<ScreenCaptureFrameLease<Image>, T> action) {
+        ScreenCapturer capturer = mScreenCapturer;
+        if (capturer == null || mSharedCapture != null || mAccessibilityCapture || capturer.isAsyncStream()) {
+            return null;
+        }
+        return action.apply(capturer.captureFrame(fresh, timeoutMillis));
+    }
+
     @RequiresApi(api = Build.VERSION_CODES.LOLLIPOP)
     public synchronized ImageWrapper captureScreen() {
         if (RemoteAutomationBridge.isActive() && mScreenCapturer == null && mSharedCapture == null) {
@@ -603,22 +616,24 @@ public class Images {
         if (mScreenCapturer == null) {
             throw new SecurityException("No screen capture permission");
         }
-        Image capture;
+        ScreenCaptureFrameLease<Image> capture;
         try {
-            capture = mScreenCapturer.capture(fresh, timeoutMillis);
+            capture = mScreenCapturer.captureFrame(fresh, timeoutMillis);
         } catch (RuntimeException error) {
             if (!hasStoppedAutoProjection()) throw error;
             prepareAutoCapture();
             return captureScreen(fresh, timeoutMillis);
         }
+        if (capture == null) return null;
         if (capture == mPreCapture && mPreCaptureImage != null && !mPreCaptureImage.isRecycled()) {
             return mPreCaptureImage;
         }
-        mPreCapture = capture;
+        ImageWrapper wrapped = ImageWrapper.ofCaptureFrame(capture);
         if (mPreCaptureImage != null) {
             mPreCaptureImage.recycle();
         }
-        mPreCaptureImage = ImageWrapper.ofImage(capture);
+        mPreCapture = capture;
+        mPreCaptureImage = wrapped;
         return mPreCaptureImage;
     }
 
@@ -859,28 +874,17 @@ public class Images {
             throw new NullPointerException("image = null");
         if (template == null)
             throw new NullPointerException("template = null");
-        Mat imageMat = image.getMat();
-        Mat src = imageMat;
-        try {
-            if (rect != null) {
-                src = new Mat(imageMat, rect);
-            }
-            org.opencv.core.Point point = TemplateMatching.fastTemplateMatching(src, template.getMat(), TemplateMatching.MATCHING_METHOD_DEFAULT,
-                    weakThreshold, threshold, maxLevel);
-            if (point != null) {
-                if (rect != null) {
-                    point.x += rect.x;
-                    point.y += rect.y;
-                }
-                point.x = mScreenMetrics.scaleX((int) point.x);
-                point.y = mScreenMetrics.scaleY((int) point.y);
-            }
-            return point;
-        } finally {
-            if (src != imageMat) {
-                OpenCVHelper.release(src);
-            }
+        List<TemplateMatching.Match> matches = TemplateMatching.matchImages(image, template, rect,
+                weakThreshold, threshold, maxLevel, 1, false);
+        if (matches.isEmpty()) return null;
+        Point point = matches.get(0).point;
+        if (rect != null) {
+            point.x += rect.x;
+            point.y += rect.y;
         }
+        point.x = mScreenMetrics.scaleX((int) point.x);
+        point.y = mScreenMetrics.scaleY((int) point.y);
+        return point;
     }
 
     /** One-shot real SIFT API; paths are decoded directly without intermediate script image objects. */
@@ -978,29 +982,18 @@ public class Images {
             throw new NullPointerException("image = null");
         if (template == null)
             throw new NullPointerException("template = null");
-        Mat imageMat = image.getMat();
-        Mat src = imageMat;
-        try {
+        List<TemplateMatching.Match> result = TemplateMatching.matchImages(image, template, rect,
+                weakThreshold, threshold, maxLevel, limit, useTransparentMask);
+        for (TemplateMatching.Match match : result) {
+            Point point = match.point;
             if (rect != null) {
-                src = new Mat(imageMat, rect);
+                point.x += rect.x;
+                point.y += rect.y;
             }
-            List<TemplateMatching.Match> result = TemplateMatching.fastTemplateMatching(src, template.getMat(), Imgproc.TM_CCOEFF_NORMED,
-                    weakThreshold, threshold, maxLevel, limit, useTransparentMask);
-            for (TemplateMatching.Match match : result) {
-                Point point = match.point;
-                if (rect != null) {
-                    point.x += rect.x;
-                    point.y += rect.y;
-                }
-                point.x = mScreenMetrics.scaleX((int) point.x);
-                point.y = mScreenMetrics.scaleY((int) point.y);
-            }
-            return result;
-        } finally {
-            if (src != imageMat) {
-                OpenCVHelper.release(src);
-            }
+            point.x = mScreenMetrics.scaleX((int) point.x);
+            point.y = mScreenMetrics.scaleY((int) point.y);
         }
+        return result;
     }
 
     public Mat newMat() {

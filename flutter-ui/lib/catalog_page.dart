@@ -9,10 +9,12 @@ class CatalogPage extends StatefulWidget {
   final int revision;
   final bool active;
   final bool unifiedComponents;
+  final bool showSearchAction;
   final Future<List<dynamic>> Function(bool plugin)? loader;
   const CatalogPage(
       {Key? key, required this.plugin, required this.revision,
-      this.active = true, this.loader, this.unifiedComponents = false})
+      this.active = true, this.loader, this.unifiedComponents = false,
+      this.showSearchAction = true})
       : super(key: key);
   @override
   State<CatalogPage> createState() => _CatalogPageState();
@@ -1361,8 +1363,9 @@ class _CatalogPageState extends State<CatalogPage> {
           const Expanded(child: Text('组件', style: TextStyle(fontSize: 14))),
           ActionIcon(tooltip: '刷新组件', onPressed: refreshComponents,
             icon: const Icon(Icons.refresh)),
-          ActionIcon(tooltip: '搜索组件', onPressed: toggleSearch,
-            icon: const Icon(Icons.search)),
+          if (widget.showSearchAction)
+            ActionIcon(tooltip: '搜索组件', onPressed: toggleSearch,
+              icon: const Icon(Icons.search)),
         ]),
       ),
       if (searching) Padding(
@@ -1561,85 +1564,97 @@ class _CatalogPageState extends State<CatalogPage> {
                         : (value) => togglePlugin(item, value)))));
   }
 
-  Widget resourceCard(Map item) => GlassSurface(
+  Widget resourceCard(Map item) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final engine = resourceEngineLabel(item);
+    final category = categoryTail(text(item, 'category'));
+    final creator = author(item);
+    final imported = item['importRecord'] == true;
+    final running = saving.contains(text(item, 'assetPath'));
+    final metadata = [
+      if (engine.isNotEmpty) engine,
+      if (category.isNotEmpty && category != engine && category != '本地导入')
+        category,
+      if (imported) '本地导入',
+      if (creator.isNotEmpty && creator != '本地资源') creator,
+      formatSize(size(item)),
+    ];
+
+    return GlassSurface(
       blur: false,
       padding: EdgeInsets.zero,
       child: InkWell(
-          onTap: () => details(item),
-          child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
-              // V1（task-156）：图标与标题**首行对齐**（原来垂直居中 ⇒ 右侧一片空白 ✗）
-              child: Row(
+        borderRadius: BorderRadius.circular(16),
+        onTap: () => details(item),
+        child: Padding(
+          padding: const EdgeInsetsDirectional.fromSTEB(12, 8, 4, 8),
+          child: Row(
+            children: [
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  color: colors.primary.withValues(alpha: .09),
+                  borderRadius: BorderRadius.circular(11),
+                ),
+                child: Icon(resourceIcon(item), size: 20, color: colors.primary),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                SizedBox(
-                    width: 38,
-                    child: Icon(resourceIcon(item),
-                        size: 20, // task-151：与其它图标一致（原 25 偏大且千篇一律 ✗）
-                        color: Theme.of(context).colorScheme.primary)),
-                const SizedBox(width: 10),
-                Expanded(
-                    child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                      Text(name(item),
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 18)),
-                      // V2（task-156）：删掉与区块标题重复的副标题（每张卡白撑一行 ✗）⇒ 改显示引擎/语言（没有就不显示）
-                      if (resourceEngineLabel(item).isNotEmpty) ...[
-                        const SizedBox(height: 3),
-                        Text(resourceEngineLabel(item),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 14)),
-                      ],
-                      const SizedBox(height: 7),
-                      Wrap(spacing: 12, runSpacing: 3, children: [
-                        Text(
-                            author(item).isEmpty
-                                ? item['importRecord'] == true
-                                    ? '本地导入'
-                                    : '本地资源'
-                                : '作者：${author(item)}',
-                            style: TextStyle(
-                                fontSize: 11,
-                                color: author(item).isNotEmpty
-                                    ? const Color(0xff247da8)
-                                    : null)),
-                        // task-157：category 可能是「引擎/语言/子目录」层级路径 ⇒ 只显示末段（回单行 ✓）
-                        if (categoryTail(text(item, 'category')).isNotEmpty &&
-                            text(item, 'category') != '本地导入')
-                          Text(categoryTail(text(item, 'category')),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 11)),
-                        // V3（task-156）：元信息单行不换行（否则同屏卡片 3 行/4 行不一致 ✗）
-                        Text(formatSize(size(item)),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 11)),
-                      ])
-                    ])),
-                canSave(item)
-                    ? ActionIcon(
-                        tooltip: '保存到脚本目录：${name(item)}',
-                        icon: saving.contains(text(item, 'assetPath'))
-                            ? const SizedBox(
-                                width: 20,
-                                height: 20,
-                                child:
-                                    CircularProgressIndicator(strokeWidth: 2))
-                            : const Icon(Icons.file_download_outlined,
-                                size: 23),
-                        onPressed: saving.contains(text(item, 'assetPath'))
-                            ? null
-                            : () => saveResource(item))
-                    : ActionIcon(
-                        tooltip: '查看资源：${name(item)}',
-                        icon: const Icon(Icons.info_outline, size: 22),
-                        onPressed: () => details(item))
-              ]))));
+                    Text(
+                      name(item),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                        color: colors.onSurface,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      metadata.join(' · '),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (canSave(item))
+                ActionIcon(
+                  tooltip: '保存到脚本目录：${name(item)}',
+                  width: 48,
+                  height: 48,
+                  icon: running
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.file_download_outlined, size: 21),
+                  onPressed: running ? null : () => saveResource(item),
+                )
+              else
+                ActionIcon(
+                  tooltip: '查看资源：${name(item)}',
+                  width: 48,
+                  height: 48,
+                  icon: const Icon(Icons.info_outline, size: 21),
+                  onPressed: () => details(item),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
   Widget empty(String message, IconData icon) => Center(
       child: Padding(

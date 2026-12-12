@@ -1,7 +1,9 @@
 package com.jdkshen.aijspro.ui.terminal;
 
 import android.app.Activity;
+import android.content.res.ColorStateList;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.text.TextUtils;
 import android.view.KeyEvent;
@@ -16,6 +18,8 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
+
+import androidx.core.graphics.ColorUtils;
 
 import com.jdkshen.aijspro.theme.AppThemePalette;
 import com.jdkshen.aijspro.theme.AppThemeRepository;
@@ -58,6 +62,7 @@ public final class EmbeddedTerminalActivity extends Activity {
     private AppThemePalette mPalette;
     private LinearLayout mRootLayout;
     private TextView mRunStatus;
+    private TextView mOutputStatus;
     private android.widget.HorizontalScrollView mQuickBar;
     private Button mClear;
     private Button mCopy;
@@ -68,7 +73,6 @@ public final class EmbeddedTerminalActivity extends Activity {
     private final java.util.List<Button> mThemeButtons = new java.util.ArrayList<>();
     /** 控制台是否跟随最新输出（用户上翻时暂停，滚回底部恢复）。 */
     private boolean mFollowTail = true;
-    private boolean mTruncationNoted = false;
     /** 命令历史（↑/↓ 回溯），最多 {@link #HISTORY_LIMIT} 条。 */
     private final java.util.List<String> mHistory = new java.util.ArrayList<>();
     private int mHistoryCursor = -1;
@@ -167,16 +171,30 @@ public final class EmbeddedTerminalActivity extends Activity {
         mRunStatus.setPadding(0, Math.max(4, padding / 2), 0, 0);
         root.addView(mRunStatus, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
+        mOutputStatus = new TextView(this);
+        mOutputStatus.setText("输出过长，已保留最近的内容");
+        mOutputStatus.setTextSize(12f);
+        mOutputStatus.setTextColor(mPalette.textSecondary);
+        mOutputStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        mOutputStatus.setVisibility(View.GONE);
+        root.addView(mOutputStatus);
 
         mScrollView = new ScrollView(this);
         mScrollView.setFillViewport(true);
+        mScrollView.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop,
+                                                oldRight, oldBottom) -> {
+            if (mFollowTail && bottom - top != oldBottom - oldTop) scrollToTail();
+        });
         mConsole = new TextView(this);
         mConsole.setTextColor(mPalette.terminalForeground);
         mConsole.setTextSize(14f);
         mConsole.setTypeface(Typeface.MONOSPACE);
         mConsole.setTextIsSelectable(true);
         mConsole.setPadding(0, 0, 0, padding);
+        mConsole.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop,
+                                             oldRight, oldBottom) -> {
+            if (mFollowTail && bottom - top != oldBottom - oldTop) scrollToTail();
+        });
         mScrollView.addView(mConsole, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(mScrollView, new LinearLayout.LayoutParams(
@@ -188,7 +206,7 @@ public final class EmbeddedTerminalActivity extends Activity {
         mCommand.setHintTextColor(mPalette.textSecondary);
         mCommand.setTypeface(Typeface.MONOSPACE);
         mCommand.setTextSize(15f);
-        mCommand.setBackgroundColor(mPalette.surfaceSecondary);
+        styleCommandField();
         mCommand.setImeOptions(EditorInfo.IME_ACTION_SEND);
         mCommand.setInputType(android.text.InputType.TYPE_CLASS_TEXT
                 | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
@@ -266,7 +284,6 @@ public final class EmbeddedTerminalActivity extends Activity {
         });
 
         mStop = terminalButton("停止当前命令");
-        mStop.setText("停止当前命令");
         mStop.setEnabled(false);
         mStop.setVisibility(View.GONE);
         mStop.setOnClickListener(view -> {
@@ -298,7 +315,7 @@ public final class EmbeddedTerminalActivity extends Activity {
         actions.setOrientation(LinearLayout.HORIZONTAL);
         mClear = terminalButton("清空");
         mClear.setOnClickListener(v -> { mConsole.setText(""); mFollowTail = true;
-            mTruncationNoted = false; if (!mRunning) { showIdleStatus(); appendPrompt(); } });
+            mOutputStatus.setVisibility(View.GONE); if (!mRunning) { showIdleStatus(); appendPrompt(); } });
         mCopy = terminalButton("复制");
         mCopy.setOnClickListener(v -> {
             android.content.ClipboardManager clipboard =
@@ -321,7 +338,7 @@ public final class EmbeddedTerminalActivity extends Activity {
         Button latest = terminalButton("到底部");
         latest.setOnClickListener(view -> {
             mFollowTail = true;
-            mScrollView.post(() -> mScrollView.fullScroll(View.FOCUS_DOWN));
+            scrollToTail();
         });
         actions.addView(latest, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         root.addView(actions, new LinearLayout.LayoutParams(
@@ -381,7 +398,7 @@ public final class EmbeddedTerminalActivity extends Activity {
         mHistoryButton.setEnabled(false);
         mQuickBar.setVisibility(View.GONE);
         mBackend.setVisibility(View.GONE);
-        mSubmit.setText("发送");
+        setSubmitLabel("发送");
         mStop.setVisibility(View.VISIBLE);
         mRunControls.setVisibility(View.VISIBLE);
         mBackend.setEnabled(false);
@@ -462,7 +479,7 @@ public final class EmbeddedTerminalActivity extends Activity {
             mBackend.setVisibility(View.VISIBLE);
             mCommand.setEnabled(true);
             mSubmit.setEnabled(true);
-            mSubmit.setText("执行");
+            setSubmitLabel("执行");
             mBackend.setEnabled(true);
             refreshBackendStatus();
             mCommand.requestFocus();
@@ -628,6 +645,11 @@ public final class EmbeddedTerminalActivity extends Activity {
         return button;
     }
 
+    private void setSubmitLabel(String label) {
+        mSubmit.setText(label);
+        mSubmit.setContentDescription(label);
+    }
+
     /** 长按输入框时的历史选择（软键盘也能用）。 */
     private void showHistoryDialog() {
         if (mHistory.isEmpty()) { appendLine("[暂无命令历史]"); return; }
@@ -716,18 +738,14 @@ public final class EmbeddedTerminalActivity extends Activity {
             // 一次多丢（降到上限一半）避免每块输出都做 O(200k) 重排（`.4` 复核 I4）。
             int keep = CONSOLE_MAX_CHARS / 2;
             mConsole.setText(mConsole.getText().subSequence(mConsole.length() - keep, mConsole.length()));
-            if (!mTruncationNoted) {
-                mTruncationNoted = true;
-                // 提示放状态行：它不随日志滚动，不会被截断掉（`.4` 复核 I3）。
-                if (mRunStatus != null) {
-                    mRunStatus.setText("控制台已截断，仅保留最近约 " + (CONSOLE_MAX_CHARS / 2 / 1000) + "k 字符");
-                }
-            }
+            mOutputStatus.setVisibility(View.VISIBLE);
         }
-        // 仅当用户本来就在底部时才跟随；上翻阅读时不打扰（post 里再判一次，避免排队期间被抢回底部 —— I5）。
-        if (mFollowTail) {
-            mScrollView.post(() -> { if (mFollowTail) mScrollView.fullScroll(ScrollView.FOCUS_DOWN); });
-        }
+    }
+
+    /** Unlike fullScroll(), this leaves the command field and current text selection focused. */
+    private void scrollToTail() {
+        int visibleHeight = mScrollView.getHeight() - mScrollView.getPaddingTop() - mScrollView.getPaddingBottom();
+        mScrollView.scrollTo(0, Math.max(0, mConsole.getBottom() - visibleHeight));
     }
 
     private void appendPrompt() {
@@ -757,21 +775,34 @@ public final class EmbeddedTerminalActivity extends Activity {
         if (mTitle != null) mTitle.setTextColor(palette.terminalForeground);
         mCommand.setTextColor(palette.terminalForeground);
         mCommand.setHintTextColor(palette.textSecondary);
-        mCommand.setBackgroundColor(palette.surfaceSecondary);
+        styleCommandField();
         mBackend.setBackgroundTintList(android.content.res.ColorStateList.valueOf(palette.surfaceSecondary));
         if (mBackend.getAdapter() instanceof android.widget.BaseAdapter)
             ((android.widget.BaseAdapter) mBackend.getAdapter()).notifyDataSetChanged();
         mBackendStatus.setTextColor(palette.textSecondary);
         if (mRunStatus != null) mRunStatus.setTextColor(palette.textSecondary);
+        mOutputStatus.setTextColor(palette.textSecondary);
         for (Button button : mThemeButtons) {
-            button.setTextColor(palette.textPrimary);
-            button.setBackgroundTintList(android.content.res.ColorStateList.valueOf(palette.surfaceSecondary));
+            int foreground = button == mStop ? palette.danger : palette.textPrimary;
+            int background = button == mSubmit
+                    ? ColorUtils.compositeColors(palette.accentMuted, palette.surfaceSecondary)
+                    : palette.surfaceSecondary;
+            button.setTextColor(new ColorStateList(new int[][]{{-android.R.attr.state_enabled}, {}},
+                    new int[]{palette.textDisabled, foreground}));
+            button.setBackgroundTintList(ColorStateList.valueOf(background));
         }
-        mStop.setTextColor(palette.textPrimary);
-        mStop.setBackgroundTintList(android.content.res.ColorStateList.valueOf(palette.surfaceSecondary));
         getWindow().setStatusBarColor(palette.statusBar);
         getWindow().setNavigationBarColor(palette.navigationBar);
         applyWindowSystemUi();
+    }
+
+    private void styleCommandField() {
+        GradientDrawable background = new GradientDrawable();
+        float density = getResources().getDisplayMetrics().density;
+        background.setColor(mPalette.surfaceSecondary);
+        background.setCornerRadius(10 * density);
+        background.setStroke(Math.max(1, Math.round(density)), mPalette.divider);
+        mCommand.setBackground(background);
     }
 
     @Override protected void onResume() {

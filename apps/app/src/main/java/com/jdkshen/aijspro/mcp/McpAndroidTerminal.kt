@@ -3,6 +3,7 @@ package com.jdkshen.aijspro.mcp
 import android.content.Context
 import android.system.Os
 import android.system.OsConstants
+import com.jdkshen.aijspro.autojs.build.NativeApkCompiler
 import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonNull
@@ -108,7 +109,15 @@ internal class McpAndroidTerminal(private val context: Context) {
         processEnvironment.putAll(RishRuntime.environment(context))
         processEnvironment.putAll(ToolchainRuntime.environment(context))
         processEnvironment.putAll(environment)
+        val androidToolchain = runCatching { NativeApkCompiler.terminalEnvironment(context) }
+            .getOrDefault(emptyMap())
+        processEnvironment.putAll(androidToolchain)
         processEnvironment.putAll(env)
+        if ("PATH" !in env) {
+            processEnvironment["AIJS_ANDROID_TOOLCHAIN_PATH"]?.takeIf(String::isNotBlank)?.let { toolsPath ->
+                processEnvironment["PATH"] = "$toolsPath:${processEnvironment["PATH"] ?: "/system/bin"}"
+            }
+        }
         // RishRuntime must be told the real runtime package (including .phonebuild suffixes).
         // User env is applied above, but this variable is never replaceable.
         processEnvironment[RISH_APPLICATION_ID] = context.packageName

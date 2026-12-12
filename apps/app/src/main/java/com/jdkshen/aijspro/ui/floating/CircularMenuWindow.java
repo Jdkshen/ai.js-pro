@@ -227,6 +227,7 @@ public class CircularMenuWindow extends FloatyWindow {
                 return true;
             case MotionEvent.ACTION_POINTER_DOWN:
                 multiTouch = true;
+                view.setPressed(false);
                 return true;
             case MotionEvent.ACTION_CANCEL:
                 finishTouch(view);

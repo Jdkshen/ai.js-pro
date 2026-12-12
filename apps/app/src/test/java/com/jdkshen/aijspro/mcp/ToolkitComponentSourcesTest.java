@@ -116,10 +116,12 @@ public class ToolkitComponentSourcesTest {
     }
     @Test public void shippedDefaultsArePublicAndDoNotEnableRootServer() throws Exception {
         ToolkitComponentSources source=new ToolkitComponentSources(new File(temp.getRoot(),"default"),"");
-        assertEquals(10,ToolkitComponentSources.ENTRIES.size());
         assertFalse(ToolkitComponentSources.ENTRIES.containsKey("frida-server"));
         assertEquals("https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/frida-arm64-v1.json",source.defaultManifest("frida"));
         assertEquals("https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/cpp-arm64-v1.json",source.defaultManifest("cpp"));
+        for (String id : new String[]{"android-jdk", "android-sdk", "android-gradle"}) {
+            assertEquals(ToolkitComponentSources.GITHUB + id + "-arm64-v1.json", source.defaultManifest(id));
+        }
     }
     @Test public void statusNeverContactsTheNetwork() throws Exception {
         JSONObject status=sources().status("jadx",store().status());
@@ -150,18 +152,19 @@ public class ToolkitComponentSourcesTest {
         }
     }
     private static long batchThreads(){return Thread.getAllStackTraces().keySet().stream().filter(t->t.isAlive()&&t.getName().equals("toolkit-component-check")).count();}
-    @Test public void fullCatalogUsesBoundedParallelComponentChecksInsteadOfTenSerialDelays() throws Exception {
+    @Test public void fullCatalogUsesBoundedParallelComponentChecks() throws Exception {
         AtomicInteger active=new AtomicInteger(),maximum=new AtomicInteger();
         publishAllWithDelay(350,new CountDownLatch(1),active,maximum);
         long begin=System.nanoTime();
         JSONArray rows=sources().refreshBatch(ToolkitComponentSources.ENTRIES.keySet(),"arm64-v8a",36);
         long elapsed=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-begin);
-        assertEquals(10,rows.length());
+        int ids = ToolkitComponentSources.ENTRIES.size();
+        assertEquals(ids,rows.length());
         for(int i=0;i<rows.length();i++)assertEquals(rows.getJSONObject(i).getString("id"),2,rows.getJSONObject(i).getJSONArray("candidates").length());
         assertTrue("parallel HTTP overlap="+maximum.get(),maximum.get()>=3);
         assertTrue("HTTP requests exceed fixed pool: "+maximum.get(),maximum.get()<=6);
-        assertTrue("ten sequential waits would exceed 3500ms; actual="+elapsed,elapsed<2800);
-        System.out.println("batch-check: ids=10 delayPerSourceMs=350 elapsedMs="+elapsed+" maxConcurrentHttp="+maximum.get());
+        assertTrue("batch should finish well before serial queries; actual="+elapsed,elapsed<ids*350L-700);
+        System.out.println("batch-check: ids="+ids+" delayPerSourceMs=350 elapsedMs="+elapsed+" maxConcurrentHttp="+maximum.get());
         assertEquals(0,batchThreads());
     }
     @Test public void batchDeadlineBoundsTheWholeCatalogAndRecordsEveryUnfinishedId() throws Exception {
@@ -169,9 +172,10 @@ public class ToolkitComponentSourcesTest {
         long begin=System.nanoTime();
         JSONArray rows=sources().refreshBatch(ToolkitComponentSources.ENTRIES.keySet(),"arm64-v8a",36,150);
         long elapsed=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-begin);
-        assertTrue("one deadline, not ten socket timeouts: "+elapsed,elapsed<1100);
-        System.out.println("batch-deadline: ids=10 sourceDelayMs=1200 deadlineMs=150 elapsedMs="+elapsed);
-        assertEquals(10,rows.length());
+        int ids = ToolkitComponentSources.ENTRIES.size();
+        assertTrue("one deadline for the whole catalog: "+elapsed,elapsed<1100);
+        System.out.println("batch-deadline: ids="+ids+" sourceDelayMs=1200 deadlineMs=150 elapsedMs="+elapsed);
+        assertEquals(ids,rows.length());
         for(int i=0;i<rows.length();i++) {
             JSONObject report=rows.getJSONObject(i);assertTrue(report.getBoolean("incomplete"));
             assertEquals(report.getString("id"),report.getJSONArray("errors").getJSONObject(0).getString("id"));
@@ -192,7 +196,7 @@ public class ToolkitComponentSourcesTest {
         assertEquals(0,batchThreads());
         Thread.sleep(100);int sent=calls.values().stream().mapToInt(AtomicInteger::get).sum();
         Thread.sleep(100);assertEquals(sent,calls.values().stream().mapToInt(AtomicInteger::get).sum());
-        assertTrue("queued remaining IDs were not queried",sent<20);
+        assertTrue("queued remaining IDs were not queried",sent<2*ToolkitComponentSources.ENTRIES.size());
     }
     @Test public void failedCustomManifestDoesNotHideThePublicSource() throws Exception {
         publish("/github","v1","public");

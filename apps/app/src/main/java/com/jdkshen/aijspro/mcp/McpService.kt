@@ -35,6 +35,7 @@ class McpService : Service() {
         startForeground(NOTIFICATION_ID, notification("正在启动本地 MCP"))
         try {
             val router = McpTools(applicationContext, ::record)
+            tools = router
             fun dispatch(request: JsonObject, profile: McpDiscoveryProfile): JsonObject? {
                 synchronized(events) {
                     requestCount++
@@ -104,9 +105,9 @@ class McpService : Service() {
                 McpSettings.setPort(this, boundPort)
                 record("端口 " + requestedPort + " 被占用，已顺延到 " + boundPort)
             }
-            tools = router
             server = startedEndpoint
             activeServer = startedEndpoint
+            activeRouter = router
             val localUrl = "http://127.0.0.1:" + boundPort + "/mcp"
             val lanUrl = lanAddress(boundPort)
             listeningPort = boundPort
@@ -133,6 +134,7 @@ class McpService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            tools?.beginShutdown()
             McpStateStore.saveStopped(this)
             stopSelf()
             return START_NOT_STICKY
@@ -147,12 +149,13 @@ class McpService : Service() {
         listeningPort = 0
         allowWrite = false
         allowExecution = false
-        tools?.stopRuns()
-        com.stardust.autojs.overlay.OverlayRegistry.closeAll("mcp_service_stop")
-        tools = null
+        tools?.beginShutdown()
         server?.stop()
         server = null
         activeServer = null
+        activeRouter = null
+        tools?.stopRuns()
+        tools = null
         McpStateStore.saveStopped(this, lastError)
         record(if (autoStopped) "服务已停止 · 自动" else "服务已停止")
         autoStopped = false
@@ -274,6 +277,7 @@ class McpService : Service() {
             private set
         /** 当前进程内正在监听的实例（onDestroy 清空）；只用于给 get_status.mcp 报监听侧健康。 */
         @Volatile private var activeServer: McpHttpServer? = null
+        @Volatile private var activeRouter: McpTools? = null
         @Volatile var allowWrite = false
         @Volatile var allowExecution = false
         @Volatile var requestCount = 0
@@ -295,7 +299,7 @@ class McpService : Service() {
             else context.applicationContext.startService(intent)
         }
         fun stop(context: Context) {
-            com.stardust.autojs.overlay.OverlayRegistry.closeAll("mcp_service_stop")
+            activeRouter?.beginShutdown()
             McpStateStore.saveStopped(context)
             context.applicationContext.stopService(Intent(context, McpService::class.java))
         }

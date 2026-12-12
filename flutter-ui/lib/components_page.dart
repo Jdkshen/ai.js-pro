@@ -53,6 +53,8 @@ class ComponentsPage extends StatefulWidget {
   final bool active;
   final String query;
   final bool hasOtherMatches;
+  final Set<String> focusedToolkitIds;
+  final String focusedToolkitTitle;
 
   const ComponentsPage({
     Key? key,
@@ -64,6 +66,8 @@ class ComponentsPage extends StatefulWidget {
     this.active = true,
     this.query = '',
     this.hasOtherMatches = false,
+    this.focusedToolkitIds = const {},
+    this.focusedToolkitTitle = '工具组件',
   }) : super(key: key);
 
   @override
@@ -107,6 +111,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
   final Set<String> toolkitRemoving = {};
   String? toolkitError;
   bool toolkitLoading = false;
+  bool toolkitLoaded = false;
   int toolkitRequest = 0;
   Timer? toolkitPoll;
   bool toolkitPolling = false;
@@ -114,8 +119,11 @@ class _ComponentsPageState extends State<ComponentsPage> {
   final Map<Key, PageStorageBucket> detailsExpansionStorage = {};
   final Map<Key, PageStorageBucket> detailsContentStorage = {};
 
-  List<ToolkitComponentEntry> get visibleToolkitItems =>
-      toolkitItems.where((item) => item.matches(widget.query)).toList();
+  bool get toolkitFocused => widget.focusedToolkitIds.isNotEmpty;
+
+  List<ToolkitComponentEntry> get visibleToolkitItems => toolkitFocused
+      ? toolkitItems
+      : toolkitItems.where((item) => item.matches(widget.query)).toList();
 
   /// 「从 zip 安装」的输入（页面不新建文件浏览器：没有可复用的，见类注释）。
   final zipPath = TextEditingController();
@@ -153,6 +161,10 @@ class _ComponentsPageState extends State<ComponentsPage> {
   void initState() {
     super.initState();
     projectPath = widget.projectPath;
+    if (toolkitFocused) {
+      loadToolkitComponents();
+      return;
+    }
     if (widget.showPackaging) load();
     if (widget.showFiles) {
       loadFiles();
@@ -309,6 +321,10 @@ class _ComponentsPageState extends State<ComponentsPage> {
 
   /// 刷新整页：随包清单 + 文件形态组件清单（AppBar 刷新与下拉刷新共用）。
   Future<void> refreshAll() async {
+    if (toolkitFocused) {
+      await loadToolkitComponents();
+      return;
+    }
     if (busy || fileBusy || loading || fileLoading) return;
     if (widget.showPackaging) await load();
     if (widget.showFiles) {
@@ -336,10 +352,13 @@ class _ComponentsPageState extends State<ComponentsPage> {
     if (mounted) setState(() => toolkitLoading = true);
     try {
       final data = await callToolkitComponent('status');
-      final items = toolkitComponentEntries(data);
+      final items = toolkitComponentEntries(data)
+          .where((item) => !toolkitFocused || widget.focusedToolkitIds.contains(item.id))
+          .toList();
       if (!mounted || request != toolkitRequest) return;
       setState(() {
         toolkitItems = items;
+        toolkitLoaded = true;
         toolkitError = null;
         for (final item in items) {
           final job = item.job;
@@ -806,8 +825,34 @@ class _ComponentsPageState extends State<ComponentsPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (toolkitFocused) {
+      return AnnotatedRegion<SystemUiOverlayStyle>(
+        value: utilitySystemBars(context),
+        child: Scaffold(
+          appBar: AppBar(title: Text(widget.focusedToolkitTitle)),
+          body: RefreshIndicator(
+            onRefresh: refreshAll,
+            child: ListView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 28),
+              children: _toolkitSection(context, visibleToolkitItems),
+            ),
+          ),
+        ),
+      );
+    }
     final data = snapshot;
     final colors = Theme.of(context).colorScheme;
+    final showScriptComponents = componentCategory != 'toolkit';
+    final showToolkitComponents = widget.unified && componentCategory != 'scripts';
+    final scriptMatches = showScriptComponents ? visibleFileItems : const <FileComponentEntry>[];
+    final toolkitMatches = showToolkitComponents ? visibleToolkitItems : const <ToolkitComponentEntry>[];
+    final loadingSelected = (showScriptComponents && fileLoading) ||
+        (showToolkitComponents && toolkitLoading);
+    final anySourceReadable = (showScriptComponents && fileSnapshot != null) ||
+        (showToolkitComponents && toolkitLoaded);
+    final sourceReadFailed = (showScriptComponents && fileError != null) ||
+        (showToolkitComponents && toolkitError != null);
     final fileWidgets = <Widget>[
       if (widget.unified && widget.showFiles)
         Padding(padding: const EdgeInsets.only(bottom: 12), child: Wrap(spacing: 8, runSpacing: 6, children: [
@@ -818,14 +863,32 @@ class _ComponentsPageState extends State<ComponentsPage> {
         ])),
       if (widget.showFiles) ...[
         if (!widget.unified) _fileComponentsHeader(context),
-        if (componentCategory != 'toolkit')
-          for (final item in visibleFileItems) _fileComponentCard(context, item),
-        if (widget.unified && componentCategory != 'scripts') ..._toolkitSection(context),
+        if (widget.unified && showScriptComponents && fileLoading && fileSnapshot == null)
+          const Padding(
+              padding: EdgeInsets.only(bottom: 12),
+              child: LinearProgressIndicator(
+                  minHeight: 2, semanticsLabel: '正在读取脚本组件')),
+        for (final item in scriptMatches) _fileComponentCard(context, item),
+        if (showToolkitComponents) ..._toolkitSection(context, toolkitMatches),
         if (widget.unified && widget.query.trim().isNotEmpty &&
-            !widget.hasOtherMatches && (componentCategory == 'toolkit' || visibleFileItems.isEmpty) &&
-            (componentCategory == 'scripts' || visibleToolkitItems.isEmpty) &&
-            fileSnapshot != null && !fileLoading && !toolkitLoading)
-          const Padding(padding: EdgeInsets.all(16), child: Text('没有匹配的组件')),
+            !widget.hasOtherMatches && scriptMatches.isEmpty && toolkitMatches.isEmpty &&
+            anySourceReadable && !loadingSelected)
+          GlassSurface(
+              padding: const EdgeInsets.all(12),
+              child: Row(children: [
+                Icon(Icons.search_off, color: colors.onSurfaceVariant),
+                const SizedBox(width: 10),
+                Expanded(
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                      const Text('没有匹配的组件'),
+                      if (sourceReadFailed)
+                        Text('部分清单读取失败，结果可能不完整',
+                            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                color: colors.onSurfaceVariant)),
+                    ])),
+              ])),
         if (widget.unified && componentCategory != 'toolkit') ...[
           if (fileError != null || autoError != null)
             const DegradedLine('组件状态读取失败，请展开来源与诊断查看。', error: true, maxLines: 2),
@@ -849,6 +912,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
     final content = RefreshIndicator(
       onRefresh: refreshAll,
       child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(12, 8, 12, 28),
         children: [
           if (widget.embedded)
@@ -1039,28 +1103,41 @@ class _ComponentsPageState extends State<ComponentsPage> {
     );
   }
 
-  List<Widget> _toolkitSection(BuildContext context) {
+  List<Widget> _toolkitSection(BuildContext context, List<ToolkitComponentEntry> matches) {
     final job = toolkitJobs[''];
     final checking = toolkitSubmitting.contains('') || job?.busy == true;
     return [
+      if (!toolkitFocused && widget.query.trim().isEmpty)
+        const AndroidToolchainEntry(),
       Row(children: [
-        Expanded(child: Text('MCP 工具组件', style: Theme.of(context).textTheme.titleSmall)),
-        TextButton.icon(key: const ValueKey('components-toolkit-check-all'),
-          onPressed: checking ? null : job?.state == 'STATUS_UNKNOWN' ? pollToolkitJobs
-              : () => toolkitComponentAction('', 'checkUpdates'),
-          icon: const Icon(Icons.update, size: 17),
-          label: Text(checking ? '检查中' : job?.state == 'STATUS_UNKNOWN' ? '重读进度' : '检查更新')),
+        Expanded(child: Text(toolkitFocused ? '组件状态' : 'MCP 工具组件',
+          style: Theme.of(context).textTheme.titleSmall)),
+        if (toolkitFocused)
+          TextButton.icon(
+            onPressed: toolkitLoading ? null : loadToolkitComponents,
+            icon: const Icon(Icons.refresh, size: 17),
+            label: const Text('刷新状态'),
+          )
+        else
+          TextButton.icon(key: const ValueKey('components-toolkit-check-all'),
+            onPressed: checking ? null : job?.state == 'STATUS_UNKNOWN' ? pollToolkitJobs
+                : () => toolkitComponentAction('', 'checkUpdates'),
+            icon: const Icon(Icons.update, size: 17),
+            label: Text(checking ? '检查中' : job?.state == 'STATUS_UNKNOWN' ? '重读进度' : '检查更新')),
       ]),
       if (job?.busy == true) LinearProgressIndicator(value: job!.percent == null ? null : job.percent! / 100),
-      if (toolkitLoading) const LinearProgressIndicator(key: ValueKey('components-toolkit-loading')),
+      if (toolkitLoading) const LinearProgressIndicator(
+          key: ValueKey('components-toolkit-loading'),
+          minHeight: 2, semanticsLabel: '正在读取 MCP 工具组件'),
       if (toolkitError != null || toolkitActionErrors[''] != null || job?.failed == true)
         _detailsTile(key: const ValueKey('components-toolkit-error'), title: '工具组件读取失败 · 查看详情', children: [
           SelectableText(toolkitError ?? toolkitActionErrors[''] ?? job!.reason),
           TextButton(onPressed: toolkitLoading ? null : loadToolkitComponents, child: const Text('刷新状态')),
         ]),
-      if (toolkitItems.isEmpty && !toolkitLoading && toolkitError == null)
+      if (toolkitLoaded && (toolkitFocused ? matches : toolkitItems).isEmpty &&
+          !toolkitLoading && toolkitError == null && widget.query.trim().isEmpty)
         const Padding(padding: EdgeInsets.symmetric(vertical: 8), child: Text('暂无可用工具组件清单')),
-      for (final item in visibleToolkitItems) _toolkitComponentCard(context, item),
+      for (final item in matches) _toolkitComponentCard(context, item),
       const SizedBox(height: 8),
     ];
   }

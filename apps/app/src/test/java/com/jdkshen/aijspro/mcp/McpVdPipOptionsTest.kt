@@ -43,6 +43,8 @@ class McpVdPipOptionsTest {
             ToolkitIo.json("op" to "vdtap", "x" to 4294967296L, "y" to 4),
             ToolkitIo.json("op" to "status", "port" to 0),
             ToolkitIo.json("op" to "status", "port" to 65536),
+            ToolkitIo.json("op" to "vdgrab", "includeFrame" to 1),
+            ToolkitIo.json("op" to "vdshot", "includeFrame" to "maybe"),
             ToolkitIo.json("op" to "vdmulti", "package" to "test.app", "user" to 999.5),
             ToolkitIo.json("op" to "vdmulti", "package" to "test.app", "display" to -1),
             ToolkitIo.json("op" to "vdmulti", "package" to "test.app", "forceStop" to "maybe")
@@ -64,6 +66,22 @@ class McpVdPipOptionsTest {
         assertFalse(McpVdTool.isFailure(saved))
         assertEquals(5, saved.get("bytes").asInt)
         assertEquals("/tmp/my frame.jpg", saved.get("path").asString)
+        assertFalse(saved.has("frame"))
+    }
+
+    @Test fun jpegSavePreservesFrameMetadataWithoutChangingItsPath() {
+        val frame = ToolkitIo.json("frameId" to "epoch:7", "displayId" to 15, "cached" to true)
+        val response = ToolkitIo.json("ok" to true, "result" to "OK 5 /tmp/my frame.jpg")
+        response.add("frame", frame)
+        val saved = McpVdTool.savedJpegResult(response, "VD_SAVE_FAILED")
+        assertEquals("/tmp/my frame.jpg", saved.get("path").asString)
+        assertEquals(frame, saved.getAsJsonObject("frame"))
+
+        response.addProperty("ok", false)
+        response.addProperty("error", "VD_FRAME_SOURCE_CHANGED")
+        val failed = McpVdTool.savedJpegResult(response, "VD_SAVE_FAILED")
+        assertTrue(McpVdTool.isFailure(failed))
+        assertFalse(failed.has("frame"))
     }
 
     @Test fun advertisedVdAliasUsesTheSameInputSchemaAndHandler() {

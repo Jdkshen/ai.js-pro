@@ -47,14 +47,17 @@ struct NeonRgbaRange {
         }
     }
 
-    uint8x16_t matches(const uint8_t* data) const {
-        const auto pixels = vld4q_u8(data);
+    uint8x16_t matches(const uint8x16x4_t& pixels) const {
         auto hits = vandq_u8(vcgeq_u8(pixels.val[0], low[0]), vcleq_u8(pixels.val[0], high[0]));
         for (int channel = 1; channel < 3; ++channel) {
             hits = vandq_u8(hits, vandq_u8(vcgeq_u8(pixels.val[channel], low[channel]),
                                            vcleq_u8(pixels.val[channel], high[channel])));
         }
         return hits;
+    }
+
+    uint8x16_t matches(const uint8_t* data) const {
+        return matches(vld4q_u8(data));
     }
 };
 #endif
@@ -94,12 +97,13 @@ inline size_t countRgba(const uint8_t* data, std::ptrdiff_t rowStride, uint32_t 
 // Each interval covers every raw byte in the alpha bucket that could match.
 // A lane inside the interval still needs the exact conversion-table check.
 struct AlphaBuckets {
-    uint8_t low[3][16], high[3][16];
+    uint8x16_t low[3], high[3];
 
     void build(const Range& range, const uint8_t* straight) {
         for (int channel = 0; channel < 3; ++channel) {
-            std::fill(low[channel], low[channel] + 16, 255);
-            std::fill(high[channel], high[channel] + 16, 0);
+            uint8_t lower[16], upper[16];
+            std::fill(lower, lower + 16, 255);
+            std::fill(upper, upper + 16, 0);
             for (int alpha = 0; alpha < 256; ++alpha) {
                 const auto* row = straight + alpha * 256;
                 const auto* end = row + alpha + 1; // Legal premultiplied bytes are <= alpha.
@@ -107,16 +111,30 @@ struct AlphaBuckets {
                 const auto* last = std::upper_bound(first, end, range.high[channel]);
                 if (first == last) continue;
                 const int bucket = alpha >> 4;
-                low[channel][bucket] = std::min(low[channel][bucket], static_cast<uint8_t>(first - row));
-                high[channel][bucket] = std::max(high[channel][bucket], static_cast<uint8_t>(last - row - 1));
+                lower[bucket] = std::min(lower[bucket], static_cast<uint8_t>(first - row));
+                upper[bucket] = std::max(upper[bucket], static_cast<uint8_t>(last - row - 1));
             }
+            low[channel] = vld1q_u8(lower);
+            high[channel] = vld1q_u8(upper);
         }
+    }
+
+    uint8x16_t matches(const uint8x16x4_t& pixels) const {
+        const auto bucket = vshrq_n_u8(pixels.val[3], 4);
+        auto mask = vdupq_n_u8(255);
+        for (int channel = 0; channel < 3; ++channel) {
+            const auto value = pixels.val[channel];
+            mask = vandq_u8(mask, vandq_u8(vcgeq_u8(value, vqtbl1q_u8(low[channel], bucket)),
+                                           vcleq_u8(value, vqtbl1q_u8(high[channel], bucket))));
+        }
+        return mask;
     }
 };
 #endif
 
 // Anchors stay inside ROI; offset samples may lie outside ROI but inside the frame.
 // Every emitted point is the original base coordinate, in row-major order.
+// The calibrated premultiplied lookup maps alpha 255 to the original RGB bytes.
 // False means raw premultiplied bytes are invalid; the caller must discard partial output.
 template<bool Premultiplied = false, class Emit>
 bool scan(const uint8_t* data, int frameWidth, int frameHeight,
@@ -189,8 +207,8 @@ bool scan(const uint8_t* data, int frameWidth, int frameHeight,
     };
 #if defined(__ARM_NEON) && defined(__aarch64__)
     AlphaBuckets buckets;
-    const bool useBuckets = Premultiplied && (right - left) >= 16 && (right - left) * (bottom - top) >= 4096;
-    if (useBuckets) buckets.build(anchor.range, straight);
+    bool bucketsReady = false;
+    const bool useBuckets = (right - left) * (bottom - top) >= 4096;
 #endif
 #if defined(__ARM_NEON)
     const NeonRgbaRange vectorRange(anchor.range);
@@ -201,27 +219,29 @@ bool scan(const uint8_t* data, int frameWidth, int frameHeight,
 #if defined(__ARM_NEON)
         if constexpr (Premultiplied) {
 #if defined(__aarch64__)
-            if (useBuckets) {
-                const uint8x16_t low[] = {vld1q_u8(buckets.low[0]), vld1q_u8(buckets.low[1]), vld1q_u8(buckets.low[2])};
-                const uint8x16_t high[] = {vld1q_u8(buckets.high[0]), vld1q_u8(buckets.high[1]), vld1q_u8(buckets.high[2])};
-                for (; col + 16 <= right; col += 16, base += 64) {
-                    const auto pixels = vld4q_u8(base + anchor.delta);
-                    const auto alpha = pixels.val[3];
-                    const auto invalid = vcgtq_u8(vmaxq_u8(vmaxq_u8(pixels.val[0], pixels.val[1]), pixels.val[2]), alpha);
-                    if (vmaxvq_u8(invalid)) return false;
-                    const auto bucket = vshrq_n_u8(alpha, 4);
-                    auto mask = vdupq_n_u8(255);
-                    for (int channel = 0; channel < 3; ++channel) {
-                        const auto value = pixels.val[channel];
-                        mask = vandq_u8(mask, vandq_u8(vcgeq_u8(value, vqtbl1q_u8(low[channel], bucket)),
-                                                       vcleq_u8(value, vqtbl1q_u8(high[channel], bucket))));
+            for (; col + 16 <= right; col += 16, base += 64) {
+                const auto pixels = vld4q_u8(base + anchor.delta);
+                const auto alpha = pixels.val[3];
+                const bool opaque = vminvq_u8(alpha) == 255;
+                uint8x16_t mask;
+                if (opaque) {
+                    mask = vectorRange.matches(pixels);
+                } else {
+                    // Keep small mixed regions on the scalar lookup path.
+                    if (!useBuckets) break;
+                    const auto maxRgb = vmaxq_u8(vmaxq_u8(pixels.val[0], pixels.val[1]), pixels.val[2]);
+                    if (vmaxvq_u8(vcgtq_u8(maxRgb, alpha))) return false;
+                    if (!bucketsReady) {
+                        buckets.build(anchor.range, straight);
+                        bucketsReady = true;
                     }
-                    if (!vmaxvq_u8(mask)) continue;
-                    uint8_t hits[16]; vst1q_u8(hits, mask);
-                    for (int i = 0; i < 16; ++i) {
-                        if (hits[i] && matches(anchor.range, base + anchor.delta + i * 4)
-                            && !check(base + i * 4, col + i, row)) return valid;
-                    }
+                    mask = buckets.matches(pixels);
+                }
+                if (!vmaxvq_u8(mask)) continue;
+                uint8_t hits[16]; vst1q_u8(hits, mask);
+                for (int i = 0; i < 16; ++i) {
+                    if (hits[i] && (opaque || matches(anchor.range, base + anchor.delta + i * 4))
+                        && !check(base + i * 4, col + i, row)) return valid;
                 }
             }
 #endif

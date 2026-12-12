@@ -4,16 +4,19 @@ import android.graphics.Bitmap;
 import android.media.Image;
 import android.os.Build;
 
+import com.stardust.autojs.core.image.capture.ScreenCaptureFrameLease;
 import com.stardust.autojs.core.opencv.Mat;
 import com.stardust.autojs.core.opencv.OpenCVHelper;
 import com.stardust.pio.UncheckedIOException;
 
 import org.opencv.android.Utils;
+import org.opencv.core.CvType;
 import org.opencv.imgcodecs.Imgcodecs;
 
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.nio.ByteBuffer;
+import java.util.function.Function;
 
 import androidx.annotation.RequiresApi;
 
@@ -54,6 +57,9 @@ public class ImageWrapper {
     private int mFramePixelStride;
     private int mFrameFormat;
     private boolean mFrameOwned;
+    private ScreenCaptureFrameLease<Image> mCaptureFrame;
+    private boolean mMatchedCaptureFrame;
+    private TemplateMatching.FrameMatches mFrameMatches;
 
     {
         // PDF §2.9：$debug.setMemoryLeakDetectionEnabled(true) 后，没有手动 recycle 的图片会被报出来
@@ -85,7 +91,10 @@ public class ImageWrapper {
      */
     @RequiresApi(api = Build.VERSION_CODES.KITKAT)
     protected ImageWrapper(Image image, boolean takeOwnership) {
-        Image.Plane[] planes = image.getPlanes();
+        this(image, takeOwnership, image.getPlanes());
+    }
+
+    private ImageWrapper(Image image, boolean takeOwnership, Image.Plane[] planes) {
         if (planes == null || planes.length == 0) {
             if (takeOwnership) {
                 try {
@@ -161,6 +170,39 @@ public class ImageWrapper {
         return new ImageWrapper(image, false);
     }
 
+    /** Ordinary MediaProjection screenshot. Direct scans finish before the frame can retire. */
+    public static ImageWrapper ofCaptureFrame(ScreenCaptureFrameLease<Image> frame) {
+        return frame.read(image -> {
+            Image.Plane[] planes = image.getPlanes();
+            if (image.getFormat() != PixelBuffer.FORMAT_RGBA_8888 || planes.length == 0
+                    || planes[0].getPixelStride() != 4) {
+                return ofImage(image);
+            }
+            ImageWrapper wrapper = new ImageWrapper(image, false, planes);
+            wrapper.mCaptureFrame = frame;
+            return wrapper;
+        });
+    }
+
+    boolean isCaptureFrame() {
+        return mCaptureFrame != null;
+    }
+
+    synchronized int[] findCaptureColors(int color, int[] offsets, int threshold,
+                                         int x, int y, int width, int height, int max) {
+        ensureNotRecycled();
+        if (mBitmap == null) {
+            int[] matches = mCaptureFrame.read(image -> {
+                int[] direct = BitmapColorSearch.findCapturePlane(mFrameBuffer, mWidth, mHeight,
+                        mFrameRowStride, color, offsets, threshold, x, y, width, height, max);
+                if (direct == null) mBitmap = toBitmap(image);
+                return direct;
+            });
+            if (matches != null) return matches;
+        }
+        return BitmapColorSearch.find(mBitmap, color, offsets, threshold, x, y, width, height, max);
+    }
+
     public static ImageWrapper ofMat(Mat mat) {
         if (mat == null) {
             return null;
@@ -201,7 +243,7 @@ public class ImageWrapper {
         return mHeight;
     }
 
-    public Mat getMat() {
+    public synchronized Mat getMat() {
         ensureNotRecycled();
         if (mMat == null) {
             Bitmap bitmap = getBitmap();
@@ -213,7 +255,48 @@ public class ImageWrapper {
         return mMat;
     }
 
-    public void saveTo(String path) {
+    /** The matching operation and all of its ROI views must finish within this call. */
+    synchronized <T> T withMatchingMat(Function<Mat, T> operation) {
+        ensureNotRecycled();
+        if (mCaptureFrame == null || mBitmap != null || mMat != null
+                || !mFrameBuffer.isDirect() || mFrameRowStride < 4L * mWidth
+                || (long) mFrameRowStride * mHeight > mFrameBuffer.capacity()) {
+            return operation.apply(getMat());
+        }
+        return mCaptureFrame.read(frame -> {
+            if (mCaptureFrame.isExposed()) {
+                ensureFrameUsable();
+            }
+            Mat view;
+            try {
+                view = new Mat(mHeight, mWidth, CvType.CV_8UC4, mFrameBuffer, mFrameRowStride);
+            } catch (LinkageError olderOpenCv) {
+                return operation.apply(getMat());
+            }
+            try {
+                return operation.apply(view);
+            } finally {
+                OpenCVHelper.release(view);
+            }
+        });
+    }
+
+    // Only invoked within withMatchingMat(), while this wrapper holds its frame lease.
+    TemplateMatching.FrameMatches frameMatchCache() {
+        if (mCaptureFrame == null || mMat != null || mBitmap != null) return null;
+        if (mCaptureFrame.isExposed()) {
+            mFrameMatches = null;
+            return null;
+        }
+        if (!mMatchedCaptureFrame) {
+            mMatchedCaptureFrame = true;
+            return null;
+        }
+        if (mFrameMatches == null) mFrameMatches = new TemplateMatching.FrameMatches();
+        return mFrameMatches;
+    }
+
+    public synchronized void saveTo(String path) {
         ensureNotRecycled();
         if (mBitmap != null) {
             try {
@@ -238,12 +321,13 @@ public class ImageWrapper {
         }
     }
 
-    public int pixel(int x, int y) {
+    public synchronized int pixel(int x, int y) {
         ensureNotRecycled();
         if (x < 0 || y < 0 || x >= mWidth || y >= mHeight) {
             throw new ArrayIndexOutOfBoundsException("Point (" + x + ", " + y
                     + ") out of bounds of " + mWidth + "x" + mHeight);
         }
+        if (mCaptureFrame != null) return getBitmap().getPixel(x, y);
         // MediaImage 后端快路径：直接从帧缓冲区按 rowStride/pixelStride 取（不整帧转 Bitmap）
         if (mFrameBuffer != null) {
             ensureFrameUsable();
@@ -279,11 +363,11 @@ public class ImageWrapper {
      *
      * <p>对 MediaImage 后端逐行按 rowStride 跳过对齐填充，不再走「编码 PNG → 解码」往返。
      */
-    public int[] readPixels(int x, int y, int width, int height) {
+    public synchronized int[] readPixels(int x, int y, int width, int height) {
         ensureNotRecycled();
         checkRect(x, y, width, height);
         int[] out = new int[width * height];
-        if (mFrameBuffer != null) {
+        if (mFrameBuffer != null && mCaptureFrame == null) {
             ensureFrameUsable();
             ensureRgbaFrame();
             int index = 0;
@@ -309,10 +393,10 @@ public class ImageWrapper {
      *
      * <p>返回值**一定带 rowStride**，脚本不能按 width * 4 猜行宽。
      */
-    public PixelBuffer getPixelBuffer(int x, int y, int width, int height) {
+    public synchronized PixelBuffer getPixelBuffer(int x, int y, int width, int height) {
         ensureNotRecycled();
         checkRect(x, y, width, height);
-        if (mFrameBuffer != null) {
+        if (mFrameBuffer != null && mCaptureFrame == null) {
             ensureFrameUsable();
             ensureRgbaFrame();
             int origin = PixelBuffer.offsetOf(x, y, mFrameRowStride, mFramePixelStride);
@@ -342,28 +426,33 @@ public class ImageWrapper {
                 PixelBuffer.FORMAT_ARGB_8888, true);
     }
 
-    /** 是否零拷贝（MediaImage / ImageReader 帧后端）；Bitmap/Mat 后端为 false。 */
+    /** True when getPixelBuffer exposes the frame directly. */
     public boolean isZeroCopy() {
-        return mFrameBuffer != null;
+        return mFrameBuffer != null && mCaptureFrame == null;
     }
 
     /** 帧的行宽（字节）；非帧后端返回 -1（用 {@link #getPixelBuffer} 拿准确值）。 */
     public int getFrameRowStride() {
-        return mFrameBuffer != null ? mFrameRowStride : -1;
+        return isZeroCopy() ? mFrameRowStride : -1;
     }
 
     /** 帧的像素间距（字节）；非帧后端返回 -1。 */
     public int getFramePixelStride() {
-        return mFrameBuffer != null ? mFramePixelStride : -1;
+        return isZeroCopy() ? mFramePixelStride : -1;
     }
 
     public int getFrameFormat() {
-        return mFrameBuffer != null ? mFrameFormat : -1;
+        return isZeroCopy() ? mFrameFormat : -1;
     }
 
-    public Bitmap getBitmap() {
+    public synchronized Bitmap getBitmap() {
         ensureNotRecycled();
         if (mBitmap != null) {
+            return mBitmap;
+        }
+        if (mCaptureFrame != null) {
+            mFrameMatches = null;
+            mBitmap = mCaptureFrame.read(ImageWrapper::toBitmap);
             return mBitmap;
         }
         if (mFrameBuffer != null) {
@@ -377,7 +466,7 @@ public class ImageWrapper {
         return mBitmap;
     }
 
-    public void recycle() {
+    public synchronized void recycle() {
         if (mBitmap != null) {
             mBitmap.recycle();
             mBitmap = null;
@@ -391,6 +480,8 @@ public class ImageWrapper {
         mFrameImage = null;
         mFrameBuffer = null;
         mFrameOwned = false;
+        mCaptureFrame = null;
+        mFrameMatches = null;
         if (frame != null && owned) {
             try {
                 frame.close();
@@ -410,9 +501,11 @@ public class ImageWrapper {
             throw new IllegalStateException("image has been recycled");
     }
 
-    public ImageWrapper clone() {
+    public synchronized ImageWrapper clone() {
         ensureNotRecycled();
-        if (mFrameBuffer != null) {
+        if (mCaptureFrame != null) {
+            getBitmap();
+        } else if (mFrameBuffer != null) {
             Bitmap bitmap = getBitmap();
             if (bitmap != null) {
                 return ImageWrapper.ofBitmap(bitmap.copy(Bitmap.Config.ARGB_8888, true));

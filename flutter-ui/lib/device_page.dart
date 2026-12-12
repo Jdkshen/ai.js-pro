@@ -38,6 +38,24 @@ int _mcpPortOf(Map<String, dynamic> value) {
   return _mcpDefaultPort;
 }
 
+Map<String, dynamic> _mcpStateOf(dynamic reply) {
+  if (reply is! Map || reply['running'] is! bool) {
+    throw StateError('MCP 服务状态格式异常');
+  }
+  return Map<String, dynamic>.from(reply);
+}
+
+bool _mcpSwitchOnOf(Map<String, dynamic> value) =>
+    value['running'] == true ||
+    ((value['stale'] == true || value['state'] == 'stale') &&
+        value['liveRunning'] == true);
+
+void _checkMcpTarget(Map<String, dynamic> confirmed, bool target) {
+  if (_mcpSwitchOnOf(confirmed) == target) return;
+  final reason = confirmed['error']?.toString().trim() ?? '';
+  throw StateError(reason.isEmpty ? 'MCP 服务状态尚未确认' : reason);
+}
+
 /// 局域地址优先用桥的 lanUrl；旧桥/开关关闭时 lanUrl 可能为空，但 mcpState.lanIp
 /// 仍由宿主枚举真实 WiFi 地址。服务实际 bind 0.0.0.0，所以可从 IP 补出可用地址。
 String _mcpLanUrlOf(Map<String, dynamic> value, int port) {
@@ -70,6 +88,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
   bool manualRefreshing = false;
   bool? target;
   bool? failedTarget;
+  int mcpStateRevision = 0;
   String? error;
   String? operationError;
   String? deviceError;
@@ -160,7 +179,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
     final port = mcpPort;
     return port == _mcpDefaultPort
         ? '端口 $port（默认）'
-        : '端口 $port（非默认；默认 8765，占用时顺延至 $_mcpMaxPort）';
+        : '端口 $port';
   }
 
   Future<bool> refresh() =>
@@ -178,25 +197,28 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
     if (!ok) message(context, '刷新 MCP 状态失败，请稍后重试');
   }
 
-  Future<bool> readState() async {
-    try {
-      final reply = await LocalBridge.call('mcpState');
-      if (reply is! Map || reply['running'] is! bool) {
-        throw StateError('MCP 状态格式异常');
+  void acceptMcpState(Map<String, dynamic> value) {
+    setState(() {
+      state = value;
+      error = null;
+      if (failedTarget != null && _mcpSwitchOnOf(value) == failedTarget) {
+        operationError = null;
+        failedTarget = null;
       }
-      final value = Map<String, dynamic>.from(reply);
-      if (mounted)
-        setState(() {
-          state = value;
-          error = null;
-          if (failedTarget != null && state['running'] == failedTarget) {
-            operationError = null;
-            failedTarget = null;
-          }
-        });
-      return mounted;
+    });
+  }
+
+  Future<bool> readState() async {
+    final revision = mcpStateRevision;
+    try {
+      final value = _mcpStateOf(await LocalBridge.call('mcpState'));
+      if (!mounted || revision != mcpStateRevision) return false;
+      acceptMcpState(value);
+      return true;
     } catch (e) {
-      if (mounted) setState(() => error = e.toString());
+      if (mounted && revision == mcpStateRevision) {
+        setState(() => error = e.toString());
+      }
       return false;
     }
   }
@@ -478,6 +500,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
 
   Future<void> toggle(bool value) async {
     if (busy || state['running'] is! bool || error != null) return;
+    mcpStateRevision++;
     setState(() {
       busy = true;
       target = value;
@@ -485,30 +508,27 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
       failedTarget = null;
     });
     try {
-      await LocalBridge.call('mcpSet', {'enabled': value});
-      for (var i = 0; i < 20; i++) {
-        if (!mounted ||
-            !foreground ||
-            ModalRoute.of(context)?.isCurrent == false) return;
-        if (await refresh() && mcpRunning == value) return;
-        await Future<void>.delayed(const Duration(milliseconds: 500));
-      }
-      throw StateError(state['error']?.toString().isNotEmpty == true
-          ? state['error']
-          : 'MCP 状态切换超时');
+      final confirmed = _mcpStateOf(await LocalBridge.call('mcpSet', {'enabled': value}));
+      if (!mounted) return;
+      acceptMcpState(confirmed);
+      _checkMcpTarget(confirmed, value);
     } catch (e) {
       if (mounted) {
         setState(() {
           operationError = e.toString();
           failedTarget = value;
         });
+        if (foreground && ModalRoute.of(context)?.isCurrent != false) {
+          unawaited(readState());
+        }
       }
     } finally {
-      if (mounted)
+      if (mounted) {
         setState(() {
           busy = false;
           target = null;
         });
+      }
     }
   }
 
@@ -532,26 +552,25 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
         fontSize: 12,
         color: Theme.of(context).colorScheme.onSurface.withValues(alpha: .6));
     final available = address.isNotEmpty && !address.startsWith('<');
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Text(title,
-          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500)),
-      const SizedBox(height: 2),
-      Text(hint, style: muted),
-      const SizedBox(height: 6),
-      SelectableText(available ? address : '未获取到地址，请点右上角刷新',
-          key: ValueKey('mcp-address-$title'),
-          style: const TextStyle(
-              fontFamily: 'monospace',
-              fontFamilyFallback: monoFontFallback,
-              fontSize: 14)),
-      Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton.icon(
-              key: ValueKey('mcp-copy-$title'),
-              onPressed:
-                  available && !busy ? () => _copyText(address, title) : null,
-              icon: const Icon(Icons.copy_outlined, size: 18),
-              label: Text('复制$title'))),
+    return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(title, style: Theme.of(context).textTheme.titleSmall),
+        const SizedBox(height: 4),
+        SelectableText(available ? address : '等待获取地址',
+            key: ValueKey('mcp-address-$title'),
+            style: const TextStyle(
+                fontFamily: 'monospace',
+                fontFamilyFallback: monoFontFallback,
+                fontSize: 14)),
+        const SizedBox(height: 4),
+        Text(hint, style: muted),
+      ])),
+      IconButton(
+          key: ValueKey('mcp-copy-$title'),
+          tooltip: '复制$title',
+          onPressed: available && !busy ? () => _copyText(address, title) : null,
+          icon: const Icon(Icons.copy_outlined, size: 20)),
     ]);
   }
 
@@ -710,27 +729,26 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                         label: 'MCP 服务开关',
                         child: Switch(
                             key: const ValueKey('device-mcp-toggle'),
-                            value: switchOn,
+                            value: target ?? switchOn,
                             onChanged: busy || manualRefreshing || error != null
                                 ? null
                                 : toggle))
                   else
                     const Text('未知', style: TextStyle(fontSize: 12))
                 ]),
-                Text(mcpStatusText, style: const TextStyle(fontSize: 13)),
-                const SizedBox(height: 2),
-                Text(
-                    running || stale
-                        ? '监听 0.0.0.0 · $mcpPortText'
-                            '${heartbeat == null ? '' : ' · $heartbeat'}'
-                        : '开启后使用端口 $port（默认 $_mcpDefaultPort；'
-                            '占用时在 $_mcpDefaultPort–$_mcpMaxPort 顺延）',
-                    style: TextStyle(
-                        fontSize: 12,
-                        color: Theme.of(context)
-                            .colorScheme
-                            .onSurface
-                            .withValues(alpha: .6))),
+                Semantics(
+                    liveRegion: true,
+                    child: Text(mcpStatusText,
+                        style: Theme.of(context).textTheme.bodyMedium)),
+                if (state['running'] is bool) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                      running || stale
+                          ? '$mcpPortText${heartbeat == null ? '' : ' · $heartbeat'}'
+                          : '默认端口 $_mcpDefaultPort，占用时顺延至 $_mcpMaxPort',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant)),
+                ],
                 Padding(
                     padding: const EdgeInsets.only(top: 8, bottom: 10),
                     child: Row(
@@ -793,15 +811,13 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                       '本机地址',
                       'USB 连接时先执行 adb forward tcp:$forwardPort tcp:$forwardPort',
                       localUrl),
-                ] else
+                ] else if (error != null || stale || state['running'] is bool)
                   Text(
                       error != null || stale
-                          ? '地址状态未确认，请点右上角刷新后复制'
-                          : '服务启动后显示地址',
-                      style: const TextStyle(
-                          fontFamily: 'monospace',
-                          fontFamilyFallback: monoFontFallback,
-                          fontSize: 14)),
+                          ? '地址状态未确认，请刷新'
+                          : '开启服务后显示连接地址',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant)),
                 if (error != null)
                   Padding(
                       padding: const EdgeInsets.only(top: 6),

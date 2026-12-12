@@ -42,6 +42,8 @@ public final class AceCodeEditor extends FrameLayout {
     private String savedText = "";
     private boolean ready, destroyed, undoEnabled = true;
     private boolean active;
+    private boolean searchOpening, searchVisible;
+    private long searchRequest;
     private String themeName = "tomorrow_night";
     private int surfaceColor = Color.rgb(29, 31, 33);
     private Runnable changeListener;
@@ -250,6 +252,33 @@ public final class AceCodeEditor extends FrameLayout {
     void notifyActionModeClosed() {
         if (destroyed || host.destroyed || host.view == null || !host.ready) return;
         host.view.evaluateJavascript("port.onNativeActionModeClosed()", null);
+    }
+    void showSearch(boolean replace) {
+        if (destroyed || !active || host.current != this) return;
+        searchOpening = true;
+        long request = ++searchRequest;
+        whenReady(() -> {
+            if (searchRequest != request || !active || host.current != this) return;
+            host.view.evaluateJavascript("port.showSearch(" + replace + "," + JSONObject.quote(sessionId) + ")",
+                    result -> {
+                        if (searchRequest == request && !"true".equals(result)) searchOpening = false;
+                    });
+        });
+    }
+    void searchVisibilityChanged(boolean visible) {
+        searchVisible = visible;
+        if (visible) searchOpening = false;
+    }
+    boolean closeSearch() {
+        if (!searchOpening && !searchVisible) return false;
+        dismissSearch(true);
+        return true;
+    }
+    void dismissSearch(boolean restoreFocus) {
+        searchOpening = false;
+        searchVisible = false;
+        searchRequest++;
+        host.dismissSearch(this, restoreFocus);
     }
     public void deleteLine() { js("editor.removeLines()"); }
     public void deleteSelectionOrCharacter() { js("editor.remove('right')"); }

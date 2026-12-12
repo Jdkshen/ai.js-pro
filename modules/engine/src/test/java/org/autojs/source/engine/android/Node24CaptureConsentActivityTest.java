@@ -3,6 +3,8 @@ package org.autojs.source.engine.android;
 import org.json.JSONObject;
 import org.junit.Test;
 
+import java.nio.ByteBuffer;
+
 import static org.junit.Assert.*;
 
 /** Pure-JVM checks for projection request options and lifecycle helpers. */
@@ -72,6 +74,20 @@ public class Node24CaptureConsentActivityTest {
         assertEquals(250L, Node24CaptureConsentActivity.normalizeCaptureTimeout(250L));
         assertEquals(5000L, Node24CaptureConsentActivity.normalizeCaptureTimeout(5000L));
         assertEquals(5000L, Node24CaptureConsentActivity.normalizeCaptureTimeout(99999L));
+    }
+
+    @Test public void portableProjectionCopyPreservesRgbWithRowAndPixelPadding() {
+        // The plane has a prefix, padded pixels and stride, and no padding after the final pixel.
+        ByteBuffer plane = ByteBuffer.wrap(new byte[]{
+                99, 98,
+                16, 32, 48, 0, 90, 91, 64, 80, 96, 1, 92, 93, 94, 95,
+                112, (byte) 128, (byte) 144, 127, 96, 97,
+                (byte) 160, (byte) 176, (byte) 192, (byte) 255
+        });
+        plane.position(2);
+        assertArrayEquals(new int[]{0xff102030, 0xff405060, 0xff708090, 0xffa0b0c0},
+                Node24CaptureConsentActivity.readOpaqueRgba(plane, 2, 2, 14, 6));
+        assertEquals(2, plane.position());
     }
 
     @Test public void requestTokensAreRandomPerRequest() {

@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
+import android.graphics.PixelFormat;
 import android.media.Image;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
@@ -17,6 +18,8 @@ import android.util.Log;
 import android.view.Display;
 import android.view.WindowManager;
 
+import com.stardust.autojs.core.image.NativeColorSearch;
+import com.stardust.autojs.core.image.capture.ScreenCaptureFrameLease;
 import com.stardust.autojs.core.image.capture.ScreenCapturer;
 import com.stardust.autojs.core.image.capture.ScreenCaptureIntents;
 import com.stardust.util.ScreenMetrics;
@@ -58,6 +61,7 @@ public class Node24CaptureConsentActivity extends Activity {
     private static final int MAX_CAPTURE_DIMENSION = 16_384;
     /** 与 Node24Images 的单图上限一致，避免先分配超大 int[]/Bitmap 再被图片层拒绝。 */
     private static final long MAX_CAPTURE_PIXELS = 16_000_000L;
+    private static volatile boolean sOpaqueCopyAvailable = true;
 
     private static final Map<String, Pending> PENDING = new HashMap<>();
 
@@ -364,9 +368,9 @@ public class Node24CaptureConsentActivity extends Activity {
                             + "请重新运行脚本并重新授权");
                 }
             }
-            Image frame;
+            ScreenCaptureFrameLease<Image> frame;
             try {
-                frame = capturer.capture(fresh, normalizeCaptureTimeout(timeoutMillis));
+                frame = capturer.captureFrame(fresh, normalizeCaptureTimeout(timeoutMillis));
             } catch (Throwable error) {
                 if (capturer.isReleased()) {
                     synchronized (mLock) {
@@ -380,18 +384,14 @@ public class Node24CaptureConsentActivity extends Activity {
             if (frame == null) {
                 throw new IllegalStateException("屏幕截图失败：没有得到有效帧");
             }
-            // 不要 close(frame)：ScreenCapturer 把该帧保留为 mUnderUsingImage，latestImage/
-            // 下一帧复用和 release 时由它统一关闭；提前 close 会让下一帧拿到失效 Image。
-            // release()/onProjectionStopped() 也在 ScreenCapturer 的 monitor 内关闭该帧，因此
-            // 只在「检查 released + 复制像素」时短暂持锁；等待帧的 capturer.capture() 在锁外。
-            Bitmap bitmap;
-            synchronized (capturer) {
+            // Node 图片句柄可跨越下一帧和 stop()；在租约内复制，随后把独立 Bitmap 交给图片表。
+            Bitmap bitmap = frame.read(source -> {
                 if (capturer.isReleased()) {
                     throw new IllegalStateException("屏幕投影授权已失效（系统已停止录屏或锁屏）；"
                             + "请重新运行脚本并重新授权");
                 }
-                bitmap = frameToBitmap(frame);
-            }
+                return frameToBitmap(source);
+            });
             return images.register(bitmap);
         }
 
@@ -825,7 +825,7 @@ public class Node24CaptureConsentActivity extends Activity {
         ByteBuffer buffer = plane.getBuffer();
         int rowStride = plane.getRowStride();
         int pixelStride = plane.getPixelStride();
-        if (pixelStride < 4 || rowStride < width * pixelStride) {
+        if (pixelStride < 4 || rowStride < (long) width * pixelStride) {
             throw new IllegalStateException("屏幕帧像素布局不支持：rowStride=" + rowStride
                     + " pixelStride=" + pixelStride + " width=" + width);
         }
@@ -836,6 +836,26 @@ public class Node24CaptureConsentActivity extends Activity {
             throw new IllegalStateException("屏幕帧缓冲区不足：需要 " + required
                     + " 字节，实际 " + buffer.limit());
         }
+        if (frame.getFormat() == PixelFormat.RGBA_8888 && pixelStride == 4 && buffer.isDirect()
+                && sOpaqueCopyAvailable && NativeColorSearch.isNativeAvailable()) {
+            Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            boolean copied = false;
+            try {
+                copied = copyOpaqueRgba(buffer.slice(), rowStride, bitmap);
+                if (copied) return bitmap;
+            } catch (UnsatisfiedLinkError oldRuntime) {
+                sOpaqueCopyAvailable = false;
+            } finally {
+                if (!copied) bitmap.recycle();
+            }
+        }
+        return Bitmap.createBitmap(readOpaqueRgba(buffer, width, height, rowStride, pixelStride),
+                width, height, Bitmap.Config.ARGB_8888);
+    }
+
+    /** 可移植回退。从已校验的平面读取同一份不透明像素。 */
+    static int[] readOpaqueRgba(ByteBuffer buffer, int width, int height, int rowStride, int pixelStride) {
+        int base = buffer.position();
         int[] pixels = new int[width * height];
         for (int y = 0; y < height; y++) {
             int row = base + y * rowStride;
@@ -849,8 +869,10 @@ public class Node24CaptureConsentActivity extends Activity {
                 pixels[output + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
             }
         }
-        return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888);
+        return pixels;
     }
+
+    private static native boolean copyOpaqueRgba(ByteBuffer buffer, int rowStride, Bitmap bitmap);
 
     private static JSONObject ok(Object value) {
         try {

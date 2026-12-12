@@ -16,10 +16,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
- * MCP 无障碍 UI 自动化纯函数（供 Lead 从 McpTools 接入）。
- *
- * 只使用主进程 AccessibilityService.instance / rootInActiveWindow，不需要 root，
- * 不依赖 Node / Rhino 脚本运行时。选择器解析与匹配在 McpUiSelector（纯 JVM 可单测）。
+ * MCP 节点读控通过无障碍服务执行，不依赖脚本引擎。
+ * 显式指定窗口时，仅访问该窗口的节点。未指定窗口的调用沿用活动窗口。
  *
  * 返回统一 JsonObject：成功 {success:true,...}，失败 {success:false,error:"明确原因"}。
  */
@@ -30,133 +28,87 @@ internal object McpUiActions {
     private const val GESTURE_CALLBACK_TIMEOUT_MS = 2000L
     private const val WINDOW_ROOT_UNAVAILABLE = "WINDOW_ROOT_UNAVAILABLE"
 
-    fun find(selectorArg: JsonObject?, maxResults: Int = 20): JsonObject {
+    fun find(selectorArg: JsonObject?, maxResults: Int = 20, target: McpUiWindowTarget? = null): JsonObject {
         val selector = try {
-            McpUiSelector.parse(selectorFromArgs(selectorArg))
+            parseSelector(selectorArg)
         } catch (error: Throwable) {
             return fail("选择器参数解析失败：" + (error.message ?: error.javaClass.simpleName))
         }
         if (selector.isEmpty) {
             return fail("find 需要至少一个选择器条件（text/resourceId/contentDesc/className/bounds 或 x,y）")
         }
-        return findMatches(selector, maxResults)
+        return findMatches(selector, maxResults, target)
     }
 
-    private fun findMatches(selector: McpUiSelector, maxResults: Int): JsonObject {
-        val service = AccessibilityService.instance
-            ?: return fail("需要开启 AI.js Pro 无障碍服务")
+    private fun findMatches(selector: McpUiSelector, maxResults: Int, target: McpUiWindowTarget?): JsonObject {
+        val service = AccessibilityService.instance ?: return unavailableService(target)
         return try {
-            val root = service.rootInActiveWindow
+            val resolved = target?.let { McpUiWindows.open(service, it) }
+            val root = resolved?.node ?: service.rootInActiveWindow
                 ?: return fail("当前没有可读的窗口根节点（目标页面可能未打开或无无障碍节点）")
                     .apply { addProperty("code", WINDOW_ROOT_UNAVAILABLE) }
-            val limit = maxResults.coerceIn(1, MAX_FIND_RESULTS)
-            val matches = collectMatches(root, selector, limit)
-            JsonObject().apply {
-                addProperty("success", true)
-                addProperty("count", matches.size)
-                addProperty("selector", selector.describe())
-                add("matches", JsonArray().apply {
-                    matches.forEachIndexed { index, snapshot ->
-                        add(snapshotJson(index, snapshot))
-                    }
-                })
+            try {
+                val limit = maxResults.coerceIn(1, MAX_FIND_RESULTS)
+                val page = collectMatches(root, selector, limit, target)
+                JsonObject().apply {
+                    addProperty("success", true)
+                    addProperty("count", page.matches.size)
+                    addProperty("selector", selector.describe())
+                    add("matches", JsonArray().apply {
+                        page.matches.forEachIndexed { index, snapshot -> add(snapshotJson(index, snapshot)) }
+                    })
+                    page.addMetadata(this)
+                    resolved?.addMetadata(this)
+                }
+            } finally {
+                runCatching { root.recycle() }
             }
+        } catch (error: McpUiWindowException) {
+            error.toResult()
         } catch (error: Throwable) {
             fail("find 失败：" + (error.message ?: error.javaClass.simpleName))
         }
     }
 
-    fun click(selectorArg: JsonObject?): JsonObject {
-        val selector = try {
-            parseSelector(selectorArg)
-        } catch (error: Throwable) {
-            return fail("选择器参数解析失败：" + (error.message ?: error.javaClass.simpleName))
-        }
-        if (selector.isEmpty) return fail("click 需要选择器条件或 x,y 坐标")
-        if (selector.isCoordinateOnly && selector.requestedIndex > 0) {
-            return fail("纯坐标 click 不支持 index>0；index 仅用于节点选择器，请去掉 index 或补充节点条件")
-        }
-        val service = AccessibilityService.instance ?: return fail("需要开启 AI.js Pro 无障碍服务")
-        if (selector.isCoordinateOnly) {
-            return tapAt(service, selector.x!!, selector.y!!, false)
-        }
-        val located = try {
-            locateNode(service, selector)
-        } catch (error: UiLocateException) {
-            return fail(error.message ?: "没有找到匹配节点（" + selector.describe() + "）")
-        } catch (error: Throwable) {
-            return fail("查找节点失败：" + (error.message ?: error.javaClass.simpleName))
-        } ?: return fail("没有找到匹配节点（" + selector.describe() + "）")
-        return try {
-            if (!located.node.isEnabled) {
-                return fail("匹配节点不可用（enabled=false）：" + located.snapshot.bounds)
-            }
-            var clicked = try {
-                located.node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            } catch (_: Throwable) {
-                false
-            }
-            if (!clicked) clicked = tryClickableAncestor(located.node)
-            if (!clicked) {
-                fail("节点点击失败（节点 clickable=" + located.snapshot.clickable
-                    + "，performAction(ACTION_CLICK) 返回 false；可能是系统限制/节点已失效）")
-            } else {
-                JsonObject().apply {
-                    addProperty("success", true)
-                    addProperty("clicked", true)
-                    addProperty("method", "accessibility-node")
-                    add("node", snapshotJson(selector.requestedIndex, located.snapshot))
-                }
-            }
-        } finally {
-            runCatching { located.node.recycle() }
-        }
-    }
+    fun click(selectorArg: JsonObject?, target: McpUiWindowTarget? = null): JsonObject =
+        clickNodeOrPoint(selectorArg, target, longPress = false)
 
-    fun longClick(selectorArg: JsonObject?): JsonObject {
+    fun longClick(selectorArg: JsonObject?, target: McpUiWindowTarget? = null): JsonObject =
+        clickNodeOrPoint(selectorArg, target, longPress = true)
+
+    private fun clickNodeOrPoint(selectorArg: JsonObject?, target: McpUiWindowTarget?, longPress: Boolean): JsonObject {
         val selector = try {
             parseSelector(selectorArg)
         } catch (error: Throwable) {
             return fail("选择器参数解析失败：" + (error.message ?: error.javaClass.simpleName))
         }
-        if (selector.isEmpty) return fail("longClick 需要选择器条件或 x,y 坐标")
-        if (selector.isCoordinateOnly && selector.requestedIndex > 0) {
-            return fail("纯坐标 longClick 不支持 index>0；index 仅用于节点选择器，请去掉 index 或补充节点条件")
-        }
-        val service = AccessibilityService.instance ?: return fail("需要开启 AI.js Pro 无障碍服务")
+        val name = if (longPress) "longClick" else "click"
+        if (selector.isEmpty) return fail("$name 需要选择器条件或 x,y 坐标")
         if (selector.isCoordinateOnly) {
-            return tapAt(service, selector.x!!, selector.y!!, true)
+            if (target != null) return McpUiWindowException("WINDOW_TARGET_UNSUPPORTED",
+                "指定窗口时，请用节点选择器。${name} 的纯坐标手势无法保证命中指定窗口").toResult()
+            if (selector.requestedIndex > 0) return fail("纯坐标 $name 不支持 index>0；请去掉 index 或补充节点条件")
+            val service = AccessibilityService.instance ?: return unavailableService(null)
+            return tapAt(service, selector.x!!, selector.y!!, longPress)
         }
-        val located = try {
-            locateNode(service, selector)
-        } catch (error: UiLocateException) {
-            return fail(error.message ?: "没有找到匹配节点（" + selector.describe() + "）")
-        } catch (error: Throwable) {
-            return fail("查找节点失败：" + (error.message ?: error.javaClass.simpleName))
-        } ?: return fail("没有找到匹配节点（" + selector.describe() + "）")
-        return try {
+        val action = if (longPress) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
+        return withLocated(selector, target) { located ->
             if (!located.node.isEnabled) {
-                return fail("匹配节点不可用（enabled=false）：" + located.snapshot.bounds)
+                return@withLocated fail("匹配节点不可用（enabled=false）：" + located.snapshot.bounds)
             }
-            var clicked = try {
-                located.node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)
-            } catch (_: Throwable) {
-                false
-            }
-            if (!clicked) clicked = tryLongClickableAncestor(located.node)
-            if (!clicked) {
-                fail("节点长按失败（节点 longClickable=" + located.snapshot.longClickable
-                    + "，performAction(ACTION_LONG_CLICK) 返回 false；可能是系统限制/节点已失效）")
-            } else {
+            val clicked = runCatching { located.node.performAction(action) }.getOrDefault(false) ||
+                tryClickableAncestor(located.node, target, action, longPress)
+            if (clicked) {
                 JsonObject().apply {
                     addProperty("success", true)
-                    addProperty("longClicked", true)
+                    addProperty(if (longPress) "longClicked" else "clicked", true)
                     addProperty("method", "accessibility-node")
                     add("node", snapshotJson(selector.requestedIndex, located.snapshot))
                 }
+            } else {
+                fail(if (longPress) "节点长按失败（系统未执行 ACTION_LONG_CLICK，节点可能不支持或已失效）"
+                    else "节点点击失败（系统未执行 ACTION_CLICK，节点可能不支持或已失效）")
             }
-        } finally {
-            runCatching { located.node.recycle() }
         }
     }
 
@@ -168,7 +120,8 @@ internal object McpUiActions {
      * setSelection/scrollTo/setProgress 的 args 必须显式提供；缺参、错误类型、32 位溢出和
      * 非有限 float 会在访问无障碍服务/定位节点之前拒绝，不再静默按 0 执行。
      */
-    fun nodeAction(selectorArg: JsonObject?, actionArg: String, args: JsonObject? = null): JsonObject {
+    fun nodeAction(selectorArg: JsonObject?, actionArg: String, args: JsonObject? = null,
+                   target: McpUiWindowTarget? = null): JsonObject {
         val selector = try {
             parseSelector(selectorArg)
         } catch (error: Throwable) {
@@ -180,22 +133,14 @@ internal object McpUiActions {
         } catch (error: Throwable) {
             return fail("nodeAction 参数错误：" + (error.message ?: error.javaClass.simpleName))
         }
-        val service = AccessibilityService.instance ?: return fail("需要开启 AI.js Pro 无障碍服务")
-        val located = try {
-            locateNode(service, selector)
-        } catch (error: UiLocateException) {
-            return fail(error.message ?: "没有找到匹配节点（" + selector.describe() + "）")
-        } catch (error: Throwable) {
-            return fail("查找节点失败：" + (error.message ?: error.javaClass.simpleName))
-        } ?: return fail("没有找到匹配节点（" + selector.describe() + "）")
-        return try {
-            if (!located.node.isEnabled) return fail("匹配节点不可用（enabled=false）：" + located.snapshot.bounds)
+        return withLocated(selector, target) { located ->
+            if (!located.node.isEnabled) return@withLocated fail("匹配节点不可用（enabled=false）：" + located.snapshot.bounds)
             val actionId: Int
             val bundle: Bundle?
             when (plan) {
                 is UiNodeActionPlan.Simple -> {
                     actionId = simpleActionId(plan.action)
-                        ?: return fail("nodeAction 不支持 action=" + plan.action
+                        ?: return@withLocated fail("nodeAction 不支持 action=" + plan.action
                             + "；可选 " + McpUiNodeActionPlanner.SUPPORTED_ACTIONS)
                     bundle = null
                 }
@@ -239,12 +184,10 @@ internal object McpUiActions {
                 fail("节点动作失败（" + plan.action
                     + "，performAction 返回 false；节点可能不支持该动作或页面已变化）")
             }
-        } finally {
-            runCatching { located.node.recycle() }
         }
     }
 
-    fun input(selectorArg: JsonObject?, text: String): JsonObject {
+    fun input(selectorArg: JsonObject?, text: String, target: McpUiWindowTarget? = null): JsonObject {
         val selector = try {
             parseSelector(McpUiSelector.inputTarget(selectorArg))
         } catch (error: Throwable) {
@@ -252,17 +195,9 @@ internal object McpUiActions {
         }
         if (selector.isEmpty) return fail("input 需要可编辑节点的选择器")
         if (selector.isCoordinateOnly) return fail("input 不能只用坐标；需要 text/resourceId/... 定位可编辑节点")
-        val service = AccessibilityService.instance ?: return fail("需要开启 AI.js Pro 无障碍服务")
-        val located = try {
-            locateNode(service, selector)
-        } catch (error: UiLocateException) {
-            return fail(error.message ?: "没有找到匹配节点（" + selector.describe() + "）")
-        } catch (error: Throwable) {
-            return fail("查找节点失败：" + (error.message ?: error.javaClass.simpleName))
-        } ?: return fail("没有找到匹配节点（" + selector.describe() + "）")
-        return try {
+        return withLocated(selector, target) { located ->
             if (!located.node.isEditable) {
-                return fail("匹配节点不可编辑（editable=false，class=" + located.snapshot.className + "）")
+                return@withLocated fail("匹配节点不可编辑（editable=false，class=" + located.snapshot.className + "）")
             }
             val arguments = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
@@ -282,8 +217,6 @@ internal object McpUiActions {
                     add("node", snapshotJson(selector.requestedIndex, located.snapshot))
                 }
             }
-        } finally {
-            runCatching { located.node.recycle() }
         }
     }
 
@@ -372,7 +305,8 @@ internal object McpUiActions {
         return result
     }
 
-    fun waitFor(selectorArg: JsonObject?, timeoutMillis: Int, intervalMillis: Int = 100): JsonObject {
+    fun waitFor(selectorArg: JsonObject?, timeoutMillis: Int, intervalMillis: Int = 100,
+                target: McpUiWindowTarget? = null): JsonObject {
         val selector = try {
             parseSelector(selectorArg)
         } catch (error: Throwable) {
@@ -384,7 +318,7 @@ internal object McpUiActions {
         val startedAt = System.nanoTime()
         fun elapsedMs() = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
         while (true) {
-            val result = findMatches(selector, 20)
+            val result = findMatches(selector, 20, target)
             if (result.get("success")?.asBoolean == true && (result.get("count")?.asInt ?: 0) > 0) {
                 result.addProperty("waitedMs", elapsedMs())
                 return result
@@ -415,42 +349,109 @@ internal object McpUiActions {
     private class Located(val node: AccessibilityNodeInfo, val snapshot: UiNodeSnapshot)
     private class UiLocateException(message: String) : Exception(message)
 
+    private fun unavailableService(target: McpUiWindowTarget?): JsonObject =
+        fail("需要开启 AI.js Pro 无障碍服务").apply {
+            if (target != null) addProperty("code", "WINDOW_SERVICE_UNAVAILABLE")
+        }
+
+    private fun withLocated(
+        selector: McpUiSelector,
+        target: McpUiWindowTarget?,
+        action: (Located) -> JsonObject,
+    ): JsonObject {
+        val service = AccessibilityService.instance ?: return unavailableService(target)
+        val noMatch = "没有找到匹配节点（${selector.describe()}）"
+        return try {
+            val resolved = target?.let { McpUiWindows.open(service, it) }
+            val root = resolved?.node ?: service.rootInActiveWindow ?: return fail(noMatch)
+            try {
+                val located = locateNode(root, selector, target)
+                    ?: return fail(noMatch).apply {
+                        if (resolved != null) addProperty("code", "WINDOW_NODE_NOT_FOUND")
+                        resolved?.addMetadata(this)
+                    }
+                try {
+                    val live = if (target == null) located else {
+                        val node = located.node
+                        if (!node.refresh() || !target.includes(node)) {
+                            throw McpUiWindowException("WINDOW_NODE_STALE", "指定窗口的节点已失效，请重新读取布局")
+                        }
+                        val current = snapshot(node, clipToDefaultDisplay = false)
+                        if (!selector.matches(current)) {
+                            throw McpUiWindowException("WINDOW_NODE_STALE", "指定窗口的节点已变化，请重新查找")
+                        }
+                        Located(node, current)
+                    }
+                    action(live).also { resolved?.addMetadata(it) }
+                } finally {
+                    if (located.node !== root) runCatching { located.node.recycle() }
+                }
+            } finally {
+                runCatching { root.recycle() }
+            }
+        } catch (error: McpUiWindowException) {
+            error.toResult()
+        } catch (error: UiLocateException) {
+            fail(error.message ?: noMatch).apply {
+                if (target != null) addProperty("code", "WINDOW_NODE_NOT_FOUND")
+            }
+        } catch (error: Throwable) {
+            fail("查找节点失败：" + (error.message ?: error.javaClass.simpleName))
+        }
+    }
+
+    private fun McpUiWindowTarget.includes(node: AccessibilityNodeInfo): Boolean =
+        matchesNode(node.windowId, node.packageName?.toString())
+
     private fun collectMatches(root: AccessibilityNodeInfo, selector: McpUiSelector,
-                               limit: Int): List<UiNodeSnapshot> {
-        val result = mutableListOf<UiNodeSnapshot>()
+                               limit: Int, target: McpUiWindowTarget?): McpUiFindPage {
+        val matches = mutableListOf<UiNodeSnapshot>()
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var inspected = 0
+        var extraMatchFound = false
+        var scanLimitReached = false
+        var unreadableNodes = 0
         try {
-            while (queue.isNotEmpty() && result.size < limit && inspected < MAX_TRAVERSE_NODES) {
+            while (queue.isNotEmpty() && inspected < MAX_TRAVERSE_NODES) {
                 val node = queue.removeFirst()
                 inspected++
                 val owned = node !== root
                 try {
-                    val snapshot = snapshot(node)
-                    if (selector.matches(snapshot)) result.add(snapshot)
+                    if (target != null && !target.includes(node)) continue
+                    val snapshot = snapshot(node, clipToDefaultDisplay = target == null)
+                    if (selector.matches(snapshot)) {
+                        if (matches.size == limit) {
+                            extraMatchFound = true
+                            break
+                        }
+                        matches.add(snapshot)
+                    }
                     val childCount = node.childCount
                     for (index in 0 until childCount) {
+                        if (inspected + queue.size >= MAX_TRAVERSE_NODES) {
+                            scanLimitReached = true
+                            break
+                        }
                         val child = runCatching { node.getChild(index) }.getOrNull()
-                        if (child != null) queue.add(child)
+                        if (child == null) unreadableNodes++ else queue.add(child)
                     }
-                } catch (_: Throwable) {
-                    // 单个节点读取失败不影响其它节点。
+                } catch (_: RuntimeException) {
+                    unreadableNodes++
                 } finally {
                     if (owned) runCatching { node.recycle() }
                 }
             }
+            return McpUiFindPage(matches, inspected, extraMatchFound, scanLimitReached, unreadableNodes)
         } finally {
             while (queue.isNotEmpty()) {
                 val leftover = queue.removeFirst()
                 if (leftover !== root) runCatching { leftover.recycle() }
             }
         }
-        return result
     }
 
-    private fun locateNode(service: AccessibilityService, selector: McpUiSelector): Located? {
-        val root = service.rootInActiveWindow ?: return null
+    private fun locateNode(root: AccessibilityNodeInfo, selector: McpUiSelector, target: McpUiWindowTarget?): Located? {
         val cursor = UiMatchCursor(selector.requestedIndex)
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
@@ -463,7 +464,8 @@ internal object McpUiActions {
                 val owned = node !== root
                 var keep = false
                 try {
-                    val snapshot = snapshot(node)
+                    if (target != null && !target.includes(node)) continue
+                    val snapshot = snapshot(node, clipToDefaultDisplay = target == null)
                     if (selector.matches(snapshot) && cursor.acceptMatch()) {
                         keep = true
                         return Located(node, snapshot)
@@ -506,44 +508,29 @@ internal object McpUiActions {
         return null
     }
 
-    private fun tryClickableAncestor(node: AccessibilityNodeInfo): Boolean {
+    private fun tryClickableAncestor(
+        node: AccessibilityNodeInfo,
+        target: McpUiWindowTarget?,
+        action: Int,
+        longPress: Boolean,
+    ): Boolean {
         var current = runCatching { node.parent }.getOrNull()
         var depth = 0
         while (current != null && depth < MAX_ANCESTOR_DEPTH) {
-            if (current.isEnabled && current.isClickable) {
-                val result = runCatching { current.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
-                if (result) {
-                    current.recycle()
+            val ancestor = current
+            try {
+                if (target != null && (!ancestor.refresh() || !target.includes(ancestor))) return false
+                val canClick = if (longPress) ancestor.isLongClickable else ancestor.isClickable
+                if (ancestor.isEnabled && canClick && runCatching { ancestor.performAction(action) }.getOrDefault(false)) {
                     return true
                 }
+                current = runCatching { ancestor.parent }.getOrNull()
+            } finally {
+                runCatching { ancestor.recycle() }
             }
-            val next = runCatching { current.parent }.getOrNull()
-            current.recycle()
-            current = next
             depth++
         }
-        current?.recycle()
-        return false
-    }
-
-    private fun tryLongClickableAncestor(node: AccessibilityNodeInfo): Boolean {
-        var current = runCatching { node.parent }.getOrNull()
-        var depth = 0
-        while (current != null && depth < MAX_ANCESTOR_DEPTH) {
-            if (current.isEnabled && current.isLongClickable) {
-                val result = runCatching { current.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK) }
-                    .getOrDefault(false)
-                if (result) {
-                    current.recycle()
-                    return true
-                }
-            }
-            val next = runCatching { current.parent }.getOrNull()
-            current.recycle()
-            current = next
-            depth++
-        }
-        current?.recycle()
+        current?.let { runCatching { it.recycle() } }
         return false
     }
 
@@ -623,7 +610,7 @@ internal object McpUiActions {
         return McpUiSelector.parse(selectorFromArgs(selectorArg))
     }
 
-    private fun snapshot(node: AccessibilityNodeInfo): UiNodeSnapshot {
+    private fun snapshot(node: AccessibilityNodeInfo, clipToDefaultDisplay: Boolean): UiNodeSnapshot {
         val rect = Rect()
         node.getBoundsInScreen(rect)
         // 归一化（有的节点 right<left、bottom<top）
@@ -634,17 +621,19 @@ internal object McpUiActions {
         // .4 实测问题 4：滚动列表里节点可能被滚出屏幕，bounds 越界（如 top=-1163）⇒
         // 中心点落在屏幕外，坐标注入点不到。这里与屏幕求交；完全不可见时压成零面积，
         // 让调用方按 area==0 判「不可点」并明确失败，而不是盲点屏幕外。
-        val dm = android.content.res.Resources.getSystem().displayMetrics
-        val sw = dm.widthPixels
-        val sh = dm.heightPixels
-        if (sw > 0 && sh > 0) {
-            val cl = left.coerceIn(0, sw); val ct = top.coerceIn(0, sh)
-            val cr = right.coerceIn(0, sw); val cb = bottom.coerceIn(0, sh)
-            if (cr > cl && cb > ct) {
-                left = cl; top = ct; right = cr; bottom = cb
-            } else {
-                left = left.coerceIn(0, sw); top = top.coerceIn(0, sh)
-                right = left; bottom = top
+        if (clipToDefaultDisplay) {
+            val dm = android.content.res.Resources.getSystem().displayMetrics
+            val sw = dm.widthPixels
+            val sh = dm.heightPixels
+            if (sw > 0 && sh > 0) {
+                val cl = left.coerceIn(0, sw); val ct = top.coerceIn(0, sh)
+                val cr = right.coerceIn(0, sw); val cb = bottom.coerceIn(0, sh)
+                if (cr > cl && cb > ct) {
+                    left = cl; top = ct; right = cr; bottom = cb
+                } else {
+                    left = left.coerceIn(0, sw); top = top.coerceIn(0, sh)
+                    right = left; bottom = top
+                }
             }
         }
         return UiNodeSnapshot(
@@ -690,5 +679,31 @@ internal object McpUiActions {
     private fun fail(message: String): JsonObject = JsonObject().apply {
         addProperty("success", false)
         addProperty("error", message)
+    }
+}
+
+internal data class McpUiFindPage(
+    val matches: List<UiNodeSnapshot>,
+    val scannedNodeCount: Int,
+    val extraMatchFound: Boolean,
+    val scanLimitReached: Boolean,
+    val unreadableNodeCount: Int,
+) {
+    fun addMetadata(result: JsonObject) {
+        val reason = when {
+            extraMatchFound -> "limit"
+            scanLimitReached -> "maxScanNodes"
+            unreadableNodeCount != 0 -> "nodeReadError"
+            else -> null
+        }
+        result.addProperty("scannedNodeCount", scannedNodeCount)
+        result.addProperty("truncated", reason != null)
+        result.addProperty("hasMore", when {
+            extraMatchFound -> true
+            reason == null -> false
+            else -> null
+        })
+        if (reason != null) result.addProperty("truncationReason", reason)
+        if (unreadableNodeCount != 0) result.addProperty("unreadableNodeCount", unreadableNodeCount)
     }
 }

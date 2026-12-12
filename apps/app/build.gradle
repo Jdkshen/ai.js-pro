@@ -178,6 +178,8 @@ android {
         buildConfigField "String", "GIT_AUTHOR", '"' + gradleEscape(gitAuthor) + '"'
         buildConfigField "String", "GIT_DATE", '"' + gradleEscape(gitDate) + '"'
         buildConfigField "String", "GIT_SUBJECT", '"' + gradleEscape(gitSubject) + '"'
+        buildConfigField "String", "ANDROID_TOOLCHAIN_FEED",
+                '"' + gradleEscape(providers.gradleProperty("androidToolchainFeed").getOrElse("")) + '"'
         javaCompileOptions {
             annotationProcessorOptions {
                 arguments = [resourcePackageName: "com.jdkshen.aijspro"]

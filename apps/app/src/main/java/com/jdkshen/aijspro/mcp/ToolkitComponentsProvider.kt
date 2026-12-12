@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.jdkshen.aijspro.BuildConfig
 import com.jdkshen.aijspro.network.VersionService
 import com.stardust.autojs.runtime.tool.ToolchainRuntime
 import com.stardust.autojs.runtime.tool.ToolchainStore
@@ -14,7 +15,9 @@ import java.io.PrintStream
 /** Local backend used by the existing isolated :tools provider; no HTTP/MCP loopback. */
 internal class ToolkitComponentsProvider(private val context: Context) {
     private val home get() = File(context.noBackupFilesDir, "apk-components")
-    private fun sources() = ToolkitComponentSources(File(home, ".sources"), VersionService.updateSourceUrl(context))
+    private fun sources() = ToolkitComponentSources(
+        File(home, ".sources"), VersionService.updateSourceUrl(context), BuildConfig.ANDROID_TOOLCHAIN_FEED,
+    )
     fun acquireUse(): AutoCloseable = try {
         ToolkitComponentUseGuard.acquireUse(context.noBackupFilesDir)
     } catch(error:ToolkitComponentUseGuard.BusyException) {

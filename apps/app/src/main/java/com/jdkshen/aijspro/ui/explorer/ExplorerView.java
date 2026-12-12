@@ -3,6 +3,7 @@ package com.jdkshen.aijspro.ui.explorer;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Context;
+import android.content.res.Resources;
 import android.content.ContextWrapper;
 import android.content.Intent;
 import android.graphics.drawable.GradientDrawable;
@@ -68,6 +69,7 @@ import com.jdkshen.aijspro.theme.widget.ThemeColorSwipeRefreshLayout;
 import com.jdkshen.aijspro.workground.WrapContentGridLayoutManger;
 import org.greenrobot.eventbus.Subscribe;
 
+import java.text.DateFormat;
 import java.text.SimpleDateFormat;
 import java.io.File;
 import java.io.IOException;
@@ -643,7 +645,8 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
                 .filter(f -> filter == null || filter.apply(f))
                 .collectInto(pending, ExplorerItemList::add)
                 .doOnSuccess(ExplorerItemList::sort)
-                .map(list -> new LoadedRows(list, mFloatingPresentation ? captureFloatingRows(list) : Collections.emptyMap()))
+                .map(list -> new LoadedRows(list, mFloatingPresentation
+                        ? captureFloatingRows(list, getResources()) : Collections.emptyMap()))
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(loaded -> {
                     if (generation != mLoadGeneration || pageState != mCurrentPageState) return;
@@ -1066,17 +1069,17 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
         final boolean directory, project, editable, runnable;
         final FloatingExplorerFilePolicy.Icon icon;
 
-        FloatingRow(ExplorerItem item, SimpleDateFormat dates) {
+        FloatingRow(ExplorerItem item, DateFormat dates, Resources resources) {
             name = ExplorerViewHelper.getDisplayName(item);
             searchName = name.toLowerCase(Locale.ROOT);
             directory = item instanceof ExplorerPage;
             project = item instanceof ExplorerProjectPage;
             editable = !directory && FloatingExplorerFilePolicy.editable(name);
             runnable = project || (!directory && FloatingExplorerFilePolicy.runnable(name));
-            long modified = item.lastModified();
-            String date = modified > 0 ? dates.format(new Date(modified)) : "";
-            description = directory ? (project ? "项目" : "文件夹") + (date.isEmpty() ? "" : " · " + date)
-                    : FloatingExplorerFilePolicy.description(name, false, item.getSize(), date);
+            String summary = FloatingExplorerFilePolicy.description(directory, project,
+                    directory ? 0 : item.getSize());
+            String date = FloatingExplorerFilePolicy.modifiedDate(item.lastModified(), dates);
+            description = date.isEmpty() ? summary : resources.getString(R.string.text_file_modified, summary, date);
             icon = FloatingExplorerFilePolicy.icon(name, directory, project);
         }
     }
@@ -1091,18 +1094,18 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
     }
 
     /** Read filesystem attributes once on the loader, never from RecyclerView binding. */
-    private static Map<String, FloatingRow> captureFloatingRows(ExplorerItemList items) {
+    private static Map<String, FloatingRow> captureFloatingRows(ExplorerItemList items, Resources resources) {
         Map<String, FloatingRow> rows = new HashMap<>(items.count());
-        SimpleDateFormat dates = new SimpleDateFormat("yyyy-MM-dd", Locale.getDefault());
+        DateFormat dates = FloatingExplorerFilePolicy.modifiedDateFormat(Locale.getDefault());
         for (int i = 0; i < items.groupCount(); i++) {
             if (Thread.currentThread().isInterrupted()) return Collections.emptyMap();
             ExplorerItem item = items.getItemGroup(i);
-            rows.put(item.getPath(), new FloatingRow(item, dates));
+            rows.put(item.getPath(), new FloatingRow(item, dates, resources));
         }
         for (int i = 0; i < items.itemCount(); i++) {
             if (Thread.currentThread().isInterrupted()) return Collections.emptyMap();
             ExplorerItem item = items.getItem(i);
-            rows.put(item.getPath(), new FloatingRow(item, dates));
+            rows.put(item.getPath(), new FloatingRow(item, dates, resources));
         }
         return rows;
     }
@@ -1241,6 +1244,8 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
             super(view);
             name = view.findViewById(R.id.name);
             description = view.findViewById(R.id.desc);
+            description.setMaxLines(Integer.MAX_VALUE);
+            description.setEllipsize(null);
             iconContainer = view.findViewById(R.id.floating_file_icon_container);
             icon = view.findViewById(R.id.icon);
             edit = view.findViewById(R.id.floating_file_edit);

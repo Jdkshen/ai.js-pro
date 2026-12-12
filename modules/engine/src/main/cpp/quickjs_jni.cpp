@@ -11341,10 +11341,9 @@ Java_com_stardust_autojs_engine_QuickJsNativeBridge_create(
     return handle;
 }
 
-extern "C" JNIEXPORT jlong JNICALL
-Java_com_stardust_autojs_engine_QuickJsNativeBridge_createNativeFrame(
-        JNIEnv *env, jclass, jlong engineHandle, jobject rgbaBuffer,
-        jint width, jint height, jint rowStride, jint pixelStride, jint targetShortEdge) {
+static jlong createNativeFrameFromPlane(
+        JNIEnv *env, jlong engineHandle, jobject rgbaBuffer, jint width, jint height,
+        jint rowStride, jint pixelStride, jint targetShortEdge, jlong projectionFrame) {
     const auto state = findEngine(engineHandle);
     if (state == nullptr) {
         throwQuickJs(env, "QuickJS runtime is not available");
@@ -11366,12 +11365,58 @@ Java_com_stardust_autojs_engine_QuickJsNativeBridge_createNativeFrame(
         throwQuickJs(env, "Screen capture plane buffer is smaller than its declared layout");
         return 0;
     }
-    const int64_t frameHandle = state->frames.createFromRgba(
-            data, width, height, rowStride, pixelStride, targetShortEdge);
-    if (frameHandle == 0) {
-        throwQuickJs(env, "Unable to copy screen capture into a NativeFrame");
+    try {
+        const int64_t frameHandle = state->frames.createFromRgba(
+                data, width, height, rowStride, pixelStride, targetShortEdge, projectionFrame);
+        if (frameHandle == 0) {
+            throwQuickJs(env, "Unable to copy screen capture into a NativeFrame");
+        }
+        return frameHandle;
+    } catch (const std::exception &error) {
+        throwQuickJs(env, error.what());
+        return 0;
     }
-    return frameHandle;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_stardust_autojs_engine_QuickJsNativeBridge_createNativeFrame(
+        JNIEnv *env, jclass, jlong engineHandle, jobject rgbaBuffer,
+        jint width, jint height, jint rowStride, jint pixelStride, jint targetShortEdge) {
+    return createNativeFrameFromPlane(env, engineHandle, rgbaBuffer, width, height,
+            rowStride, pixelStride, targetShortEdge, 0);
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_stardust_autojs_engine_QuickJsNativeBridge_createNativeProjectionFrame(
+        JNIEnv *env, jclass, jlong engineHandle, jlong frameVersion, jobject rgbaBuffer,
+        jint width, jint height, jint rowStride, jint pixelStride, jint targetShortEdge) {
+    return createNativeFrameFromPlane(env, engineHandle, rgbaBuffer, width, height,
+            rowStride, pixelStride, targetShortEdge, frameVersion);
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_stardust_autojs_engine_QuickJsNativeBridge_retainNativeProjectionFrame(
+        JNIEnv *env, jclass, jlong engineHandle, jlong frameVersion, jint targetShortEdge) {
+    const auto state = findEngine(engineHandle);
+    if (!state) return 0;
+    try {
+        return state->frames.retainProjectionFrame(frameVersion, targetShortEdge);
+    } catch (const std::exception &error) {
+        throwQuickJs(env, error.what());
+        return 0;
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_stardust_autojs_engine_QuickJsNativeBridge_clearNativeProjectionFrame(
+        JNIEnv *env, jclass, jlong engineHandle) {
+    const auto state = findEngine(engineHandle);
+    if (!state) return;
+    try {
+        state->frames.clearProjectionFrame();
+    } catch (const std::exception &error) {
+        throwQuickJs(env, error.what());
+    }
 }
 
 extern "C" JNIEXPORT jlong JNICALL

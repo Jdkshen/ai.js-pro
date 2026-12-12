@@ -31,7 +31,10 @@ struct NativeFrameInfo {
 class NativeFrameStore {
 public:
     int64_t createFromRgba(const uint8_t *data, int width, int height,
-                           int rowStride, int pixelStride, int targetShortEdge = 0);
+                           int rowStride, int pixelStride, int targetShortEdge = 0,
+                           int64_t projectionFrame = 0);
+    int64_t retainProjectionFrame(int64_t projectionFrame, int targetShortEdge);
+    void clearProjectionFrame();
     int64_t load(const std::string &path, std::string *error);
     int64_t fromEncoded(const std::vector<uint8_t> &encoded, std::string *error);
     int64_t copy(int64_t handle, std::string *error);
@@ -95,7 +98,9 @@ public:
 
 private:
     int64_t insert(cv::Mat frame, int logicalWidth = 0, int logicalHeight = 0);
-    cv::Mat takeReusable(int width, int height, int type);
+    int64_t insertHandleLocked(const std::shared_ptr<cv::Mat> &frame, const NativeFrameInfo &info);
+    void recycleLocked(const std::shared_ptr<cv::Mat> &frame);
+    cv::Mat takeReusable(int width, int height, int type, size_t rowStride);
     cv::Mat matchingRgb(int64_t handle, const cv::Mat& frame, const cv::Rect& region,
                         bool isTemplate) const;
     cv::Mat matchingMask(int64_t handle, const cv::Mat& frame) const;
@@ -111,6 +116,11 @@ private:
     std::unordered_map<int64_t, std::shared_ptr<cv::Mat>> frames_;
     std::unordered_map<int64_t, NativeFrameInfo> frameInfo_;
     std::vector<cv::Mat> reusableFrames_;
+    // Independent script handles can share the latest owned projection pixels.
+    std::shared_ptr<cv::Mat> projectionFrame_;
+    NativeFrameInfo projectionInfo_;
+    int64_t projectionVersion_ = 0;
+    int projectionTargetShortEdge_ = 0;
     // NativeFrames are immutable. Keep at most one converted source ROI and one template.
     mutable MatchInput matchingSource_, matchingTemplate_;
     int64_t nextHandle_ = 1;

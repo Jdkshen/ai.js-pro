@@ -21,9 +21,11 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
   List<Map<String, dynamic>>? files;
   String? error;
   String search = '';
+  final searchInput = TextEditingController();
   bool searching = false;
   bool createExpanded = false, busy = false;
   bool loading = false;
+  bool loadingPaused = false;
   Timer? searchTimer;
   Timer? refreshTimer;
   bool foreground = true, automaticPending = false;
@@ -74,6 +76,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     request++;
     scroll.dispose();
+    searchInput.dispose();
     super.dispose();
   }
 
@@ -88,6 +91,8 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
         !optionsReady ||
         !foreground ||
         automaticPending ||
+        loadingPaused ||
+        searchTimer?.isActive == true ||
         loading ||
         busy ||
         ModalRoute.of(context)?.isCurrent == false ||
@@ -107,8 +112,9 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     if (old.root != widget.root || old.readOnly != widget.readOnly) {
       searchTimer?.cancel();
       path = widget.root;
+      searchInput.clear();
       search = '';
-      searching = createExpanded = restoreOffset = false;
+      searching = createExpanded = restoreOffset = loadingPaused = false;
       files = null;
       request++;
       loading = false;
@@ -192,6 +198,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     if (!automatic)
       setState(() {
         loading = true;
+        loadingPaused = false;
         error = null;
       });
     try {
@@ -261,7 +268,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     request++;
     setState(() {
       loading = false;
-      if (files == null) error = '已停止等待，点击刷新可重新读取目录';
+      loadingPaused = true;
     });
   }
 
@@ -285,6 +292,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       directoryOffsets[path] = scroll.position.pixels;
     }
     FocusScope.of(context).unfocus();
+    searchInput.clear();
     setState(() {
       path = destination;
       search = '';
@@ -308,6 +316,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     }
     if (searching) {
       FocusScope.of(context).unfocus();
+      searchInput.clear();
       setState(() {
         searching = false;
         search = '';
@@ -574,7 +583,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     try {
       final reply = await LocalBridge.call('floatRun', {'path': full});
       if (mounted && reply is Map && reply['needsPermission'] == true) {
-        message(context, '悬浮窗权限未开启，已打开系统授权页');
+        message(context, '允许悬浮窗权限后返回，控制条会自动打开');
       }
     } catch (e) {
       if (mounted) message(context, e.toString());
@@ -908,7 +917,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     if (mounted) await load();
   }
 
-  /// 打开玻璃自绘的打包页（ProjectPage）：配置、签名、权限、进度都在这一页。
+  /// 打开工程编译页（ProjectPage）。
   Future<void> openProjectPage(String path) async {
     if (!mounted) return;
     await Navigator.of(context)
@@ -916,19 +925,19 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     if (mounted) await load();
   }
 
-  /// 单文件/示例文件：先让桥把它整理成一个临时项目，再打开打包页。
+  /// 单文件/示例文件：先让桥把它整理成一个临时项目，再打开编译页。
   Future<void> openPreparedProject(Map<String, dynamic> file) =>
       mutation(() async {
         final value =
             await LocalBridge.call('prepareSingleFile', {'path': file['path']});
         if (value is! Map || value['path'] is! String) {
-          throw StateError('无法准备打包项目');
+          throw StateError('无法准备脚本工程');
         }
         if (!mounted) return;
         await openProjectPage(value['path'] as String);
       });
 
-  /// 在项目工作区打开配置与打包页面。
+  /// 在项目工作区打开编译页面。
   Future<void> projectSettings(String directory) async {
     if (busy) return;
     await openProjectPage(directory);
@@ -1070,9 +1079,10 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
         return SafeArea(
           top: false,
           minimum: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-          child: GlassSurface(
-            blur: true,
-            padding: const EdgeInsets.fromLTRB(6, 4, 6, 6),
+          child: Material(
+            color: GlassStyle.panelColor(theme.brightness == Brightness.dark),
+            shape: GlassStyle.shape(theme.brightness == Brightness.dark),
+            clipBehavior: Clip.antiAlias,
             child: ListTileTheme(
               data: ListTileThemeData(
                 dense: true,
@@ -1091,21 +1101,29 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                     Semantics(
                       header: true,
                       child: Padding(
-                        padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                        padding: const EdgeInsets.fromLTRB(14, 16, 14, 12),
+                        child: Row(
                           children: [
-                            Text(
-                              file['name'],
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.titleMedium,
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              fileType(file),
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: theme.colorScheme.onSurfaceVariant,
+                            WorkspaceFileIcon(file: file, size: 40),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    browserFileName(file),
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.titleMedium,
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    fileType(file),
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: theme.colorScheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
                           ],
@@ -1151,9 +1169,10 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                     if (floatable(file))
                       ListTile(
                         leading: const Icon(
-                          Icons.picture_in_picture_alt_rounded,
+                          Icons.picture_in_picture_alt_outlined,
                         ),
                         title: const Text('悬浮运行'),
+                        subtitle: const Text('打开控制条，再点击运行'),
                         onTap: () => Navigator.pop(sheet, 'floatRun'),
                       ),
                     if ((file['directory'] == true || editable(file)) &&
@@ -1169,10 +1188,13 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                         title: const Text('终端'),
                         onTap: () => Navigator.pop(sheet, 'terminal'),
                       ),
-                    if (!widget.readOnly && file['project'] == true)
+                    if (!widget.readOnly &&
+                        (file['project'] == true || file['directory'] == true))
                       ListTile(
                         leading: const Icon(Icons.android_rounded),
-                        title: const Text('项目配置与打包'),
+                        title: Text(
+                          file['project'] == true ? '项目配置与编译' : '编译此文件夹',
+                        ),
                         onTap: () => Navigator.pop(sheet, 'project'),
                       ),
                     // R3-1：项目组 / 文件组 分隔
@@ -1232,7 +1254,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                       ),
                       ListTile(
                         leading: const Icon(Icons.android_rounded),
-                        title: const Text('打包单文件'),
+                        title: const Text('编译单文件'),
                         onTap: () => Navigator.pop(sheet, 'singleFileBuild'),
                       ),
                     ],
@@ -1240,7 +1262,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                       if (packable(file))
                         ListTile(
                           leading: const Icon(Icons.android_rounded),
-                          title: const Text('打包'),
+                          title: const Text('编译 APK'),
                           onTap: () => Navigator.pop(sheet, 'sampleBuild'),
                         ),
                       if (file['directory'] != true)
@@ -1252,7 +1274,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                       if (file['directory'] == true && file['project'] == true)
                         ListTile(
                           leading: const Icon(Icons.android_rounded),
-                          title: const Text('打包（项目）'),
+                          title: const Text('编译项目'),
                           onTap: () =>
                               Navigator.pop(sheet, 'sampleBuildProject'),
                         ),
@@ -1427,7 +1449,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     }
   }
 
-  Widget directoryLocation() {
+  Widget directoryLocation({bool compact = false}) {
     final root = widget.root;
     final current = path;
     final atRoot = current == root;
@@ -1446,6 +1468,8 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
         : current.split('/').last;
     final parentName = segments.length > 1
         ? segments[segments.length - 2]
+        : segments.isNotEmpty
+        ? widget.title
         : null;
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
@@ -1465,6 +1489,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
             key: const ValueKey('browser-location-menu'),
             tooltip: '',
             borderRadius: BorderRadius.circular(12),
+            clipBehavior: Clip.antiAlias,
             onSelected: (destination) {
               if (widget.root != root || path != current) return;
               if (destination == current) {
@@ -1529,7 +1554,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                   padding: const EdgeInsets.symmetric(horizontal: 8),
                   child: Row(
                     children: [
-                      if (atRoot) ...[
+                      if (!compact || atRoot) ...[
                         Icon(
                           Icons.folder_open_rounded,
                           size: 20,
@@ -1544,7 +1569,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                           children: [
                             if (parentName != null)
                               Text(
-                                parentName,
+                                '$parentName ›',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: theme.textTheme.labelSmall?.copyWith(
@@ -1588,124 +1613,204 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     );
   }
 
-  Widget directoryHeader(bool currentProject) {
+  Future<void> setDirectorySort(String value) => setOptions(
+    options.copyWith(
+      sort: value == 'direction' ? options.sort : value,
+      descending: value == 'direction'
+          ? !options.descending
+          : value == 'modified',
+    ),
+  );
+
+  List<PopupMenuEntry<String>> directorySortItems() => [
+    for (final item in BrowserOptions.sorts.entries)
+      PopupMenuItem<String>(
+        value: item.key,
+        child: Semantics(
+          selected: options.sort == item.key,
+          child: Row(
+            children: [
+              Icon(
+                options.sort == item.key ? Icons.check_rounded : null,
+                size: 20,
+              ),
+              const SizedBox(width: 12),
+              Text(item.value),
+            ],
+          ),
+        ),
+      ),
+    const PopupMenuDivider(),
+    PopupMenuItem<String>(
+      value: 'direction',
+      child: Text(options.descending ? '改为升序 ↑' : '改为降序 ↓'),
+    ),
+  ];
+
+  Widget directoryHeader(bool currentProject, bool currentAndroidProject) {
     const actionWidth = 44.0;
     const actionHeight = 48.0;
     final colors = Theme.of(context).colorScheme;
+    final directory = path;
+    final hasPaste = !widget.readOnly && clipboardPaths.isNotEmpty;
+    final hasCompile = currentProject || currentAndroidProject;
+    final paste = ActionIcon(
+      tooltip: '粘贴 ${clipboardPaths.length} 项到当前目录',
+      width: actionWidth,
+      height: actionHeight,
+      icon: const Icon(Icons.content_paste_rounded, size: 21),
+      onPressed: busy || loading ? null : () => pasteInto(directory),
+    );
+    final runProject = ActionIcon(
+      tooltip: '运行项目',
+      width: actionWidth,
+      height: actionHeight,
+      icon: const Icon(Icons.play_arrow_rounded, size: 23),
+      onPressed: running.contains(directory)
+          ? null
+          : () => run({'path': directory, 'project': true}),
+    );
+    final compile = ActionIcon(
+      tooltip: currentProject ? '项目配置与编译' : '编译当前工程',
+      width: actionWidth,
+      height: actionHeight,
+      icon: const Icon(Icons.android_rounded, size: 21),
+      onPressed: busy ? null : () => projectSettings(directory),
+    );
+    final filter = ActionIcon(
+      tooltip: '筛选文件',
+      width: actionWidth,
+      height: actionHeight,
+      icon: Icon(
+        Icons.filter_alt_outlined,
+        size: 21,
+        color: options.allCategories && !options.showHidden
+            ? null
+            : colors.primary,
+      ),
+      onPressed: filterDialog,
+    );
+    final refresh = ActionIcon(
+      tooltip: loading ? '停止等待' : '刷新文件',
+      width: actionWidth,
+      height: actionHeight,
+      icon: Icon(
+        loading ? Icons.close_rounded : Icons.refresh_rounded,
+        size: 21,
+      ),
+      onPressed: loading ? cancelLoad : load,
+    );
     final actions = <Widget>[
-      if (!widget.readOnly && clipboardPaths.isNotEmpty)
-        ActionIcon(
-          tooltip: '粘贴 ${clipboardPaths.length} 项到当前目录',
-          width: actionWidth,
-          height: actionHeight,
-          icon: const Icon(Icons.content_paste_rounded, size: 21),
-          onPressed: busy || loading ? null : () => pasteInto(path),
-        ),
-      if (currentProject) ...[
-        ActionIcon(
-          tooltip: '运行项目',
-          width: actionWidth,
-          height: actionHeight,
-          icon: const Icon(Icons.play_arrow_rounded, size: 23),
-          onPressed: running.contains(path)
-              ? null
-              : () => run({'path': path, 'project': true}),
-        ),
-        ActionIcon(
-          tooltip: '项目配置与打包',
-          width: actionWidth,
-          height: actionHeight,
-          icon: const Icon(Icons.android_rounded, size: 21),
-          onPressed: busy ? null : () => projectSettings(path),
-        ),
-      ],
+      if (hasPaste) paste,
+      if (currentProject) runProject,
+      if (hasCompile) compile,
       SizedBox(
         width: actionWidth,
         height: actionHeight,
         child: PopupMenuButton<String>(
           tooltip: '排序方式',
           padding: EdgeInsets.zero,
+          clipBehavior: Clip.antiAlias,
           icon: const Icon(Icons.sort_rounded, size: 21),
-          onSelected: (value) => setOptions(
-            options.copyWith(
-              sort: value == 'direction' ? options.sort : value,
-              descending: value == 'direction'
-                  ? !options.descending
-                  : value == 'modified',
-            ),
-          ),
-          itemBuilder: (_) => [
-            for (final item in BrowserOptions.sorts.entries)
-              PopupMenuItem<String>(
-                value: item.key,
-                child: Semantics(
-                  selected: options.sort == item.key,
-                  child: Row(
-                    children: [
-                      Icon(
-                        options.sort == item.key ? Icons.check_rounded : null,
-                        size: 20,
-                      ),
-                      const SizedBox(width: 12),
-                      Text(item.value),
-                    ],
-                  ),
-                ),
-              ),
-            const PopupMenuDivider(),
-            PopupMenuItem(
-              value: 'direction',
-              child: Text(options.descending ? '改为升序 ↑' : '改为降序 ↓'),
-            ),
-          ],
+          onSelected: setDirectorySort,
+          itemBuilder: (_) => directorySortItems(),
         ),
       ),
-      ActionIcon(
-        tooltip: '筛选文件',
-        width: actionWidth,
-        height: actionHeight,
-        icon: Icon(
-          Icons.filter_alt_outlined,
-          size: 21,
-          color: options.allCategories && !options.showHidden
-              ? null
-              : colors.primary,
-        ),
-        onPressed: filterDialog,
-      ),
-      ActionIcon(
-        tooltip: loading ? '停止等待' : '刷新文件',
-        width: actionWidth,
-        height: actionHeight,
-        icon: Icon(
-          loading ? Icons.close_rounded : Icons.refresh_rounded,
-          size: 21,
-        ),
-        onPressed: loading ? cancelLoad : load,
-      ),
+      filter,
+      refresh,
     ];
     return Padding(
-      padding: const EdgeInsetsDirectional.fromSTEB(12, 0, 4, 4),
+      padding: const EdgeInsetsDirectional.fromSTEB(10, 4, 4, 4),
       child: LayoutBuilder(
         builder: (context, bounds) {
-          final location = directoryLocation();
           final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
-          final minimumPathWidth =
-              (path == widget.root ? 144 : 200) * textScale;
+          final atRoot = directory == widget.root;
+          final minimumPathWidth = (atRoot ? 144 : 200) * textScale;
           if (bounds.maxWidth >=
               minimumPathWidth + actionWidth * actions.length) {
             return Row(
               children: [
-                Expanded(child: location),
+                Expanded(child: directoryLocation()),
                 ...actions,
+              ],
+            );
+          }
+          final compactPathWidth = (atRoot ? 104 : 144) * textScale;
+          final showPrimaryAction =
+              !loading && bounds.maxWidth >= compactPathWidth + 3 * actionWidth;
+          final directPaste = hasPaste && showPrimaryAction;
+          final directRun = !hasPaste && currentProject && showPrimaryAction;
+          final compactActions = <Widget>[
+            if (directPaste) paste,
+            if (directRun) runProject,
+            if (loading) refresh,
+            filter,
+            SizedBox(
+              width: actionWidth,
+              height: actionHeight,
+              child: PopupMenuButton<String>(
+                tooltip: '目录操作',
+                padding: EdgeInsets.zero,
+                clipBehavior: Clip.antiAlias,
+                onSelected: (value) {
+                  if (path != directory) return;
+                  switch (value) {
+                    case 'paste':
+                      paste.onPressed?.call();
+                    case 'run':
+                      runProject.onPressed?.call();
+                    case 'compile':
+                      compile.onPressed?.call();
+                    case 'refresh':
+                      refresh.onPressed?.call();
+                    default:
+                      setDirectorySort(value);
+                  }
+                },
+                itemBuilder: (_) => [
+                  if (hasPaste && !directPaste)
+                    PopupMenuItem<String>(
+                      value: 'paste',
+                      enabled: paste.onPressed != null,
+                      child: Text(paste.tooltip),
+                    ),
+                  if (currentProject && !directRun)
+                    PopupMenuItem<String>(
+                      value: 'run',
+                      enabled: runProject.onPressed != null,
+                      child: Text(runProject.tooltip),
+                    ),
+                  if (hasCompile)
+                    PopupMenuItem<String>(
+                      value: 'compile',
+                      enabled: compile.onPressed != null,
+                      child: Text(compile.tooltip),
+                    ),
+                  if (!loading)
+                    PopupMenuItem<String>(
+                      value: 'refresh',
+                      child: Text(refresh.tooltip),
+                    ),
+                  const PopupMenuDivider(),
+                  ...directorySortItems(),
+                ],
+              ),
+            ),
+          ];
+          if (bounds.maxWidth >=
+              compactPathWidth + compactActions.length * actionWidth) {
+            return Row(
+              children: [
+                Expanded(child: directoryLocation(compact: true)),
+                ...compactActions,
               ],
             );
           }
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              location,
-              Wrap(alignment: WrapAlignment.end, children: actions),
+              directoryLocation(),
+              Wrap(alignment: WrapAlignment.end, children: compactActions),
             ],
           );
         },
@@ -1714,11 +1819,19 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
   }
 
   void toggleSearch() {
+    if (searching) {
+      dismissTransient();
+      return;
+    }
     setState(() {
-      searching = !searching;
-      search = '';
+      searching = true;
+      createExpanded = false;
     });
-    load();
+  }
+
+  void clearSearchText() {
+    searchInput.clear();
+    changeSearch('');
   }
 
   Future<void> copyBreadcrumb(String destination) async {
@@ -1819,7 +1932,12 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     return '示例资源';
   }
 
-  Widget fileRow(Map<String, dynamic> file) {
+  Widget fileRow(
+    Map<String, dynamic> file, {
+    required Color projectColor,
+    required BorderSide outline,
+  }) {
+    const actionWidth = 48.0;
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final directory = file['directory'] == true;
@@ -1827,9 +1945,18 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     final pending = file['pendingSample'] == true;
     final full = file['path']?.toString() ?? '';
     final chosen = selected.contains(full);
+    final canEdit = editable(file);
     final previewLayout = fileExtension(file) == 'xml';
+    final canPreviewMarkdown = previewableMarkdown(file);
     final progress = pending ? downloadFraction(file) : null;
-    final shape = BorderRadius.circular(14);
+    final runningHere = !canPreviewMarkdown && running.contains(full);
+    const rowRadius = BorderRadius.all(Radius.circular(14));
+    final metadataStyle = theme.textTheme.bodySmall?.copyWith(
+      color: colors.onSurfaceVariant,
+    );
+    final date = pending || widget.readOnly
+        ? ''
+        : modifiedDate(file['modified']);
 
     String subtitle;
     if (pending) {
@@ -1837,12 +1964,9 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     } else if (widget.readOnly) {
       subtitle = sampleDescription(file);
     } else {
-      final date = modifiedDate(file['modified']);
-      subtitle = [
-        if (directory) (project ? '项目' : '文件夹') else fileType(file),
-        if (!directory) formatSize(file['size']),
-        if (date.isNotEmpty) date.substring(0, 10),
-      ].join(' · ');
+      subtitle = directory
+          ? (project ? '项目' : '文件夹')
+          : formatSize(file['size']);
     }
 
     var relativeParent = '';
@@ -1854,34 +1978,37 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       }
     }
 
-    return Padding(
-      padding: EdgeInsets.symmetric(horizontal: 12, vertical: project ? 3 : 0),
-      child: Material(
-        color: chosen
-            ? colors.primary.withValues(alpha: .10)
-            : project
-            ? colors.primary.withValues(alpha: .035)
-            : Colors.transparent,
-        shape: RoundedRectangleBorder(
-          borderRadius: shape,
-          side: project
-              ? BorderSide(color: colors.primary.withValues(alpha: .15))
-              : BorderSide.none,
-        ),
+    return Semantics(
+      selected: selecting ? chosen : null,
+      child: Ink(
+        decoration: project || chosen
+            ? BoxDecoration(
+                color: chosen
+                    ? colors.primary.withValues(alpha: .13)
+                    : projectColor,
+                // Keep the border from adding a layout inset.
+                border: project
+                    ? Border.fromBorderSide(outline.copyWith(
+                        strokeAlign: BorderSide.strokeAlignOutside,
+                      ))
+                    : null,
+                borderRadius: rowRadius,
+              )
+            : null,
         child: InkWell(
-          borderRadius: shape,
+          borderRadius: rowRadius,
           onTap: () => selecting ? toggleSelection(file) : open(file),
           onLongPress: () => selecting
               ? toggleSelection(file)
               : (widget.readOnly ? itemMenu(file) : startSelection(file)),
           child: ConstrainedBox(
-            constraints: BoxConstraints(minHeight: project ? 68 : 64),
+            constraints: const BoxConstraints(minHeight: 62),
             child: Padding(
-              padding: const EdgeInsetsDirectional.fromSTEB(8, 8, 0, 8),
+              padding: const EdgeInsetsDirectional.fromSTEB(6, 7, 0, 7),
               child: Row(
                 children: [
-                  WorkspaceFileIcon(file: file, size: 38),
-                  const SizedBox(width: 10),
+                  WorkspaceFileIcon(file: file, size: 36),
+                  const SizedBox(width: 12),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1893,28 +2020,26 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                           overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.titleSmall?.copyWith(
                             color: colors.onSurface,
-                            fontWeight: project
+                            fontWeight: project || chosen
                                 ? FontWeight.w600
                                 : FontWeight.w500,
                           ),
                         ),
-                        const SizedBox(height: 3),
+                        const SizedBox(height: 2),
                         Text(
                           subtitle,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: colors.onSurfaceVariant,
-                          ),
+                          style: metadataStyle,
                         ),
+                        if (date.isNotEmpty)
+                          Text('修改于 $date', style: metadataStyle),
                         if (relativeParent.isNotEmpty)
                           Text(
                             relativeParent,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: colors.onSurfaceVariant,
-                            ),
+                            style: metadataStyle,
                           ),
                         if (progress != null)
                           Padding(
@@ -1930,10 +2055,10 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                       ],
                     ),
                   ),
-                  const SizedBox(width: 4),
+                  const SizedBox(width: 6),
                   if (selecting)
                     SizedBox(
-                      width: 44,
+                      width: actionWidth,
                       child: Icon(
                         chosen
                             ? Icons.check_circle
@@ -1945,51 +2070,70 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                   else if (pending)
                     pendingSampleAction(file)
                   else ...[
-                    if (editable(file))
-                      ActionIcon(
-                        tooltip:
-                            '${widget.readOnly ? '查看源码' : '编辑'}：${file['name']}',
-                        width: 44,
-                        height: 48,
-                        icon: Icon(
-                          Icons.edit_outlined,
-                          size: 19,
-                          color: colors.onSurfaceVariant,
-                        ),
-                        onPressed: () => openNativeEditor(file),
+                    Transform.translate(
+                      offset: const Offset(0, -4),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (canEdit)
+                            ActionIcon(
+                              tooltip:
+                                  '${widget.readOnly ? '查看源码' : '编辑'}：${file['name']}',
+                              width: actionWidth,
+                              height: 48,
+                              icon: Icon(
+                                Icons.edit_outlined,
+                                size: 19,
+                                color: colors.onSurfaceVariant,
+                              ),
+                              onPressed: () => openNativeEditor(file),
+                            ),
+                          if (canPreviewMarkdown || runnable(file) || project)
+                            ActionIcon(
+                              tooltip:
+                                  '${project
+                                      ? '运行项目'
+                                      : canPreviewMarkdown
+                                      ? '预览 Markdown'
+                                      : previewLayout
+                                      ? '预览布局'
+                                      : '运行'}：${file['name']}',
+                              width: actionWidth,
+                              height: 48,
+                              icon: Container(
+                                width: 30,
+                                height: 30,
+                                decoration: BoxDecoration(
+                                  color: runningHere
+                                      ? colors.onSurface.withValues(alpha: .05)
+                                      : colors.primary.withValues(alpha: .10),
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Icon(
+                                  previewLayout || canPreviewMarkdown
+                                      ? Icons.visibility_outlined
+                                      : Icons.play_arrow_rounded,
+                                  size: 21,
+                                  color: runningHere
+                                      ? colors.onSurface.withValues(alpha: .38)
+                                      : colors.primary,
+                                ),
+                              ),
+                              onPressed: canPreviewMarkdown
+                                  ? () => openMarkdown(file)
+                                  : runningHere
+                                  ? null
+                                  : () => run(file),
+                            )
+                          else if (canEdit)
+                            // Keep the edit column aligned with runnable files.
+                            const SizedBox(width: actionWidth),
+                        ],
                       ),
-                    if (runnable(file) || project)
-                      ActionIcon(
-                        tooltip:
-                            '${project
-                                ? '运行项目'
-                                : previewLayout
-                                ? '预览布局'
-                                : '运行'}：${file['name']}',
-                        width: 44,
-                        height: 48,
-                        icon: Container(
-                          width: 32,
-                          height: 32,
-                          decoration: BoxDecoration(
-                            color: colors.primary.withValues(alpha: .10),
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Icon(
-                            previewLayout
-                                ? Icons.visibility_outlined
-                                : Icons.play_arrow_rounded,
-                            size: 21,
-                            color: colors.primary,
-                          ),
-                        ),
-                        onPressed: running.contains(file['path'])
-                            ? null
-                            : () => run(file),
-                      ),
+                    ),
                     ActionIcon(
                       tooltip: '更多操作：${file['name']}',
-                      width: 44,
+                      width: actionWidth,
                       height: 48,
                       icon: Icon(
                         Icons.more_vert_rounded,
@@ -2038,6 +2182,40 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
             onPressed: clearSelection),
       ]));
 
+  Widget browserFeedback({
+    required IconData icon,
+    required String title,
+    String? detail,
+    VoidCallback? action,
+    String? actionLabel,
+    Widget? secondaryAction,
+  }) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 28, 24, 16),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 30, color: theme.colorScheme.onSurfaceVariant),
+            const SizedBox(height: 10),
+            Text(title, textAlign: TextAlign.center, style: theme.textTheme.titleSmall),
+            if (detail != null) ...[
+              const SizedBox(height: 6),
+              Text(detail, textAlign: TextAlign.center,
+                  style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+            ],
+            if (action != null) ...[
+              const SizedBox(height: 8),
+              TextButton(onPressed: action, child: Text(actionLabel!)),
+            ],
+            if (secondaryAction != null) secondaryAction,
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     // The native worker already applies the query with a time limit. Running
@@ -2049,115 +2227,231 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       sortedOptions = options;
     }
     final visible = sortedFiles;
+    final colors = Theme.of(context).colorScheme;
+    final dark = colors.brightness == Brightness.dark;
+    final listColor = Color.alphaBlend(
+      colors.surfaceContainerHigh.withValues(alpha: .38),
+      colors.surface,
+    );
+    final panelColor = Color.alphaBlend(
+      colors.surfaceContainerHighest.withValues(alpha: .52),
+      colors.surface,
+    );
+    final projectColor = Color.alphaBlend(
+      colors.primary.withValues(alpha: dark ? .09 : .06),
+      listColor,
+    );
+    final outline = BorderSide(
+      color: colors.outlineVariant.withValues(alpha: .5),
+    );
+    final projectOutline = BorderSide(
+      color: colors.primary.withValues(alpha: .18),
+    );
+    final separator = colors.outlineVariant.withValues(alpha: .55);
+    final showCreate = !widget.readOnly && MediaQuery.viewInsetsOf(context).bottom == 0;
     final currentProject = !widget.readOnly &&
         (files ?? []).any((file) =>
             file['name'] == 'project.json' && file['directory'] != true);
+    const androidBuildFiles = {
+      'AndroidManifest.xml',
+      'build.gradle',
+      'build.gradle.kts',
+      'settings.gradle',
+      'settings.gradle.kts',
+    };
+    final currentAndroidProject = !widget.readOnly &&
+        (files ?? []).any((file) =>
+            file['directory'] != true && androidBuildFiles.contains(file['name']));
     return Stack(children: [
       Column(children: [
-        if (selecting && !widget.readOnly)
-          selectionBar()
-        else
-          directoryHeader(currentProject),
-        if (loading) const LinearProgressIndicator(minHeight: 2),
-        if (searching)
-          Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-              child: Column(children: [
-                TextField(
-                    autofocus: true,
-                    decoration: InputDecoration(
-                        isDense: true,
-                        hintText: options.regex ? '搜索文件名（正则表达式）' : '搜索文件名'),
-                    onChanged: changeSearch),
-                Row(children: [
-                  FilterChip(
-                      label: const Text('包含子目录'),
-                      selected: options.recursive,
-                      onSelected: (value) =>
-                          setOptions(options.copyWith(recursive: value))),
-                  const SizedBox(width: 12),
-                  FilterChip(
-                      label: const Text('正则表达式'),
-                      selected: options.regex,
-                      onSelected: (value) =>
-                          setOptions(options.copyWith(regex: value)))
-                ])
-              ])),
-        // 分类筛选生效时给一条常驻、可点的提示（用户反馈：筛掉 .js 后页面上毫无线索 ✗）
-        if (!options.allCategories)
-          Container(
-            width: double.infinity,
-            color: Theme.of(context).colorScheme.surfaceContainerHighest,
-            padding: const EdgeInsets.fromLTRB(12, 2, 4, 2),
-            child: Row(children: [
-              Expanded(
-                  child: Text(
-                      '已按分类筛选：当前 ' +
-                          visible.length.toString() +
-                          ' / ' +
-                          (files ?? []).length.toString() +
-                          ' 项（点右侧可恢复）',
-                      style: const TextStyle(fontSize: 12))),
-              TextButton(
-                  onPressed: () => setOptions(options.copyWith(
-                      filter: 'all',
-                      categories:
-                          BrowserOptions.categoryNames.keys.toList())),
-                  child: const Text('显示全部'))
-            ])),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(8, 6, 8, 5),
+          child: Material(
+            color: panelColor,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(18),
+              side: outline,
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (selecting && !widget.readOnly)
+                  selectionBar()
+                else
+                  directoryHeader(currentProject, currentAndroidProject),
+                if (loading && files != null) const LinearProgressIndicator(minHeight: 2),
+                if (searching)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        TextField(
+                          controller: searchInput,
+                          autofocus: true,
+                          textInputAction: TextInputAction.search,
+                          onSubmitted: (_) => load(),
+                          decoration: InputDecoration(
+                            isDense: true,
+                            prefixIcon: const Icon(Icons.search_rounded, size: 20),
+                            suffixIcon: search.isEmpty ? null : IconButton(
+                              tooltip: '清除搜索',
+                              onPressed: clearSearchText,
+                              icon: const Icon(Icons.close_rounded, size: 20),
+                            ),
+                            hintText: options.regex ? '搜索文件名（正则表达式）' : '搜索文件名',
+                          ),
+                          onChanged: changeSearch,
+                        ),
+                        Wrap(spacing: 8, runSpacing: 2, children: [
+                          FilterChip(
+                            label: const Text('包含子目录'),
+                            selected: options.recursive,
+                            onSelected: (value) => setOptions(options.copyWith(recursive: value)),
+                          ),
+                          FilterChip(
+                            label: const Text('正则表达式'),
+                            selected: options.regex,
+                            onSelected: (value) => setOptions(options.copyWith(regex: value)),
+                          ),
+                        ]),
+                      ],
+                    ),
+                  ),
+                // 分类筛选生效时给一条常驻、可点的提示（用户反馈：筛掉 .js 后页面上毫无线索 ✗）
+                if (!options.allCategories)
+                  Container(
+                    width: double.infinity,
+                    color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                    padding: const EdgeInsets.fromLTRB(12, 2, 4, 2),
+                    child: Row(children: [
+                      Expanded(
+                          child: Text(
+                              '已按分类筛选：当前 ' +
+                                  visible.length.toString() +
+                                  ' / ' +
+                                  (files ?? []).length.toString() +
+                                  ' 项（点右侧可恢复）',
+                              style: const TextStyle(fontSize: 12))),
+                      TextButton(
+                          onPressed: () => setOptions(options.copyWith(
+                              filter: 'all',
+                              categories:
+                                  BrowserOptions.categoryNames.keys.toList())),
+                          child: const Text('显示全部'))
+                    ])),
+              ],
+            ),
+          ),
+        ),
         Expanded(
-            child: error != null
-                ? Center(
-                    child: Padding(
-                        padding: const EdgeInsets.all(24),
-                        child:
-                            Column(mainAxisSize: MainAxisSize.min, children: [
-                          Text(error!),
-                          TextButton(
-                              onPressed: () =>
-                                  LocalBridge.call('storagePermission'),
-                              child: const Text('打开存储权限设置')),
-                          TextButton(onPressed: load, child: const Text('重试'))
-                        ])))
-                : files == null
-                    ? const Center(child: CircularProgressIndicator())
-                    : RefreshIndicator(
-                        onRefresh: load,
-                        child: ListView.builder(
-                            key: ValueKey('directory-$path'),
-                            controller: scroll,
-                            physics: const AlwaysScrollableScrollPhysics(),
-                            // task-151：底部要留出 FAB + 16（原 88 会让最后一行被 FAB 压住 ✗）
-                  padding: const EdgeInsets.only(bottom: 120),
-                            itemCount: visible.isEmpty ? 1 : visible.length,
-                            itemBuilder: (_, index) => visible.isEmpty
-                                ? Padding(
-                                    padding: const EdgeInsets.only(top: 80),
-                                    child: Center(
-                                        child: Text(
-                                            search.isEmpty &&
-                                                    options.allCategories
-                                                ? '这里还没有文件\n下拉可以刷新'
-                                                : '没有匹配的文件\n可清除搜索或切换筛选',
-                                            textAlign: TextAlign.center)))
-                                : fileRow(visible[index])))),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+            child: Material(
+              color: listColor,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18),
+                side: outline,
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: error != null
+                  ? SingleChildScrollView(
+                      child: browserFeedback(
+                        icon: Icons.error_outline_rounded,
+                        title: '无法读取目录',
+                        detail: error,
+                        action: load,
+                        actionLabel: '重试',
+                        secondaryAction: error!.contains('权限')
+                            ? TextButton(
+                                onPressed: () =>
+                                    LocalBridge.call('storagePermission'),
+                                child: const Text('打开存储权限设置'),
+                              )
+                            : null,
+                      ),
+                    )
+                  : files == null
+                  ? loadingPaused
+                        ? browserFeedback(
+                            icon: Icons.pause_circle_outline_rounded,
+                            title: '已停止读取',
+                            action: load,
+                            actionLabel: '重新读取',
+                          )
+                        : const Center(child: CircularProgressIndicator())
+                  : RefreshIndicator(
+                      onRefresh: load,
+                      child: ListView.separated(
+                        key: ValueKey('directory-$path'),
+                        controller: scroll,
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        padding: EdgeInsets.fromLTRB(
+                          0,
+                          2,
+                          0,
+                          showCreate ? 104 : 16,
+                        ),
+                        itemCount: visible.isEmpty ? 1 : visible.length,
+                        separatorBuilder: (_, index) =>
+                            visible[index]['project'] == true ||
+                                visible[index + 1]['project'] == true
+                            ? const SizedBox(height: 5)
+                            : Divider(
+                                height: 1,
+                                thickness: 0,
+                                indent: 54,
+                                endIndent: 4,
+                                color: separator,
+                              ),
+                        itemBuilder: (_, index) => visible.isNotEmpty
+                            ? fileRow(
+                                visible[index],
+                                projectColor: projectColor,
+                                outline: projectOutline,
+                              )
+                            : browserFeedback(
+                                icon: search.isNotEmpty
+                                    ? Icons.search_off_rounded
+                                    : Icons.folder_open_outlined,
+                                title:
+                                    search.isEmpty && options.allCategories
+                                    ? '这里还没有文件'
+                                    : '没有匹配的文件',
+                                action: search.isNotEmpty
+                                    ? clearSearchText
+                                    : !options.allCategories
+                                    ? filterDialog
+                                    : null,
+                                actionLabel: search.isNotEmpty
+                                    ? '清除搜索'
+                                    : !options.allCategories
+                                    ? '调整筛选'
+                                    : null,
+                              ),
+                      ),
+                    ),
+            ),
+          ),
+        ),
       ]),
-      if (createExpanded)
+      if (showCreate && createExpanded)
         Positioned.fill(
             child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 onTap: () => setState(() => createExpanded = false),
                 child: Container(
                     // C2（task-154）：深色主题下「黑 4% 叠在深色上」≈ 看不见 ✗ ⇒ 按主题取色
-                    color: Theme.of(context).brightness == Brightness.dark
+                    color: dark
                         ? Colors.white.withValues(alpha: .08)
                         : Colors.black.withValues(alpha: .04)))),
-      if (createExpanded)
+      if (showCreate && createExpanded)
         Positioned(
             right: 16,
             bottom: 86,
             child: _WorkspaceCreateMenu(onSelected: busy ? null : create)),
-      if (!widget.readOnly)
+      if (showCreate)
         Positioned(
             right: 16,
             bottom: 16,
@@ -2173,7 +2467,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                     ? null
                     : () => setState(() => createExpanded = !createExpanded),
                 child: ExcludeSemantics(
-                    child: FloatingActionButton(
+                    child: FloatingActionButton.extended(
                         heroTag: 'create-script',
                         tooltip: createExpanded ? '收起新建菜单' : '新建菜单',
                         backgroundColor: AppTheme.actionBackground(context,
@@ -2184,11 +2478,16 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                             ? null
                             : () => setState(
                                 () => createExpanded = !createExpanded),
-                        child: busy
-                            ? const Icon(Icons.hourglass_top_rounded)
-                            : Icon(createExpanded
+                        icon: Icon(busy
+                            ? Icons.hourglass_top_rounded
+                            : createExpanded
                                 ? Icons.close_rounded
-                                : Icons.add_rounded)))))
+                                : Icons.add_rounded),
+                        label: Text(busy
+                            ? '处理中'
+                            : createExpanded
+                                ? '收起'
+                                : '新建')))))
     ]);
   }
 }

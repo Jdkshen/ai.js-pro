@@ -22,6 +22,8 @@ import java.nio.charset.CodingErrorAction
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
+import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -42,6 +44,7 @@ class McpHttpServer(
     private val connections = ConcurrentHashMap.newKeySet<Socket>()
     @Volatile private var listener: ServerSocket? = null
     private var workers: ThreadPoolExecutor? = null
+    private var waitWorkers: ThreadPoolExecutor? = null
     private var acceptThread: Thread? = null
 
     /**
@@ -90,10 +93,19 @@ class McpHttpServer(
             { task -> Thread(task, "mcp-http-${threadIds.incrementAndGet()}").apply { isDaemon = true } },
             ThreadPoolExecutor.AbortPolicy()
         )
+        // A wait may outlive several normal requests. Never occupy ordinary request workers.
+        val waitThreadIds = AtomicInteger()
+        val waiting = ThreadPoolExecutor(
+            WAIT_WORKER_COUNT, WAIT_WORKER_COUNT, 0L, TimeUnit.MILLISECONDS,
+            SynchronousQueue(),
+            { task -> Thread(task, "mcp-http-wait-${waitThreadIds.incrementAndGet()}").apply { isDaemon = true } },
+            ThreadPoolExecutor.AbortPolicy()
+        )
         listener = server
         workers = executor
+        waitWorkers = waiting
         acceptLoopAlive = true
-        acceptThread = Thread({ acceptConnections(server, executor) }, "mcp-http-accept").apply {
+        acceptThread = Thread({ acceptConnections(server, executor, waiting) }, "mcp-http-accept").apply {
             isDaemon = true
             start()
         }
@@ -104,9 +116,11 @@ class McpHttpServer(
         listener?.let { runCatching { it.close() } }
         listener = null
         acceptLoopAlive = false
+        connections.forEach { runCatching { it.close() } }
         workers?.shutdownNow()
         workers = null
-        connections.forEach { runCatching { it.close() } }
+        waitWorkers?.shutdownNow()
+        waitWorkers = null
         connections.clear()
         acceptThread?.interrupt()
         acceptThread = null
@@ -116,7 +130,7 @@ class McpHttpServer(
      * 可见性从 private 放宽到 internal：单测需要用一个可替换的 ServerSocket 驱动
      * 「accept() 抛一次瞬时 IOException 之后是否还能继续 accept」（W4 task-5 A 的 seam）。运行时行为不变。
      */
-    internal fun acceptConnections(server: ServerSocket, executor: ThreadPoolExecutor) {
+    internal fun acceptConnections(server: ServerSocket, executor: ThreadPoolExecutor, waiting: Executor? = null) {
         try {
             while (!server.isClosed) {
                 val socket = try { server.accept() } catch (failure: IOException) {
@@ -144,7 +158,12 @@ class McpHttpServer(
                     }
                     socket.soTimeout = READ_TIMEOUT_MS
                     executor.execute {
-                        try { socket.use { serve(it) } } finally { connections.remove(socket) }
+                        var handedOff = false
+                        try {
+                            handedOff = serve(socket, waiting)
+                        } finally {
+                            if (!handedOff) finishConnection(socket)
+                        }
                     }
                 } catch (failure: RejectedExecutionException) {
                     // `.4` P1-G：503 也要给结构化 body（含恢复建议），别让调用方靠超时猜。
@@ -179,7 +198,13 @@ class McpHttpServer(
         }
     }
 
-    private fun serve(socket: Socket) {
+    private fun finishConnection(socket: Socket) {
+        try { socket.close() } catch (_: IOException) {}
+        finally { connections.remove(socket) }
+    }
+
+    /** Returns true only when an admitted waiter now owns the connection's response and close. */
+    private fun serve(socket: Socket, waiting: Executor?): Boolean {
         var corsOrigin: String? = null
         try {
             val input = BufferedInputStream(socket.getInputStream())
@@ -221,7 +246,7 @@ class McpHttpServer(
                     throw HttpError(405, "Method Not Allowed")
                 }
                 respondPreflight(socket, allowedOrigin)
-                return
+                return false
             }
             // dev-1176：用户要求 MCP 完全免令牌（本机 + 局域网一致）。
             // 不再校验 Authorization（客户端可继续带 Bearer，但内容被忽略），
@@ -236,7 +261,7 @@ class McpHttpServer(
                     throw HttpError(405, "Method Not Allowed")
                 }
                 respondHtml(socket, pageProvider?.invoke() ?: defaultStatusPage(), corsOrigin)
-                return
+                return false
             }
             if (requestHandler == null) throw HttpError(404, "Not Found")
             val version = headers["mcp-protocol-version"] ?: "2025-03-26"
@@ -262,11 +287,11 @@ class McpHttpServer(
                 parseJson(text)
             } catch (_: Exception) {
                 respondJson(socket, 400, rpcError(null, -32700, "Parse error"), corsOrigin)
-                return
+                return false
             }
             if (!message.isJsonObject || !validRequest(message.asJsonObject)) {
                 respondJson(socket, 400, rpcError(null, -32600, "Invalid Request"), corsOrigin)
-                return
+                return false
             }
             val request = message.asJsonObject
             if (!request.has("id")) {
@@ -277,14 +302,23 @@ class McpHttpServer(
                     // Notifications never receive a JSON-RPC response, even on handler failure.
                     respond(socket, 500, "Internal Server Error", origin = corsOrigin)
                 }
-                return
+                return false
             }
-            val response = try {
-                requestHandler(request) ?: rpcError(request.get("id"), -32603, "Internal error")
-            } catch (_: Exception) {
-                rpcError(request.get("id"), -32603, "Internal error")
+            if (waiting != null && McpRequestWaits.mayBlock(request)) {
+                val responseOrigin = corsOrigin
+                try {
+                    waiting.execute {
+                        try { dispatchRpc(socket, request, requestHandler, responseOrigin) }
+                        catch (_: IOException) { /* Client disconnected or service stopped. */ }
+                        finally { finishConnection(socket) }
+                    }
+                } catch (_: RejectedExecutionException) {
+                    respondJson(socket, 503, waiterBusyBody(), responseOrigin)
+                    return false
+                }
+                return true
             }
-            respondJson(socket, 200, response, corsOrigin)
+            dispatchRpc(socket, request, requestHandler, corsOrigin)
         } catch (e: HttpError) {
             runCatching { respond(socket, e.status, e.reason, origin = corsOrigin) }
         } catch (_: SocketTimeoutException) {
@@ -292,6 +326,17 @@ class McpHttpServer(
         } catch (_: IOException) {
             // The peer may disconnect or the service may stop while a request is active.
         }
+        return false
+    }
+
+    private fun dispatchRpc(socket: Socket, request: JsonObject,
+                            handler: (JsonObject) -> JsonObject?, origin: String?) {
+        val response = try {
+            handler(request) ?: rpcError(request.get("id"), -32603, "Internal error")
+        } catch (_: Exception) {
+            rpcError(request.get("id"), -32603, "Internal error")
+        }
+        respondJson(socket, 200, response, origin)
     }
 
     private fun readHeader(socket: Socket, input: BufferedInputStream, deadline: Long): String {
@@ -498,6 +543,18 @@ class McpHttpServer(
     }
 
     /** Retry-After 的单位是整秒（向上取整），保证不低估退避时间。 */
+    private fun waiterBusyBody() = JsonObject().apply {
+        addProperty("ok", false)
+        addProperty("errorCode", "wait_busy")
+        addProperty("retryAfterMs", BUSY_RETRY_AFTER_MS)
+        add("error", JsonObject().apply {
+            addProperty("code", "wait_busy")
+            addProperty("message", "同步等待已满。可非阻塞启动或按任务 ID 查询，然后退避重试。")
+            addProperty("retryable", true)
+            addProperty("maxWaiters", WAIT_WORKER_COUNT)
+        })
+    }
+
     private fun busyRetryAfterSeconds(): Long = (BUSY_RETRY_AFTER_MS + 999L) / 1000L
 
     private fun respondJson(socket: Socket, status: Int, body: JsonObject, origin: String?) {
@@ -581,6 +638,7 @@ class McpHttpServer(
         private const val MAX_JSON_DEPTH = 64
         private const val READ_TIMEOUT_MS = 5000
         private const val WORKER_COUNT = 4
+        private const val WAIT_WORKER_COUNT = 2
         private const val QUEUED_CONNECTIONS = 16
         /** 503 的退避建议（毫秒）：body.retryAfterMs 与 HTTP Retry-After 头同源（W4 task-12 A）。 */
         private const val BUSY_RETRY_AFTER_MS = 1000L

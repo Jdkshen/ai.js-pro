@@ -48,6 +48,14 @@ public final class BitmapColorSearch {
                 && colorSpace.getId() == ColorSpace.Named.SRGB.ordinal();
     }
 
+    // The legacy capture copies these same bytes into an sRGB, premultiplied Bitmap.
+    static int[] findCapturePlane(ByteBuffer rgba, int fw, int fh, int rowStride, int color,
+                                  int[] offsets, int threshold, int x, int y, int width, int height, int max) {
+        if (Build.VERSION.SDK_INT < 26 || !Process.is64Bit()) return null;
+        return NativeColorSearch.tryFindCapturePlane(rgba, PremultipliedColors.LOOKUP, fw, fh,
+                rowStride, color, offsets, threshold, x, y, width, height, max);
+    }
+
     private static final class PremultipliedColors {
         private static final int CHANNEL_VALUES = 256;
         private static final ByteBuffer LOOKUP = calibrate();

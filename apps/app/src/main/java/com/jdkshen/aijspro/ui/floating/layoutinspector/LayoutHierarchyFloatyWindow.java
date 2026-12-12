@@ -43,7 +43,7 @@ public class LayoutHierarchyFloatyWindow extends InspectorFloatyWindow {
     private ImageView compactGrip;
     private TextView compactTitle;
     private TextView diagramMode, listMode;
-    private LinearLayout zoomControls;
+    private InspectorControlsRow modes;
     private TextView zoomOut, zoomPercent, zoomIn;
     private InspectorSelectionOutline outline;
     private boolean compact;
@@ -117,19 +117,21 @@ public class LayoutHierarchyFloatyWindow extends InspectorFloatyWindow {
         panel.setClipToOutline(true);
         panel.setPadding(dp(8), 0, dp(8), dp(8));
 
-        LinearLayout heading = row();
-        TextView title = title("布局层次");
-        heading.addView(title, new LinearLayout.LayoutParams(0, -1, 1));
-        heading.addView(action("范围", "返回节点范围", this::switchView), actionSize(48));
-        heading.addView(action("⋯", "布局层次更多操作", () -> {
+        LinearLayout headingActions = row();
+        headingActions.addView(action("范围", "返回节点范围", this::switchView), actionSize(48));
+        TextView more = action("⋯", "布局层次更多操作", null);
+        more.setOnClickListener(anchor -> {
             filter.hideKeyboard();
-            showMenuAtPosition(content.getWidth() - dp(240), dp(60));
-        }), actionSize(48));
+            showMenuBelow(anchor);
+        });
+        headingActions.addView(more, actionSize(48));
         TextView fold = action("−", "向上拖动收起布局层次", this::minimize);
         bindPull(fold, false);
-        heading.addView(fold, actionSize(48));
-        heading.addView(closeAction(), actionSize(48));
-        panel.addView(heading, new LinearLayout.LayoutParams(-1, dp(54)));
+        headingActions.addView(fold, actionSize(48));
+        headingActions.addView(closeAction(), actionSize(48));
+        InspectorControlsRow heading = new InspectorControlsRow(context, title("布局层次"), headingActions,
+                dp(88), dp(48) * headingActions.getChildCount(), dp(54), dp(36));
+        panel.addView(heading, new LinearLayout.LayoutParams(-1, -2));
 
         filter = new InspectorHierarchyFilterBar(context, palette, tree, this::submitInspectorIo);
         filter.setOnQueryChanged(value -> session.hierarchyQuery = value);
@@ -137,16 +139,17 @@ public class LayoutHierarchyFloatyWindow extends InspectorFloatyWindow {
         filter.setQuery(session.hierarchyQuery);
         panel.addView(filter, new LinearLayout.LayoutParams(-1, dp(48)));
 
-        LinearLayout modes = row();
+        LinearLayout modeButtons = row();
         diagramMode = action("节点图", "节点图", () -> showDiagram(true));
         listMode = action("列表", "列表", () -> showDiagram(false));
-        modes.addView(diagramMode, actionSize(60));
-        modes.addView(listMode, actionSize(48));
-        modes.addView(new View(context), new LinearLayout.LayoutParams(0, 1, 1));
-        modes.addView(createZoomControls(), new LinearLayout.LayoutParams(-2, dp(48)));
+        modeButtons.addView(diagramMode, actionSize(60));
+        modeButtons.addView(listMode, actionSize(48));
+        LinearLayout zoomActions = createZoomControls();
+        modes = new InspectorControlsRow(context, modeButtons, zoomActions,
+                dp(60) + dp(48), dp(48) * zoomActions.getChildCount(), dp(48), dp(48));
         diagram.setOnZoomChanged(this::updateZoomControls);
         updateZoomControls();
-        panel.addView(modes, new LinearLayout.LayoutParams(-1, dp(48)));
+        panel.addView(modes, new LinearLayout.LayoutParams(-1, -2));
         FrameLayout body = new FrameLayout(context);
         body.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
         body.addView(diagram, new FrameLayout.LayoutParams(-1, -1));
@@ -462,7 +465,7 @@ public class LayoutHierarchyFloatyWindow extends InspectorFloatyWindow {
         item.setGravity(Gravity.CENTER);
         item.setBackground(FloatingUiStyle.actionBackground(context, Color.TRANSPARENT, 10));
         item.setContentDescription(description);
-        item.setOnClickListener(view -> callback.run());
+        if (callback != null) item.setOnClickListener(view -> callback.run());
         return item;
     }
 
@@ -477,7 +480,7 @@ public class LayoutHierarchyFloatyWindow extends InspectorFloatyWindow {
     }
 
     private LinearLayout createZoomControls() {
-        zoomControls = row();
+        LinearLayout zoomControls = row();
         zoomOut = action("−", "缩小节点图", () -> diagram.zoomBy(1f / ZOOM_STEP));
         zoomPercent = new TextView(context);
         zoomPercent.setTextSize(12);
@@ -511,7 +514,7 @@ public class LayoutHierarchyFloatyWindow extends InspectorFloatyWindow {
         session.hierarchyDiagram = show;
         diagram.setVisibility(show ? View.VISIBLE : View.GONE);
         scroll.setVisibility(show ? View.GONE : View.VISIBLE);
-        zoomControls.setVisibility(show ? View.VISIBLE : View.GONE);
+        modes.setActionsVisible(show);
         styleMode(diagramMode, show);
         styleMode(listMode, !show);
     }

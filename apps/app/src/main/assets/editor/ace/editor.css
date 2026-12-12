@@ -1,7 +1,139 @@
 html,body { height:100%; width:100%; margin:0; overflow:hidden; overscroll-behavior:none;
     background:var(--editor-initial-background,#1d1f21); }
+body { display:flex; flex-direction:column; }
 #editor:not(.ace_editor) { background:var(--editor-initial-background,#1d1f21); }
-#editor { position:absolute; inset:0; font-family:monospace; touch-action:pan-x pan-y; }
+#editor { position:relative; flex:1 1 0; min-height:0; width:100%;
+    font-family:monospace; touch-action:pan-x pan-y; }
+
+#editor-search {
+    --search-panel:#2a333a;
+    --search-field:#1b2429;
+    --search-rule:#596b73;
+    --search-text:#eef5f7;
+    --search-muted:#aebdc4;
+    --search-accent:#9ce3df;
+    --search-active:#284e50;
+    --search-error:#ffb4ab;
+    flex:none;
+    display:grid;
+    gap:2px;
+    margin:6px 8px;
+    padding:5px 6px;
+    max-height:64%;
+    box-sizing:border-box;
+    overflow:auto;
+    color:var(--search-text);
+    background:var(--search-panel);
+    border:1px solid var(--search-rule);
+    border-radius:14px;
+    font:14px system-ui,sans-serif;
+}
+:root[data-editor-theme="light"] #editor-search {
+    --search-panel:#f5f8fa;
+    --search-field:#fff;
+    --search-rule:#a1b3bd;
+    --search-text:#17262c;
+    --search-muted:#48626c;
+    --search-accent:#00686b;
+    --search-active:#d8efee;
+    --search-error:#a2282a;
+}
+#editor-search[hidden], #editor-search [hidden] { display:none; }
+.search-main, .search-options, #search-replace-row {
+    display:flex;
+    align-items:center;
+    gap:3px;
+    min-width:0;
+}
+.search-navigation, .search-modes, .search-replace-actions {
+    display:flex;
+    flex:none;
+    align-items:center;
+}
+.search-options { flex-wrap:wrap; }
+.search-modes { margin-inline-start:auto; }
+.search-field {
+    display:flex;
+    align-items:center;
+    flex:1 1 80px;
+    min-width:0;
+    min-height:44px;
+    box-sizing:border-box;
+    background:var(--search-field);
+    border:1px solid var(--search-rule);
+    border-radius:9px;
+}
+.search-field:focus-within { border-color:var(--search-accent); }
+#editor-search input {
+    appearance:none;
+    flex:1 1 0;
+    min-width:0;
+    height:42px;
+    padding:0 8px;
+    color:var(--search-text);
+    background:transparent;
+    border:0;
+    outline:0;
+    font:inherit;
+}
+#editor-search input::placeholder { color:var(--search-muted); }
+#search-query::-webkit-search-cancel-button { display:none; }
+#editor-search button {
+    appearance:none;
+    min-width:44px;
+    min-height:44px;
+    padding:0 6px;
+    color:var(--search-text);
+    background:transparent;
+    border:0;
+    border-radius:9px;
+    font:inherit;
+    font-weight:600;
+    white-space:nowrap;
+    touch-action:manipulation;
+}
+#editor-search button:active,
+#editor-search button[aria-pressed="true"],
+#editor-search button[aria-expanded="true"] {
+    background:var(--search-active);
+    color:var(--search-accent);
+}
+#editor-search button:focus-visible {
+    outline:2px solid var(--search-accent);
+    outline-offset:-3px;
+}
+#editor-search button:disabled {
+    color:var(--search-muted);
+    opacity:.58;
+}
+#editor-search .search-icon {
+    display:grid;
+    place-items:center;
+    padding:0;
+}
+#editor-search .search-icon[hidden] { display:none; }
+.search-icon svg {
+    width:21px;
+    height:21px;
+    fill:none;
+    stroke:currentColor;
+    stroke-width:1.9;
+    stroke-linecap:round;
+    stroke-linejoin:round;
+}
+#editor-search #search-clear { min-height:42px; }
+#search-count {
+    min-width:0;
+    padding-inline:5px;
+    color:var(--search-muted);
+    font-size:12px;
+    font-variant-numeric:tabular-nums;
+    overflow-wrap:anywhere;
+}
+#search-count[data-error="true"] { color:var(--search-error); }
+#search-toggle-replace, #search-replace-all { color:var(--search-accent); }
+#search-replace-row { border-top:1px solid var(--search-rule); }
+
 #signature { position:absolute; bottom:0; left:45px; right:8px; padding:5px 8px;
     display:none; color:#eee; background:#29323d; border-radius:4px; font:12px monospace;
     pointer-events:none; white-space:pre-wrap; max-height:64px; overflow:hidden; }

@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import '../lib/app_theme.dart';
 import '../lib/bridge.dart';
 import '../lib/glass.dart';
 import '../lib/main.dart';
@@ -38,6 +39,9 @@ void main() {
           break;
         case 'deviceState':
           data = {'storageGranted': true, 'overlayGranted': true, 'accessibilityEnabled': true};
+          break;
+        case 'mcpState':
+          data = {'running': false, 'liveRunning': false, 'port': 8872};
           break;
         case 'localCatalog':
           data = {'items': <dynamic>[]};
@@ -160,5 +164,56 @@ void main() {
     expect(calls.where((x) => x == 'localCatalog').length, 1);
     expect(calls.where((x) => x == 'list'), isEmpty);
     await close(tester);
+  });
+
+  testWidgets('resource MCP tester reads state only when opened and back returns to scripts',
+      (tester) async {
+    await tester.pumpWidget(MaterialApp(home: Home(onTheme: (_) {})));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byWidgetPredicate((widget) =>
+        widget is Semantics && widget.properties.label == '资源'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(McpTestPage, skipOffstage: false), findsNothing);
+    expect(calls, isNot(contains('mcpState')));
+
+    await tester.tap(find.text('MCP 测试'));
+    await tester.pumpAndSettle();
+    final testerPage = find.byType(McpTestPage, skipOffstage: false);
+    expect(tester.widget<McpTestPage>(testerPage).active, isTrue);
+    expect(calls.where((call) => call == 'mcpState'), hasLength(1));
+    expect(calls, isNot(contains('mcpSet')));
+
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(tester.widget<McpTestPage>(testerPage).active, isFalse);
+    expect(find.text('MCP 测试').hitTestable(), findsOneWidget);
+    expect(find.text('内置示例目录').hitTestable(), findsOneWidget);
+    await close(tester);
+  });
+
+  testWidgets('MCP service controls fit a narrow page in both themes with larger text',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 640);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    for (final dark in [false, true]) {
+      await tester.pumpWidget(MaterialApp(
+        theme: AppTheme.create(dark),
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(textScaler: const TextScaler.linear(1.4)),
+          child: child!,
+        ),
+        home: const Scaffold(body: McpTestPage(active: true)),
+      ));
+      await tester.pumpAndSettle();
+      expect(find.text('本机 MCP').hitTestable(), findsOneWidget);
+      expect(find.text('MCP 服务已停止').hitTestable(), findsOneWidget);
+      expect(find.text('开启 MCP 服务').hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await close(tester);
+    }
   });
 }

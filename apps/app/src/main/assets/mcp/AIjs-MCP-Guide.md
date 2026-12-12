@@ -137,7 +137,7 @@ INVALID_ARGUMENT 或缺参数时，人类可读的 message 仍会给「可用参
 
 | 高级版名称 | 本项目名称 | 参数与结果 |
 |---|---|---|
-| getUiLayout | get_ui_layout | 可选 windowId、maxNodes、maxDepth、timeoutMillis；返回 XML、nodeCount、节点属性、窗口和诊断 |
+| getUiLayout | get_ui_layout | 可选 windowId、displayId、packageName、maxNodes、maxDepth、timeoutMillis；返回 nodeCount、节点属性、窗口和诊断，XML 可选 |
 | captureScreen | capture_screen | 可选 format=png/jpg、quality=1..100、dataUri、maxWidth、timeoutMillis；返回 MCP image 和尺寸信息 |
 | checkSyntax | check_syntax | code 必填；可选 engine=rhino/quickjs/nodejs、name；只编译，返回 valid、errors、executed=false |
 | runScript | run_script | path/file/source 三选一；可选 engine、wait、timeoutSeconds、name、workingDirectory、config |
@@ -159,7 +159,7 @@ INVALID_ARGUMENT 或缺参数时，人类可读的 message 仍会给「可用参
 
 ## 无障碍 UI 自动化（无 root）
 
-需要无障碍服务。以下工具操作当前活动窗口，不会 root、不会执行 shell 命令：
+需要无障碍服务。省略窗口参数时，节点动作使用当前活动窗口。
 
 | 工具 | 作用 |
 |---|---|
@@ -173,7 +173,17 @@ INVALID_ARGUMENT 或缺参数时，人类可读的 message 仍会给「可用参
 | ui_wait | 阻塞等待匹配节点出现（上限 15s） |
 | ui_scroll | 按 up/down/left/right 执行滑动手势 |
 
-选择器示例：
+先用 `get_ui_layout({"windowsOnly":true})` 获取 `windows`，这次调用只做窗口发现。把目标的 `id` 作为顶层 `windowId` 传给读树、查找、点击或输入。可同时传 `displayId` 和 `packageName` 校验目标。窗口关闭或重建后重新发现；窗口匹配失败时，工具返回错误。
+
+指定窗口的点击和长按通过目标节点执行，输入通过目标节点设置文本。独立坐标手势仍走 `ui_swipe` 等工具，显式窗口目标无法保证命中时会拒绝执行。系统自由窗口启动后，以无障碍窗口列表实际出现的窗口为准。ViewHost 的窗口由 `viewhost_control` 管理，虚拟屏按下文的显示 ID 与抓帧流程操作。
+
+```json
+{"name":"ui_find","arguments":{"text":"保存","windowId":42,"displayId":0,"packageName":"com.example"}}
+{"name":"ui_click","arguments":{"text":"保存","windowId":42,"displayId":0,"packageName":"com.example"}}
+{"name":"ui_input","arguments":{"resourceId":"com.example:id/input","text":"你好","windowId":42,"displayId":0,"packageName":"com.example"}}
+```
+
+其他选择器示例
 
 ```json
 {"name":"ui_find","arguments":{"text":"安装","limit":10}}
@@ -185,7 +195,9 @@ INVALID_ARGUMENT 或缺参数时，人类可读的 message 仍会给「可用参
 {"name":"ui_global","arguments":{"action":"back"}}
 ```
 
-节点匹配是精确匹配（text/contentDesc/className；className 也接受简单名）；坐标以屏幕像素计。动作失败会返回 success=false 和原因，不要把它当成功。仅遍历当前活动窗口，不覆盖其它窗口/输入法。无障碍截图仍用 capture_screen；先截图+ui_find，再点击，坐标按 sourceWidth/scale 换算。
+节点匹配是精确匹配（text/contentDesc/className；className 也接受简单名）；坐标以屏幕像素计。`ui_find` 的 `scannedNodeCount` 记录扫描数量，`hasMore:true` 表示确实还有匹配，`hasMore:null` 表示扫描上限或节点读取失败导致剩余匹配数未知。`truncationReason` 给出原因。
+
+用 `get_ui_layout({"windowId":42,"pageSize":30})` 捕获节点树快照，后续 `get_ui_layout({"cursor":"上页的 nextCursor"})` 继续读取。页内节点和父节点编号都基于同一次捕获，快照最长保留 60 秒。`hasMore` 表示快照内还有页，原始遍历或快照保留是否截断看 `snapshotTruncated`。分页与 `windowsOnly`、`includeXml` 各自单独使用。
 ## Node floating_window 坐标系与根布局（.4 实战反馈）
 
 > 来源：`.4` poker-recog 反馈：「浮窗坐标系目前完全没有文档，建议写清『根 View 的 layout_* 会被 WindowManager 无视、必须 match_parent + 子 View 固定 px』这类已经验证过的结论」。下面按已验证结论写成可执行步骤。
@@ -346,7 +358,9 @@ config 支持：
 {"name":"run_script","arguments":{"file":"main.js","engine":"rhino","wait":true,"config":{"arguments":{"message":"hello"},"loopTimes":1}}}
 ```
 
-任务结果包含 executionId、engine、status，以及引擎提供的 result 或失败时的 error。engine 表示实际执行引擎。wait 超时返回 timedOut=true，任务仍可能在运行。可用 wait_execution/get_execution 继续查询，或用 stop_script 停止指定任务。
+任务结果包含 `executionId`、`engine`、`status`，以及引擎提供的结果或错误。完整保存 `executionId`。服务重启后，旧 ID 返回 `SERVICE_RESTARTED`。`wait` 超时返回 `timedOut:true`，任务仍可运行。用 `get_execution` 查看状态，或用 `stop_script` 停止指定任务。
+
+同步等待共用两个独立槽位。槽位满时返回 HTTP 503 `wait_busy`，可按 `Retry-After` 短暂退避。`run_script {wait:true}` 收到该错误时本次任务未提交，改用 `wait:false` 提交后获取执行 ID。
 
 轻量地址的 `list_executions` 默认返回最新 20 条任务摘要。可传 `offset` 和 `limit`，单页最多 50 条。用返回的 `nextCursor` 作为下次调用的 `cursor` 继续翻页。用 `get_execution(executionId)` 单独读取结果和错误详情。
 
@@ -606,7 +620,7 @@ mkdir -p out && CLASSPATH="$AIJS_APK" app_process /system/bin "$AIJS_BUILD_MAIN"
 CLASSPATH="$AIJS_APK" app_process /system/bin "$AIJS_BUILD_MAIN" smali assemble src -o classes.dex
 ```
 
-终端本身不等于完整工具链。主 APK 没有预装 clang、JDK/javac、完整 Android SDK/NDK/Gradle；C/C++、Java 源码、完整 Android 项目需另行配置手机 ABI/Android 兼容工具链。电脑 SDK/NDK 的 Windows/Linux 主机可执行文件不能直接在手机运行，`./gradlew assembleDebug` 也要求兼容 Java 和资源编译器。Android 共享存储通常不能执行 ELF；普通应用还受到可执行文件存储和 SELinux 规则限制。大型工具链应走可选插件，不往主 APK 塞整套 SDK。
+编译工具链按需安装。在完整 `/mcp` 连接先用 `apk_component_status {}` 查看状态，再用 `apk_component_install {component:"android-jdk"}` 安装 JDK。Android SDK、Gradle、C/C++ 和 APK 资源组件的 ID 分别为 `android-sdk`、`android-gradle`、`cpp` 和 `apk-resources`。后台任务返回 `jobId`，用 `apk_job_status` 和 `apk_job_result` 确认结果，完成后重读组件版本。编译页面会自动识别已安装的 Android 工具链。工程仍需匹配 Wrapper 版本、SDK 平台和仓库依赖。
 ### 安装测试包：pm install 不能直接读 /storage（.4 实战反馈 FUSE 坑）
 
 > 来源：`.4` 云镜会话/安装测试要求：FUSE 路径喂 install 会失败；先拷到 `/data/local/tmp` 再 `pm install`。`.4` 的 Android 16/17 也要求这样处理。
@@ -1103,7 +1117,9 @@ apk_inject_gadget 的 preloadMode 有三个取值：**provider（默认）、dt_
 - `saveFormat` 也可 `auto`（按扩展名）/ `png` / `jpg`。
 
 ### 返回字段
-含 `captureMs` / `encodeMs` / `totalMs` / `bytes` / `scale` / `effective`，便于自己权衡质量与速度。
+`output:"image"` 回一个 MCP 图片块，`output:"dataUri"` 把图只放在 `structuredContent.dataUri`，`output:"file"` 与 `savePath` 配合，只返回保存路径和元数据。轻量地址在省略 `output` 时按保存路径、旧 `dataUri` 开关和普通图片的顺序选择一种输出。完整地址省略 `output` 时可用旧 `dataUri` 兼容行为。
+
+结果给出 `captureMs`、`encodeMs`、`totalMs`、`size`、`scale` 和 `effective`。
 `effective` 是**自检抓手**：它回填最终生效的 format/quality/maxWidth/timeout，改错立刻能看出来。
 
 ### 示例
@@ -1224,13 +1240,14 @@ am start --display <id> -n <pkg>/<activity>
 #    不会在虚拟屏新开 ⇒ 先 am force-stop <pkg> 再起（代价：物理屏上的同应用也会退）
 ```
 
-### 读不到控件树（§4.8，三条全证否）
-`get_ui_layout.windows[]` / `dumpsys accessibility` / `uiautomator dump` **都看不到虚拟屏上的窗口** —— VirtualDisplay 的窗口不会注册进无障碍窗口列表（即使 FLAG_PUBLIC + RETRIEVE_INTERACTIVE_WINDOWS）。
-⇒ 要读文字用**离线 OCR**：`ocr.create()` 拿 session，`detect(img)` 返回 `[{text, bounds:{left,top,right,bottom}}]`（ppocr 后端，离线）。
-⇒ 想要真控件树只能用 §4.9 的 `tree0` 技巧：把 App 临时送到 display 0 读树再送回来。
+### 虚拟屏的控件与画面
+
+从 `vdstatus` 取实际 `displayId`。目标窗口只有出现在 `get_ui_layout.windows` 时才能通过 `windowId` 读取或操作。如果设备没有公开虚拟屏的无障碍窗口，可用 `vdshot` 截图，结合离线 OCR 或图色核对界面。
 
 ### 帧相关
-- 直通（PiP）模式没有 ImageReader，帧由 Activity 抓取后回推（`vdgrab` 才有数据）。
+- `vd_control({"op":"vdgrab","includeFrame":true})` 返回尺寸相关的字节数结果与 `frame`。用 `vdshot` 或为 `vdgrab` 加 `outPath` 可同时保存 JPEG。
+- `frame` 包含 `frameId`、`epoch`、`sequence`、`displayId`、`source`、`disposition` 和 `cached`。HTTP `/shot` 通过 `X-VD-Frame-*` 与 `X-VD-Display-Id` 返回同一帧的描述。普通后台读取来自 `IMAGE_READER`，PiP 直通通常来自 `PIXEL_COPY`，外部 Surface 的 HTTP 截图读取已发布的缓存。
+- `observedUptimeMs` 记录应用取得 ImageReader 帧或收到 PixelCopy 完成回调的单调时钟时间。可选的 `sourceTimestampNanos` 使用来源缓冲区时钟。验证一次点击后的页面变化时，检查截图像素或目标节点状态。
 - **静态页面连续两次 `vdgrab` 字节完全相同是正常的**，不代表卡住；要看变化就 `vdtap`/`vdswipe` 一下再抓。
 - 重应用（QQ 等）冷启动 8~10 秒，`am start` 后别急着抓帧。
 - `screencap -d <id>` **对虚拟屏无效**（`Display Id is not valid`），只能靠 `vdgrab`。

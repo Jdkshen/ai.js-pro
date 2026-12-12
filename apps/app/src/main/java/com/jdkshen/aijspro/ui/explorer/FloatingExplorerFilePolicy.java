@@ -1,5 +1,8 @@
 package com.jdkshen.aijspro.ui.explorer;
 
+import java.text.DateFormat;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.Locale;
 import java.util.regex.Pattern;
 
@@ -20,25 +23,23 @@ final class FloatingExplorerFilePolicy {
 
     static boolean runnable(String name) { return oneOf(extension(name), "js", "mjs", "auto", "xml"); }
 
-    static String type(String name) {
-        String lower = name.toLowerCase(Locale.ROOT);
-        String extension = extension(name);
-        if (lower.endsWith(".node.js") || extension.equals("mjs")) return "Node.js";
-        if (extension.equals("js")) return "JavaScript";
-        if (extension.equals("auto")) return "录制脚本（需要 Root）";
-        if (extension.equals("xml")) return "XML 布局";
-        return extension.isEmpty() ? "文件" : extension.toUpperCase(Locale.ROOT);
-    }
-
     static String size(long bytes) {
         if (bytes < 1024) return bytes + " B";
         if (bytes < 1024 * 1024) return String.format(Locale.ROOT, "%.1f KB", bytes / 1024d);
         return String.format(Locale.ROOT, "%.1f MB", bytes / 1024d / 1024d);
     }
 
-    static String description(String name, boolean directory, long bytes, String date) {
-        if (directory) return date.isEmpty() ? "文件夹" : "更新于 " + date;
-        return type(name) + " · " + size(bytes) + (date.isEmpty() ? "" : " · " + date);
+    static String description(boolean directory, boolean project, long bytes) {
+        if (directory) return project ? "项目" : "文件夹";
+        return size(bytes);
+    }
+
+    static DateFormat modifiedDateFormat(Locale locale) {
+        return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", locale);
+    }
+
+    static String modifiedDate(long timeMillis, DateFormat formatter) {
+        return timeMillis > 0 ? formatter.format(new Date(timeMillis)) : "";
     }
 
     static Icon icon(String name, boolean directory, boolean project) {

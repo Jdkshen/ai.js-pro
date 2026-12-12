@@ -42,8 +42,8 @@ object VdHost {
             ComponentName(GlobalAppContext.get(), VdVirtualDisplayService::class.java.name)
         )// version 必须随服务实现一起 bump：Shizuku 按 version 判断是否复用旧 UserService 进程，
         // 不改版本号时新 APK 的类不会被加载（实测：改了代码但一条日志都没有）。
-        // 18 = 有序触摸、CANCEL、Surface租约及资源释放；必须与当前 AIDL 服务一起升级。
-        .processNameSuffix("vd").debuggable(false).version(18)
+        // 20 adds source-bound screenshot receipts and structured export.
+        .processNameSuffix("vd").debuggable(false).version(20)
     }
 
     private fun shizukuReady(): String? {
@@ -127,14 +127,17 @@ object VdHost {
         addProperty("ok", false); addProperty("error", message); addProperty("err", message)
     }
 
+    private fun stringResult(value: String): JsonObject {
+        val failed = value.startsWith("ERR") || value == "no-frame"
+        return JsonObject().apply {
+            addProperty("ok", !failed); addProperty("result", value)
+            if (failed) { addProperty("error", value); addProperty("err", value) }
+        }
+    }
+
     private fun invoke(op: String, target: IVdVirtualDisplay, block: (IVdVirtualDisplay) -> String): JsonObject {
         return try {
-            val value = block(target)
-            val failed = value.startsWith("ERR") || value == "no-frame"
-            JsonObject().apply {
-                addProperty("ok", !failed); addProperty("result", value)
-                if (failed) { addProperty("error", value); addProperty("err", value) }
-            }
+            stringResult(block(target))
         } catch (error: Throwable) {
             if (!target.asBinder().isBinderAlive && service === target) service = null
             failure("VD_${op}_FAILED：${error.javaClass.simpleName}: ${error.message ?: ""}")
@@ -167,11 +170,40 @@ object VdHost {
             failure("VD_STOP_INTERRUPTED")
         }
     }
-    fun grab(): JsonObject = withFreshPreview { run("GRAB") { it.grab() } }
+    fun grab(includeFrame: Boolean = false): JsonObject = exportJpeg("", includeFrame)
 
-    private fun withFreshPreview(read: () -> JsonObject): JsonObject {
-        val problem = VdPipActivity.refreshSnapshot()
-        return if (problem == null) read() else failure(problem)
+    private fun exportJpeg(path: String, includeFrame: Boolean): JsonObject {
+        if (Looper.myLooper() == Looper.getMainLooper()) return failure("VD_FRAME_MAIN_THREAD_WAIT")
+        val target = try {
+            ensureBound()?.let { return failure(it) }
+            service ?: return failure("VD_SERVICE_NOT_READY")
+        } catch (error: Exception) {
+            return failure("VD_FRAME_EXPORT_FAILED：" + error.javaClass.simpleName)
+        }
+        val refreshed = VdPipActivity.refreshSnapshot()
+        refreshed?.error?.let { return failure(it) }
+        val receipt = refreshed?.frame
+        return try {
+            val exported = target.exportJpeg(path, receipt?.epoch.orEmpty(), receipt?.sequence ?: 0L)
+                ?: return failure("VD_FRAME_EXPORT_FAILED")
+            val result = stringResult(exported.getString("result") ?: return failure("VD_FRAME_EXPORT_FAILED"))
+            if (includeFrame && result.get("ok").asBoolean) {
+                val fields = exported.getBundle("frame") ?: return failure("VD_FRAME_METADATA_UNAVAILABLE")
+                val frame = JsonObject()
+                for (key in fields.keySet()) {
+                    when (val value = fields.get(key)) {
+                        is String -> frame.addProperty(key, value)
+                        is Number -> frame.addProperty(key, value)
+                        is Boolean -> frame.addProperty(key, value)
+                    }
+                }
+                result.add("frame", frame)
+            }
+            result
+        } catch (error: Exception) {
+            if (!target.asBinder().isBinderAlive && service === target) service = null
+            failure("VD_FRAME_EXPORT_FAILED：" + error.javaClass.simpleName)
+        }
     }
 
     /**
@@ -243,8 +275,8 @@ object VdHost {
     /** Binder 直连的状态（不依赖 HTTP 端口）。 */
     fun statusBinder(): JsonObject = run("STATUS") { it.status() }
 
-    /** 把最近一帧 JPEG 落盘，返回 {ok, result:"OK <bytes> <path>"}。 */
-    fun saveJpeg(path: String): JsonObject = withFreshPreview { run("SAVE") { it.saveJpeg(path) } }
+    /** Save the selected frame, retaining the legacy result string and optional frame metadata. */
+    fun saveJpeg(path: String, includeFrame: Boolean = false): JsonObject = exportJpeg(path, includeFrame)
     fun tap(x: Int, y: Int): JsonObject = run("TAP") { it.tap(x, y) }
     fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, ms: Int): JsonObject =
         run("SWIPE") { it.swipe(x1, y1, x2, y2, ms) }
@@ -277,9 +309,16 @@ object VdHost {
     fun detachOwnedSurface(owner:String):JsonObject = existing("DETACH") { it.detachOwnedSurface(owner) }
     fun touchOwned(owner:String,action:Int,display:Int,x:Int,y:Int,time:Long):JsonObject =
         existing("TOUCH") { it.touchOwned(owner,action,display,x,y,time) }
-    fun pushOwnedJpeg(owner:String,jpeg:ByteArray):Boolean {
-        val target=service?.takeIf { it.asBinder().isBinderAlive } ?: return false
-        return runCatching { target.pushOwnedJpeg(owner,jpeg)=="OK" }.getOrDefault(false)
+    internal data class PublishedFrame(val epoch: String, val sequence: Long)
+
+    internal fun pushOwnedJpegFrame(owner: String, jpeg: ByteArray, observedUptimeMs: Long): PublishedFrame? {
+        val target = service?.takeIf { it.asBinder().isBinderAlive } ?: return null
+        return runCatching {
+            val receipt = target.pushOwnedJpegFrame(owner, jpeg, observedUptimeMs) ?: return null
+            val epoch = receipt.getString("epoch") ?: return null
+            val sequence = receipt.getLong("sequence")
+            if (sequence > 0) PublishedFrame(epoch, sequence) else null
+        }.getOrNull()
     }
 
     /** Legacy callers retain their API; Activity preview uses owner-scoped operations above. */

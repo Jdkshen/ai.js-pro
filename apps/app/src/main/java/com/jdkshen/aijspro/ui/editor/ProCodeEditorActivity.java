@@ -39,7 +39,6 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
-import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -429,22 +428,16 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
         mMainLayout.addView(mEditorContainer, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // Invisible shield over the editor while the log console is open: it consumes
-        // all touches so the code above cannot be edited/scrolled, but stays transparent
-        // like AI.js Pro (the editor strip above remains clearly visible).
+        // The editor preview acts as an outside tap target while the console is open.
         mEditorShield = new View(this);
-        mEditorShield.setBackgroundColor(Color.TRANSPARENT);
-        mEditorShield.setClickable(true);
         mEditorShield.setFocusable(true);
-        mEditorShield.setFocusableInTouchMode(true);
-        mEditorShield.setOnTouchListener((view, event) -> true);
+        mEditorShield.setContentDescription("收起日志面板");
+        mEditorShield.setOnClickListener(view -> hideLogPanel());
 
         mLogPanel = buildLogPanel();
         mLogPanel.setVisibility(View.GONE);
-        // AI.js Pro shows the log console in a large bottom panel (~45% of the screen).
-        int logPanelHeight = (int) (getResources().getDisplayMetrics().heightPixels * 0.45f);
         mMainLayout.addView(mLogPanel, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, logPanelHeight));
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         mShortcutBar = buildShortcutBar();
         mMainLayout.addView(mShortcutBar, new LinearLayout.LayoutParams(
@@ -456,6 +449,13 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
 
         addWorkspaceDrawer();
         setContentView(mDrawerLayout);
+        mMainLayout.addOnLayoutChangeListener((view, left, top, right, bottom,
+                                                oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (bottom - top != oldBottom - oldTop && mLogPanel.getVisibility() == View.VISIBLE
+                    && !mLogExpanded) {
+                updateLogPreviewHeight();
+            }
+        });
         mDrawerLayout.addOnLayoutChangeListener((view, left, top, right, bottom,
                                                   oldLeft, oldTop, oldRight, oldBottom) -> {
             int width = right - left;
@@ -475,13 +475,21 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.addView(menuTool(R.drawable.ic_pro_editor_file, "文件", v -> openWorkspaceDrawer()));
-        row.addView(menuTool(R.drawable.ic_pro_editor_edit, "编辑", v -> showEditMenu(v)));
+        View editTool = menuTool(R.drawable.ic_pro_editor_edit, "编辑", this::showEditMenu);
+        editTool.setOnLongClickListener(view -> {
+            AceCodeEditor editor = activeEditor();
+            if (editor == null) return false;
+            openEditorSearch(editor);
+            return true;
+        });
+        row.addView(editTool);
         row.addView(menuTool(R.drawable.ic_pro_editor_debug, "调试", v -> showDebugMenu(v)));
         row.addView(menuTool(R.drawable.ic_pro_editor_terminal, "终端", v -> openTerminal()));
         row.addView(menuTool(R.drawable.ic_pro_editor_more, "其他", v -> showOtherMenu(v)));
         View spacer = new View(this);
         row.addView(spacer, new LinearLayout.LayoutParams(0, dp(44), 1f));
         mLogTool = tool(R.drawable.ic_pro_editor_log, "日志", 32, v -> toggleLogPanel());
+        updateLogToolState(false);
         row.addView(mLogTool);
         mRunTool = (LinearLayout) tool(R.drawable.ic_pro_editor_play, "运行", 32,
                 v -> toggleCurrentExecution());
@@ -1821,7 +1829,7 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
             AceCodeEditor editor = activeEditor();
             if (editor == null) return;
             switch (which) {
-                case 0: showFindReplace(); break;
+                case 0: openEditorSearch(editor); break;
                 case 1: showJumpMenu(anchor); break;
                 case 2: showCopyMenu(anchor); break;
                 case 3: editor.cutSelection(); break;
@@ -1967,78 +1975,9 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
                 });
     }
 
-    private void showFindReplace() {
-        if (activeEditor() == null) return;
-        LinearLayout body = new LinearLayout(this);
-        body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(dp(18), dp(8), dp(18), dp(8));
-        EditText query = dialogInput("查找");
-        EditText replacement = dialogInput("替换");
-        CheckBox regex = new CheckBox(this);
-        regex.setText("正则表达式");
-        regex.setTextColor(mPalette.textPrimary);
-        CheckBox replaceMode = new CheckBox(this);
-        replaceMode.setText("替换");
-        replaceMode.setTextColor(mPalette.textPrimary);
-        CheckBox replaceAllMode = new CheckBox(this);
-        replaceAllMode.setText("全部替换");
-        replaceAllMode.setTextColor(mPalette.textPrimary);
-        replaceMode.setOnCheckedChangeListener((button, checked) -> {
-            if (checked) replaceAllMode.setChecked(false);
-        });
-        replaceAllMode.setOnCheckedChangeListener((button, checked) -> {
-            if (checked) replaceMode.setChecked(false);
-        });
-        body.addView(query);
-        body.addView(regex);
-        body.addView(replacement);
-        body.addView(replaceMode);
-        body.addView(replaceAllMode);
-        TextView note = text("正则语法与JavaScript中相同, 可使用$1~9代替被捕获的匹配",
-                11f, mPalette.textSecondary);
-        note.setPadding(0, dp(6), 0, dp(4));
-        body.addView(note);
-        AlertDialog dialog = darkDialog().setTitle("查找/替换")
-                .setView(body).setNegativeButton("取消", null)
-                .setPositiveButton("确定", (ignored, which) -> {
-                    String value = query.getText().toString();
-                    if (replaceAllMode.isChecked()) replaceAll(value,
-                            replacement.getText().toString(), regex.isChecked());
-                    else if (replaceMode.isChecked()) replaceOne(value,
-                            replacement.getText().toString(), regex.isChecked());
-                    else find(value, regex.isChecked(), 1);
-                }).create();
-        dialog.setOnShowListener(ignored -> query.requestFocus());
-        dialog.show();
-    }
-
-    private void find(String query, boolean regex, int direction) {
-        if (TextUtils.isEmpty(query) || activeEditor() == null) return;
-        try {
-            activeEditor().find(query, regex);
-            if (direction < 0) activeEditor().findPrev();
-        } catch (CodeEditor.CheckedPatternSyntaxException error) {
-            toast("正则表达式错误");
-        }
-    }
-
-    private void replaceOne(String query, String replacement, boolean regex) {
-        if (TextUtils.isEmpty(query) || activeEditor() == null) return;
-        try {
-            activeEditor().replace(query, replacement, regex);
-            activeEditor().replaceSelection();
-        } catch (CodeEditor.CheckedPatternSyntaxException error) {
-            toast("正则表达式错误");
-        }
-    }
-
-    private void replaceAll(String query, String replacement, boolean regex) {
-        if (TextUtils.isEmpty(query) || activeEditor() == null) return;
-        try {
-            activeEditor().replaceAll(query, replacement, regex);
-        } catch (CodeEditor.CheckedPatternSyntaxException error) {
-            toast("正则表达式错误");
-        }
+    private void openEditorSearch(AceCodeEditor editor) {
+        finishEditorSelectionActionMode();
+        editor.showSearch(false);
     }
 
     private void showJumpMenu(View anchor) {
@@ -2559,17 +2498,10 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
             return;
         }
         mLogExpanded = false;
-        LinearLayout.LayoutParams editorParams = (LinearLayout.LayoutParams) mEditorContainer.getLayoutParams();
-        editorParams.height = dp(135);
-        editorParams.weight = 0f;
-        mEditorContainer.setLayoutParams(editorParams);
-        LinearLayout.LayoutParams logParams = (LinearLayout.LayoutParams) mLogPanel.getLayoutParams();
-        logParams.height = 0;
-        logParams.weight = 1f;
-        mLogPanel.setLayoutParams(logParams);
+        updateLogPreviewHeight();
         mShortcutBar.setVisibility(View.GONE);
-        setToolSelected(mLogTool, true);
         mLogPanel.setVisibility(View.VISIBLE);
+        updateLogToolState(true);
         updateLogExpandAction();
         refreshLogHostState();
         // 隐藏期间只累积缓冲；打开时把待刷新行合并进来并一次性排版，原先在底部才贴底。
@@ -2577,13 +2509,26 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
             if (mUnifiedLogSnapshotPending) renderUnifiedLogSnapshot(mUnifiedLogFollowOnOpen);
             else flushUnifiedLogOnShow(mUnifiedLogFollowOnOpen);
         }
-        // While the log console is open, block all interaction with the editor above
-        // (like AI.js Pro): a translucent shield consumes touches over the editor area.
         if (mEditorShield.getParent() == null && mEditorContainer != null) {
             mEditorContainer.addView(mEditorShield, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
         setTabBarEnabled(false);
+    }
+
+    private void updateLogPreviewHeight() {
+        int workspaceHeight = mMainLayout.getHeight();
+        int fixedHeight = mToolRow.getHeight() + mTabRow.getHeight();
+        if (mDebugBar.getVisibility() == View.VISIBLE) fixedHeight += dp(42);
+        if (mFunctionsPanel.getVisibility() == View.VISIBLE) fixedHeight += dp(220);
+        // Preserve room for log controls and output in landscape and when the IME reduces the viewport.
+        int previewHeight = workspaceHeight == 0 ? dp(135)
+                : Math.min(dp(135), Math.max(0, workspaceHeight - fixedHeight - dp(112)));
+        LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) mEditorContainer.getLayoutParams();
+        if (params.height == previewHeight && params.weight == 0f) return;
+        params.height = previewHeight;
+        params.weight = 0f;
+        mEditorContainer.setLayoutParams(params);
     }
 
     private void hideLogPanel() {
@@ -2600,7 +2545,14 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
         mEditorContainer.setLayoutParams(editorParams);
         mEditorContainer.setVisibility(View.VISIBLE);
         mShortcutBar.setVisibility(View.VISIBLE);
-        setToolSelected(mLogTool, false);
+        updateLogToolState(false);
+    }
+
+    private void updateLogToolState(boolean showing) {
+        setToolSelected(mLogTool, showing);
+        mLogTool.setSelected(showing);
+        mLogTool.setTooltipText(showing ? "收起日志" : "打开日志");
+        ViewCompat.setStateDescription(mLogTool, showing ? "已展开" : "已收起");
     }
 
     private void setToolSelected(View tool, boolean selected) {
@@ -2620,13 +2572,7 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
         mLogExpanded = !mLogExpanded;
         updateLogExpandAction();
         mEditorContainer.setVisibility(mLogExpanded ? View.GONE : View.VISIBLE);
-        if (!mLogExpanded) {
-            LinearLayout.LayoutParams editorParams =
-                    (LinearLayout.LayoutParams) mEditorContainer.getLayoutParams();
-            editorParams.height = dp(135);
-            editorParams.weight = 0f;
-            mEditorContainer.setLayoutParams(editorParams);
-        }
+        if (!mLogExpanded) updateLogPreviewHeight();
         if (follow) scrollUnifiedLogToBottom();
     }
 
@@ -3171,7 +3117,8 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
             hideLogPanel();
             return true;
         }
-        return false;
+        AceCodeEditor editor = activeEditor();
+        return editor != null && editor.closeSearch();
     }
 
     private void handleBackPressed() {

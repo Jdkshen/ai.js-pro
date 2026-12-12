@@ -4,19 +4,23 @@ import com.stardust.autojs.core.opencv.OpenCVHelper;
 import com.stardust.util.Nath;
 
 import org.opencv.core.Core;
+import org.opencv.core.CvType;
 
 import com.stardust.autojs.core.opencv.Mat;
 
 import org.opencv.core.Point;
+import org.opencv.core.Range;
 import org.opencv.core.Rect;
 import org.opencv.core.Scalar;
 import org.opencv.core.Size;
 import org.opencv.imgproc.Imgproc;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Objects;
 
 
 /**
@@ -45,6 +49,124 @@ public class TemplateMatching {
 
     public static final int MAX_LEVEL_AUTO = -1;
     public static final int MATCHING_METHOD_DEFAULT = Imgproc.TM_CCOEFF_NORMED;
+
+    public static List<Match> matchImages(ImageWrapper image, ImageWrapper template, Rect region,
+                                         float weakThreshold, float strictThreshold, int maxLevel,
+                                         int limit, boolean useTransparentMask) {
+        // Resolve an independent template before acquiring the source lease. Different
+        // callers may use the same two wrappers in opposite roles.
+        boolean sameImage = image == template;
+        Mat templateMat = sameImage ? null : retainTemplate(template);
+        try {
+            return image.withMatchingMat(imageMat -> {
+                Mat source = region == null ? imageMat : new Mat(imageMat, region);
+                try {
+                    FrameMatches cache = !sameImage && limit == 1 ? image.frameMatchCache() : null;
+                    if (cache != null && FrameMatches.canReuse(templateMat)) {
+                        return cache.match(source, templateMat, region, weakThreshold,
+                                strictThreshold, maxLevel, useTransparentMask);
+                    }
+                    return fastTemplateMatching(source, sameImage ? imageMat : templateMat,
+                            MATCHING_METHOD_DEFAULT, weakThreshold, strictThreshold, maxLevel, limit,
+                            useTransparentMask);
+                } finally {
+                    if (source != imageMat) OpenCVHelper.release(source);
+                }
+            });
+        } finally {
+            OpenCVHelper.release(templateMat);
+        }
+    }
+
+    private static Mat retainTemplate(ImageWrapper template) {
+        synchronized (template) {
+            return new Mat(template.getMat(), Range.all());
+        }
+    }
+
+    /** Per borrowed frame. Callers hold the source wrapper and frame lease while matching. */
+    static final class FrameMatches {
+        private static final int MAX_TEMPLATE_BYTES = 64 * 1024;
+        private final Entry[] entries = new Entry[4];
+        private byte[] pixels;
+        private int nextEntry;
+
+        static boolean canReuse(Mat template) {
+            return template.dims() == 2 && template.depth() == CvType.CV_8U
+                    && template.isContinuous() && !template.isSubmatrix() && !template.empty()
+                    && template.total() <= MAX_TEMPLATE_BYTES / template.channels();
+        }
+
+        List<Match> match(Mat source, Mat template, Rect region, float weakThreshold,
+                          float strictThreshold, int level, boolean useMask) {
+            int bytes = (int) template.total() * template.channels();
+            if (pixels == null || pixels.length != bytes) {
+                pixels = new byte[bytes];
+            }
+            if (template.get(0, 0, pixels) != bytes) {
+                return fastTemplateMatching(source, template, MATCHING_METHOD_DEFAULT,
+                        weakThreshold, strictThreshold, level, 1, useMask);
+            }
+            int rows = template.rows();
+            int cols = template.cols();
+            int type = template.type();
+            for (Entry entry : entries) {
+                if (entry != null && rows == entry.rows && cols == entry.cols && type == entry.type
+                        && Objects.equals(region, entry.region) && level == entry.level
+                        && useMask == entry.useMask && Float.compare(weakThreshold, entry.weak) == 0
+                        && Float.compare(strictThreshold, entry.strict) == 0
+                        && Arrays.equals(pixels, entry.pixels)) {
+                    List<Match> result = new ArrayList<>(1);
+                    if (entry.best != null) result.add(copy(entry.best));
+                    return result;
+                }
+            }
+
+            // Match exactly the bytes used for the lookup, even if a client edits its Mat.
+            Mat snapshot = new Mat(rows, cols, type);
+            try {
+                if (snapshot.put(0, 0, pixels) != bytes) {
+                    return fastTemplateMatching(source, template, MATCHING_METHOD_DEFAULT,
+                            weakThreshold, strictThreshold, level, 1, useMask);
+                }
+                List<Match> result = fastTemplateMatching(source, snapshot, MATCHING_METHOD_DEFAULT,
+                        weakThreshold, strictThreshold, level, 1, useMask);
+                entries[nextEntry] = new Entry(rows, cols, type, region, weakThreshold,
+                        strictThreshold, level, useMask, pixels, result);
+                nextEntry = (nextEntry + 1) % entries.length;
+                return result;
+            } finally {
+                OpenCVHelper.release(snapshot);
+            }
+        }
+
+        private static Match copy(Match match) {
+            return new Match(new Point(match.point.x, match.point.y), match.similarity);
+        }
+
+        private static final class Entry {
+            final int rows, cols, type, level;
+            final float weak, strict;
+            final Rect region;
+            final boolean useMask;
+            final byte[] pixels;
+            final Match best;
+
+            Entry(int rows, int cols, int type, Rect region, float weak, float strict, int level,
+                  boolean useMask, byte[] pixels, List<Match> result) {
+                this.rows = rows;
+                this.cols = cols;
+                this.type = type;
+                this.region = region == null ? null : region.clone();
+                this.weak = weak;
+                this.strict = strict;
+                this.level = level;
+                this.useMask = useMask;
+                this.pixels = pixels.clone();
+                best = result.isEmpty() ? null : copy(result.get(0));
+            }
+        }
+    }
 
     public static Point fastTemplateMatching(Mat img, Mat template, int matchMethod, float weakThreshold, float strictThreshold, int maxLevel) {
         List<Match> result = fastTemplateMatching(img, template, matchMethod, weakThreshold, strictThreshold, maxLevel, 1);

@@ -216,35 +216,43 @@ class _GlassNavigationState extends State<GlassNavigation> {
                 onHorizontalDragEnd: !widget.enabled ? null : (_) => finish(),
                 onHorizontalDragCancel: !widget.enabled ? null : finish,
                 child: SizedBox(
-                    height: height,
+                  height: height,
+                  // Clip the opaque texture backing as well as the painted lens.
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(radius),
                     child: Stack(fit: StackFit.expand, children: <Widget>[
                       RepaintBoundary(
-                          key: materialKey,
-                          child: ColoredBox(
-                              color: GlassBackground.colourFor(dark),
-                              child: const GlassSurface(
-                                  radius: radius,
-                                  padding: EdgeInsets.zero,
-                                  child: SizedBox.expand()))),
+                        key: materialKey,
+                        child: ColoredBox(
+                          color: GlassBackground.colourFor(dark),
+                          child: const GlassSurface(
+                            radius: radius,
+                            padding: EdgeInsets.zero,
+                            child: SizedBox.expand(),
+                          ),
+                        ),
+                      ),
                       IgnorePointer(
-                          child: AnimatedBuilder(
-                              animation: widget.controller,
-                              builder: (context, _) => CustomPaint(
-                                  painter: _GlassNavigationPainter(
-                                      page: page(),
-                                      dark: dark,
-                                      rtl: rtl,
-                                      enabled: widget.enabled,
-                                      icons: widget.icons,
-                                      inactive: theme.colorScheme.onSurfaceVariant,
-                                      material: source,
-                                      program: shader)))),
-                      Material(
-                          type: MaterialType.transparency,
-                          borderRadius: BorderRadius.circular(radius),
-                          clipBehavior: Clip.antiAlias,
-                          child: tabs()),
-                    ]))));
+                        child: AnimatedBuilder(
+                          animation: widget.controller,
+                          builder: (context, _) => CustomPaint(
+                            painter: _GlassNavigationPainter(
+                              page: page(),
+                              dark: dark,
+                              rtl: rtl,
+                              enabled: widget.enabled,
+                              icons: widget.icons,
+                              inactive: theme.colorScheme.onSurfaceVariant,
+                              material: source,
+                              program: shader,
+                            ),
+                          ),
+                        ),
+                      ),
+                      Material(type: MaterialType.transparency, child: tabs()),
+                    ]),
+                  ),
+                )));
       });
 }
 

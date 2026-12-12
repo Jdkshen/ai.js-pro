@@ -73,6 +73,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
   bool displaySplash = true, hideLogs = false, logBridge = false, stableMode = false;
   bool loading = false, saving = false, submitting = false, actionBusy = false;
   bool statusBusy = false, leaving = false, appActive = true;
+  bool editingConfiguration = false;
   List<String> abis = List<String>.from(allAbis);
   Set<String> permissions = <String>{};
   Set<String> startupPermissions = <String>{};
@@ -91,10 +92,12 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
   Timer? timer;
   bool get busy => loading || saving || submitting || actionBusy;
   bool get running => job?['status'] == 'running';
+  bool get nativeProject => loaded?['projectKind'] == 'android';
   String get projectPath => loaded?['path']?.toString() ?? widget.path;
   String get revision => loaded?['revision']?.toString() ?? '';
   bool get dirty =>
       loaded != null &&
+      !nativeProject &&
       (jsonEncode(values()) != jsonEncode(baseline) || signingPatch() != null);
 
   /// null when the stored list is not one of the supported combinations.
@@ -199,9 +202,6 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
       controller.addListener(changed);
     }
     load();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) pollStatus();
-    });
   }
 
   void changed() {
@@ -244,12 +244,23 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
 
   void acceptLoaded(dynamic value) {
     if (value is! Map ||
-        value['config'] is! Map ||
         value['revision'] is! String ||
         (value['revision'] as String).isEmpty) {
       throw StateError('项目接口未返回有效配置和版本，请重新读取');
     }
     final next = Map<String, dynamic>.from(value);
+    if (next['projectKind'] == 'android') {
+      setState(() {
+        loaded = next;
+        editingConfiguration = false;
+        nativeBridge = null;
+        error = null;
+      });
+      return;
+    }
+    if (next['config'] is! Map) {
+      throw StateError('项目接口未返回有效配置，请重新读取');
+    }
     final config = Map<String, dynamic>.from(next['config'] as Map);
     final launch = config['launchConfig'] is Map
         ? config['launchConfig'] as Map
@@ -353,7 +364,10 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
       if (mounted && token == loadToken)
         setState(() => error = failure.toString());
     } finally {
-      if (mounted && token == loadToken) setState(() => loading = false);
+      if (mounted && token == loadToken) {
+        setState(() => loading = false);
+        pollStatus();
+      }
     }
   }
 
@@ -415,8 +429,8 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
     return result;
   }
 
-  Future<bool> save({bool notify = true}) async {
-    if (loading || saving || loaded == null || running) return false;
+  Future<bool> save() async {
+    if (loading || saving || loaded == null || running || nativeProject) return false;
     if (!(form.currentState?.validate() ?? false)) {
       setState(() => expandedSections.addAll(configurationSections));
       return false;
@@ -437,7 +451,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
       });
       if (!mounted) return false;
       acceptLoaded(value);
-      if (notify) message(context, '项目配置已保存');
+      message(context, '项目配置已保存');
       return true;
     } catch (failure) {
       if (mounted) setState(() => error = '保存配置失败：$failure');
@@ -458,13 +472,13 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
     if (value is! Map ||
         value['id'] == null ||
         !['running', 'success', 'failed'].contains(value['status'])) {
-      throw StateError('打包接口未返回有效任务状态');
+      throw StateError('编译接口未返回有效任务状态');
     }
     final next = Map<String, dynamic>.from(value);
     final expected = projectPath.replaceFirst(RegExp(r'/+$'), '');
     if (next['projectPath']?.toString().replaceFirst(RegExp(r'/+$'), '') !=
         expected) {
-      throw StateError('打包状态属于其他项目，已忽略');
+      throw StateError('编译状态属于其他项目，已忽略');
     }
     setState(() {
       job = next;
@@ -473,7 +487,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
   }
 
   Future<void> pollStatus() async {
-    if (!foreground || statusBusy || submitting) return;
+    if (!foreground || loaded == null || statusBusy || submitting) return;
     final generation = jobGeneration;
     final id = job?['id'];
     statusBusy = true;
@@ -484,7 +498,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
       acceptJob(value);
     } catch (failure) {
       if (mounted && generation == jobGeneration)
-        setState(() => statusError = '读取打包状态失败：$failure');
+        setState(() => statusError = '读取编译状态失败：$failure');
     } finally {
       statusBusy = false;
       if (mounted) armPolling();
@@ -498,18 +512,20 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
       error = null;
     });
     try {
-      if (!await save(notify: false) || !mounted) return;
       jobGeneration++;
-      final value = await LocalBridge.call(
-          'projectBuild', {'path': projectPath, 'revision': revision});
+      final value = await LocalBridge.call('projectBuild', {
+        'path': projectPath,
+        'revision': revision,
+        'compileSource': true,
+      });
       if (!mounted) return;
-      if (value == null) throw StateError('没有返回打包任务');
+      if (value == null) throw StateError('没有返回编译任务');
       acceptJob(value);
-      if (running) message(context, '打包已在本机后台开始，离开页面后仍会继续');
+      if (running) message(context, '编译已在后台开始，离开页面后仍会继续');
     } catch (failure) {
       if (mounted)
         setState(() {
-          error = '启动打包失败：$failure';
+          error = '启动编译失败：$failure';
           statusError = '提交未确认，可刷新本机任务状态核对';
         });
     } finally {
@@ -533,7 +549,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
           builder: (dialog) => AlertDialog(
                   title: const Text('保存项目配置？'),
                   content: Text(
-                      '本页还有未保存的修改。${running ? '\n打包正在后台继续，完成前不能保存配置。离开页面不会停止打包。' : ''}'),
+                      '本页还有未保存的修改。${running ? '\n编译正在后台继续，完成前不能保存配置。离开页面不会停止编译。' : ''}'),
                   actions: [
                     TextButton(
                         onPressed: () => Navigator.pop(dialog, 0),
@@ -547,10 +563,21 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                         child: const Text('保存'))
                   ]));
       if (!mounted) return false;
-      return choice == 1 || (choice == 2 && await save());
+      if (choice == 1) {
+        acceptLoaded(loaded);
+        return true;
+      }
+      return choice == 2 && await save();
     } finally {
       leaving = false;
     }
+  }
+
+  Future<bool> back() async {
+    if (!await leave() || !mounted) return false;
+    if (!editingConfiguration) return true;
+    setState(() => editingConfiguration = false);
+    return false;
   }
 
   Future<void> clearSigningPassword() async {
@@ -940,10 +967,11 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
             key: ValueKey('project-feature-$key'),
             value: choice,
             isExpanded: true,
-            decoration: InputDecoration(
-                labelText: label,
-                border: const OutlineInputBorder(),
-                isDense: true),
+            borderRadius:
+                const BorderRadius.all(Radius.circular(GlassStyle.panelRadius)),
+            dropdownColor: GlassStyle.panelColor(
+                Theme.of(context).brightness == Brightness.dark),
+            decoration: InputDecoration(labelText: label, isDense: true),
             items: [
               const DropdownMenuItem(
                   value: '__default', child: Text('沿用模板默认设置')),
@@ -1080,7 +1108,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
       '应用信息': Icons.apps_rounded, '脚本和加密': Icons.code_rounded,
       '运行库与资源': Icons.inventory_2_outlined, '打包优化': Icons.tune_rounded,
       '架构与权限': Icons.admin_panel_settings_outlined, '应用签名': Icons.key_outlined,
-      '启动界面': Icons.phone_android_outlined, '本地打包': Icons.android_rounded
+      '启动界面': Icons.phone_android_outlined, '本地编译': Icons.android_rounded
     };
     final subtitles = {
       '脚本和加密': '入口、加密等级与应用图标',
@@ -1125,10 +1153,18 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
 
   Widget projectOverview() {
     final scheme = Theme.of(context).colorScheme;
-    final name = fields['name']!.text.trim();
+    final name = nativeProject
+        ? (loaded?['name']?.toString().trim() ?? '')
+        : fields['name']!.text.trim();
     final segments = File(projectPath).uri.pathSegments.where((s) => s.isNotEmpty).toList();
-    final title = name.isNotEmpty ? name : segments.isEmpty ? '脚本项目' : segments.last;
-    final engine = const {'node': 'Node.js', 'nodejs': 'Node.js', 'quickjs': 'QuickJS', 'rhino': 'Rhino'}[loaded?['engine']] ?? '脚本项目';
+    final title = name.isNotEmpty ? name : segments.isEmpty ? '工程' : segments.last;
+    final kind = nativeProject
+        ? switch (loaded?['nativeBuildKind']) {
+            'gradle' => 'Android Gradle 工程',
+            'java' => 'Android Java 工程',
+            _ => 'Android 工程',
+          }
+        : const {'node': 'Node.js', 'nodejs': 'Node.js', 'quickjs': 'QuickJS', 'rhino': 'Rhino'}[loaded?['engine']] ?? '脚本项目';
     return Container(
         margin: const EdgeInsets.only(bottom: 20),
         padding: const EdgeInsets.all(18),
@@ -1146,9 +1182,9 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                   style: TextStyle(fontSize: 20, height: 1.25, fontWeight: FontWeight.w600, color: scheme.onSurface)),
               const SizedBox(height: 8),
               Wrap(spacing: 6, runSpacing: 6, children: [
-                WorkspaceTag(engine),
-                if (fields['versionName']!.text.isNotEmpty) WorkspaceTag('v${fields['versionName']!.text}'),
-                WorkspaceTag(loaded == null ? '未读取' : dirty ? '未保存' : '已保存')
+                WorkspaceTag(kind),
+                if (!nativeProject && fields['versionName']!.text.isNotEmpty)
+                  WorkspaceTag('v${fields['versionName']!.text}'),
               ])
             ]))
           ]),
@@ -1172,17 +1208,23 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
 
   String stageLabel(String raw) {
     const names = {
-      'starting': '准备打包',
+      'starting': '准备编译',
       'prepare': '准备项目',
+      'check': '检查源码',
+      'compile': '编译源码',
       'copy': '复制文件',
       'copy_project': '复制项目',
       'encrypt': '加密脚本',
       'package': '生成 APK',
+      'zip': '压缩 APK',
       'sign': '签名',
-      'complete': '完成'
+      'verify': '校验 APK',
+      'clean': '清理工作目录',
+      'complete': '完成',
+      'success': '完成',
+      'error': '失败',
     };
-    final name = names[raw];
-    return name == null ? raw : '$name · $raw';
+    return names[raw] ?? raw;
   }
 
   bool get validArtifact =>
@@ -1247,7 +1289,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
         .map((entry) => entry.toString())
         .toList();
     final status = current?['status'];
-    return card('本地打包', [
+    return card('本地编译', [
       if (statusError != null)
         Text(statusError!,
             style: TextStyle(color: Theme.of(context).colorScheme.error)),
@@ -1272,10 +1314,10 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
           Expanded(
               child: Text(
                   status == 'running'
-                      ? '正在打包'
+                      ? '正在编译'
                       : status == 'success'
                           ? 'APK 已生成'
-                          : '打包失败',
+                          : '编译失败',
                   style: const TextStyle(fontSize: 16)))
         ]),
         if ((current['stage']?.toString() ?? '').isNotEmpty)
@@ -1286,13 +1328,13 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
         if (running)
           const Padding(
               padding: EdgeInsets.only(top: 8),
-              child: Text('打包在本机后台执行，离开页面后仍会继续。返回本页可查看结果；当前作业使用启动时的配置。',
+              child: Text('编译在后台执行，离开页面后仍会继续。返回本页可查看结果。',
                   style: TextStyle(fontSize: 12, height: 1.5))),
         if (status == 'failed')
           Padding(
               padding: const EdgeInsets.only(top: 8),
               child: SelectableText(
-                  current['error']?.toString() ?? '打包失败，查看下方日志了解原因')),
+                  current['error']?.toString() ?? '编译失败，请查看日志。')),
         if (status == 'success' && !validArtifact)
           const Padding(
               padding: EdgeInsets.only(top: 8),
@@ -1303,7 +1345,14 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
               style: const TextStyle(fontSize: 12)),
           const SizedBox(height: 6),
           Text(
-              '${current['size']} 字节 · ${current['packageName']} · 版本号 ${current['versionCode']} · 加密等级 ${current['encryptLevel']}',
+              [
+                '${current['size']} 字节',
+                if (current['packageName']?.toString().isNotEmpty == true)
+                  current['packageName'].toString(),
+                if (current['versionCode'] != null) '版本号 ${current['versionCode']}',
+                if (!nativeProject && current['encryptLevel'] != null)
+                  '加密等级 ${current['encryptLevel']}',
+              ].join(' · '),
               style: const TextStyle(fontSize: 12)),
           if (current['abis'] is List && (current['abis'] as List).isNotEmpty)
             Padding(
@@ -1401,7 +1450,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
         ExpansionTile(
             key: ValueKey('project-events-${current['id']}'),
             tilePadding: EdgeInsets.zero,
-            title: Text('打包日志（${events.length}）',
+            title: Text('编译日志（${events.length}）',
                 style: const TextStyle(fontSize: 14)),
             children: [
               Align(
@@ -1420,7 +1469,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
           child: TextButton.icon(
               onPressed: statusBusy || submitting ? null : pollStatus,
               icon: const Icon(Icons.refresh, size: 18),
-              label: const Text('刷新打包状态')))
+              label: const Text('刷新编译状态')))
     ]);
   }
 
@@ -1468,10 +1517,12 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
               isExpanded: true,
               key: const ValueKey('project-encryptLevel'),
               value: [0, 1, 2, 3].contains(encryptLevel) ? encryptLevel : null,
+              borderRadius: const BorderRadius.all(
+                  Radius.circular(GlassStyle.panelRadius)),
+              dropdownColor: GlassStyle.panelColor(
+                  Theme.of(context).brightness == Brightness.dark),
               decoration: const InputDecoration(
-                  labelText: '脚本加密等级',
-                  border: OutlineInputBorder(),
-                  isDense: true),
+                  labelText: '脚本加密等级', isDense: true),
               items: [0, 1, 2, 3]
                   .map((level) => DropdownMenuItem<int>(
                       value: level,
@@ -1622,10 +1673,12 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
               isExpanded: true,
               key: const ValueKey('project-abi'),
               value: abiChoice,
+              borderRadius: const BorderRadius.all(
+                  Radius.circular(GlassStyle.panelRadius)),
+              dropdownColor: GlassStyle.panelColor(
+                  Theme.of(context).brightness == Brightness.dark),
               decoration: const InputDecoration(
-                  labelText: 'ABI 架构',
-                  border: OutlineInputBorder(),
-                  isDense: true),
+                  labelText: 'ABI 架构', isDense: true),
               items: abiLabels.entries
                   .map((entry) => DropdownMenuItem<String>(
                       value: entry.key,
@@ -1846,102 +1899,123 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
         ])
       ]));
 
+  Widget buildFooter() {
+    final label = editingConfiguration
+        ? (saving ? '正在保存…' : '保存配置')
+        : switch ((submitting, running, job?['status'])) {
+            (true, _, _) => '正在提交…',
+            (_, true, _) => '正在编译…',
+            (_, _, 'failed') => '重新编译',
+            _ => '编译 APK',
+          };
+    return SafeArea(
+      top: false,
+      child: GlassSurface(
+        radius: 0,
+        blur: false,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        child: SizedBox(
+          width: double.infinity,
+          child: ElevatedButton.icon(
+            icon: Icon(editingConfiguration ? Icons.save_outlined : Icons.android_rounded, size: 19),
+            style: ElevatedButton.styleFrom(
+              elevation: 0,
+              minimumSize: const Size(0, 48),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13)),
+            ),
+            onPressed: busy || running ? null : (editingConfiguration ? save : buildProject),
+            label: Text(label),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
-  Widget build(BuildContext context) => GlassBackground(
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final toolsNote = loaded?['buildToolsNote']?.toString().trim() ?? '';
+    return GlassBackground(
       child: WillPopScope(
-          onWillPop: leave,
-          child: Scaffold(
-              backgroundColor: Theme.of(context).colorScheme.surfaceContainerLowest,
-              appBar: AppBar(
-                  foregroundColor: Theme.of(context).colorScheme.onSurface,
-                  systemOverlayStyle: utilitySystemBars(context),
-                  leading: BackButton(onPressed: () async {
-                    if (await leave() && mounted) Navigator.pop(context);
-                  }),
-                  title: const Text('项目配置与打包', style: TextStyle(fontSize: 18)),
-                  actions: [
-                    ActionIcon(
-                        tooltip: '重新读取配置',
-                        onPressed: busy ? null : reload,
-                        icon: const Icon(Icons.refresh))
-                  ]),
-              body: loaded == null && loading
-                  ? const Center(child: CircularProgressIndicator())
-                  : Align(alignment: Alignment.topCenter,
-                      child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 760),
-                          child: ListView(padding: const EdgeInsets.fromLTRB(16, 8, 16, 24), children: [
-                      if (nativeBridge?['detected'] == true)
-                        card('第三方 native 库提示', [
-                          Text(
-                              nativeBridge?['message']?.toString() ??
-                                  '检测到第三方 native 库，打包产物可能需 :script 运行时支持。',
+        onWillPop: back,
+        child: Scaffold(
+          backgroundColor: scheme.surfaceContainerLowest,
+          appBar: AppBar(
+            foregroundColor: scheme.onSurface,
+            systemOverlayStyle: utilitySystemBars(context),
+            leading: BackButton(onPressed: () async {
+              if (await back() && context.mounted) Navigator.pop(context);
+            }),
+            title: Text(editingConfiguration ? '项目配置' : '项目编译', style: const TextStyle(fontSize: 18)),
+            actions: [
+              ActionIcon(tooltip: '重新读取工程', onPressed: busy ? null : reload, icon: const Icon(Icons.refresh)),
+            ],
+          ),
+          body: loaded == null && loading
+              ? const Center(child: CircularProgressIndicator())
+              : Align(
+                  alignment: Alignment.topCenter,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 760),
+                    child: ListView(
+                      key: PageStorageKey(editingConfiguration ? 'project-configuration' : 'project-compile'),
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+                      children: [
+                        if (loaded != null && !editingConfiguration) projectOverview(),
+                        if (nativeBridge?['detected'] == true)
+                          card('第三方 native 库提示', [
+                            Text(
+                              nativeBridge?['message']?.toString() ?? '检测到第三方 native 库，打包产物可能需 :script 运行时支持。',
                               key: const ValueKey('project-native-bridge'),
-                              style: TextStyle(
-                                  color: Theme.of(context).colorScheme.error)),
-                          const SizedBox(height: 8),
-                        ]),
-                      projectOverview(),
-                      if (error != null)
-                        card('操作未完成', [
-                          SelectableText(error!,
-                              key: const ValueKey('project-error'),
-                              style: TextStyle(
-                                  color: Theme.of(context).colorScheme.error)),
-                          const SizedBox(height: 8),
-                          const Text('草稿会保留。若配置已被其他编辑器修改，请先核对，再确认重新读取。',
-                              style: TextStyle(fontSize: 12)),
-                          Align(
+                              style: TextStyle(color: scheme.error),
+                            ),
+                            const SizedBox(height: 8),
+                          ]),
+                        if (error != null)
+                          card('操作未完成', [
+                            SelectableText(error!, key: const ValueKey('project-error'), style: TextStyle(color: scheme.error)),
+                            if (editingConfiguration) ...[
+                              const SizedBox(height: 8),
+                              const Text('草稿会保留。若配置已被其他编辑器修改，请先核对，再确认重新读取。', style: TextStyle(fontSize: 12)),
+                            ],
+                            Align(
                               alignment: Alignment.centerLeft,
-                              child: TextButton(
-                                  onPressed: busy ? null : reload,
-                                  child: const Text('重新读取配置')))
-                        ]),
-                      buildStatus(),
-                      if (loaded != null) configuration(),
-                      if (loading) const LinearProgressIndicator()
-                    ]))),
-              bottomNavigationBar: loaded == null
-                  ? null
-                  : SafeArea(
-                      top: false,
-                      child: GlassSurface(
-                          radius: 0,
-                          blur: false,
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 16, vertical: 12),
-                          child:
-                              Column(mainAxisSize: MainAxisSize.min, children: [
-                            if (running)
-                              const Padding(
-                                  padding: EdgeInsets.only(bottom: 6),
-                                  child: Text('正在后台打包，结束后可保存配置或重新打包',
-                                      style: TextStyle(fontSize: 12))),
-                            Row(children: [
-                              Expanded(
-                                  child: OutlinedButton.icon(
-                                      icon: const Icon(Icons.save_outlined, size: 18),
-                                      style: OutlinedButton.styleFrom(
-                                          minimumSize: const Size(0, 48),
-                                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13))),
-                                      onPressed:
-                                          busy || running ? null : () => save(),
-                                      label: Text(saving && !submitting
-                                          ? '正在保存…'
-                                          : '保存配置'))),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                  child: ElevatedButton.icon(
-                                      icon: const Icon(Icons.android_rounded, size: 19),
-                                      style: ElevatedButton.styleFrom(
-                                          elevation: 0, minimumSize: const Size(0, 48),
-                                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13))),
-                                      onPressed:
-                                          busy || running ? null : buildProject,
-                                      label: Text(submitting
-                                          ? '正在提交…'
-                                          : job?['status'] == 'failed'
-                                              ? '保存并重试'
-                                              : '保存并打包')))
-                            ])
-                          ]))))));
+                              child: TextButton(onPressed: busy ? null : reload, child: const Text('重新读取工程')),
+                            ),
+                          ]),
+                        if (editingConfiguration)
+                          configuration()
+                        else ...[
+                          if (loaded != null && nativeProject)
+                            card('编译环境', [
+                              if (toolsNote.isNotEmpty) Text(toolsNote),
+                              TextButton.icon(
+                                onPressed: busy ? null : () => Navigator.of(context).push(
+                                  MaterialPageRoute<void>(builder: (_) => const AndroidToolchainPage()),
+                                ),
+                                icon: const Icon(Icons.construction_outlined, size: 18),
+                                label: const Text('管理工具链'),
+                              ),
+                            ]),
+                          if (loaded != null && !nativeProject)
+                            Align(
+                              alignment: Alignment.centerLeft,
+                              child: TextButton.icon(
+                                onPressed: busy ? null : () => setState(() => editingConfiguration = true),
+                                icon: const Icon(Icons.tune, size: 18),
+                                label: const Text('项目配置'),
+                              ),
+                            ),
+                          buildStatus(),
+                        ],
+                        if (loading) const LinearProgressIndicator(),
+                      ],
+                    ),
+                  ),
+                ),
+          bottomNavigationBar: loaded == null ? null : buildFooter(),
+        ),
+      ),
+    );
+  }
 }

@@ -418,6 +418,16 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
     );
   }
 
+  void selectAppearance(ThemeMode mode) {
+    try {
+      if (!ThemePreferenceScope.selectMode(context, mode)) {
+        widget.onTheme(mode == ThemeMode.dark);
+      }
+    } catch (error) {
+      message(context, error.toString());
+    }
+  }
+
   @override
   Widget build(BuildContext context) => GlassBackground(
       child: Scaffold(
@@ -432,6 +442,9 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                     onPressed: loading || updating != null ? null : load)
               ]),
           body: Column(children: [
+            if (loading && preferences == null && error == null)
+              const LinearProgressIndicator(
+                  minHeight: 2, semanticsLabel: '正在读取运行设置'),
             if (error != null)
               Padding(
                   padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
@@ -440,7 +453,8 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                         size: 18, color: Theme.of(context).colorScheme.error),
                     const SizedBox(width: 8),
                     Expanded(
-                        child: Text(error!,
+                        child: SelectableText(error!,
+                            maxLines: 3,
                             style: TextStyle(
                                 fontSize: 12,
                                 color: Theme.of(context).colorScheme.error))),
@@ -483,23 +497,21 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                           heading('外观'),
                           GlassSurface(
                               blur: false,
-                              padding: EdgeInsets.zero,
-                              child: SwitchListTile(
-                                  title: const Text('深色主题'),
-                                  secondary:
-                                      const Icon(Icons.dark_mode_outlined),
-                                  value: Theme.of(context).brightness ==
-                                      Brightness.dark,
-                                  onChanged:
-                                      ThemePreferenceScope.isSaving(context)
-                                          ? null
-                                          : (value) {
-                                              try {
-                                                widget.onTheme(value);
-                                              } catch (e) {
-                                                message(context, e.toString());
-                                              }
-                                            })),
+                              padding: const EdgeInsets.all(12),
+                              child: _AppearancePreviews(
+                                modes: [
+                                  ThemeMode.light,
+                                  ThemeMode.dark,
+                                  if (ThemePreferenceScope.canSelectMode(
+                                      context))
+                                    ThemeMode.system,
+                                ],
+                                selected: ThemePreferenceScope.modeOf(context),
+                                onSelected:
+                                    ThemePreferenceScope.isSaving(context)
+                                        ? null
+                                        : selectAppearance,
+                              )),
                           if (preferences != null) ...[
                             heading('调试与脚本运行'),
                             GlassSurface(
@@ -538,8 +550,9 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                                       ? null
                                       : editEditorTextSize)),
                           heading('运行与日志'),
-                          if (loading || updating != null)
-                            const LinearProgressIndicator(minHeight: 2),
+                          if ((loading && preferences != null) || updating != null)
+                            const LinearProgressIndicator(
+                                minHeight: 2, semanticsLabel: '正在更新运行设置'),
                           if (preferences == null)
                             GlassSurface(
                                 blur: false,
@@ -665,6 +678,181 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                               ])),
                         ])))
           ])));
+}
+
+class _AppearancePreviews extends StatelessWidget {
+  const _AppearancePreviews({
+    required this.modes,
+    required this.selected,
+    required this.onSelected,
+  });
+
+  final List<ThemeMode> modes;
+  final ThemeMode selected;
+  final ValueChanged<ThemeMode>? onSelected;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, bounds) {
+      const gap = 8.0;
+      final minimumWidth = MediaQuery.textScalerOf(context).scale(76);
+      final columns = ((bounds.maxWidth + gap) / (minimumWidth + gap))
+          .floor()
+          .clamp(1, modes.length);
+      final width = (bounds.maxWidth - gap * (columns - 1)) / columns;
+      return Wrap(
+        spacing: gap,
+        runSpacing: gap,
+        children: [
+          for (final mode in modes)
+            SizedBox(
+              width: width,
+              child: _AppearancePreview(
+                mode: mode,
+                selected: mode == selected,
+                onTap: mode == selected || onSelected == null
+                    ? null
+                    : () => onSelected!(mode),
+              ),
+            ),
+        ],
+      );
+    },
+  );
+}
+
+class _AppearancePreview extends StatelessWidget {
+  const _AppearancePreview({
+    required this.mode,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final ThemeMode mode;
+  final bool selected;
+  final VoidCallback? onTap;
+
+  static Widget miniature(bool dark) {
+    final surface = GlassBackground.colourFor(dark);
+    final panel = GlassStyle.panelColor(dark);
+    final accent = AppTheme.primaryFor(dark);
+    return ColoredBox(
+      color: surface,
+      child: Padding(
+        padding: const EdgeInsets.all(5),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              width: 15,
+              height: 3,
+              decoration: BoxDecoration(
+                color: accent,
+                borderRadius: BorderRadius.circular(3),
+              ),
+            ),
+            const SizedBox(height: 4),
+            Expanded(
+              child: Container(
+                width: double.infinity,
+                decoration: BoxDecoration(
+                  color: panel,
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: accent.withValues(alpha: .24)),
+                ),
+                padding: const EdgeInsets.all(4),
+                child: Align(
+                  alignment: AlignmentDirectional.topStart,
+                  child: FractionallySizedBox(
+                    widthFactor: .65,
+                    child: Container(
+                      height: 2,
+                      decoration: BoxDecoration(
+                        color: accent.withValues(alpha: .60),
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final label = switch (mode) {
+      ThemeMode.light => '浅色',
+      ThemeMode.dark => '深色',
+      ThemeMode.system => '跟随系统',
+    };
+    final shape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(12),
+      side: BorderSide(
+        color: selected
+            ? colors.primary
+            : colors.outline.withValues(alpha: .55),
+      ),
+    );
+    return Semantics(
+      key: ValueKey('settings-theme-${mode.name}'),
+      label: label,
+      selected: selected,
+      enabled: selected || onTap != null,
+      button: true,
+      onTap: onTap,
+      child: ExcludeSemantics(
+        child: Material(
+          shape: shape,
+          color: selected
+              ? Color.alphaBlend(
+                  colors.primary.withValues(alpha: .10),
+                  colors.surface,
+                )
+              : colors.surface,
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(6, 6, 6, 8),
+              child: Column(
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(7),
+                    child: SizedBox(
+                      height: 32,
+                      child: mode == ThemeMode.system
+                          ? Row(
+                              children: [
+                                Expanded(child: miniature(false)),
+                                Expanded(child: miniature(true)),
+                              ],
+                            )
+                          : miniature(mode == ThemeMode.dark),
+                    ),
+                  ),
+                  const SizedBox(height: 5),
+                  Text(
+                    label,
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: selected ? colors.primary : colors.onSurface,
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _NpmRegistryDialog extends StatefulWidget {

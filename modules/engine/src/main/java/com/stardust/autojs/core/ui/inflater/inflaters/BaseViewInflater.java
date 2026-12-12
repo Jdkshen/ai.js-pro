@@ -26,6 +26,7 @@ import com.stardust.autojs.core.ui.inflater.util.Dimensions;
 import com.stardust.autojs.core.ui.inflater.util.Drawables;
 import com.stardust.autojs.core.ui.inflater.util.Gravities;
 import com.stardust.autojs.core.ui.inflater.util.Ids;
+import com.stardust.autojs.core.ui.inflater.util.ScrollbarCompat;
 import com.stardust.autojs.core.ui.inflater.util.Strings;
 import com.stardust.autojs.core.ui.inflater.util.ValueMapper;
 
@@ -366,7 +367,7 @@ public class BaseViewInflater<V extends View> implements ViewInflater<V> {
                 }
                 break;
             case "fadeScrollbars":
-                view.setScrollbarFadingEnabled(Boolean.valueOf(value));
+                ScrollbarCompat.setFadingEnabled(view, Boolean.parseBoolean(value));
                 break;
             case "fadingEdgeLength":
                 view.setFadingEdgeLength(Dimensions.parseToIntPixel(value, view));

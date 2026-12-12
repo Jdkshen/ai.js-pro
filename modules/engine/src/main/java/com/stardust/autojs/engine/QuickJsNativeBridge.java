@@ -17,6 +17,15 @@ final class QuickJsNativeBridge {
                                          int width, int height, int rowStride, int pixelStride,
                                          int targetShortEdge);
 
+    static native long createNativeProjectionFrame(long engineHandle, long frameVersion,
+            ByteBuffer rgbaBuffer, int width, int height, int rowStride, int pixelStride,
+            int targetShortEdge);
+
+    static native long retainNativeProjectionFrame(long engineHandle, long frameVersion,
+            int targetShortEdge);
+
+    static native void clearNativeProjectionFrame(long engineHandle);
+
     // Returns zero for an unsupported/unmappable hardware layout, allowing a portable fallback.
     static native long createNativeFrameFromHardwareBuffer(long engineHandle,
             android.hardware.HardwareBuffer buffer, int targetShortEdge);

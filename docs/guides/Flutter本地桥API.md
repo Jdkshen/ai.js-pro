@@ -31,11 +31,11 @@ args / 返回列由脚本从源码抽取（`tools/flutter-bridge-contract.mjs` �
 
 | 方法 | args | 返回 `data`（键） | 实现位置 |
 |---|---|---|---|
-| `bootstrap` | — | `scripts`, `samples`, `storagePermission`, `dark`, `frontend`, `runtime` | `PocBridge.java:203` |
-| `appearance` | — | `dark` | `PocBridge.java:205` |
+| `bootstrap` | — | `scripts`, `samples`, `storagePermission`, `dark`, `themeMode`, `frontend`, `runtime` | `PocBridge.java` |
+| `appearance` | — | `themeMode` 为已保存的模式，`dark` 为当前生效的深色状态 | `PocBridge.java` |
 | `scriptsRoot` | `path` | `path`, `saved` | `PocBridge.java:207` |
 | `list` | `owner`, `path`, `query`, `showHidden`, `regex`, `recursive`, `directory`, `name` | `name`, `path`, `relativePath`, `directory`, `project`, `size`, `modified` | `PocBridge.java:209` |
-| `theme` | `dark` | — | `PocBridge.java:211` |
+| `theme` | `themeMode` 接受数字 `0`（跟随系统）、`1`（浅色）、`2`（深色）。省略时兼容 `dark` 布尔值。 | 保存成功返回 `true`。非法 `themeMode` 返回桥错误。 | `PocBridge.java` → `AppThemeRepository` |
 | `localCatalog` | — | — | `PocBridge.java:214` |
 | `liveLogs` | `since`, `maxLines`, `window`, `token`, `generation`, `textOnly` | `seq`, `token`, `name`, `level`, `levelName`, `time`, `line`, `content`, `entries`, `count`, `version`, `generation`, `headVersion`, `more` | `PocBridge.java:236` |
 | `logAppearance` | — | `dark`, `light` | `PocBridge.java:238` |
@@ -51,6 +51,8 @@ args / 返回列由脚本从源码抽取（`tools/flutter-bridge-contract.mjs` �
 | `deviceState` | — | `accessibilityEnabled`, `accessibilityUserEnabled`, `accessibilityNeedsAttention`, `floatingWindowShowing`, `floatingUserEnabled`, `overlayGranted`, `shizukuAvailable`, `shizukuAuthorized`, `storageGranted` | `PocBridge.java:329` |
 | `sampleLibrary` | — | — | `PocBridge.java:333` |
 | `toolkitCall` | `arguments`, `name`, `ok` | — | `PocBridge.java:337` |
+| `androidToolchainStatus` | — | `root`, `configuration`, `java`, `gradle`, `apkResources`, `verified`。`ready` 表示找到候选工具，`missing` 列出缺项。 | `PocBridge.java` → `NativeApkCompiler.toolchainStatus` |
+| `androidToolchainConfigure` | `jdkHome`, `sdkHome`, `gradleHome`, `gradleUserHome`（可选补丁，空值恢复自动查找） | 保存本机共用目录并返回 `androidToolchainStatus` 同一结构。 | `PocBridge.java` → `NativeApkCompiler.configureToolchain` |
 | `accessibilitySettings` | — | — | `PocBridge.java:379` |
 | `overlaySettings` | — | — | `PocBridge.java:382` |
 | `storagePermission` | — | — | `PocBridge.java:393` |

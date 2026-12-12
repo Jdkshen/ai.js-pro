@@ -80,7 +80,7 @@ object McpVdTool {
     // am 的失败不一定体现在 exitCode（常只在输出里打 "Error: ..."）⇒ 成功判据必须同时看文本，不能只看 exitCode。
     private val AM_ERROR_LINE = Regex("(?m)^[ \\t]*(?:Error|Exception|java\\.lang\\.).*")
 
-    private class VdResponse(val code: Int, val body: ByteArray)
+    private class VdResponse(val code: Int, val body: ByteArray, val frameDisposition: String?)
 
     private fun request(method: String, path: String, body: String?, port: Int): VdResponse {
         val connection = try {
@@ -108,7 +108,8 @@ object McpVdTool {
                 input.copyTo(out)
                 out.toByteArray()
             }
-            return VdResponse(code, bytes)
+            val disposition = connection.getHeaderField("X-VD-Frame-Disposition")
+            return VdResponse(code, bytes, disposition)
         } finally {
             connection.disconnect()
         }
@@ -214,16 +215,18 @@ object McpVdTool {
         // 且返回结构与外部模式 shot 统一（{ok,path,bytes}），AI 侧不用区分两套。
         if (op == "vdgrab") {
             val outPath = args.vdStr("outPath")
-            if (outPath.isBlank()) return com.jdkshen.aijspro.vd.VdHost.grab()
-            return savedJpegResult(com.jdkshen.aijspro.vd.VdHost.saveJpeg(outPath), "VD_GRAB_FAILED")
+            val includeFrame = args.vdBool("includeFrame", false)
+            if (outPath.isBlank()) return com.jdkshen.aijspro.vd.VdHost.grab(includeFrame)
+            return savedJpegResult(com.jdkshen.aijspro.vd.VdHost.saveJpeg(outPath, includeFrame), "VD_GRAB_FAILED")
         }
         if (op == "vdstatus") return com.jdkshen.aijspro.vd.VdHost.statusBinder()
         if (op == "vdshot") {
             // 与 vdgrab{outPath} 行为一致：默认落到脚本目录，返回 {ok,path,bytes}
+            val includeFrame = args.vdBool("includeFrame", false)
             val path = args.vdStr("outPath").ifBlank {
                 java.io.File(com.jdkshen.aijspro.Pref.getScriptDirPath(), "_vd_" + System.currentTimeMillis() + ".jpg").absolutePath
             }
-            return savedJpegResult(com.jdkshen.aijspro.vd.VdHost.saveJpeg(path), "VD_SAVE_FAILED")
+            return savedJpegResult(com.jdkshen.aijspro.vd.VdHost.saveJpeg(path, includeFrame), "VD_SAVE_FAILED")
         }
         if (op == "vdtap") {
             val x = args.vdInt("x")
@@ -305,6 +308,7 @@ object McpVdTool {
                 addProperty("ok", true)
                 addProperty("bytes", bytes)
                 addProperty("path", path)
+                saved.get("frame")?.takeIf { it.isJsonObject }?.let { add("frame", it) }
             }
         }
         val detail = saved.vdStr("error").ifBlank { saved.vdStr("err") }
@@ -508,6 +512,10 @@ object McpVdTool {
         result.addProperty("path", target.absolutePath)
         result.addProperty("bytes", bytes.size)
         result.addProperty("originalBytes", original.size)
+        when (response.frameDisposition) {
+            "EXTERNAL_CACHED", "UPDATED_AVAILABLE", "CACHED_NO_NEW_BUFFER" ->
+                result.addProperty("frameDisposition", response.frameDisposition)
+        }
         result.addProperty("scaled", scaled)
         if (scaled) {
             result.addProperty("width", width)

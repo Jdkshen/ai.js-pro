@@ -44,6 +44,7 @@ final class AceEditorHost {
     boolean ready, destroyed;
     private boolean firstFrameShown;
     private long frameTicket;
+    private volatile long interactionEpoch;
 
     private AceEditorHost(Context context) { this.context = context; content = new FrameLayout(context); }
     @SuppressLint("SetJavaScriptEnabled") private void ensure(AceCodeEditor owner) {
@@ -115,6 +116,7 @@ final class AceEditorHost {
                 android.view.inputmethod.InputConnection input = view.onCreateInputConnection(
                         new android.view.inputmethod.EditorInfo());
                 if (input != null) input.finishComposingText();
+                current.dismissSearch(false);
                 current.setVisibleView(null);
             }
             current = owner;
@@ -143,7 +145,11 @@ final class AceEditorHost {
     }
     void remove(AceCodeEditor owner) {
         documents.remove(owner.sessionId);
-        if (current == owner) { current = null; owner.setVisibleView(null); }
+        if (current == owner) {
+            owner.dismissSearch(false);
+            current = null;
+            owner.setVisibleView(null);
+        }
         if (ready && view != null) view.evaluateJavascript("port.closeSession(" + JSONObject.quote(owner.sessionId) + ")", null);
         if (!documents.isEmpty()) return;
         destroyed = true; HOSTS.remove(context); handler.removeCallbacksAndMessages(null);
@@ -151,10 +157,21 @@ final class AceEditorHost {
             view.removeJavascriptInterface("EditorBridge"); content.removeView(view); view.stopLoading(); view.destroy(); view = null;
         }
     }
-    private void showKeyboard(String id) {
-        AceCodeEditor owner = current;
-        if (destroyed || view == null || owner == null || !owner.sessionId.equals(id) || !owner.isActive()
-                || !view.hasWindowFocus()) return;
+    void dismissSearch(AceCodeEditor owner, boolean restoreFocus) {
+        if (destroyed || owner != current) return;
+        // Discard keyboard and visibility callbacks queued before dismissal or tab switch.
+        interactionEpoch++;
+        if (ready && view != null) {
+            view.evaluateJavascript("port.closeSearch(" + restoreFocus + ","
+                    + JSONObject.quote(owner.sessionId) + ")", null);
+        }
+    }
+    private boolean ownsInteraction(AceCodeEditor owner, String id, long epoch) {
+        return !destroyed && owner != null && owner == current && owner.isActive()
+                && owner.sessionId.equals(id) && interactionEpoch == epoch;
+    }
+    private void showKeyboard(AceCodeEditor owner, String id, long epoch) {
+        if (!ownsInteraction(owner, id, epoch) || view == null || !view.hasWindowFocus()) return;
         view.requestFocus();
         InputMethodManager keyboard = (InputMethodManager) context.getSystemService(Context.INPUT_METHOD_SERVICE);
         keyboard.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT);
@@ -237,11 +254,19 @@ final class AceEditorHost {
                     ((ProCodeEditorActivity) context).finishEditorSelectionActionMode();
             });
         }
+        @JavascriptInterface public void searchVisibility(String id, boolean visible) {
+            AceCodeEditor owner = current;
+            long epoch = interactionEpoch;
+            handler.post(() -> {
+                if (ownsInteraction(owner, id, epoch)) owner.searchVisibilityChanged(visible);
+            });
+        }
         @JavascriptInterface public void showKeyboard(String id) {
-            // Ace focuses its textarea asynchronously. Keep the attached input connection
-            // and explicitly reopen an IME that the user has dismissed before this tap.
-            handler.postDelayed(() -> AceEditorHost.this.showKeyboard(id), 40);
-            handler.postDelayed(() -> AceEditorHost.this.showKeyboard(id), 140);
+            // WebView updates its focused input asynchronously. Retry while the request still owns the tab.
+            AceCodeEditor owner = current;
+            long epoch = interactionEpoch;
+            handler.postDelayed(() -> AceEditorHost.this.showKeyboard(owner, id, epoch), 40);
+            handler.postDelayed(() -> AceEditorHost.this.showKeyboard(owner, id, epoch), 140);
         }
         @JavascriptInterface public void error(String message) {
             handler.post(() -> { if (!destroyed) Toast.makeText(context, message, Toast.LENGTH_LONG).show(); });

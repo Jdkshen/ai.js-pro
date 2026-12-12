@@ -8,6 +8,7 @@
         android:id="@+id/icon"
         android:layout_width="48dp"
         android:layout_height="48dp"
+        android:duplicateParentState="true"
         android:padding="@dimen/padding_circular_menu_normal"
-        android:src="@drawable/ic_floating_ai_mark" />
+        android:src="@drawable/ai_js_pro_launcher" />
 </LinearLayout>

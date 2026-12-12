@@ -22,6 +22,7 @@ public final class NativeColorSearch {
     }
     private static volatile boolean bitmapScanAvailable = NATIVE_AVAILABLE;
     private static volatile boolean premultipliedBitmapScanAvailable = NATIVE_AVAILABLE;
+    private static volatile boolean capturePlaneScanAvailable = NATIVE_AVAILABLE;
 
     private NativeColorSearch() { }
     public static boolean isNativeAvailable() { return NATIVE_AVAILABLE; }
@@ -49,6 +50,20 @@ public final class NativeColorSearch {
                     threshold, x, y, width, height, max);
         } catch (UnsatisfiedLinkError unavailable) {
             premultipliedBitmapScanAvailable = false;
+            return null;
+        }
+    }
+
+    static int[] tryFindCapturePlane(ByteBuffer rgba, ByteBuffer lookup, int fw, int fh,
+                                     int rowStride, int color, int[] offsets, int threshold,
+                                     int x, int y, int width, int height, int max) {
+        if (!capturePlaneScanAvailable || lookup == null) return null;
+        validate(fw, fh, offsets, x, y, width, height, max);
+        try {
+            return nativeScanCapturePlane(rgba, lookup, fw, fh, rowStride, color, offsets,
+                    threshold, x, y, width, height, max);
+        } catch (UnsatisfiedLinkError unavailable) {
+            capturePlaneScanAvailable = false;
             return null;
         }
     }
@@ -143,5 +158,8 @@ public final class NativeColorSearch {
             int color, int[] offsets, int threshold, int x, int y, int width, int height, int max);
     private static native int[] nativeScanPremultipliedBitmap(Object bitmap, ByteBuffer lookup,
             int frameWidth, int frameHeight, int color, int[] offsets, int threshold,
+            int x, int y, int width, int height, int max);
+    private static native int[] nativeScanCapturePlane(ByteBuffer rgba, ByteBuffer lookup,
+            int frameWidth, int frameHeight, int rowStride, int color, int[] offsets, int threshold,
             int x, int y, int width, int height, int max);
 }

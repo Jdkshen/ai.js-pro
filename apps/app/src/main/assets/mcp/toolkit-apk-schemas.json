@@ -1715,7 +1715,10 @@
           "unicorn",
           "frida",
           "frida-gadget",
-          "cpp"
+          "cpp",
+          "android-jdk",
+          "android-sdk",
+          "android-gradle"
         ],
         "description": "只检查该可下载组件；省略则检查全部。"
       },
@@ -1742,8 +1745,12 @@
           "unicorn",
           "frida",
           "frida-gadget",
-          "cpp"
-        ]
+          "cpp",
+          "android-jdk",
+          "android-sdk",
+          "android-gradle"
+        ],
+        "description": "Android 编译使用 android-jdk、android-sdk、android-gradle；C/C++ 使用 cpp。"
       },
       "manifestUrl": {
         "type": "string"
@@ -1777,7 +1784,10 @@
           "unicorn",
           "frida",
           "frida-gadget",
-          "cpp"
+          "cpp",
+          "android-jdk",
+          "android-sdk",
+          "android-gradle"
         ]
       }
     },

@@ -10,6 +10,7 @@ import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
 
@@ -90,7 +91,7 @@ final class PocIntegration {
     static Object execute(Activity activity, String method, JSONObject args) throws Exception {
         switch (method) {
             case "mcpState":
-                return mcpState(activity);
+                return mcpState(activity, args.optBoolean("brief", false));
             case "mcpSet":
                 return mcpSet(activity, args);
             case "pluginStates":
@@ -326,7 +327,7 @@ final class PocIntegration {
 
     // ---- MCP -------------------------------------------------------------
 
-    private static Object mcpState(Activity activity) throws Exception {
+    private static Object mcpState(Activity activity, boolean brief) throws Exception {
         Class<?> settings = Class.forName("com.jdkshen.aijspro.mcp.McpSettings");
         Object instance = settings.getField("INSTANCE").get(null);
         int settingsPort = (Integer) settings.getMethod("port", Context.class).invoke(instance, activity);
@@ -385,22 +386,24 @@ final class PocIntegration {
                 + " lanUrl=" + (lanUrl.isEmpty() ? "<empty>" : lanUrl)
                 + " error=" + (error.isEmpty() ? "<none>" : error));
         JSONObject diagnostics = new JSONObject();
-        try {
-            Class<?> service = Class.forName("com.jdkshen.aijspro.mcp.McpService");
-            Object companion = service.getField("Companion").get(null);
-            Class<?> type = companion.getClass();
-            diagnostics.put("toolCount", type.getMethod("getToolCount").invoke(companion))
-                    .put("requestCount", type.getMethod("getRequestCount").invoke(companion))
-                    .put("lastRequestAt", type.getMethod("getLastRequestAt").invoke(companion))
-                    .put("recentEvents", new JSONArray((java.util.Collection<?>) type.getMethod("recentEvents").invoke(companion)));
-        } catch (ReflectiveOperationException ignored) { }
-        try {
-            Object engineJson = Class.forName("com.jdkshen.aijspro.mcp.McpEngineDiagnostics")
-                    .getMethod("snapshotJson", Context.class).invoke(null, activity);
-            diagnostics.put("engineDiagnostics", new JSONObject(String.valueOf(engineJson)));
-        } catch (ReflectiveOperationException | org.json.JSONException unavailable) {
-            diagnostics.put("engineDiagnostics", new JSONObject()
-                    .put("schemaVersion", 1).put("unavailable", true));
+        if (!brief) {
+            try {
+                Class<?> service = Class.forName("com.jdkshen.aijspro.mcp.McpService");
+                Object companion = service.getField("Companion").get(null);
+                Class<?> type = companion.getClass();
+                diagnostics.put("toolCount", type.getMethod("getToolCount").invoke(companion))
+                        .put("requestCount", type.getMethod("getRequestCount").invoke(companion))
+                        .put("lastRequestAt", type.getMethod("getLastRequestAt").invoke(companion))
+                        .put("recentEvents", new JSONArray((java.util.Collection<?>) type.getMethod("recentEvents").invoke(companion)));
+            } catch (ReflectiveOperationException ignored) { }
+            try {
+                Object engineJson = Class.forName("com.jdkshen.aijspro.mcp.McpEngineDiagnostics")
+                        .getMethod("snapshotJson", Context.class).invoke(null, activity);
+                diagnostics.put("engineDiagnostics", new JSONObject(String.valueOf(engineJson)));
+            } catch (ReflectiveOperationException | org.json.JSONException unavailable) {
+                diagnostics.put("engineDiagnostics", new JSONObject()
+                        .put("schemaVersion", 1).put("unavailable", true));
+            }
         }
         return diagnostics.put("bindHost", "0.0.0.0")
                 .put("running", running)
@@ -472,7 +475,7 @@ final class PocIntegration {
                         throw new IOException("MCP 服务启动失败：" + reason);
                     }
                 }
-            } else if (running) {
+            } else if (running || mcpHasListener()) {
                 stopMcp(activity);
                 if (!waitForMcpRunning(false, 2000)) {
                     throw new IOException("MCP 服务停止失败，请稍后重试");
@@ -486,7 +489,7 @@ final class PocIntegration {
             String message = error.getMessage() == null ? String.valueOf(error) : error.getMessage();
             throw new IOException("MCP 设置失败：" + message);
         }
-        Object state = mcpState(activity);
+        Object state = mcpState(activity, args.optBoolean("brief", false));
         Log.i(TAG, "C-MCP: set done state=" + state);
         return state;
     }
@@ -603,15 +606,25 @@ final class PocIntegration {
         }
     }
 
-    /** task-103：等待 McpService 真正进入/退出 running（避免 startService 后立刻读到旧状态）。 */
-    private static boolean waitForMcpRunning(boolean expected, long timeoutMs) {
-        long deadline = System.currentTimeMillis() + timeoutMs;
-        while (System.currentTimeMillis() < deadline) {
-            boolean running = mcpRunning();
-            if (running == expected) {
+    private static boolean mcpHasListener() throws ReflectiveOperationException {
+        Class<?> service = Class.forName("com.jdkshen.aijspro.mcp.McpService");
+        Object companion = service.getField("Companion").get(null);
+        return companion.getClass().getMethod("listenerHealth").invoke(companion) != null;
+    }
+
+    private static boolean mcpStateReached(boolean expected) throws ReflectiveOperationException {
+        return mcpRunning() == expected && (expected || !mcpHasListener());
+    }
+
+    /** 等待启动完成，或等待停止时关闭监听套接字。此方法在 MCP 后台队列运行。 */
+    private static boolean waitForMcpRunning(boolean expected, long timeoutMs)
+            throws ReflectiveOperationException {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (mcpStateReached(expected)) {
                 return true;
             }
-            if (expected && !running) {
+            if (expected) {
                 String error = mcpLastError();
                 if (!error.isEmpty()) {
                     return false;
@@ -624,14 +637,12 @@ final class PocIntegration {
                 return false;
             }
         }
-        // ④（源码复查）：同一上限（timeoutMs）不变，但超时要**可解释** —— 原来只 return false，
-        // 调用方只能看到「失败」，不知道是等超时还是状态真不对。
-        boolean finalState = mcpRunning() == expected;
-        if (!finalState) {
-            Log.w(TAG, "waitForMcpRunning 超时：expected=" + expected + " 实际=" + mcpRunning()
-                    + " 上限=" + timeoutMs + "ms（桥是同步调用：这次阻塞就是 " + timeoutMs + "ms 量级）");
+        boolean reached = mcpStateReached(expected);
+        if (!reached) {
+            Log.w(TAG, "MCP 状态切换超时 expected=" + expected + " running=" + mcpRunning()
+                    + " listener=" + mcpHasListener() + " timeoutMs=" + timeoutMs);
         }
-        return finalState;
+        return reached;
     }
 
     // ---- 插件 -------------------------------------------------------------

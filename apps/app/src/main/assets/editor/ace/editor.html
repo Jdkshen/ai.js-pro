@@ -3,10 +3,52 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>AI.js Pro Editor</title><script src="editorInitialAppearance.js"></script>
 <link rel="stylesheet" href="editor.css">
-</head><body><div id="editor"></div><div id="signature" role="status"></div>
+</head><body>
+<section id="editor-search" role="search" aria-label="编程器查找" hidden>
+    <div class="search-main">
+        <div class="search-field">
+            <input id="search-query" type="search" aria-label="查找内容" placeholder="查找"
+                   enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false">
+            <button id="search-clear" type="button" class="search-icon" aria-label="清除查找内容" title="清除查找内容" hidden>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17"/></svg>
+            </button>
+        </div>
+        <div class="search-navigation" role="group" aria-label="匹配项导航">
+            <button id="search-prev" type="button" class="search-icon" aria-label="上一个匹配项" title="上一个匹配项">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 15 7-7 7 7"/></svg>
+            </button>
+            <button id="search-next" type="button" class="search-icon" aria-label="下一个匹配项" title="下一个匹配项">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
+            </button>
+            <button id="search-close" type="button" class="search-icon" aria-label="关闭查找" title="关闭查找">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+            </button>
+        </div>
+    </div>
+    <div class="search-options">
+        <span id="search-count" role="status" aria-live="polite" aria-atomic="true"></span>
+        <div class="search-modes" role="group" aria-label="匹配方式">
+            <button id="search-case" type="button" aria-label="区分大小写" title="区分大小写" aria-pressed="false">Aa</button>
+            <button id="search-word" type="button" aria-label="匹配整词" title="匹配整词" aria-pressed="false">整词</button>
+            <button id="search-regex" type="button" aria-label="正则表达式" title="正则表达式" aria-pressed="false">.*</button>
+        </div>
+        <button id="search-toggle-replace" type="button" aria-label="替换选项" aria-expanded="false" aria-controls="search-replace-row">替换</button>
+    </div>
+    <div id="search-replace-row" hidden>
+        <div class="search-field">
+            <input id="search-replacement" type="text" aria-label="替换为" placeholder="替换为"
+                   enterkeyhint="done" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </div>
+        <div class="search-replace-actions" role="group" aria-label="替换操作">
+            <button id="search-replace-one" type="button" aria-label="替换当前匹配项">替换</button>
+            <button id="search-replace-all" type="button" aria-label="替换全部匹配项">全部替换</button>
+        </div>
+    </div>
+</section>
+<div id="editor"></div><div id="signature" role="status"></div>
 <script src="ace.js"></script><script src="theme-tomorrow_night.js"></script><script src="theme-textmate.js"></script>
 <script src="androidTouch.js"></script><script src="ext-language_tools.js"></script>
 <script src="beautify.js"></script><script src="pinch.js"></script><script src="editorAppearance.js"></script>
-<script src="editorClipboard.js"></script><script src="editor.js"></script>
+<script src="editorClipboard.js"></script><script src="editorSearch.js"></script><script src="editor.js"></script>
 <script src="bracketHighlight.js"></script>
 </body></html>

@@ -30,6 +30,7 @@ import android.widget.Toast;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.view.WindowCompat;
 
 import com.jdkshen.aijspro.theme.AijsSystemBars;
 import com.jdkshen.aijspro.theme.AppThemePalette;
@@ -64,7 +65,7 @@ public final class MarkdownPreviewActivity extends AppCompatActivity {
 
     private final ExecutorService loader = Executors.newSingleThreadExecutor();
     private final ActivityResultLauncher<Intent> editor = registerForActivityResult(
-            new ActivityResultContracts.StartActivityForResult(), result -> loadDocument(scrollY()));
+            new ActivityResultContracts.StartActivityForResult(), result -> loadDocument(scrollY(), true));
 
     private AppThemePalette palette;
     private TextView title;
@@ -77,6 +78,8 @@ public final class MarkdownPreviewActivity extends AppCompatActivity {
     private Future<?> pendingLoad;
     private int generation;
     private String documentUrl;
+    private File displayedFile;
+    private String displayedMarkdown;
     private List<MarkdownPreviewRenderer.Heading> headings = Collections.emptyList();
 
     public static boolean supports(String name) {
@@ -120,6 +123,10 @@ public final class MarkdownPreviewActivity extends AppCompatActivity {
         super.onCreate(state);
         palette = AppThemeRepository.get(this).getPalette();
         AijsSystemBars.apply(this);
+        getWindow().setStatusBarColor(palette.statusBar);
+        getWindow().setNavigationBarColor(palette.navigationBar);
+        WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView())
+                .setAppearanceLightNavigationBars(!palette.isDark);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -149,6 +156,7 @@ public final class MarkdownPreviewActivity extends AppCompatActivity {
         content = new FrameLayout(this);
         root.addView(content, new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1));
         progress = new ProgressBar(this);
+        progress.setIndeterminateTintList(ColorStateList.valueOf(palette.accent));
         progress.setContentDescription("正在预览文档");
         content.addView(progress, new FrameLayout.LayoutParams(dp(34), dp(34), Gravity.CENTER));
         error = new TextView(this);
@@ -160,14 +168,14 @@ public final class MarkdownPreviewActivity extends AppCompatActivity {
         content.addView(error, new FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER));
 
         setContentView(root);
-        loadDocument(state == null ? 0 : state.getInt(STATE_SCROLL_Y));
+        loadDocument(state == null ? 0 : state.getInt(STATE_SCROLL_Y), false);
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        loadDocument(0);
+        loadDocument(0, false);
     }
 
     @Override
@@ -188,40 +196,45 @@ public final class MarkdownPreviewActivity extends AppCompatActivity {
         super.onDestroy();
     }
 
-    private void loadDocument(int scrollY) {
+    private void loadDocument(int scrollY, boolean returningFromEditor) {
         if (pendingLoad != null) pendingLoad.cancel(true);
         int request = ++generation;
         Intent intent = getIntent();
         String path = intent.getStringExtra(EXTRA_PATH);
         String sampleAsset = intent.getStringExtra(EXTRA_SAMPLE_ASSET_PATH);
         File file = path == null ? null : new File(path);
+        File previousFile = returningFromEditor ? displayedFile : null;
+        String previousMarkdown = returningFromEditor ? displayedMarkdown : null;
         edit.setEnabled(false);
         outline.setEnabled(false);
-        headings = Collections.emptyList();
         error.setVisibility(View.GONE);
-        if (webView != null) webView.setVisibility(View.INVISIBLE);
-        progress.setVisibility(View.VISIBLE);
+        if (previousFile == null) showLoading();
         if (!isMarkdownFile(file)) {
+            title.setText("Markdown");
             showMessage("Markdown 文件路径无效");
             return;
         }
         title.setText(file.getName());
+        if (android.os.Build.VERSION.SDK_INT >= 26) title.setTooltipText(file.getName());
         pendingLoad = loader.submit(() -> {
             File source = null;
+            String markdown = null;
             String html = null;
             MarkdownPreviewRenderer.RenderedDocument document = null;
             String message = null;
+            boolean unchanged = false;
             try {
                 source = file.getCanonicalFile();
                 if (!source.isFile() || !source.canRead()) {
                     source = null;
                     throw new IOException("文件不存在或无法读取");
                 }
-                document = MarkdownPreviewRenderer.render(readMarkdown(source));
-                if (document.body.isEmpty()) {
-                    message = "文档为空";
-                } else {
-                    html = MarkdownPreviewRenderer.page(document.body, palette);
+                markdown = readMarkdown(source);
+                unchanged = source.equals(previousFile) && markdown.equals(previousMarkdown);
+                if (!unchanged) {
+                    document = MarkdownPreviewRenderer.render(markdown);
+                    if (document.body.isEmpty()) message = "文档为空";
+                    else html = MarkdownPreviewRenderer.page(document.body, palette);
                 }
             } catch (IOException exception) {
                 message = exception.getMessage();
@@ -229,19 +242,24 @@ public final class MarkdownPreviewActivity extends AppCompatActivity {
                 message = "无法预览此文档";
             }
             File readyFile = source;
+            String readyMarkdown = markdown;
             String readyHtml = html;
             MarkdownPreviewRenderer.RenderedDocument readyDocument = document;
             String previewMessage = message;
+            boolean keepPreview = unchanged;
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed() || request != generation) return;
                 if (readyFile != null) {
                     edit.setEnabled(true);
                     edit.setOnClickListener(view -> openEditor(readyFile, sampleAsset));
                 }
-                if (previewMessage != null || readyHtml == null) {
+                if (keepPreview && displayedFile != null && webView != null) {
+                    outline.setEnabled(true);
+                } else if (previewMessage != null || readyHtml == null) {
                     showMessage(previewMessage == null ? "无法预览此文档" : previewMessage);
                 } else {
-                    showDocument(readyHtml, readyDocument.headings, request, scrollY);
+                    showLoading();
+                    showDocument(readyHtml, readyDocument.headings, readyFile, readyMarkdown, request, scrollY);
                 }
             });
         });
@@ -265,7 +283,7 @@ public final class MarkdownPreviewActivity extends AppCompatActivity {
     }
 
     private void showDocument(String html, List<MarkdownPreviewRenderer.Heading> documentHeadings,
-                              int request, int scrollY) {
+                              File file, String markdown, int request, int scrollY) {
         if (webView == null) {
             webView = new WebView(this);
             webView.setBackgroundColor(palette.surfacePrimary);
@@ -284,7 +302,11 @@ public final class MarkdownPreviewActivity extends AppCompatActivity {
                 if (request != generation || !documentUrl.equals(url)) return;
                 progress.setVisibility(View.GONE);
                 view.setVisibility(View.VISIBLE);
-                view.post(() -> view.scrollTo(0, scrollY));
+                view.post(() -> {
+                    if (request == generation && view == webView) view.scrollTo(0, scrollY);
+                });
+                displayedFile = file;
+                displayedMarkdown = markdown;
                 headings = documentHeadings;
                 outline.setEnabled(true);
             }
@@ -384,9 +406,21 @@ public final class MarkdownPreviewActivity extends AppCompatActivity {
     }
 
     private void showMessage(String message) {
+        outline.setEnabled(false);
+        displayedFile = null;
+        displayedMarkdown = null;
+        if (webView != null) webView.setVisibility(View.INVISIBLE);
         progress.setVisibility(View.GONE);
         error.setText(message);
         error.setVisibility(View.VISIBLE);
+    }
+
+    private void showLoading() {
+        displayedFile = null;
+        displayedMarkdown = null;
+        headings = Collections.emptyList();
+        if (webView != null) webView.setVisibility(View.INVISIBLE);
+        progress.setVisibility(View.VISIBLE);
     }
 
     private TextView toolbarAction(String label) {

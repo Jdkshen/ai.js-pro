@@ -82,6 +82,7 @@ class _ToolkitPageState extends State<ToolkitPage> {
     return AnnotatedRegion<SystemUiOverlayStyle>(value: utilitySystemBars(context), child: Scaffold(
       appBar: AppBar(title: const Text('文件与 APK 工具'), actions: [IconButton(tooltip: '刷新', onPressed: busy ? null : refresh, icon: const Icon(Icons.refresh))]),
       body: ListView(padding: const EdgeInsets.all(16), children: [
+        const AndroidToolchainEntry(),
         Card(child: Padding(padding: const EdgeInsets.all(16), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Text(isGuide ? '逆向调用指南' : '本机工具箱', style: Theme.of(context).textTheme.titleLarge), const SizedBox(height: 8),
           if (!isGuide) ...[

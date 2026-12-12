@@ -28,6 +28,7 @@ internal object McpCompactResponses {
 
     fun arguments(name: String, args: JsonObject): JsonObject {
         val toolkit = McpToolkitCompactResults.arguments(name, args)
+        if (name == "get_ui_layout" && (toolkit.has("pageSize") || toolkit.has("cursor"))) return toolkit
         val configured = defaults[name] ?: return toolkit
         if (configured.keySet().all(toolkit::has)) return toolkit
         return toolkit.deepCopy().apply {

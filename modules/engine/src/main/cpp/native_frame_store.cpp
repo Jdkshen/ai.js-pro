@@ -142,9 +142,10 @@ bool matchPyramidCandidate(const cv::Mat &source, const cv::Mat &templ, const cv
 }  // namespace
 
 int64_t NativeFrameStore::createFromRgba(const uint8_t *data, int width, int height,
-                                         int rowStride, int pixelStride, int targetShortEdge) {
+                                         int rowStride, int pixelStride, int targetShortEdge,
+                                         int64_t projectionFrame) {
     if (data == nullptr || width <= 0 || height <= 0 || pixelStride != 4 ||
-        rowStride < width * pixelStride) {
+        rowStride / pixelStride < width) {
         return 0;
     }
     cv::Mat view(height, width, CV_8UC4, const_cast<uint8_t *>(data),
@@ -158,23 +159,58 @@ int64_t NativeFrameStore::createFromRgba(const uint8_t *data, int width, int hei
         outputHeight = std::max(1, static_cast<int>(std::lround(height * scale)));
     }
 
-    cv::Mat owned = takeReusable(outputWidth, outputHeight, CV_8UC4);
-    owned.create(outputHeight, outputWidth, CV_8UC4);
+    if (projectionFrame > 0) clearProjectionFrame();
+    const size_t rowBytes = static_cast<size_t>(outputWidth) * pixelStride;
+    const bool preserveStride = projectionFrame > 0 && outputWidth == width &&
+            outputHeight == height && rowStride > width * pixelStride && rowStride % pixelStride == 0;
+    const size_t outputStride = preserveStride ? static_cast<size_t>(rowStride) : rowBytes;
+    cv::Mat owned = takeReusable(outputWidth, outputHeight, CV_8UC4, outputStride);
+    if (owned.empty()) {
+        if (preserveStride) {
+            cv::Mat storage(outputHeight, rowStride / pixelStride, CV_8UC4);
+            owned = storage(cv::Rect(0, 0, outputWidth, outputHeight));
+        } else {
+            owned.create(outputHeight, outputWidth, CV_8UC4);
+        }
+    }
     if (outputWidth != width || outputHeight != height) {
         // INTER_AREA is high quality but disproportionately slow for non-integer ratios on
         // several Android CPUs (1280 -> 720 was slower than copying the full frame). A capture
         // frame is immediately consumed by color/template/DNN operations, where bilinear quality
         // is sufficient and its stable latency matters more.
         cv::resize(view, owned, cv::Size(outputWidth, outputHeight), 0.0, 0.0, cv::INTER_LINEAR);
-    } else if (rowStride == width * pixelStride && owned.isContinuous()) {
-        std::memcpy(owned.data, data, static_cast<size_t>(width) * height * pixelStride);
+    } else if (outputStride == static_cast<size_t>(rowStride)) {
+        // ImageReader need only provide the visible bytes in the last row.
+        std::memcpy(owned.data, data, outputStride * (height - 1) + rowBytes);
     } else {
-        const size_t rowBytes = static_cast<size_t>(width) * pixelStride;
         for (int row = 0; row < height; ++row) {
             std::memcpy(owned.ptr(row), data + static_cast<size_t>(row) * rowStride, rowBytes);
         }
     }
-    return insert(std::move(owned), width, height);
+    if (projectionFrame <= 0) return insert(std::move(owned), width, height);
+    std::lock_guard<std::mutex> lock(mutex_);
+    projectionFrame_ = std::make_shared<cv::Mat>(std::move(owned));
+    projectionInfo_ = {outputWidth, outputHeight, width, height};
+    projectionVersion_ = projectionFrame;
+    projectionTargetShortEdge_ = targetShortEdge;
+    ++createCount_;
+    return insertHandleLocked(projectionFrame_, projectionInfo_);
+}
+
+int64_t NativeFrameStore::retainProjectionFrame(int64_t projectionFrame, int targetShortEdge) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!projectionFrame_ || projectionVersion_ != projectionFrame ||
+        projectionTargetShortEdge_ != targetShortEdge) {
+        return 0;
+    }
+    return insertHandleLocked(projectionFrame_, projectionInfo_);
+}
+
+void NativeFrameStore::clearProjectionFrame() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!projectionFrame_) return;
+    recycleLocked(projectionFrame_);
+    projectionFrame_.reset();
 }
 
 int64_t NativeFrameStore::load(const std::string &path, std::string *error) {
@@ -447,22 +483,27 @@ int64_t NativeFrameStore::insert(cv::Mat frame, int logicalWidth, int logicalHei
         return 0;
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    const int64_t handle = nextHandle_++;
     const int pixelWidth = frame.cols;
     const int pixelHeight = frame.rows;
-    frames_.emplace(handle, std::make_shared<cv::Mat>(std::move(frame)));
-    frameInfo_.emplace(handle, NativeFrameInfo{
+    ++createCount_;
+    return insertHandleLocked(std::make_shared<cv::Mat>(std::move(frame)), {
             pixelWidth, pixelHeight,
             logicalWidth > 0 ? logicalWidth : pixelWidth,
             logicalHeight > 0 ? logicalHeight : pixelHeight});
-    ++createCount_;
+}
+
+int64_t NativeFrameStore::insertHandleLocked(const std::shared_ptr<cv::Mat> &frame,
+                                            const NativeFrameInfo &info) {
+    const int64_t handle = nextHandle_++;
+    frames_.emplace(handle, frame);
+    frameInfo_.emplace(handle, info);
     return handle;
 }
 
-cv::Mat NativeFrameStore::takeReusable(int width, int height, int type) {
+cv::Mat NativeFrameStore::takeReusable(int width, int height, int type, size_t rowStride) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = reusableFrames_.begin(); it != reusableFrames_.end(); ++it) {
-        if (it->cols == width && it->rows == height && it->type() == type) {
+        if (it->cols == width && it->rows == height && it->type() == type && it->step[0] == rowStride) {
             cv::Mat result = std::move(*it);
             poolBytes_ -= static_cast<int64_t>(result.step[0]) * result.rows;
             reusableFrames_.erase(it);
@@ -474,21 +515,25 @@ cv::Mat NativeFrameStore::takeReusable(int width, int height, int type) {
     return {};
 }
 
-bool NativeFrameStore::release(int64_t handle) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    const auto it = frames_.find(handle);
-    if (it == frames_.end()) return false;
-    if (it->second.use_count() == 1 && reusableFrames_.size() < MAX_POOL_COUNT) {
-        int64_t matBytes = static_cast<int64_t>(it->second->step[0]) * it->second->rows;
+void NativeFrameStore::recycleLocked(const std::shared_ptr<cv::Mat> &frame) {
+    if (frame.use_count() == 1 && reusableFrames_.size() < MAX_POOL_COUNT) {
+        int64_t matBytes = static_cast<int64_t>(frame->step[0]) * frame->rows;
         if (poolBytes_ + matBytes <= MAX_POOL_BYTES) {
             poolBytes_ += matBytes;
-            reusableFrames_.push_back(std::move(*it->second));
+            reusableFrames_.push_back(std::move(*frame));
         } else {
             ++rejectCount_;
         }
     } else {
         ++rejectCount_;
     }
+}
+
+bool NativeFrameStore::release(int64_t handle) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = frames_.find(handle);
+    if (it == frames_.end()) return false;
+    if (it->second != projectionFrame_) recycleLocked(it->second);
     frames_.erase(it);
     frameInfo_.erase(handle);
     if (matchingSource_.handle == handle) matchingSource_ = {};
@@ -515,6 +560,7 @@ void NativeFrameStore::clear() {
     std::lock_guard<std::mutex> lock(mutex_);
     frames_.clear();
     frameInfo_.clear();
+    projectionFrame_.reset();
     reusableFrames_.clear();
     poolBytes_ = 0;
     matchingSource_ = {};

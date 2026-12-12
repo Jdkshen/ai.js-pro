@@ -1,5 +1,6 @@
 package com.jdkshen.aijspro.vd;
 
+import android.os.Bundle;
 import android.view.Surface;
 
 interface IVdVirtualDisplay {
@@ -27,4 +28,8 @@ interface IVdVirtualDisplay {
     String detachOwnedSurface(String owner);
     String touchOwned(String owner, int action, int displayId, int x, int y, long time);
     String pushOwnedJpeg(String owner, in byte[] jpeg);
+
+    // Append to preserve the transaction IDs and response format of the legacy methods.
+    Bundle exportJpeg(String path, String expectedEpoch, long minimumSequence);
+    Bundle pushOwnedJpegFrame(String owner, in byte[] jpeg, long observedUptimeMs);
 }

@@ -64,13 +64,27 @@ internal object McpToolSchema {
             "maximum" to 10000, "default" to 0, "description" to "可选短等候；返回已有输出与processActive，后续从nextOffset读取。不是任务执行超时。"))
     }
 
-    fun uiLayoutSchema(): JsonObject = objectSchema("windowId", "maxNodes", "maxDepth", "timeoutMillis").apply {
+    fun uiLayoutSchema(): JsonObject = uiWindowSchema("maxNodes", "maxDepth", "timeoutMillis").apply {
         val fields = getAsJsonObject("properties")
         fields.add("maxBytes", ToolkitIo.json("type" to "integer", "minimum" to 1024, "maximum" to 262144,
             "description" to "JSON nodes 数组的 UTF-8 字节预算。超限时保留预算内的节点前缀，原始 XML 单独返回。"))
         listOf("includeXml", "fullAttributes").forEach { fields.add(it, ToolkitIo.json("type" to "boolean", "default" to false)) }
+        fields.add("windowsOnly", ToolkitIo.json("type" to "boolean", "default" to false,
+            "description" to "仅发现无障碍窗口和目标标识，省略节点与 XML。"))
+        fields.add("pageSize", ToolkitIo.json("type" to "integer", "minimum" to 1, "maximum" to 200,
+            "description" to "启用节点快照分页；后续用 cursor 传回 nextCursor。"))
+        fields.add("cursor", ToolkitIo.json("type" to "string",
+            "description" to "上一页返回的 nextCursor，仅在短期保留的同一快照内有效。"))
         listOf("attrs", "classes").forEach { fields.add(it, ToolkitIo.json("type" to "array", "maxItems" to 64,
             "items" to ToolkitIo.json("type" to "string", "minLength" to 1,"maxLength" to 256))) }
+    }
+
+    fun captureScreenSchema(): JsonObject = objectSchema(
+        "mode", "format", "quality", "dataUri", "maxWidth", "timeoutMillis", "region", "savePath", "saveFormat"
+    ).apply {
+        getAsJsonObject("properties").add("output", ToolkitIo.json("type" to "string",
+            "enum" to listOf("image", "dataUri", "file"),
+            "description" to "选择单一图片载体。file 需要 savePath，且只返回文件信息。"))
     }
 
     fun gestureProbeSchema():JsonObject=objectSchema("action","count","timeoutSeconds","withCallback","intervalMs","reset").apply {
@@ -95,6 +109,8 @@ internal object McpToolSchema {
             "description" to "op=vdmulti：启动前停止明确指定 package 的应用实例"))
         p.add("port",ToolkitIo.json("type" to "integer","minimum" to 1,"maximum" to 65535,"default" to 17801,
             "description" to "外部虚拟屏服务的本机端口，vd2 通常为 17802"))
+        p.add("includeFrame",ToolkitIo.json("type" to "boolean","default" to false,
+            "description" to "op=vdgrab/vdshot：返回与本次导出对应的帧 ID、显示 ID、来源及缓存状态。"))
         p.add("on",ToolkitIo.json("type" to "boolean","default" to true,"description" to "op=pip：打开或请求关闭窗口。"))
         p.add("fullscreen",ToolkitIo.json("type" to "boolean","default" to false,"description" to "op=pip：新建窗口时以全屏显示；已有PiP窗口保持原模式和尺寸。"))
         for((key,value)in listOf("w" to McpVdPipOptions.DEFAULT_WIDTH,"h" to McpVdPipOptions.DEFAULT_HEIGHT,"dpi" to McpVdPipOptions.DEFAULT_DPI))
@@ -218,7 +234,7 @@ internal object McpToolSchema {
     fun uiWaitSchema(): JsonObject = uiSelectorSchema("index", "text", "resourceId", "contentDesc", "className", "bounds",
         "timeoutMillis", "intervalMillis", "exact")
     fun uiScrollSchema(): JsonObject = uiSelectorSchema("direction", "text", "resourceId", "contentDesc",
-        "className", "timeoutMillis", "exact")
+        "className", "timeoutMillis", "exact", supportsWindow = false)
     fun appListSchema(): JsonObject = objectSchema("query", "includeSystem", "limit")
     fun appInfoSchema(): JsonObject = objectSchema("packageName", required = arrayOf("packageName"))
     fun appLaunchSchema(): JsonObject = objectSchema("packageName", "activity",
@@ -256,8 +272,20 @@ internal object McpToolSchema {
     fun appUrlSchema(): JsonObject = objectSchema("url", required = arrayOf("url"))
     fun apkInstallSchema(): JsonObject = objectSchema("path", required = arrayOf("path"))
     fun apkUninstallSchema(): JsonObject = objectSchema("packageName", required = arrayOf("packageName"))
-    private fun uiSelectorSchema(vararg names: String, required: Array<String> = emptyArray()): JsonObject =
-        objectSchema(*names, required = required).apply {
+    private fun uiWindowSchema(vararg names: String, required: Array<String> = emptyArray()): JsonObject =
+        objectSchema(*names, "windowId", "displayId", "packageName", required = required).apply {
+            val fields = getAsJsonObject("properties")
+            fields.add("windowId", ToolkitIo.json("type" to "integer", "minimum" to 0, "maximum" to Int.MAX_VALUE,
+                "description" to "get_ui_layout 的 windows[].id。指定后只读取或执行该窗口的节点动作。"))
+            fields.add("displayId", ToolkitIo.json("type" to "integer", "minimum" to 0, "maximum" to Int.MAX_VALUE,
+                "description" to "可选，用 windows[].displayId 校验目标所在显示屏。必须同时提供 windowId。"))
+            fields.add("packageName", ToolkitIo.json("type" to "string", "minLength" to 1, "maxLength" to 255,
+                "description" to "可选，精确校验目标窗口的包名。必须同时提供 windowId。"))
+        }
+
+    private fun uiSelectorSchema(vararg names: String, required: Array<String> = emptyArray(),
+                                 supportsWindow: Boolean = true): JsonObject =
+        (if (supportsWindow) uiWindowSchema(*names, required = required) else objectSchema(*names, required = required)).apply {
             val properties = getAsJsonObject("properties")
             val nested = objectSchema("text", "resourceId", "contentDesc", "contentDescription", "className", "bounds", "x", "y", "index", "exact")
             val bounds = JsonObject().apply {

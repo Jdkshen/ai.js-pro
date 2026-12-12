@@ -84,6 +84,14 @@ final class PocBridge {
             java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue<>(8), task -> {
                 Thread thread = new Thread(task, "poc-toolkit-reader"); thread.setDaemon(true); return thread;
             });
+    // Serialize MCP commands and snapshots without waiting for the Service lifecycle
+    // on Android's main thread or holding up directory and component requests.
+    private static final ExecutorService MCP_CONTROL = new java.util.concurrent.ThreadPoolExecutor(1, 1, 0,
+            java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue<>(16), task -> {
+                Thread thread = new Thread(task, "poc-mcp-control");
+                thread.setDaemon(true);
+                return thread;
+            });
     // Directory polling must never block touch input, stop commands or catalogue
     // icon requests. Keep its FIFO separate from the catalogue reader.
     private static final ExecutorService DIRECTORY_READER = Executors.newSingleThreadExecutor(task -> {
@@ -111,13 +119,15 @@ final class PocBridge {
         return thread;
     });
 
-    /**
-     * 后台读线程路由（task-153 从原来的多层三元抽出来，免得「哪个方法走哪条 FIFO」被埋进一行里）。
-     *
-     * <p>与 task-145 的既有分配**逐字一致**，新增的只有 {@link #COMPONENT_READER} 一档
-     * （{@code componentsFileInstall} / {@code componentsFileDeactivate}）。</p>
-     */
+    private static boolean isMcpControl(String method) {
+        return "mcpSet".equals(method) || "mcpState".equals(method);
+    }
+
+    /** 为需要后台执行的操作选用对应的串行队列。 */
     private static ExecutorService readerFor(String method) {
+        if (isMcpControl(method)) {
+            return MCP_CONTROL;
+        }
         if ("toolkitCall".equals(method)) {
             return TOOL_READER;
         }
@@ -177,9 +187,11 @@ final class PocBridge {
             // 落在下面的 else 分支（CATALOG_READER），与本地目录/插件图标共用一条 FIFO。
             // task-153：文件形态组件三个方法**也必须在名单里**（历史教训：名单与 switch 只登记一处 ⇒
             // 真机上表现为「点了没反应」）；install/deactivate 由 readerFor 再分到 COMPONENT_READER。
-            if ("list".equals(method) || "scriptsRoot".equals(method) || "logs".equals(method)
+            if (isMcpControl(method) || "list".equals(method) || "scriptsRoot".equals(method) || "logs".equals(method)
                     || "localCatalog".equals(method) || "pluginIcon".equals(method) || "toolkitCall".equals(method)
                     || "componentsList".equals(method) || "componentsTrim".equals(method)
+                    || "projectLoad".equals(method)
+                    || "androidToolchainStatus".equals(method) || "androidToolchainConfigure".equals(method)
                     || "componentsFileList".equals(method) || "componentsFileInstall".equals(method)
                     || "componentsFileDeactivate".equals(method)
                     // task-156：自动下载状态（只要读 <id>/active 与内存状态，毫秒级 ⇒ 落默认的
@@ -293,7 +305,7 @@ final class PocBridge {
             case "bootstrap":
                 return bootstrap(activity);
             case "appearance":
-                return new JSONObject().put("dark", AppThemeRepository.get(activity).isDark());
+                return appearance(activity);
             case "scriptsRoot":
                 return scriptsRoot(activity, args);
             case "list":
@@ -437,6 +449,10 @@ final class PocBridge {
                 if (result.has("ok") && !result.get("ok").getAsBoolean()) throw new IOException(result.getAsJsonObject("error").get("message").getAsString());
                 return new JSONObject(result.toString());
             }
+            case "androidToolchainStatus":
+                return com.jdkshen.aijspro.autojs.build.NativeApkCompiler.toolchainStatus(activity);
+            case "androidToolchainConfigure":
+                return com.jdkshen.aijspro.autojs.build.NativeApkCompiler.configureToolchain(activity, args);
             case "mcpState":
             case "mcpSet":
             case "pluginStates":
@@ -603,13 +619,19 @@ final class PocBridge {
     private static JSONObject bootstrap(Activity activity) throws Exception {
         File scripts = new File(Pref.getScriptDirPath()).getCanonicalFile();
         File samples = SampleFiles.sampleRoot(activity).getCanonicalFile();
-        return new JSONObject()
+        return appearance(activity)
                 .put("scripts", scripts.getPath())
                 .put("samples", samples.getPath())
                 .put("storagePermission", storageState(activity))
-                .put("dark", AppThemeRepository.get(activity).isDark())
                 .put("frontend", "dart-glass-poc")
                 .put("runtime", "ai-js-pro / Flutter");
+    }
+
+    private static JSONObject appearance(Activity activity) throws JSONException {
+        AppThemeRepository theme = AppThemeRepository.get(activity);
+        return new JSONObject()
+                .put("dark", theme.isDark())
+                .put("themeMode", theme.getThemeMode());
     }
 
     private static JSONObject storageState(Activity activity) throws JSONException {
@@ -753,12 +775,24 @@ final class PocBridge {
     }
 
     private static Object setTheme(Activity activity, JSONObject args) {
-        boolean dark = args.optBoolean("dark", false);
-        AppThemeRepository.get(activity).setThemeMode(dark ? 2 : 1);
+        AppThemeRepository theme = AppThemeRepository.get(activity);
+        theme.setThemeMode(requestedThemeMode(args));
         if (activity instanceof GlassFlutterActivity) {
-            ((GlassFlutterActivity) activity).updateWindowBackground(dark);
+            ((GlassFlutterActivity) activity).updateWindowBackground(theme.isDark());
         }
         return Boolean.TRUE;
+    }
+
+    private static int requestedThemeMode(JSONObject args) {
+        if (!args.has("themeMode")) {
+            return args.optBoolean("dark", false) ? 2 : 1;
+        }
+        Object value = args.opt("themeMode");
+        if (value instanceof Number) {
+            double mode = ((Number) value).doubleValue();
+            if (mode == 0 || mode == 1 || mode == 2) return (int) mode;
+        }
+        throw new IllegalArgumentException("themeMode 必须为数字 0、1 或 2");
     }
 
     /**

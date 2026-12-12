@@ -18,6 +18,7 @@ import 'code_editing.dart';
 import 'mono_font.dart';
 import 'app_theme.dart';
 import 'engine_diagnostics.dart';
+import 'mcp_test_client.dart';
 // task-145（T2「组件管理」页）：纯逻辑与页面分开，逻辑可被 test/ 直接断言。
 import 'components_logic.dart';
 part 'browser.dart';
@@ -26,6 +27,7 @@ part 'degraded.dart';
 part 'utility_pages.dart';
 part 'task_page.dart';
 part 'catalog_page.dart';
+part 'mcp_test_page.dart';
 part 'computer_connection.dart';
 part 'service_drawer.dart';
 part 'settings_page.dart';
@@ -34,6 +36,7 @@ part 'privilege_page.dart';
 part 'permission_guide.dart';
 part 'project_page.dart';
 part 'toolkit_page.dart';
+part 'android_toolchain_page.dart';
 // task-145（T2）：新增「组件管理」页（只读列举 + 一键裁剪，不做下载）。
 part 'components_page.dart';
 
@@ -125,37 +128,54 @@ Future<void> main() async {
     yield LicenseEntryWithLineBreaks(['Shizuku API'],
         await rootBundle.loadString('third_party/shizuku-sdk/LICENSE'));
   });
-  runApp(GlassApp(initialDark: await readInitialAppearance()));
+  runApp(GlassApp(initialMode: await readInitialAppearance()));
 }
 
-Future<bool> readInitialAppearance() async {
+ThemeMode appearanceMode(Map<dynamic, dynamic> value) => switch (value['themeMode']) {
+      0 => ThemeMode.system,
+      1 => ThemeMode.light,
+      2 => ThemeMode.dark,
+      _ => switch (value['dark']) {
+          true => ThemeMode.dark,
+          false => ThemeMode.light,
+          _ => ThemeMode.system,
+        },
+    };
+
+Future<ThemeMode> readInitialAppearance() async {
   try {
     final value = await LocalBridge.call('appearance')
         .timeout(const Duration(milliseconds: 800));
-    if (value is Map && value['dark'] is bool) return value['dark'] as bool;
+    if (value is Map) return appearanceMode(value);
   } catch (_) { /* Keep startup bounded if the host bridge is unavailable. */ }
-  return WidgetsBinding.instance.platformDispatcher.platformBrightness == Brightness.dark;
+  return ThemeMode.system;
 }
 
 @pragma('vm:entry-point')
 Future<void> logMain() async {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(GlassApp(logOnly: true, initialDark: await readInitialAppearance()));
+  runApp(GlassApp(logOnly: true, initialMode: await readInitialAppearance()));
 }
 
 class GlassApp extends StatefulWidget {
   final bool logOnly;
-  final bool initialDark;
-  const GlassApp({Key? key, this.logOnly = false, this.initialDark = true}) : super(key: key);
+  final ThemeMode initialMode;
+  const GlassApp({Key? key, this.logOnly = false, this.initialMode = ThemeMode.system})
+      : super(key: key);
   @override
   State<GlassApp> createState() => _GlassAppState();
 }
 
-class _GlassAppState extends State<GlassApp> {
+class _GlassAppState extends State<GlassApp> with WidgetsBindingObserver {
   // A lightweight appearance read completes before runApp; the native window
   // holds the matching surface until Flutter can draw its first themed frame.
-  bool dark = true;
-  bool themeLoaded = false;
+  late ThemeMode mode;
+  bool get dark => switch (mode) {
+        ThemeMode.system =>
+          WidgetsBinding.instance.platformDispatcher.platformBrightness == Brightness.dark,
+        ThemeMode.dark => true,
+        ThemeMode.light => false,
+      };
   bool savingTheme = false;
   final messenger = GlobalKey<ScaffoldMessengerState>();
 
@@ -170,8 +190,8 @@ class _GlassAppState extends State<GlassApp> {
   @override
   void initState() {
     super.initState();
-    dark = widget.initialDark;
-    themeLoaded = true;
+    mode = widget.initialMode;
+    WidgetsBinding.instance.addObserver(this);
     backChannel.setMethodCallHandler(handleBackCall);
     // 玻璃主题接线：折射着色器在首帧前异步装载。装载/编译失败时
     // GlassRefraction 会让导航镜片回落原有外观，这里不需要额外处理。
@@ -180,19 +200,28 @@ class _GlassAppState extends State<GlassApp> {
     // 偏好存储；开机就读一次，这样不打开设置页也守这些设置。读不到就保持默认。
     loadEditorPreferences();
     if (widget.logOnly) {
-      LocalBridge.bootstrap().then((value) {
-        if (mounted) setState(() {
-          dark = value['dark'] == true;
-          themeLoaded = true;
-        });
-      }).catchError((Object error) { });
+      LocalBridge.bootstrap()
+          .then(applyAppearance)
+          .catchError((Object error) { });
     }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     backChannel.setMethodCallHandler(null);
     super.dispose();
+  }
+
+  @override
+  void didChangePlatformBrightness() {
+    if (mode == ThemeMode.system) setState(() {});
+  }
+
+  void applyAppearance(Map<dynamic, dynamic> value) {
+    if (!mounted || savingTheme) return;
+    final loadedMode = appearanceMode(value);
+    if (loadedMode != mode) setState(() => mode = loadedMode);
   }
 
   /// Java→Dart 返回键询问（task-91 契约）。
@@ -227,18 +256,20 @@ class _GlassAppState extends State<GlassApp> {
     }
   }
 
-  Future<void> setTheme(bool value) async {
-    if (savingTheme || value == dark) return;
+  Future<void> setThemeMode(ThemeMode value) async {
+    if (savingTheme || value == mode) return;
     setState(() => savingTheme = true);
     try {
-      if (await LocalBridge.call('theme', {'dark': value}) != true) {
+      final nativeMode = switch (value) {
+        ThemeMode.system => 0,
+        ThemeMode.light => 1,
+        ThemeMode.dark => 2,
+      };
+      if (await LocalBridge.call('theme', {'themeMode': nativeMode}) != true) {
         throw StateError('主题保存结果未确认');
       }
       if (mounted) {
-        setState(() {
-          dark = value;
-          themeLoaded = true;
-        });
+        setState(() => mode = value);
       }
     } catch (error) {
       if (mounted) {
@@ -274,40 +305,58 @@ class _GlassAppState extends State<GlassApp> {
         // The initial appearance is read before runApp, including the brand page.
         theme: theme(false),
         darkTheme: theme(true),
-        themeMode: themeLoaded
-            ? (dark ? ThemeMode.dark : ThemeMode.light)
-            : ThemeMode.dark,
+        themeMode: mode,
         // Keep the task/window fallback and Flutter root on the same opaque surface.
         color: GlassBackground.colourFor(dark),
         // Opaque from the first frame; no tinted gap during route transitions.
         builder: (context, child) => ThemePreferenceScope(
             saving: savingTheme,
+            mode: mode,
+            onSelected: setThemeMode,
             child: ColoredBox(
                 color: GlassBackground.colourFor(dark),
                 child: child!)),
         home: widget.logOnly ? const LogPage() : SplashGate(
             child: Home(
                 key: homeKey,
-                onTheme: setTheme,
-                onThemeLoaded: (value) => setState(() {
-                      dark = value;
-                      themeLoaded = true;
-                    }))));
+                onTheme: (value) =>
+                    setThemeMode(value ? ThemeMode.dark : ThemeMode.light),
+                onThemeLoaded: applyAppearance)));
   }
 }
 
 class ThemePreferenceScope extends InheritedWidget {
   final bool saving;
+  final ThemeMode? mode;
+  final ValueChanged<ThemeMode>? onSelected;
   const ThemePreferenceScope(
-      {Key? key, required this.saving, required Widget child})
+      {Key? key, required this.saving, this.mode, this.onSelected,
+       required Widget child})
       : super(key: key, child: child);
   static bool isSaving(BuildContext context) =>
       context
           .dependOnInheritedWidgetOfExactType<ThemePreferenceScope>()
           ?.saving ??
       false;
+  static ThemeMode modeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<ThemePreferenceScope>()?.mode ??
+      (Theme.of(context).brightness == Brightness.dark
+          ? ThemeMode.dark
+          : ThemeMode.light);
+  static bool canSelectMode(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<ThemePreferenceScope>()
+          ?.onSelected != null;
+  static bool selectMode(BuildContext context, ThemeMode mode) {
+    final onSelected = context.getInheritedWidgetOfExactType<ThemePreferenceScope>()
+        ?.onSelected;
+    if (onSelected == null) return false;
+    onSelected(mode);
+    return true;
+  }
   @override
-  bool updateShouldNotify(ThemePreferenceScope old) => old.saving != saving;
+  bool updateShouldNotify(ThemePreferenceScope old) =>
+      old.saving != saving || old.mode != mode ||
+      (old.onSelected == null) != (onSelected == null);
 }
 
 /// Launch brand screen, laid out like the original `res/layout/activity_splash.xml`:
@@ -419,7 +468,7 @@ class _SplashGateState extends State<SplashGate> {
 
 class Home extends StatefulWidget {
   final ValueChanged<bool> onTheme;
-  final ValueChanged<bool>? onThemeLoaded;
+  final ValueChanged<Map<String, dynamic>>? onThemeLoaded;
   const Home({Key? key, required this.onTheme, this.onThemeLoaded})
       : super(key: key);
   @override
@@ -440,6 +489,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   final scriptBrowser = GlobalKey<_FileBrowserState>();
   final sampleBrowser = GlobalKey<_FileBrowserState>();
   final resources = GlobalKey<_CatalogPageState>();
+  final mcpTest = GlobalKey<_McpTestPageState>();
+  bool resourceMcpSelected = false;
+  bool resourceMcpVisited = false;
   final plugins = GlobalKey<_CatalogPageState>();
   final tasks = GlobalKey<_TaskPageState>();
   final icons = const [
@@ -481,6 +533,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         curve: Curves.easeOutCubic);
   }
 
+  void selectResourceMode(bool mcp) {
+    if (resourceMcpSelected == mcp) return;
+    FocusScope.of(context).unfocus();
+    setState(() {
+      resourceMcpSelected = mcp;
+      resourceMcpVisited = resourceMcpVisited || mcp;
+    });
+  }
+
   /// 返回键 Dart 侧实现（task-90）：按层级消费一次返回。
   ///
   /// 顺序：Navigator 子页面/对话框（设置、日志、设备、打包页、权限引导等）
@@ -511,6 +572,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       browser.parent();
       return true;
     }
+    if (tab == 2 && resourceMcpSelected) {
+      selectResourceMode(false);
+      return true;
+    }
     if (tab == 4 && tasks.currentState?.clearSearch() == true) return true;
     if (tab != 0) {
       selectTab(0);
@@ -524,9 +589,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       scriptBrowser.currentState?.toggleSearch();
     else if (tab == 1)
       sampleBrowser.currentState?.toggleSearch();
-    else if (tab == 2)
-      resources.currentState?.toggleSearch();
-    else if (tab == 3)
+    else if (tab == 2) {
+      if (resourceMcpSelected) {
+        mcpTest.currentState?.showToolPicker();
+      } else {
+        resources.currentState?.toggleSearch();
+      }
+    } else if (tab == 3)
       plugins.currentState?.toggleSearch();
     else
       tasks.currentState?.toggleSearch();
@@ -623,7 +692,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       final value = await LocalBridge.bootstrap();
       if (!mounted) return;
       setState(() => boot = value);
-      (widget.onThemeLoaded ?? widget.onTheme)(value['dark'] == true);
+      final onThemeLoaded = widget.onThemeLoaded;
+      if (onThemeLoaded != null) {
+        onThemeLoaded(value);
+      } else {
+        widget.onTheme(value['dark'] == true);
+      }
       await introduceStoragePermission(value['storagePermission']);
       // 首启权限引导：首帧后异步检查一次，不阻塞文件列表/后续初始化。
       schedulePermissionGuide();
@@ -651,18 +725,18 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     try {
       final request = await LocalBridge.call('nativePackagingRequest');
       if (!mounted || request is! Map || request['path'] is! String) return;
-      // 后台留下的打包请求先整理成项目，再打开玻璃打包页。
+      // 编辑器提交的文件或目录先解析为工程，再打开编译页。
       final prepared = await LocalBridge.call(
           'prepareSingleFile', {'path': request['path']});
       if (!mounted) return;
       if (prepared is! Map || prepared['path'] is! String) {
-        throw StateError('无法准备打包项目');
+        throw StateError('无法识别要编译的工程');
       }
       await Navigator.of(context).push(MaterialPageRoute<void>(
           builder: (_) => ProjectPage(path: prepared['path'] as String)));
       if (mounted) setState(() => revision++);
     } catch (error) {
-      if (mounted) message(context, '无法打开打包配置：$error');
+      if (mounted) message(context, '无法打开编译页：$error');
     } finally {
       nativePackagingBusy = false;
     }
@@ -720,13 +794,64 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       onTab: selectTab,
       openPage: openUtility);
 
+  Widget resourceModeBar(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
+    final rule = colors.outline.withValues(alpha: .5);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(8, 0, 8, 4),
+      child: Material(
+        color: GlassStyle.panelColor(dark),
+        shape: GlassStyle.shape(dark),
+        clipBehavior: Clip.antiAlias,
+        child: Padding(
+          padding: const EdgeInsets.all(6),
+          child: SegmentedButton<bool>(
+            segments: const [
+              ButtonSegment(value: false, label: Text('脚本')),
+              ButtonSegment(value: true, label: Text('MCP 测试')),
+            ],
+            expandedInsets: EdgeInsets.zero,
+            showSelectedIcon: false,
+            selected: {resourceMcpSelected},
+            onSelectionChanged: (selection) =>
+                selectResourceMode(selection.single),
+            style: SegmentedButton.styleFrom(
+              backgroundColor: colors.surface,
+              foregroundColor: colors.onSurfaceVariant,
+              selectedBackgroundColor: colors.primaryContainer,
+              selectedForegroundColor: colors.onPrimaryContainer,
+              side: BorderSide(color: rule),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
+              minimumSize: const Size(0, 44),
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              textStyle: theme.textTheme.labelLarge?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget toolbar() => LayoutBuilder(builder: (context, constraints) {
         final compact = constraints.maxWidth < 360;
-        final targetWidth = compact ? 44.0 : 48.0;
+        final targetWidth = constraints.maxWidth < 310 ? 44.0 : 48.0;
+        final searchLabel = switch (tab) {
+          1 => '搜索示例',
+          2 => resourceMcpSelected ? '搜索 MCP 工具' : '搜索资源',
+          3 => '搜索组件',
+          4 => '搜索任务',
+          _ => '搜索文件',
+        };
         return SizedBox(
             height: 56,
             child: Padding(
-                padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 12),
+                padding: EdgeInsets.symmetric(horizontal: compact ? 6 : 12),
                 child: Row(children: [
                   ActionIcon(
                       tooltip: '打开菜单',
@@ -734,7 +859,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       height: 48,
                       icon: const Icon(Icons.menu_rounded),
                       onPressed: () => scaffold.currentState?.openDrawer()),
-                  const SizedBox(width: 8),
+                  SizedBox(width: compact ? 4 : 8),
                   Expanded(
                       child: FittedBox(
                           fit: BoxFit.scaleDown,
@@ -762,13 +887,46 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       icon: const Icon(Icons.bookmark),
                       onPressed: () => openApiDocumentation(context)),
                   ActionIcon(
-                      tooltip: tab == 4 ? '搜索任务' : '搜索文件',
+                      tooltip: searchLabel,
                       width: targetWidth,
                       height: 48,
                       icon: const Icon(Icons.search),
                       onPressed: boot == null ? null : searchCurrentPage),
                 ])));
       });
+
+  Widget homeHeader(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(GlassStyle.panelRadius),
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            dark ? const Color(0xff26333e) : const Color(0xffe5eff9),
+            GlassBackground.colourFor(dark),
+          ],
+        ),
+      ),
+      child: Column(children: [
+        toolbar(),
+        Padding(
+          padding: MediaQuery.sizeOf(context).width < 360
+              ? const EdgeInsets.fromLTRB(8, 0, 8, 8)
+              : const EdgeInsets.fromLTRB(12, 0, 12, 8),
+          child: GlassNavigation(
+            controller: pages,
+            icons: icons,
+            labels: labels,
+            selected: tab,
+            enabled: boot != null,
+            onSelect: selectTab,
+          ),
+        ),
+      ]),
+    );
+  }
 
   @override
   Widget build(BuildContext context) => WillPopScope(
@@ -786,33 +944,33 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               onDrawerChanged: (value) => setState(() => drawerOpen = value),
               body: SafeArea(
                   child: Column(children: [
-                toolbar(),
-                Padding(
-                    padding: MediaQuery.sizeOf(context).width < 360
-                        ? const EdgeInsets.fromLTRB(8, 0, 8, 8)
-                        : const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                    child: GlassNavigation(
-                        controller: pages,
-                        icons: icons,
-                        labels: labels,
-                        selected: tab,
-                        enabled: boot != null,
-                        onSelect: selectTab)),
+                homeHeader(context),
                 Expanded(
                     child: boot == null
                         ? Center(
                             child: failure == null
-                                ? const CircularProgressIndicator()
-                                : Padding(
+                                ? const CircularProgressIndicator(
+                                    semanticsLabel: '正在加载脚本工作区')
+                                : SingleChildScrollView(
                                     padding: const EdgeInsets.all(24),
-                                    child: Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Text(failure!),
-                                          TextButton(
-                                              onPressed: initialize,
-                                              child: const Text('重新连接'))
-                                        ])))
+                                    child: GlassSurface(
+                                        blur: false,
+                                        padding: const EdgeInsets.all(16),
+                                        child: Column(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Text('无法打开工作区',
+                                                  style: Theme.of(context)
+                                                      .textTheme.titleSmall),
+                                              const SizedBox(height: 8),
+                                              Text(failure!,
+                                                  textAlign: TextAlign.center),
+                                              const SizedBox(height: 8),
+                                              TextButton.icon(
+                                                  onPressed: initialize,
+                                                  icon: const Icon(Icons.refresh),
+                                                  label: const Text('重新连接'))
+                                            ]))))
                         : NotificationListener<ScrollNotification>(
                           onNotification: onWorkspaceScroll,
                           child: PageView(
@@ -841,17 +999,40 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                                         revision: revision)),
                                 _WorkspacePage(
                                     active: tab == 2,
-                                    child: CatalogPage(
-                                        key: resources,
-                                        plugin: false,
-                                        active: activeTab == 2 && !drawerOpen,
-                                        revision: revision)),
+                                    child: Column(
+                                      children: [
+                                        resourceModeBar(context),
+                                        Expanded(
+                                          child: IndexedStack(
+                                            index: resourceMcpSelected ? 1 : 0,
+                                            children: [
+                                              CatalogPage(
+                                                key: resources,
+                                                plugin: false,
+                                                active: activeTab == 2 &&
+                                                    !drawerOpen &&
+                                                    !resourceMcpSelected,
+                                                revision: revision,
+                                              ),
+                                              if (resourceMcpVisited)
+                                                McpTestPage(
+                                                  key: mcpTest,
+                                                  active: activeTab == 2 &&
+                                                      !drawerOpen &&
+                                                      resourceMcpSelected,
+                                                ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    )),
                                 _WorkspacePage(
                                     active: tab == 3,
                                     child: CatalogPage(
                                         key: plugins,
                                         plugin: true,
                                         unifiedComponents: true,
+                                        showSearchAction: false,
                                         active: activeTab == 3 && !drawerOpen,
                                         revision: revision)),
                                 _WorkspacePage(

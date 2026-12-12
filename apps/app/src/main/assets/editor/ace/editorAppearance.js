@@ -3,6 +3,7 @@ window.installEditorAppearance = function (editor) {
     if (editor.$appearance) return editor.$appearance;
     function updateSurface() {
         const dark=editor.container.classList.contains('ace_dark');
+        document.documentElement.dataset.editorTheme=dark?'dark':'light';
         document.documentElement.style.colorScheme=dark?'dark':'light';
         const background=getComputedStyle(editor.container).backgroundColor;
         document.documentElement.style.backgroundColor=background;
@@ -14,8 +15,8 @@ window.installEditorAppearance = function (editor) {
     },status:function(){return {theme:editor.getTheme(),
         dark:editor.container.classList.contains('ace_dark'),
         background:getComputedStyle(editor.container).backgroundColor};}};
-    editor.on('changeTheme',updateSurface);
-    editor.on('destroy',()=>editor.off('changeTheme',updateSurface));
+    editor.renderer.on('themeLoaded',updateSurface);
+    editor.on('destroy',()=>editor.renderer.off('themeLoaded',updateSurface));
     editor.$appearance=appearance;
     window.EditorAppearance=appearance;
     try {

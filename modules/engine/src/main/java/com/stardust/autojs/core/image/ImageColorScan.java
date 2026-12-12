@@ -108,6 +108,9 @@ public final class ImageColorScan {
         image.ensureNotRecycled();
         Rect roi = region == null ? new Rect(0, 0, image.getWidth(), image.getHeight()) : normalizeRegion(image, region);
         int fw = image.getWidth(), fh = image.getHeight();
+        if (image.isCaptureFrame()) {
+            return image.findCaptureColors(color, offsets, threshold, roi.x, roi.y, roi.width, roi.height, max);
+        }
         if (image.isZeroCopy()) {
             PixelBuffer view = image.getPixelBuffer(0, 0, fw, fh);
             try {

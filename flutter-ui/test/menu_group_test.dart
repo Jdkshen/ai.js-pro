@@ -63,7 +63,12 @@ void main() {
     final deleteLabel = find.text('删除');
     final sheet = find.ancestor(
       of: deleteLabel,
-      matching: find.byType(GlassSurface),
+      matching: find.byWidgetPredicate(
+        (widget) =>
+            widget is Material &&
+            widget.color == GlassStyle.panelColor(true) &&
+            widget.clipBehavior == Clip.antiAlias,
+      ),
     );
     expect(sheet, findsOneWidget);
     final entries = find.descendant(

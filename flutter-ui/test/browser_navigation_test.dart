@@ -14,11 +14,12 @@ Map<String, Object> _entry(
   String folder,
   String name, {
   bool directory = false,
+  bool project = false,
 }) => {
   'name': name,
   'path': '$folder/$name',
   'directory': directory,
-  'project': false,
+  'project': project,
   'size': 12,
   'modified': 0,
 };
@@ -94,6 +95,15 @@ void main() {
       for (final folder in [projects, assets, longName]) {
         await tester.tap(find.text(folder));
         await tester.pumpAndSettle();
+        if (folder == projects) {
+          expect(
+            find.descendant(
+              of: find.byKey(_location),
+              matching: find.text('脚本 ›'),
+            ),
+            findsOneWidget,
+          );
+        }
       }
       final location = find.byKey(_location);
       expect(listedPaths.last, currentPath);
@@ -178,6 +188,71 @@ void main() {
     await tester.tap(find.byTooltip('复制'));
     await tester.pumpAndSettle();
     expect(copied, ['$_root/main.js', '$_root/second.js']);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('narrow file browser aligns available row actions', (
+    tester,
+  ) async {
+    const script = 'main.js';
+    const note = 'README.md';
+    const project = '示例项目';
+    const folder = '素材';
+    const image = 'cover.png';
+    _mockBridge(
+      (method, args) => switch (method) {
+        'list' => [
+          _entry(_root, script),
+          _entry(_root, note),
+          _entry(_root, project, directory: true, project: true),
+          _entry(_root, folder, directory: true),
+          _entry(_root, image),
+        ],
+        'fileClipboard' => {'paths': []},
+        _ => {},
+      },
+    );
+
+    await _mount(tester);
+
+    const edit = '编辑';
+    const run = '运行';
+    const runProject = '运行项目';
+    const more = '更多操作';
+    const expectedActions = {
+      script: [edit, run, more],
+      note: [edit, more],
+      project: [runProject, more],
+      folder: [more],
+      image: [more],
+    };
+    const separator = '：';
+    double centerX(String label, String file) {
+      final finder = find.byTooltip('$label$separator$file').hitTestable();
+      expect(finder, findsOneWidget);
+      return tester.getCenter(finder).dx;
+    }
+
+    final editColumn = centerX(edit, script);
+    final runColumn = centerX(run, script);
+    final moreColumn = centerX(more, script);
+    expect(editColumn, lessThan(runColumn));
+    expect(runColumn, lessThan(moreColumn));
+    expect(centerX(edit, note), closeTo(editColumn, .01));
+    expect(centerX(runProject, project), closeTo(runColumn, .01));
+
+    final actionLabels = tester
+        .widgetList<ActionIcon>(find.byType(ActionIcon))
+        .map((action) => action.tooltip)
+        .toList();
+    for (final row in expectedActions.entries) {
+      expect(centerX(more, row.key), closeTo(moreColumn, .01));
+      expect(
+        actionLabels.where((label) => label.endsWith('$separator${row.key}')),
+        unorderedEquals(row.value.map((label) => '$label$separator${row.key}')),
+      );
+    }
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });

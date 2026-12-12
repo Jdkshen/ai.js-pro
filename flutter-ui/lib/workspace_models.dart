@@ -121,7 +121,9 @@ bool runnable(Map file) =>
 bool packable(Map file) =>
     file['directory'] != true &&
     const {'js', 'mjs'}.contains(fileExtension(file));
-bool floatable(Map file) => runnable(file) && fileExtension(file) != 'xml';
+bool floatable(Map file) =>
+    file['directory'] != true &&
+    const {'js', 'mjs'}.contains(fileExtension(file));
 bool editable(Map file) =>
     previewableMarkdown(file) ||
     (file['directory'] != true &&

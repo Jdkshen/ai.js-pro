@@ -10,7 +10,7 @@ void main() {
     final catalog = File('lib/catalog_page.dart').readAsStringSync();
 
     // P0-1 列表底部留白
-    expect(browser.contains('padding: const EdgeInsets.only(bottom: 120)'), isTrue,
+    expect(browser.contains('padding: EdgeInsets.only(bottom: showCreate ? 104 : 16)'), isTrue,
         reason: '浏览器列表要给 FAB 留出空间');
     expect(catalog.contains('padding: const EdgeInsets.fromLTRB(6, 0, 6, 120)'), isTrue,
         reason: '示例列表要给 FAB 留出空间');
@@ -26,7 +26,7 @@ void main() {
 
     // P1-4 示例图标：缩小 + 按引擎/语言区分
     expect(catalog.contains('Icon(resourceIcon(item)'), isTrue);
-    expect(catalog.contains('size: 20, // task-151'), isTrue);
+    expect(catalog.contains('Icon(resourceIcon(item), size: 20'), isTrue);
     expect(catalog.contains('IconData resourceIcon(Map item)'), isTrue);
     for (final engine in ['node', 'quickjs', 'rhino']) {
       expect(catalog.contains("hint.contains('" + engine + "')"), isTrue,

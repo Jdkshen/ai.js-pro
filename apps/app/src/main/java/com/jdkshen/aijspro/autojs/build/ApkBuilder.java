@@ -4,8 +4,10 @@ import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.os.Build;
 import android.util.Log;
 
+import com.google.gson.JsonParseException;
 import com.reandroid.arsc.chunk.PackageBlock;
 import com.reandroid.arsc.chunk.TableBlock;
 import com.reandroid.arsc.value.LibraryInfo;
@@ -14,6 +16,8 @@ import com.stardust.autojs.apkbuilder.ApkPackager;
 import com.stardust.autojs.apkbuilder.ManifestEditor;
 import com.stardust.autojs.apkbuilder.Signer;
 import com.stardust.autojs.engine.QuickJsBytecodeCompiler;
+import com.stardust.autojs.engine.XmlLiteralPreprocessor;
+import com.stardust.autojs.execution.ScriptHostRouting;
 import com.stardust.autojs.project.BuildInfo;
 import com.stardust.autojs.project.LaunchConfig;
 import com.stardust.autojs.project.ProjectConfig;
@@ -35,6 +39,7 @@ import com.stardust.autojs.engine.encryption.ScriptPayloadV2;
 
 import com.jdkshen.aijspro.R;
 
+import org.autojs.source.engine.android.Node24Tools;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -59,6 +64,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
@@ -104,6 +110,9 @@ public class ApkBuilder {
     public interface ProgressCallback {
         void onPrepare(ApkBuilder builder);
 
+        default void onCompile(ApkBuilder builder, String engine) {
+        }
+
         void onBuild(ApkBuilder builder);
 
         void onSign(ApkBuilder builder);
@@ -132,6 +141,8 @@ public class ApkBuilder {
     private byte[] mKeyV2;
     private String mMainScriptFile = "main.js";
     private String mScriptFile;
+    private String mEntryEngine;
+    private boolean mCompileActivityEntryAsText;
     // 脚本保护等级（project.json 的 encryptLevel）：0 明文、1 AES、≥2 编译后加密。
     // 默认跟工程配置走，打包页显式选过则以 AppConfig 为准（见 syncProjectJsonAndDeriveKeys）。
     private int mEncryptLevel = ScriptProtection.DEFAULT_LEVEL;
@@ -540,6 +551,26 @@ public class ApkBuilder {
         // 等级 × 引擎的实际载荷形态记一条：等级 2 对 Node 不是字节码，日志里必须能看出来。
         Log.i("C-PKG", "script protection level=" + mEncryptLevel
                 + " storage=" + mScriptStorage + " payload=" + mPayloadKind);
+        if (mAppConfig != null && mAppConfig.compileSource && mEntryEngine != null) {
+            boolean nodeEntry = JavaScriptSource.ENGINE_NODE24.equals(mEntryEngine);
+            boolean quickJsEntry = JavaScriptSource.ENGINE_QUICKJS.equals(mEntryEngine);
+            String engine = entryEngineId(mEntryEngine);
+            boolean syntaxOnly = nodeEntry || mCompileActivityEntryAsText;
+            JSONObject scriptBuild = new JSONObject()
+                    .put("engine", engine)
+                    .put("mode", nodeEntry ? "node-syntax-check"
+                            : mCompileActivityEntryAsText ? engine + "-syntax-check"
+                            : quickJsEntry ? "quickjs-bytecode" : "rhino-class")
+                    .put("entry", mMainScriptFile)
+                    .put("compileSource", true)
+                    .put("syntaxOnly", syntaxOnly)
+                    .put("encryptLevel", mEncryptLevel)
+                    .put("payloadKind", mPayloadKind.name());
+            if (mCompileActivityEntryAsText) {
+                scriptBuild.put("fallbackReason", "activity-host-requires-source");
+            }
+            report("scriptBuild", scriptBuild);
+        }
         // task-106（复查点 2）：getPackagingWarnings() 目前全仓**没有消费者**（只有 logcat 能看到），
         // 所以把 warning 也放进结构化报告，凡读 getPackagingReport() 的调用方都能拿到。
         report(PackagingReportFields.PACKAGING_WARNINGS, new org.json.JSONArray(mPackagingWarnings));
@@ -1193,8 +1224,7 @@ public class ApkBuilder {
     private void copyProjectToWorkspace() throws Exception {
         if (mAppConfig == null || mAppConfig.sourcePath == null) {
             if (mScriptFile != null) {
-                syncProjectJsonAndDeriveKeys();
-                writeEntryScript(new File(mScriptFile));
+                writeEntryScript(syncProjectJsonAndDeriveKeys(new File(mScriptFile)));
             }
             return;
         }
@@ -1210,13 +1240,11 @@ public class ApkBuilder {
                 report("excludedProjectPaths", new org.json.JSONArray(excluded));
             }
             copyDir(source.getPath(), mWorkspacePath + "/assets/project", excluded);
-            syncProjectJsonAndDeriveKeys();
-            writeEntryScript(new File(mWorkspacePath, "assets/project/" + mMainScriptFile));
+            writeEntryScript(syncProjectJsonAndDeriveKeys(null));
             // 除入口外的所有脚本收进加密容器：解包 APK 不该能读到工程源码。
             packProjectScripts();
         } else {
-            syncProjectJsonAndDeriveKeys();
-            writeEntryScript(source);
+            writeEntryScript(syncProjectJsonAndDeriveKeys(source));
             if (mAppConfig.ignoredDirs != null) {
                 for (Object ignored : mAppConfig.ignoredDirs) {
                     new File(mWorkspacePath, "assets/project/" + ignored).delete();
@@ -1235,16 +1263,14 @@ public class ApkBuilder {
      * <p>选了 {@code scriptStorage=native} 时载荷不写成文件，而是追加到工作区里各个 ABI 的
      * {@code libaijscrypto.so} 尾部（产物里一个脚本文件都没有，见 {@link EmbeddedScriptFooter}）。
      */
-    private void writeEntryScript(File source) throws Exception {
-        JavaScriptFileSource entry = new JavaScriptFileSource(source);
+    private void writeEntryScript(JavaScriptFileSource entry) throws Exception {
+        File source = entry.getFile();
         File projectFile = new File(mWorkspacePath, "assets/project/project.json");
-        ProjectConfig projectConfig = ProjectConfig.fromFile(projectFile.getPath());
-        String preferredEngine = projectConfig == null
-                ? (mAppConfig == null ? null : mAppConfig.engine)
-                : projectConfig.getEngine(mMainScriptFile);
-        entry.setPreferredEngine(preferredEngine);
-        boolean nodeEntry = JavaScriptSource.ENGINE_NODE24.equals(entry.getEngineName());
-        if (NodeScriptProtection.mustRejectCompile(entry.getEngineName())
+        String engineName = mEntryEngine;
+        boolean nodeEntry = JavaScriptSource.ENGINE_NODE24.equals(engineName);
+        boolean quickJsEntry = JavaScriptSource.ENGINE_QUICKJS.equals(engineName);
+        boolean compileSource = mAppConfig != null && mAppConfig.compileSource;
+        if (NodeScriptProtection.mustRejectCompile(engineName)
                 && ScriptProtection.shouldCompile(mEncryptLevel)) {
             // 目前没有任何引擎会走到这里（Node 用自解包加载器兜住）；留着是为了「既不支持
             // 编译产物、又不允许降级」的组合有单一拒绝点，而不是静默产出跑不起来的包。
@@ -1252,10 +1278,36 @@ public class ApkBuilder {
                     ScriptProtection.choiceOf(mEncryptLevel, mScriptStorage))
                     + "：该引擎没有可搬运的编译产物，请改用普通加密或明文");
         }
-        mPayloadKind = NodeScriptProtection.payloadKindOf(
-                mEncryptLevel, nodeEntry, isQuickJsEngine());
+        mPayloadKind = NodeScriptProtection.payloadKindOf(mEncryptLevel, nodeEntry, quickJsEntry);
         JSONObject project = projectFile.isFile()
                 ? new JSONObject(new String(PFiles.readBytes(projectFile.getPath()), "UTF-8")) : null;
+        File target = getStagedEntryFile();
+        boolean alreadyStaged = source.getCanonicalFile().equals(target);
+        byte[] activitySource = null;
+        if (compileSource) {
+            if (mProgressCallback != null) {
+                mProgressCallback.onCompile(this, entryEngineId(engineName));
+            }
+            if (nodeEntry) {
+                if (isNodeJsDisabled(project)) {
+                    throw new IOException("Node 入口需要启用工程的 nodejs 特性：" + mMainScriptFile);
+                }
+                if (!alreadyStaged) {
+                    copyFile(source, target);
+                }
+                checkNodeEntry(target, projectFile.getParentFile());
+                source = target;
+                alreadyStaged = true;
+            } else if (mCompileActivityEntryAsText) {
+                activitySource = PFiles.readBytes(source.getPath());
+                String text = new String(activitySource, StandardCharsets.UTF_8);
+                if (quickJsEntry) {
+                    compileQuickJsEntry(text, source.getName());
+                } else {
+                    compileEntryScript(text, source.getName());
+                }
+            }
+        }
         if (isNodeJsDisabled(project)) {
             // task-101：features.nodejs=disabled ⇒ 运行资产已在 pruneDisabledPackagingAssets() 里剪掉，
             // 这里必须「跳过并说明」，既不去宿主补一份、也不把缺失当失败（否则工程直接打不出包）。
@@ -1277,16 +1329,15 @@ public class ApkBuilder {
             Node24TemplateConsistency.verifyWorkspace(hostApk, workspace, templateRuntime,
                     strictRuntime);
         }
-        File target = new File(mWorkspacePath, "assets/project/" + mMainScriptFile);
         if (!ScriptProtection.shouldEncrypt(mEncryptLevel)) {
-            // 目录工程时入口脚本已经在工作区里了：自己拷自己会先把目标清空，直接跳过。
-            if (source.getCanonicalFile().equals(target.getCanonicalFile())) {
-                return;
+            if (activitySource != null) {
+                writeBytes(target, activitySource);
+            } else if (!alreadyStaged) {
+                copyFile(source, target);
             }
-            copyFile(source, target);
             return;
         }
-        byte[] sourceBytes = PFiles.readBytes(source.getPath());
+        byte[] sourceBytes = activitySource == null ? PFiles.readBytes(source.getPath()) : activitySource;
         String sourceText = new String(sourceBytes, "UTF-8");
         short modeFlags = (short) (new StringScriptSource(source.getName(), sourceText)
                 .getExecutionMode() & 0xFF);
@@ -1302,9 +1353,8 @@ public class ApkBuilder {
                 flags = modeFlags;
                 Log.i("C-PKG", "node level=2 payload=source-free-wrapper bytes=" + payload.length
                         + " (非 V8 字节码，见 NodeScriptPayload 说明)");
-            } else if (isQuickJsEngine()) {
-                // QuickJS 工程：编译成 QuickJS 字节码（载荷类型 2）。
-                payload = QuickJsBytecodeCompiler.compile(sourceText, source.getName());
+            } else if (quickJsEntry) {
+                payload = compileQuickJsEntry(sourceText, source.getName());
                 flags = EncryptedScriptFileHeader.INSTANCE.flagsWithPayloadType(
                         EncryptedScriptFileHeader.PAYLOAD_TYPE_QUICKJS_BYTECODE, modeFlags);
             } else {
@@ -1333,6 +1383,89 @@ public class ApkBuilder {
         writeBytes(target, encrypted);
     }
 
+    private File getStagedEntryFile() throws IOException {
+        File root = new File(mWorkspacePath, "assets/project").getCanonicalFile();
+        File entry = new File(root, mMainScriptFile).getCanonicalFile();
+        if (new File(mMainScriptFile).isAbsolute()
+                || !entry.getPath().startsWith(root.getPath() + File.separator)) {
+            throw new IOException("工程入口必须位于项目内：" + mMainScriptFile);
+        }
+        return entry;
+    }
+
+    private static String entryEngineId(String engineName) {
+        if (JavaScriptSource.ENGINE_NODE24.equals(engineName)) return "nodejs";
+        if (JavaScriptSource.ENGINE_QUICKJS.equals(engineName)) return "quickjs";
+        return "rhino";
+    }
+
+    private static byte[] compileQuickJsEntry(String source, String scriptName) throws IOException {
+        return QuickJsBytecodeCompiler.compile(XmlLiteralPreprocessor.apply(source), scriptName);
+    }
+
+    private static boolean requiresActivityHost(JavaScriptFileSource entry, File projectRoot) {
+        if ((entry.getExecutionMode() & JavaScriptSource.EXECUTION_MODE_UI) == 0) return false;
+        String text = entry.getScript();
+        boolean layout = ScriptHostRouting.textUsesUiLayout(text);
+        boolean activity = ScriptHostRouting.textUsesActivityApi(text);
+        boolean imGui = activity && !layout && hasImGuiMarker(projectRoot, 0);
+        return ScriptHostRouting.needsActivityHost(true, layout, activity, imGui);
+    }
+
+    private static boolean hasImGuiMarker(File directory, int depth) {
+        if (depth > 4) return false;
+        File[] files = directory.listFiles();
+        if (files == null) return false;
+        for (File file : files) {
+            if (file.isDirectory()) {
+                if (hasImGuiMarker(file, depth + 1)) return true;
+            } else if ("libImGuiBridge.so".equals(file.getName()) || "ImGuiBridge.dex".equals(file.getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void checkNodeEntry(File entry, File workingDirectory) throws Exception {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            throw new IOException("Node 入口语法校验需要 Android 8.0 或更新版本");
+        }
+        Context context = GlobalAppContext.get();
+        String node = new JSONObject(Node24Tools.prepare(context)).getString("node");
+        File output = File.createTempFile("node-apk-check-", ".txt", context.getCacheDir());
+        try {
+            // 交给 Node 按实际文件名与最近的 package.json 选择 CommonJS 或 ES Module。
+            ProcessBuilder command = new ProcessBuilder(node, "--check", "--", entry.getPath())
+                    .directory(workingDirectory).redirectErrorStream(true).redirectOutput(output);
+            command.environment().remove("NODE_OPTIONS");
+            Process process = command.start();
+            try {
+                if (!process.waitFor(15, TimeUnit.SECONDS)) {
+                    throw new IOException("Node 入口语法校验超时：" + mMainScriptFile);
+                }
+                if (process.exitValue() != 0) {
+                    try (FileInputStream input = new FileInputStream(output)) {
+                        byte[] buffer = new byte[4096];
+                        ByteArrayOutputStream details = new ByteArrayOutputStream();
+                        while (details.size() < 16384) {
+                            int count = input.read(buffer, 0, Math.min(buffer.length, 16384 - details.size()));
+                            if (count < 0) break;
+                            details.write(buffer, 0, count);
+                        }
+                        String text = new String(details.toByteArray(), StandardCharsets.UTF_8)
+                                .replace(entry.getPath(), mMainScriptFile).trim();
+                        throw new IOException("Node 入口语法校验失败（退出码 " + process.exitValue()
+                                + "）：" + mMainScriptFile + "\n" + text);
+                    }
+                }
+            } finally {
+                if (process.isAlive()) process.destroyForcibly();
+            }
+        } finally {
+            output.delete();
+        }
+    }
+
     /** 把脚本载荷追加到工作区里每个 ABI 的 libaijscrypto.so 尾部。 */
     private void embedScriptIntoLibraries(byte[] payload) throws IOException {
         File libRoot = new File(mWorkspacePath, "lib");
@@ -1357,11 +1490,6 @@ public class ApkBuilder {
             // 模板里没有解密库就说明产物跑不起来，宁可打包失败也不要出一个必然闪退的包。
             throw new IOException("模板里没有 " + EMBEDDED_SCRIPT_LIBRARY + "，无法内嵌脚本");
         }
-    }
-
-    /** 打包的产物使用 QuickJS 引擎（此时不能写 Rhino 编译产物）。 */
-    private boolean isQuickJsEngine() {
-        return mAppConfig != null && "quickjs".equalsIgnoreCase(mAppConfig.engine);
     }
 
     /**
@@ -1856,7 +1984,7 @@ public class ApkBuilder {
      * The runtime reads the same project.json (written here) and derives the same key, so both
      * ends must stay in sync. task-127：旧的 MD5 方案已删除（运行端不再支持）。
      */
-    private void syncProjectJsonAndDeriveKeys() throws IOException {
+    private JavaScriptFileSource syncProjectJsonAndDeriveKeys(File singleScript) throws IOException {
         File jsonFile = new File(mWorkspacePath, "assets/project/project.json");
         try {
             JSONObject json;
@@ -1920,6 +2048,36 @@ public class ApkBuilder {
             }
             mMainScriptFile = json.optString("main", "main.js");
             json.put("main", mMainScriptFile);
+            File source = singleScript == null ? getStagedEntryFile() : singleScript;
+            if (!source.isFile()) {
+                throw new IOException("工程入口文件不存在：" + (singleScript == null ? mMainScriptFile : source));
+            }
+            JavaScriptFileSource entry = new JavaScriptFileSource(source);
+            boolean compileSource = config != null && config.compileSource;
+            if (compileSource && source.getName().toLowerCase(Locale.ROOT).endsWith(".sjbc")) {
+                throw new IOException("SJBC 容器请通过 JavaScript 入口加载：" + mMainScriptFile);
+            }
+            String preferredEngine = config == null ? null : config.engine;
+            try {
+                ProjectConfig projectConfig = ProjectConfig.fromJson(json.toString());
+                if (projectConfig != null) {
+                    preferredEngine = projectConfig.getEngine(mMainScriptFile);
+                }
+            } catch (JsonParseException e) {
+                if (compileSource) {
+                    throw new IOException("工程配置无法解析，无法选择入口引擎", e);
+                }
+            }
+            entry.setPreferredEngine(preferredEngine);
+            mEntryEngine = entry.getEngineName();
+            boolean nodeEntry = JavaScriptSource.ENGINE_NODE24.equals(mEntryEngine);
+            if (compileSource && nodeEntry && singleScript != null) {
+                String sourceName = singleScript.getName().toLowerCase(Locale.ROOT);
+                if (sourceName.endsWith(".mjs") || sourceName.endsWith(".cjs")) {
+                    mMainScriptFile = singleScript.getName();
+                    json.put("main", mMainScriptFile);
+                }
+            }
 
             // 脚本保护等级：工程里写了就以工程为准，打包页显式选过则以页面控件为准（-1 = 未指定）。
             // 写回 project.json 是为了让产物里的配置与实际行为一致（运行端读回时能看到真实等级）。
@@ -1928,6 +2086,14 @@ public class ApkBuilder {
                 level = mAppConfig.encryptLevel;
             }
             mEncryptLevel = ScriptProtection.normalize(level);
+            mCompileActivityEntryAsText = compileSource && !nodeEntry
+                    && requiresActivityHost(entry, jsonFile.getParentFile());
+            if (compileSource && !nodeEntry) {
+                // 现有模板需要入口正文来识别 Activity 路由，编译验证后保留原保护选择下的正文格式。
+                mEncryptLevel = mCompileActivityEntryAsText
+                        ? Math.min(mEncryptLevel, ScriptProtection.LEVEL_ENCRYPT)
+                        : ScriptProtection.LEVEL_COMPILE;
+            }
 
             // 脚本存放位置：工程里写了就以工程为准，打包页显式选过以页面为准。
             String storage = json.optString("scriptStorage", ScriptProtection.DEFAULT_STORAGE);
@@ -1940,8 +2106,14 @@ public class ApkBuilder {
                 // 嵌进原生库的内容必须是密文（不然和一个明文文件没区别）。
                 mEncryptLevel = ScriptProtection.LEVEL_ENCRYPT;
             }
+            if (compileSource && ScriptProtection.usesNativeStorage(mScriptStorage)) {
+                throw new IOException(ScriptPayloadV2.NATIVE_UNSUPPORTED_MESSAGE);
+            }
             json.put("encryptLevel", mEncryptLevel);
             json.put("scriptStorage", mScriptStorage);
+            if (compileSource || ScriptProtection.shouldEncrypt(mEncryptLevel)) {
+                pinPackagedEntryEngine(json, entryEngineId(mEntryEngine));
+            }
 
             JSONObject build = json.optJSONObject("build");
             long buildNumber = 1;
@@ -1993,9 +2165,32 @@ public class ApkBuilder {
             } finally {
                 fos.close();
             }
+            return entry;
         } catch (JSONException e) {
             throw new IOException("Failed to sync assets/project/project.json", e);
         }
+    }
+
+    private void pinPackagedEntryEngine(JSONObject project, String engine) throws JSONException {
+        // Rhino class 和 QuickJS 字节码不再包含源码中的引擎指令。
+        JSONObject scripts = project.optJSONObject("scripts");
+        if (!project.has("scripts")) {
+            scripts = new JSONObject();
+            project.put("scripts", scripts);
+        }
+        if (scripts != null) {
+            JSONObject entry = scripts.optJSONObject(mMainScriptFile);
+            if (entry != null) {
+                entry.put("engine", engine);
+                return;
+            }
+            if (!scripts.has(mMainScriptFile)) {
+                scripts.put(mMainScriptFile, new JSONObject().put("engine", engine));
+                return;
+            }
+        }
+        // Pro 方言允许 scripts 中的字符串钩子，保留已有配置。
+        project.put("engine", engine);
     }
 
     public ApkBuilder sign() throws Exception {
@@ -2064,6 +2259,7 @@ public class ApkBuilder {
         private boolean includeImageModule = true;
         /** 脚本保护等级；-1 表示未指定，打包时沿用 project.json 里的 encryptLevel。 */
         private int encryptLevel = -1;
+        private boolean compileSource;
 
         /** 脚本存放位置；null 表示未指定，打包时沿用 project.json 里的 scriptStorage。 */
         private String scriptStorage;
@@ -2221,6 +2417,12 @@ public class ApkBuilder {
 
         public int getEncryptLevel() {
             return encryptLevel;
+        }
+
+        /** 显式编译脚本入口，并报告实际编译方式和生效的保护等级。 */
+        public AppConfig setCompileSource(boolean compileSource) {
+            this.compileSource = compileSource;
+            return this;
         }
 
         /** 脚本存放位置（{@link ScriptProtection#STORAGE_ASSETS} / {@link ScriptProtection#STORAGE_NATIVE}）。 */

@@ -77,6 +77,7 @@ public class GlassFlutterActivity extends FlutterActivity {
         super.onResume();
         updateWindowBackground(AppThemeRepository.get(this).isDark());
         sVisible = new java.lang.ref.WeakReference<>(this);
+        if (!isFinishing()) PocFloatingBar.resumePermission(this);
         // F2：进程回到前台 + 无障碍状态（用户可能刚从系统设置回来）——都只在变化时发。
         if (mBridgeEvents != null) mBridgeEvents.processResumed();
         emitAccessibilityIfChanged();
@@ -332,6 +333,7 @@ public class GlassFlutterActivity extends FlutterActivity {
 
     @Override
     protected void onDestroy() {
+        PocFloatingBar.forgetPermission(this);
         if (mLogEvents != null) mLogEvents.dispose();
         if (mBridgeEvents != null) mBridgeEvents.dispose();
         if (mPrefs != null && mPrefsListener != null) {

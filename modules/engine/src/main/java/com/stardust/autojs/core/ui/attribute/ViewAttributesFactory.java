@@ -10,6 +10,7 @@ import com.google.android.material.appbar.AppBarLayout;
 import com.google.android.material.bottomnavigation.BottomNavigationView;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.floatingactionbutton.FloatingActionButton;
+import com.google.android.material.slider.Slider;
 import com.stardust.autojs.core.ui.inflater.ResourceParser;
 
 import java.util.HashMap;
@@ -43,6 +44,7 @@ public class ViewAttributesFactory {
         // 按类层级查找，所以 RadioGroup/TableLayout/TableRow 等子类也一并覆盖。
         sViewAttributesCreators.put(LinearLayout.class, LinearLayoutAttributes::new);
         sViewAttributesCreators.put(ProgressBar.class, ProgressBarAttributes::new);
+        sViewAttributesCreators.put(Slider.class, SliderAttributes::new);
     }
 
     public static void put(Class<? extends View> clazz, ViewAttributesCreator creator) {

@@ -32,6 +32,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
   bool foreground = true, pending = false;
   bool? target;
   bool? failedTarget;
+  int mcpStateRevision = 0;
   // 抽屉"开发"组：对齐原版的远程调试链路（允许远程调试 → 主动连接电脑）。
   // remoteDebug 是原厂调试服务器（MODE_LISTENING）的真实监听状态；
   // 本地 drawerPreferences 只在桥的状态读不到时作为回退。
@@ -293,24 +294,28 @@ class _ServiceDrawerState extends State<ServiceDrawer>
     }
   }
 
-  Future<bool> readState() async {
-    try {
-      final reply = await LocalBridge.call('mcpState');
-      if (reply is! Map || reply['running'] is! bool) {
-        throw StateError('服务状态格式异常');
+  void acceptMcpState(Map<String, dynamic> value) {
+    setState(() {
+      state = value;
+      error = null;
+      if (failedTarget != null && _mcpSwitchOnOf(value) == failedTarget) {
+        operationError = null;
+        failedTarget = null;
       }
-      if (!mounted) return false;
-      setState(() {
-        state = Map<String, dynamic>.from(reply);
-        error = null;
-        if (failedTarget != null && state?['running'] == failedTarget) {
-          operationError = null;
-          failedTarget = null;
-        }
-      });
+    });
+  }
+
+  Future<bool> readState() async {
+    final revision = mcpStateRevision;
+    try {
+      final value = _mcpStateOf(await LocalBridge.call('mcpState', {'brief': true}));
+      if (!mounted || revision != mcpStateRevision) return false;
+      acceptMcpState(value);
       return true;
     } catch (e) {
-      if (mounted) setState(() => error = e.toString());
+      if (mounted && revision == mcpStateRevision) {
+        setState(() => error = e.toString());
+      }
       return false;
     }
   }
@@ -393,6 +398,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
 
   Future<void> toggleMcp(bool value) async {
     if (pending || error != null || state?['running'] is! bool) return;
+    mcpStateRevision++;
     setState(() {
       pending = true;
       target = value;
@@ -400,24 +406,20 @@ class _ServiceDrawerState extends State<ServiceDrawer>
       failedTarget = null;
     });
     try {
-      await LocalBridge.call('mcpSet', {'enabled': value});
-      for (var attempt = 0; attempt < 20; attempt++) {
-        if (!mounted || !observing) return;
-        final read = await refresh();
-        if (read && state?['running'] == value) return;
-        if (attempt < 19) {
-          await Future<void>.delayed(const Duration(milliseconds: 500));
-        }
-      }
-      throw StateError(state?['error']?.toString().isNotEmpty == true
-          ? state!['error'].toString()
-          : 'MCP 状态尚未确认，请刷新后重试');
+      final confirmed = _mcpStateOf(await LocalBridge.call('mcpSet', {
+        'enabled': value,
+        'brief': true,
+      }));
+      if (!mounted) return;
+      acceptMcpState(confirmed);
+      _checkMcpTarget(confirmed, value);
     } catch (e) {
       if (mounted) {
         setState(() {
           operationError = e.toString();
           failedTarget = value;
         });
+        if (observing) unawaited(readState());
       }
     } finally {
       if (mounted) {
@@ -479,19 +481,19 @@ class _ServiceDrawerState extends State<ServiceDrawer>
   }
 
   Widget heading(String value) => Padding(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 5),
-      child: Text(value,
-          style: TextStyle(
-              fontSize: 14,
-              fontWeight: FontWeight.w500,
-              color:
-                  Theme.of(context).colorScheme.onSurface.withValues(alpha: .55))));
+      padding: const EdgeInsets.fromLTRB(16, 13, 16, 4),
+      child: Semantics(
+          header: true,
+          child: Text(value,
+              style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant))));
 
   Widget link(IconData icon, String title, VoidCallback action, {Key? key}) =>
       ListTile(
       key: key,
       dense: true,
       minVerticalPadding: 8,
+      minTileHeight: 48,
       leading: Icon(icon, size: 22),
       // task-152：标题单行 + ellipsis（避免换行不整齐 ✗）
       title: Text(title,
@@ -509,6 +511,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
       ListTile(
           dense: true,
           minVerticalPadding: 5,
+          minTileHeight: 48,
           leading: Icon(icon, size: 22),
           title: Text(title,
               maxLines: 1,
@@ -535,24 +538,19 @@ class _ServiceDrawerState extends State<ServiceDrawer>
     final checked = device?[key] == true;
     final granted = device?['overlayGranted'] == true;
     final grantStatus = deviceError != null
-        ? '状态未确认${known ? ' · 保留上次状态' : ''}'
+        ? '权限状态未确认'
         : !known
             ? '正在读取状态'
             : toggle
-                ? (!granted
-                    ? '未授权 · 点击授予悬浮窗权限'
-                    : checked
-                        ? '已显示 · 点击隐藏'
-                        : '已隐藏 · 点击显示')
-                : checked
-                    ? '已启用 · 点击进入系统设置'
-                    : '未启用 · 点击进入系统设置';
+                ? (!granted ? '需要悬浮窗权限' : checked ? '已显示' : '已隐藏')
+                : checked ? '已启用 · 系统设置' : '未启用 · 系统设置';
     final status = permissionErrors.containsKey(action)
-        ? '$grantStatus · 上次操作失败，点击重试'
+        ? '$grantStatus · 操作失败'
         : grantStatus;
     return ListTile(
         dense: true,
         minVerticalPadding: 5,
+        minTileHeight: 48,
         leading: Icon(icon, size: 22),
         title: Text(label,
             maxLines: 1,
@@ -619,28 +617,38 @@ class _ServiceDrawerState extends State<ServiceDrawer>
             child: ListView(
                 padding: const EdgeInsets.only(bottom: 28), children: [
           Container(
-              padding: const EdgeInsets.fromLTRB(20, 28, 20, 22),
+              padding: const EdgeInsets.all(16),
               decoration: const BoxDecoration(
                   gradient: LinearGradient(
                       begin: Alignment.topLeft,
                       end: Alignment.bottomRight,
                       // task-154：白字要 ≥4.5:1 ⇒ 渐变整体加深（#2e6f6a 上白字 ≈6:1，见 contrast_test）
                       colors: [Color(0xff2e6f6a), Color(0xff12514c)])),
-              child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: const [
-                    Icon(Icons.code, color: Colors.white, size: 30),
-                    SizedBox(height: 18),
-                    Text(_appDisplayName,
-                        style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 21,
-                            fontWeight: FontWeight.w500)),
-                    SizedBox(height: 5),
-                    Text('脚本工作区',
-                        // task-154：white70 在青绿底上 ≈2:1 ✗ ⇒ 改用不透明白（渐变已加深）
-                    style: const TextStyle(color: Colors.white, fontSize: 14)),
-                  ])),
+              child: Row(children: [
+                Container(
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: .14),
+                        borderRadius: BorderRadius.circular(12)),
+                    child: const Icon(Icons.code, color: Colors.white, size: 24)),
+                const SizedBox(width: 12),
+                Expanded(
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                      Semantics(
+                          header: true,
+                          child: const Text(_appDisplayName,
+                              style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 21,
+                                  fontWeight: FontWeight.w600))),
+                      SizedBox(height: 2),
+                      Text('脚本工作区',
+                          style: TextStyle(color: Colors.white, fontSize: 13)),
+                    ])),
+              ])),
           heading('服务'),
           service('无障碍服务', 'accessibilityEnabled', 'accessibilitySettings',
               Icons.accessibility_new_rounded),
@@ -672,25 +680,26 @@ class _ServiceDrawerState extends State<ServiceDrawer>
           ListTile(
               dense: true,
               minVerticalPadding: 5,
+              minTileHeight: 48,
               leading: const Icon(Icons.hub_outlined, size: 22),
               title: const Text('MCP 服务', style: TextStyle(fontSize: 17)),
-              onTap: () => page(const DeviceSettingsPage()),
+              onTap: pending ? null : () => page(const DeviceSettingsPage()),
               subtitle: Text(
                   pending
                       ? target == true
-                          ? '正在启动，等待实际状态…'
-                          : '正在停止，等待实际状态…'
+                          ? '正在启动…'
+                          : '正在停止…'
                       : error != null
-                          ? '状态未确认 · 打开管理页'
+                          ? '状态未确认'
                           : !known
                               ? '正在读取状态'
                               : stale
                                   ? (liveRunning
-                                      ? '心跳过期 · 进程仍在 · 0.0.0.0:$port'
-                                      : '心跳过期 · 服务可能已停止')
+                                      ? '心跳过期 · 端口 $port'
+                                      : '心跳过期 · 待确认')
                                   : running
-                                      ? '运行中 · 0.0.0.0:$port · 免令牌'
-                                      : '已停止 · 默认 $_mcpDefaultPort',
+                                      ? '运行中 · 端口 $port'
+                                      : '已停止 · 端口 $port',
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(fontSize: 14)),
@@ -699,7 +708,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
                       label: '侧栏 MCP 服务开关',
                       child: Switch(
                           key: const ValueKey('drawer-mcp'),
-                          value: switchOn,
+                          value: target ?? switchOn,
                           onChanged:
                               pending || error != null ? null : toggleMcp))
                   : const SizedBox(

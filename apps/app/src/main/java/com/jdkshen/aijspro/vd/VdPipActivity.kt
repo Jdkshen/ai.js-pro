@@ -67,12 +67,14 @@ class VdPipActivity : Activity() {
     private var textureFrame = 0L
     private var capturedFrame = -1L
     private var grabScheduled = false
+    internal data class SnapshotRefresh(val frame: VdHost.PublishedFrame? = null, val error: String? = null)
+
     private class SnapshotRequest {
         val done = CountDownLatch(1)
-        var error: String? = null
-        fun finish(error: String?) {
+        var result = SnapshotRefresh(error = "VD_FRAME_INTERNAL")
+        fun finish(error: String?, frame: VdHost.PublishedFrame? = null) {
             if (done.count == 0L) return
-            this.error = error
+            result = SnapshotRefresh(frame, error)
             done.countDown()
         }
     }
@@ -449,11 +451,11 @@ class VdPipActivity : Activity() {
 
     private fun enqueueSnapshot(request: SnapshotRequest) {
         if (!isInPictureInPictureMode && (!resumed || !attached)) {
-            // Keep the existing binder capture path when a preview does not own a visible surface.
-            request.finish(null)
+            request.finish("VD_FRAME_PREVIEW_NOT_READY")
             return
         }
-        if (snapshotRequests.size >= 16) {
+        if (snapshotRequests.size + inFlightSnapshots.size >=
+            VdImageSnapshotter.Options.DEFAULT_MAX_CONCURRENT_READS) {
             request.finish("VD_FRAME_BUSY")
             return
         }
@@ -493,14 +495,17 @@ class VdPipActivity : Activity() {
             }
         captureInFlight=true
         inFlightSnapshots = batch
-        fun complete(error: String?) {
+        fun complete(error: String?, published: VdHost.PublishedFrame? = null) {
             captureInFlight=false
             inFlightSnapshots = emptyList()
             val stillCurrent = !closed && attached && generation == surfaceGeneration
             if (stillCurrent && (resumed || isInPictureInPictureMode)) idleCaptureBitmap=bitmap
             else bitmap.recycle()
             if (stillCurrent && error == null) capturedFrame = frame
-            batch.forEach { it.finish(if (stillCurrent) error else "VD_FRAME_SURFACE_LOST") }
+            batch.forEach { request ->
+                if (stillCurrent) request.finish(error, published)
+                else request.finish("VD_FRAME_SURFACE_LOST")
+            }
             if (snapshotRequests.isNotEmpty()) grabOnce() else scheduleGrab()
         }
         try {
@@ -508,17 +513,23 @@ class VdPipActivity : Activity() {
                 if (closed || generation != surfaceGeneration || result != PixelCopy.SUCCESS) {
                     complete("VD_FRAME_COPY_FAILED_$result")
                 } else try {
+                    // PixelCopy gives no producer timestamp. This observes its successful callback.
+                    val observedUptimeMs = SystemClock.uptimeMillis()
                     frameWorker.execute {
-                        var error: String? = "VD_FRAME_PUBLISH_FAILED"
+                        var published: VdHost.PublishedFrame? = null
                         try {
                             if (!closed && generation == surfaceGeneration && attached) {
-                                val buffer=ByteArrayOutputStream()
-                                if (bitmap.compress(Bitmap.CompressFormat.JPEG,JPEG_QUALITY,buffer) &&
-                                    !closed && generation == surfaceGeneration && attached &&
-                                    VdHost.pushOwnedJpeg(lease,buffer.toByteArray())) error = null
+                                val buffer = ByteArrayOutputStream()
+                                if (bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, buffer) &&
+                                    !closed && generation == surfaceGeneration && attached) {
+                                    published = VdHost.pushOwnedJpegFrame(lease, buffer.toByteArray(), observedUptimeMs)
+                                }
                             }
-                        } catch (failure:Throwable) { L("frame encode/push failed: $failure") }
-                        finally { ui.post { complete(error) } }
+                        } catch (failure: Throwable) { L("frame encode/push failed: $failure") }
+                        finally {
+                            val receipt = published
+                            ui.post { complete(if (receipt == null) "VD_FRAME_PUBLISH_FAILED" else null, receipt) }
+                        }
                     }
                 } catch (stopped:RejectedExecutionException) { complete("VD_FRAME_ENCODER_STOPPED") }
             },ui)
@@ -639,7 +650,7 @@ class VdPipActivity : Activity() {
         const val EXTRA_DPI = "dpi"
         const val EXTRA_ENTER_PIP = "enterPip"
         private const val GRAB_INTERVAL_MS = 700L
-        private const val JPEG_QUALITY = 70
+        private const val JPEG_QUALITY = VdImageSnapshotter.Options.DEFAULT_JPEG_QUALITY
         // §4.44.3 / §4.45：▣ 回小窗按钮的自适应上限（取 dp 上限与窗口百分比的较小值）。
         private const val BUTTON_MAX_W_DP = 48
         private const val BUTTON_MAX_H_DP = 32
@@ -666,21 +677,23 @@ class VdPipActivity : Activity() {
             w in 1..8192 && h in 1..8192 && w.toLong() * h <= 16777216L && dpi in 1..1600
 
         /** Explicit captures also work in PiP, where periodic JPEG encoding stays paused. */
-        fun refreshSnapshot(timeoutMs: Long = 2500): String? {
+        internal fun refreshSnapshot(timeoutMs: Long = VdImageSnapshotter.Options.DEFAULT_READ_TIMEOUT_MILLIS): SnapshotRefresh? {
             val activity = current ?: return null
-            if (Looper.myLooper() == Looper.getMainLooper()) return "VD_FRAME_MAIN_THREAD_WAIT"
+            if (Looper.myLooper() == Looper.getMainLooper()) return SnapshotRefresh(error = "VD_FRAME_MAIN_THREAD_WAIT")
             val request = SnapshotRequest()
-            if (!activity.ui.post { activity.enqueueSnapshot(request) }) return "VD_FRAME_PREVIEW_NOT_READY"
+            if (!activity.ui.post { activity.enqueueSnapshot(request) }) {
+                return SnapshotRefresh(error = "VD_FRAME_PREVIEW_NOT_READY")
+            }
             return try {
-                if (request.done.await(timeoutMs, TimeUnit.MILLISECONDS)) request.error
+                if (request.done.await(timeoutMs, TimeUnit.MILLISECONDS)) request.result
                 else {
                     activity.ui.post { activity.snapshotRequests.remove(request) }
-                    "VD_FRAME_TIMEOUT"
+                    SnapshotRefresh(error = "VD_FRAME_TIMEOUT")
                 }
             } catch (_: InterruptedException) {
                 activity.ui.post { activity.snapshotRequests.remove(request) }
                 Thread.currentThread().interrupt()
-                "VD_FRAME_INTERRUPTED"
+                SnapshotRefresh(error = "VD_FRAME_INTERRUPTED")
             }
         }
 

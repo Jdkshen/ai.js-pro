@@ -25,7 +25,11 @@ void main() {
     expect(editable(entry('capture.auto')), isFalse);
     expect(editable(entry('.gitignore')), isTrue);
     expect(editable(entry('header.hpp')), isTrue);
+    expect(floatable(entry('main.js')), isTrue);
+    expect(floatable(entry('entry.MJS')), isTrue);
+    expect(floatable(entry('capture.auto')), isFalse);
     expect(floatable(entry('layout.xml')), isFalse);
+    expect(floatable(entry('folder.js', directory: true)), isFalse);
     expect(runnable(entry('folder.js', directory: true)), isFalse);
     expect(browserFileSymbol(entry('main.js')), 'J');
     expect(browserFileSymbol(entry('capture.auto')), 'R');
@@ -44,9 +48,11 @@ void main() {
 
   late List<String> calls;
   late List<Map<String, dynamic>> entries;
+  late bool needsFloatingPermission;
   setUp(() {
     calls = [];
     entries = [entry('demo.js'), entry('README.md'), entry('layout.xml'), entry('lib.so')];
+    needsFloatingPermission = false;
     NativeEditorGate.release();
     GlassRefraction.preference = false;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockDecodedMessageHandler<String>(
@@ -55,7 +61,8 @@ void main() {
         final method = request['method'] as String;
         calls.add(method);
         final dynamic data = method == 'list' ? entries : method == 'sampleLibrary' ? []
-          : method == 'fileClipboard' ? {'paths': []} : method == 'browserPreferences' ? {} : true;
+          : method == 'fileClipboard' ? {'paths': []} : method == 'browserPreferences' ? {}
+          : method == 'floatRun' ? {'needsPermission': needsFloatingPermission} : true;
         return jsonEncode({'ok': true, 'data': data});
       });
   });
@@ -95,6 +102,43 @@ void main() {
     await tester.pumpAndSettle();
     expect(calls, contains('sampleAction'));
     expect(calls, isNot(contains('run')));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('floating run opens controls and shows permission instructions only if needed', (tester) async {
+    await show(tester, sample: false);
+
+    Future<void> openControls() async {
+      await tester.tap(find.byTooltip('更多操作：demo.js'));
+      await tester.pumpAndSettle();
+      expect(find.text('打开控制条，再点击运行'), findsOneWidget);
+      await tester.tap(find.text('悬浮运行'));
+      await tester.pumpAndSettle();
+    }
+
+    await openControls();
+    expect(calls.where((method) => method == 'floatRun'), hasLength(1));
+    expect(calls, isNot(contains('run')));
+    expect(find.byType(SnackBar), findsNothing);
+
+    needsFloatingPermission = true;
+    await openControls();
+    expect(calls.where((method) => method == 'floatRun'), hasLength(2));
+    expect(calls, isNot(contains('run')));
+    expect(find.text('允许悬浮窗权限后返回，控制条会自动打开'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('auto files can run directly but have no floating controls entry', (tester) async {
+    entries = [entry('capture.auto')];
+    await show(tester, sample: false);
+    await tester.tap(find.byTooltip('更多操作：capture.auto'));
+    await tester.pumpAndSettle();
+    expect(find.text('悬浮运行'), findsNothing);
+    await tester.tap(find.text('运行脚本'));
+    await tester.pumpAndSettle();
+    expect(calls, contains('run'));
+    expect(calls, isNot(contains('floatRun')));
     await tester.pumpWidget(const SizedBox());
   });
 

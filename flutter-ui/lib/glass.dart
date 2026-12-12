@@ -8,12 +8,12 @@ abstract final class GlassStyle {
   static const panelRadius = 18.0;
 
   static Color panelColor(bool dark) =>
-      dark ? const Color(0xff262d30) : const Color(0xfffbfcfc);
+      dark ? const Color(0xff252e36) : const Color(0xfff8fbfe);
 
   static BorderSide outline(bool dark) => BorderSide(
         color: dark
-            ? Colors.white.withValues(alpha: .19)
-            : const Color(0xff527478).withValues(alpha: .22),
+            ? const Color(0xffa8bfd3).withValues(alpha: .25)
+            : const Color(0xff576f85).withValues(alpha: .22),
       );
 
   static RoundedRectangleBorder shape(

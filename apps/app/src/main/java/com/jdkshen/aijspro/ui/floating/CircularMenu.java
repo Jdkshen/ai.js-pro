@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.content.res.Configuration;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.Outline;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
@@ -12,6 +13,7 @@ import android.text.Editable;
 import android.text.TextWatcher;
 import android.text.TextUtils;
 import android.view.View;
+import android.view.ViewOutlineProvider;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -156,6 +158,13 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
                 // 用 mContext（已按应用主题包好）而不是传进来的裸 context，否则主题属性会落到系统主题上
                 View actionView = View.inflate(mContext, R.layout.circular_action_view, null);
                 mActionViewIcon = actionView.findViewById(R.id.icon);
+                mActionViewIcon.setOutlineProvider(new ViewOutlineProvider() {
+                    @Override
+                    public void getOutline(View view, Outline outline) {
+                        outline.setOval(0, 0, view.getWidth(), view.getHeight());
+                    }
+                });
+                mActionViewIcon.setClipToOutline(true);
                 refreshMenuPalette();
                 return actionView;
             }
@@ -202,7 +211,7 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
                 mActionViewIcon.setBackground(recordingBallBackground(colors.danger, colors.onError, colors.outline));
                 mActionViewIcon.setImageTintList(ColorStateList.valueOf(colors.onError));
             } else {
-                mActionViewIcon.setBackgroundResource(R.drawable.ai_js_pro_float_icon_background);
+                mActionViewIcon.setBackground(null);
                 mActionViewIcon.setImageTintList(null);
             }
             applyBallIconState();
@@ -548,7 +557,7 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
     private void applyBallIconState() {
         if (mActionViewIcon == null) return;
         mActionViewIcon.setImageResource(mState == STATE_RECORDING ? R.drawable.ic_ali_record :
-                R.drawable.ic_floating_ai_mark);
+                R.drawable.ai_js_pro_launcher);
         int padding = (int) mContext.getResources().getDimension(mState == STATE_RECORDING ?
                 R.dimen.padding_circular_menu_recording : R.dimen.padding_circular_menu_normal);
         mActionViewIcon.setPadding(padding, padding, padding, padding);

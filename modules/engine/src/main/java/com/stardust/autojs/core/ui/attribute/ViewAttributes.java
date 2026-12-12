@@ -21,6 +21,7 @@ import com.stardust.autojs.core.ui.inflater.util.Dimensions;
 import com.stardust.autojs.core.ui.inflater.util.Drawables;
 import com.stardust.autojs.core.ui.inflater.util.Gravities;
 import com.stardust.autojs.core.ui.inflater.util.Ids;
+import com.stardust.autojs.core.ui.inflater.util.ScrollbarCompat;
 import com.stardust.autojs.core.ui.inflater.util.Strings;
 import com.stardust.util.BiMap;
 
@@ -231,7 +232,8 @@ public class ViewAttributes {
         registerAttr("scrollbars", this::setScrollbars);
         registerAttr("drawingCacheQuality", DRAWABLE_CACHE_QUALITIES::get, mView::setDrawingCacheQuality);
         registerAttr("duplicateParentState", Boolean::parseBoolean, mView::setDuplicateParentStateEnabled);
-        registerAttr("fadeScrollbars", Boolean::valueOf, mView::setScrollbarFadingEnabled);
+        registerAttr("fadeScrollbars", Boolean::valueOf,
+                fade -> ScrollbarCompat.setFadingEnabled(mView, fade));
         registerAttr("fadingEdgeLength", this::parseDimensionToIntPixel, mView::setFadingEdgeLength);
         registerAttr("filterTouchesWhenObscured", Boolean::valueOf, mView::setFilterTouchesWhenObscured);
         registerAttr("fitsSystemWindows", Boolean::valueOf, mView::setFitsSystemWindows);
