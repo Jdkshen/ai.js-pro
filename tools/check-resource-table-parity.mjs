@@ -1,113 +1,241 @@
 #!/usr/bin/env node
-// 资源表一致性守卫（2026-11-22）。
-//
-// 背景：资源表指纹 = APK 内 resources.arsc 的 sha256（本次离线验证：宿主 dev-1632=b9a1f32d、
-// apkbuilder 1.0.11 模板=35f21368、打包版=548da0b3 —— 打包还会重写 arsc 的包名串）。
-// CompiledProjectResources 用 sidecar.appResourcesSha256 对比「运行时宿主 APK 的 arsc sha」，
-// 所以按「宿主」编译的 project-res 在打包版里必然对不上（宿主资源集 ≠ 模板资源集）。
-//
-// 本守卫在发布前检查：
-//   1) 宿主候选 APK 与打包模板（组件 zip 里的 assets/template.apk）的 arsc 是否一致；
-//   2) 工程 build/project-res.json 的 appResourcesSha256 是否等于宿主 arsc。
-// 任一不一致 → 退出码 1，并打印两侧 sha/大小与修复建议。
-//
-// 用法：
-//   node tools/check-resource-table-parity.mjs
-//   node tools/check-resource-table-parity.mjs --host <apk> --template <component.zip|template.apk> --script <project-res.json>
-//   node tools/check-resource-table-parity.mjs --json
+// 校验每个资源包与它实际加载时的资源表。宿主和独立运行时模板是两种 APK。
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
+import { readZip } from './components/lib/component-format.mjs';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const args = process.argv.slice(2);
-function flag(name, fallback) { const i = args.indexOf(name); return i >= 0 && args[i + 1] ? args[i + 1] : fallback; }
-const JSON_OUT = args.includes('--json');
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const hostPackage = 'com.jdkshen.aijspro';
+const templatePackage = 'com.jdkshen.aijspro.inrt';
+const templateEntry = 'assets/template.apk';
+const packName = 'project-res.apk';
+const sidecarName = 'project-res.json';
 
-function latestHostApk() {
-  const dir = path.join(ROOT, '.artifacts', 'flutter-release-candidate');
-  if (!fs.existsSync(dir)) return null;
-  const files = fs.readdirSync(dir).filter(function (f) { return /^AI-js-Pro-Flutter-release-candidate-\d+\.apk$/.test(f); });
-  files.sort(function (x, y) { return fs.statSync(path.join(dir, y)).mtimeMs - fs.statSync(path.join(dir, x)).mtimeMs; });
-  return files.length ? path.join(dir, files[0]) : null;
+function requireThat(condition, message) {
+  if (!condition) throw new Error(message);
 }
-function componentTemplateZip() {
-  const dir = path.join(ROOT, '.artifacts', 'updates', 'components');
-  if (!fs.existsSync(dir)) return null;
-  const zips = fs.readdirSync(dir).filter(function (f) { return /^apkbuilder-component-.*\.zip$/.test(f); });
-  zips.sort(function (x, y) { return fs.statSync(path.join(dir, y)).mtimeMs - fs.statSync(path.join(dir, x)).mtimeMs; });
-  return zips.length ? path.join(dir, zips[0]) : null;
-}
-// 用 Windows 自带 tar 直接从 zip/apk 抽条目到内存（避免 PowerShell 转义）。
-function entryBytes(archive, entry) {
-  try {
-    const buf = execFileSync('tar', ['-xf', archive, '-O', entry], { cwd: ROOT, timeout: 600000, maxBuffer: 256 * 1024 * 1024 });
-    return { bytes: buf.length, sha256: crypto.createHash('sha256').update(buf).digest('hex') };
-  } catch (error) { return { error: String((error.stderr && error.stderr.toString()) || error.message).slice(0, 200) }; }
-}
-function arscOf(apkPath) { const r = entryBytes(apkPath, 'resources.arsc'); if (r.error) return r; return { sha256: r.sha256, size: r.bytes }; }
 
-(function main() {
-  const hostPath = flag('--host', '') || latestHostApk();
-  const templatePath = flag('--template', '') || componentTemplateZip();
-  const scriptPath = flag('--script', '');
-  const problems = [];
-  const result = { ok: true, host: null, template: null, script: null, problems };
-  if (!hostPath || !fs.existsSync(hostPath)) { console.log('✗ 找不到宿主候选 APK（用 --host 指定）'); process.exit(2); }
-  result.host = { path: hostPath, ...arscOf(hostPath) };
-  if (!result.host.sha256) problems.push('读宿主 resources.arsc 失败：' + (result.host.error || '?'));
+function sha256(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
 
-  if (!templatePath || !fs.existsSync(templatePath)) {
-    problems.push('找不到打包模板（用 --template 指定组件 zip 或 template.apk）');
-  } else if (/\.zip$/i.test(templatePath)) {
-    const tmp = path.join(ROOT, 'output', 'res-parity', 'template.apk');
-    fs.mkdirSync(path.dirname(tmp), { recursive: true });
-    let extracted = null;
-    try {
-      const buf = execFileSync('tar', ['-xf', templatePath, '-O', 'assets/template.apk'], { cwd: ROOT, timeout: 600000, maxBuffer: 256 * 1024 * 1024 });
-      fs.writeFileSync(tmp, buf);
-      extracted = tmp;
-    } catch (error) { problems.push('组件 ZIP 里取 assets/template.apk 失败：' + String((error.stderr && error.stderr.toString()) || error.message).slice(0, 160)); }
-    if (extracted) {
-      result.template = { path: templatePath + '!assets/template.apk', ...arscOf(extracted) };
-      fs.rmSync(extracted, { force: true });
-      if (!result.template.sha256) problems.push('读模板 resources.arsc 失败：' + (result.template.error || '?'));
+function latest(directory, pattern) {
+  if (!fs.existsSync(directory)) return undefined;
+  return fs.readdirSync(directory)
+    .filter(name => pattern.test(name))
+    .map(name => path.join(directory, name))
+    .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0];
+}
+
+function archive(bytes) {
+  const entries = new Map();
+  for (const { name, data } of readZip(bytes).entries) {
+    requireThat(!entries.has(name), `ZIP 内条目重复：${name}`);
+    entries.set(name, data);
+  }
+  return entries;
+}
+
+function entry(entries, name) {
+  const data = entries.get(name);
+  requireThat(data?.length, `缺少或存在空的 ZIP 条目：${name}`);
+  return data;
+}
+
+function* chunks(bytes, start, end) {
+  for (let offset = start; offset < end;) {
+    requireThat(end - offset >= 8, '资源表块头被截断');
+    const type = bytes.readUInt16LE(offset);
+    const header = bytes.readUInt16LE(offset + 2);
+    const size = bytes.readUInt32LE(offset + 4);
+    requireThat(header >= 8 && size >= header && size <= end - offset, '资源表块大小无效');
+    yield { type, offset, header, size };
+    offset += size;
+  }
+}
+
+function packageName(bytes, offset) {
+  const name = bytes.toString('utf16le', offset, offset + 256).split('\0', 1)[0];
+  requireThat(/^[A-Za-z_][\w]*(\.[A-Za-z_][\w]*)*$/.test(name), '资源包名无效');
+  return name;
+}
+
+function resourceTable(entries, expectedId, expectedPackage) {
+  const bytes = entry(entries, 'resources.arsc');
+  const [table, extra] = chunks(bytes, 0, bytes.length);
+  requireThat(table?.type === 2 && table.header >= 12 && !extra, 'resources.arsc 不是单一资源表');
+  const children = [...chunks(bytes, table.header, bytes.length)];
+  const packages = children.filter(chunk => chunk.type === 0x0200);
+  requireThat(children.some(chunk => chunk.type === 1) && bytes.readUInt32LE(8) === 1 && packages.length === 1,
+    '资源表必须含全局字符串池和单一资源包');
+  const resourcePackage = packages[0];
+  requireThat(resourcePackage.header >= 268 && bytes.readUInt32LE(resourcePackage.offset + 8) === expectedId,
+    `需要资源包 ID 0x${expectedId.toString(16)}`);
+  const nameOffset = resourcePackage.offset + 12;
+  const name = packageName(bytes, nameOffset);
+  requireThat(!expectedPackage || name === expectedPackage, `资源包名 ${name} 与预期 ${expectedPackage} 不符`);
+  const packageChunks = [...chunks(bytes, resourcePackage.offset + resourcePackage.header,
+    resourcePackage.offset + resourcePackage.size)];
+  requireThat(packageChunks.some(chunk => chunk.type === 0x0201), '资源包缺少资源类型块');
+  return { bytes, nameOffset, packageChunks, sha256: sha256(bytes), size: bytes.length, packageName: name };
+}
+
+function summary(location, { sha256, size, packageName }) {
+  return { path: location, sha256, size, packageName };
+}
+
+function projectPack(sidecarBytes, apkBytes, target) {
+  const sidecar = JSON.parse(sidecarBytes.toString('utf8'));
+  requireThat(typeof sidecar?.appResourcesSha256 === 'string' &&
+    sidecar.appResourcesSha256.toLowerCase() === target.sha256,
+  'project-res.json 的 appResourcesSha256 与目标资源表不符');
+  const resources = resourceTable(archive(apkBytes), 0x7e);
+  requireThat(sidecar.resourcePackageName === resources.packageName,
+    'project-res.json 的 resourcePackageName 与工程 APK 资源包名不符');
+  return { sidecar, resources, apkSha256: sha256(apkBytes) };
+}
+
+function projectDirectories(entries, prefix) {
+  return new Set([...entries.keys()]
+    .filter(name => name.startsWith(prefix) && /\/project-res\.(apk|json)$/.test(name))
+    .map(name => name.slice(0, name.lastIndexOf('/') + 1)));
+}
+
+function renamedTemplate(template, output) {
+  requireThat(template.nameOffset === output.nameOffset && template.bytes.length === output.bytes.length,
+    '独立 APK 的资源表布局与所选模板不同');
+  const renamed = Buffer.from(template.bytes);
+  renamed.fill(0, template.nameOffset, template.nameOffset + 256);
+  const name = Buffer.from(output.packageName, 'utf16le');
+  requireThat(name.length <= 254, '独立 APK 的资源包名过长');
+  name.copy(renamed, template.nameOffset);
+  requireThat(renamed.equals(output.bytes), '独立 APK 的资源表不符合仅重命名模板包名的约定');
+}
+
+function verifyStaticReferences(resources, originalPackage) {
+  const libraryEntrySize = 260;
+  for (const chunk of resources.packageChunks.filter(item => item.type === 0x0203)) {
+    requireThat(chunk.header >= 12, '工程资源的库引用表头无效');
+    const count = resources.bytes.readUInt32LE(chunk.offset + 8);
+    requireThat(count <= Math.floor((chunk.size - chunk.header) / libraryEntrySize), '工程资源的库引用表越界');
+    for (let index = 0; index < count; index++) {
+      const offset = chunk.offset + chunk.header + index * libraryEntrySize;
+      requireThat(resources.bytes.readUInt32LE(offset) !== 0x7f &&
+        packageName(resources.bytes, offset + 4) !== originalPackage,
+      '工程资源动态依赖原模板包名，需要重新链接');
     }
+  }
+}
+
+function run(options, result) {
+  const hostPath = options.host ?? latest(path.join(root, '.artifacts/flutter-release-candidate'),
+    /^AI-js-Pro-Flutter-release-candidate-\d+\.apk$/);
+  const templatePath = options.template ?? latest(path.join(root, '.artifacts/updates/components'),
+    /^apkbuilder-component-.*\.zip$/);
+  requireThat(hostPath, '找不到宿主候选 APK，请使用 --host');
+  requireThat(templatePath, '找不到打包模板，请使用 --template');
+  requireThat(['host', 'template'].includes(options['script-target']), '--script-target 只能是 host 或 template');
+  requireThat(!options.output || (options.script && options['script-target'] === 'template'),
+    '--output 需要 --script 和 --script-target template');
+
+  const hostEntries = archive(fs.readFileSync(hostPath));
+  const host = resourceTable(hostEntries, 0x7f, hostPackage);
+  result.host = summary(hostPath, host);
+  const templateBytes = fs.readFileSync(templatePath);
+  const component = /\.zip$/i.test(templatePath);
+  const contents = component ? archive(templateBytes) : null;
+  const selected = component ? entry(contents, templateEntry) : templateBytes;
+  const lockEntry = 'assets/on-demand/apk-template.json';
+  const embeddedBytes = hostEntries.get(templateEntry);
+  if (embeddedBytes) {
+    requireThat(!hostEntries.has(lockEntry), '宿主同时包含模板和按需索引');
+    const embedded = resourceTable(archive(embeddedBytes), 0x7f, templatePackage);
+    result.embeddedTemplate = summary(`${hostPath}!${templateEntry}`, embedded);
   } else {
-    result.template = { path: templatePath, ...arscOf(templatePath) };
-    if (!result.template.sha256) problems.push('读模板 resources.arsc 失败：' + (result.template.error || '?'));
-  }
-
-  if (scriptPath && fs.existsSync(scriptPath)) {
-    try {
-      const j = JSON.parse(fs.readFileSync(scriptPath, 'utf8'));
-      result.script = { path: scriptPath, appResourcesSha256: j.appResourcesSha256 || null };
-    } catch (error) { problems.push('读工程 sidecar 失败：' + String(error.message || error).slice(0, 120)); }
-  }
-
-  if (result.host.sha256 && result.template.sha256 && result.host.sha256 !== result.template.sha256) {
-    problems.push('宿主资源表 ≠ 打包模板资源表：宿主 ' + result.host.sha256.slice(0, 12) + '…(' + result.host.size + 'B) vs 模板 ' + result.template.sha256.slice(0, 12) + '…(' + result.template.size + 'B)');
-  }
-  if (result.script && result.script.appResourcesSha256 && result.host.sha256 && result.script.appResourcesSha256 !== result.host.sha256) {
-    problems.push('工程 project-res.json 的 appResourcesSha256 与宿主不一致（需按当前宿主重编资源）');
-  }
-  result.ok = problems.length === 0;
-  if (JSON_OUT) { console.log(JSON.stringify(result, null, 2)); }
-  else {
-    console.log('=== 资源表一致性守卫 ===');
-    console.log('宿主 APK : ' + (result.host.sha256 ? result.host.sha256 + '  (' + result.host.size + ' B)' : '(读取失败)') + '\n           ' + hostPath);
-    console.log('打包模板 : ' + (result.template && result.template.sha256 ? result.template.sha256 + '  (' + result.template.size + ' B)' : '(读取失败)') + '\n           ' + (templatePath || ''));
-    if (result.script) console.log('工程指纹 : ' + String(result.script.appResourcesSha256 || '(空)') + '  ' + result.script.path);
-    console.log('');
-    console.log('结论：' + (result.ok ? '一致 ✓' : '发现 ' + problems.length + ' 项问题'));
-    problems.forEach(function (p) { console.log('  ✗ ' + p); });
-    if (!result.ok) {
-      console.log('');
-      console.log('修复方向：A) 用当前宿主编译/发布打包模板（模板资源集须与宿主一致）；');
-      console.log('          B) PocPackaging 产出 APK 后把 project-res.json 的 appResourcesSha256 重算为产物 arsc sha（改名后）。');
+    const lock = JSON.parse(entry(hostEntries, lockEntry));
+    requireThat(lock.id === 'apk-template' && lock.resource === templateEntry, '宿主缺少有效的模板组件索引');
+    // A newer local inrt build can have different code while the app still
+    // downloads a pinned release. Check both layers of that actual artifact.
+    const meta = contents?.has('component.json') ? JSON.parse(entry(contents, 'component.json')) : null;
+    const pinned = meta?.id === lock.id;
+    if (pinned) {
+      requireThat(meta.version === lock.version && meta.versionCode === lock.versionCode &&
+        lock.sizeBytes === templateBytes.length && lock.sha256 === sha256(templateBytes),
+      '下载的模板组件版本、大小或 SHA-256 与宿主索引不匹配');
     }
+    const file = pinned ? `${templatePath}!${templateEntry}` : path.join(root, 'apps/app/src/main/assets/template.apk');
+    const payload = pinned ? selected : fs.readFileSync(file);
+    requireThat(lock.resourceBytes === payload.length && lock.resourceSha256 === sha256(payload),
+      '模板组件与宿主索引不匹配，请重新制包');
+    result.resourceTemplate = summary(file, resourceTable(archive(payload), 0x7f, templatePackage));
   }
-  process.exit(result.ok ? 0 : 1);
-})();
+
+  const template = resourceTable(archive(selected), 0x7f, templatePackage);
+  result.template = summary(component ? `${templatePath}!${templateEntry}` : templatePath, template);
+
+  const hostProjects = projectDirectories(hostEntries, 'assets/');
+  for (const directory of hostProjects) {
+    const pack = projectPack(entry(hostEntries, directory + sidecarName), entry(hostEntries, directory + packName), host);
+    result.embeddedProjects.push({ path: directory, sha256: pack.apkSha256 });
+  }
+
+  if (options['baseline-host']) {
+    const baseline = archive(fs.readFileSync(options['baseline-host']));
+    const baselineTable = resourceTable(baseline, 0x7f, hostPackage);
+    requireThat(host.bytes.equals(baselineTable.bytes), '宿主资源表与指定的已发布基线不同');
+    const templateHash = entries => entries.has(templateEntry) ? sha256(entry(entries, templateEntry))
+      : JSON.parse(entry(entries, lockEntry)).resourceSha256;
+    requireThat(templateHash(hostEntries) === templateHash(baseline), '宿主模板与指定的已发布基线不同');
+    requireThat(isDeepStrictEqual(hostProjects, projectDirectories(baseline, 'assets/')),
+      '宿主内置工程资源对与指定的已发布基线不同');
+    result.baselineHost = summary(options['baseline-host'], baselineTable);
+  }
+
+  if (!options.script) return;
+  const target = options['script-target'] === 'template' ? template : host;
+  const project = projectPack(fs.readFileSync(options.script),
+    fs.readFileSync(path.join(path.dirname(options.script), packName)), target);
+  result.script = { path: options.script, target: options['script-target'], appResourcesSha256: target.sha256 };
+  if (!options.output) return;
+  const outputEntries = archive(fs.readFileSync(options.output));
+  const output = resourceTable(outputEntries, 0x7f);
+  renamedTemplate(template, output);
+  verifyStaticReferences(project.resources, template.packageName);
+  const pairs = [...projectDirectories(outputEntries, 'assets/')].map(directory => {
+    requireThat(!outputEntries.has(directory + 'project-res.stale.json'), '独立 APK 的工程资源对仍标记为过期');
+    return projectPack(entry(outputEntries, directory + sidecarName), entry(outputEntries, directory + packName), output);
+  });
+  requireThat(pairs.some(pair => pair.apkSha256 === project.apkSha256 && isDeepStrictEqual(pair.sidecar,
+    { ...project.sidecar, appResourcesSha256: output.sha256 })), '独立 APK 中未找到正确绑定的原工程资源对');
+  result.output = summary(options.output, output);
+}
+
+const result = { ok: false, host: null, template: null, script: null, embeddedProjects: [], problems: [] };
+let json = process.argv.includes('--json');
+try {
+  const string = { type: 'string' };
+  const { values, tokens } = parseArgs({ tokens: true, options: {
+    host: string, template: string, script: string, output: string, 'baseline-host': string,
+    'script-target': { ...string, default: 'host' }, json: { type: 'boolean', default: false },
+  } });
+  const optionNames = tokens.filter(token => token.kind === 'option').map(token => token.name);
+  requireThat(new Set(optionNames).size === optionNames.length, '命令选项不能重复');
+  json = values.json;
+  run(values, result);
+  result.ok = true;
+} catch (error) {
+  result.problems.push(error.message);
+}
+if (json) console.log(JSON.stringify(result, null, 2));
+else {
+  for (const role of ['host', 'embeddedTemplate', 'resourceTemplate', 'template', 'baselineHost', 'output']) {
+    const table = result[role];
+    if (table) console.log(`${role}  ${table.packageName}  ${table.sha256}  ${table.path}`);
+  }
+  for (const problem of result.problems) console.error(problem);
+  if (result.ok) console.log(`资源表和工程资源配对校验通过，宿主内置资源对 ${result.embeddedProjects.length} 组。`);
+}
+process.exitCode = result.ok ? 0 : 1;

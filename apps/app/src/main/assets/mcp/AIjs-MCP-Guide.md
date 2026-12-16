@@ -25,7 +25,7 @@ tools/list 的每项都带 category/categoryTitle，description 也以 [分类] 
 | 引擎与 API | list_engines、list_engine_api、probe_engine_api、engine_api_diff、call_engine_api |
 | 设备与无障碍 | get_ui_layout、capture_screen、**dev_screen_diff**、ui_find/click/long_click/node_action/input/swipe/global/wait/scroll、app_list/info/launch/open_settings/open_url、apk_install/uninstall |
 | 终端与构建 | terminal_exec/read/write/stop/list（app / shizuku / adb）、shell_rish、get_build_tools、privilege_control（内置 ADB） |
-| 悬浮窗 | viewhost_control（同进程脚本 View 托管）、list_overlays、close_overlays（无参仅清 MCP 所在进程的浮窗，不停止脚本） |
+| 悬浮窗 | viewhost_control（三引擎脚本 View 托管）、list_overlays、close_overlays（无参仅清 MCP 所在进程的浮窗，不停止脚本） |
 | 示例与帮助 | search_api_docs、read_api_doc、list_samples、read_sample、learn_aijspro_skill |
 | 文件与 APK 工具 | toolkit_status、file_*、zip_*、apk_*（工作区/会话/列表/读取/编辑/搜索/DEX/Smali/资源/ELF/打包/签名元数据；签名元数据不是密码学验签）、**vm_survey**、**chain_resume**、**crypto_** |
 | 逆向分析 | reverse_guide/capabilities/plan、**entry_**、Apktool 工程解包/回编译、native_*、yara_scan、native_emulate、frida_*；按需组件状态以 apk_component_status 为准 |
@@ -34,7 +34,7 @@ tools/list 的每项都带 category/categoryTitle，description 也以 [分类] 
 
 1. 先调用一次 learn_aijspro_skill，再调用 get_status / list_scripts / list_engines 了解现场。
 2. 只读：list_scripts → read_script / search_scripts；不要猜文件是否存在。
-3. 运行：run_script 的 path/file/source 三选一；需要结果与错误日志必须 wait:true（timeoutSeconds 建议 30~120）。
+3. 运行：run_script 的 path/file/source 三选一；path/file 仅支持操作目录内的 .js 文件（.mjs/.auto/.xml 目前只能从手机运行）；需要结果与错误日志必须 wait:true（timeoutSeconds 建议 30~120）。
 4. 改真实文件：workspace_open → workspace_read/write/delete → workspace_diff → workspace_request_apply（workspace_write 本身不落盘）。
 5. 任何失败：先看返回的 error/status，再调用 get_execution / wait_execution / get_mcp_log；不要重复猜参数。
 
@@ -133,6 +133,92 @@ INVALID_ARGUMENT 或缺参数时，人类可读的 message 仍会给「可用参
 - 旧文档源（当前定位到 `docs/guides/Node24基础自动化API.md` §3.3）仍有同类『matchTemplate（多结果）…仍未接入』的过期句子（与 `.4` 反馈的 `matchTemplateMulti` 在同一段/同一批结论）；已报告维护者修源并重建索引。本页只改随包 `assets/mcp` 文档，`search_api_docs` 若读到旧句子，以上面的实测为准。
 
 
+## 界面工作室 ui_studio
+
+### dev-1760 交互与布局
+
+- 原图预览的 `clickId` 和 `steps` 中的 `click` 共用可见范围检查。控件和动作接收者与视口、各级裁剪区没有共同可见像素时，返回 `performed:false`、`visibleInViewport:false`、`reason:"OUTSIDE_VIEWPORT"`，页面、文字和开关保持原状。部分可见时允许模拟点击。不会自动滚到屏外按钮。离屏渲染只检查几何裁剪，`hitTestVerified:false` 表示没有验证实际触摸命中或其他控件遮挡。
+- 离屏 `setText` 改变自动高度文本后，预览会先重排当前页，再判定后续点击和生成最终原图。跨页返回保留本次请求内的改动。若并发出图返回 `PREVIEW_BUSY` 且 `retrySameArguments:true`，请等当前预览完成后原样重试。
+- 在绝对布局中纵向重复节点，`autoHeight:true` 会根据上一行实测高度和 `repeat.gap` 计算下一行位置。首行 y 为 216、行高 24、间距 4 时，前三行从 216、244、272 开始。固定行高使用原稿高度，横向重复和流式布局保留各自的规则。
+- `runtime_targets` 会向已登记的进程重新查询窗口。`discoveryStatus` 区分：`READY`（已发现可用的运行窗口）、`NO_ENDPOINT`（未发现运行进程：请先运行脚本并保持界面打开）、`NO_WINDOW`（已发现运行进程，但没有运行窗口：请运行带界面的脚本并保持窗口打开）、`WINDOW_NOT_READY`（运行窗口尚未挂载或未完成测量：请等界面就绪后重试）、`UNAVAILABLE`（运行进程失联或未及时响应：请确认脚本仍在运行后重试）。手机端“选择运行窗口”的提示与 MCP `runtimeRules` 共用 `StudioLiveChannel.DiscoveryReason.reason` 的同一份文案。目标和 ViewHost 各有自己的 ID。窗口重新挂载后应重新获取目标。
+
+三个引擎都可给新导出的组件注册滑块和输入事件。以下示例假定稿件有 `volume` 滑块和 `nickname` 输入框。
+
+```js
+var panel = require("./panel.js").mount(container, {
+  data: {volume: 30, nickname: "夜航"},
+  onChange: {
+    volume: function (e) { console.log("调节中", e.value) },
+    nickname: function (e) { console.log("编辑中", e.value) }
+  },
+  onCommit: {
+    volume: function (e) { console.log("音量已定", e.value) },
+    nickname: function (e) { console.log("输入已确认", e.value) }
+  }
+})
+```
+
+事件字段为 `id`、`type`、`value`、`phase`、`source`、`fromUser`、`view`。滑块拖动过程中发出变化，松手提交，按键等离散调节单独提交。输入框键入时通知变化，输入完成或失焦提交一次，无法判断来源时 `fromUser` 为 `null`。初始化和 `panel.update({...})` 不发事件，离开页面时调用 `panel.dispose()` 解除订阅。旧组件需要重新导出，QuickJS 还需要提供事件桥的新版宿主或模板。
+
+### 提交与预览
+
+用 `ui_studio` 在手机上校验、预览和接收界面设计稿，支持 Rhino、QuickJS 和 Node.js。
+
+### dev-1758 实时联动与模块保存
+
+- `project_preview` 传入口 `path` 和选定的 `layoutId`，或只传单布局 `source`，直接离屏出 PNG。传 `output=table` 查看控件坐标。不会执行项目。
+- `project_import` 返回源模块的 `sha256`。先检查 `project_rewrite` 的结果，确认要保存后才传 `project_apply(path,layoutId,document,expectedSha256)`。它用原入口定位实际模块。回退用 `project_rollback(path,expectedSha256)`，此时传保存结果里的**模块路径**和**新哈希**。都需要写权限。冲突后请重新扫描。只保留最近 20 份版本。
+- 对已运行的脚本使用 `runtime_targets`，根据脚本、引擎和窗口类型确认 `targetId`，与 ViewHost 的目标 ID 独立。用 `runtime_import(targetId)` 读取独立平铺底稿，动态控件、业务监听和样式不保证还原。已有稿件请用 `runtime_match(targetId,document,pageId?)` 对照可见控件。优先唯一 ID，再用同类唯一文字，不按位置猜测。
+- 核对匹配项后，`runtime_begin(targetId,queryId,indices)` 传本次匹配中要改的可编辑索引。取返回的 `token`，用 `runtime_move` 调整。例如下方示例假定第 3 项已绑定。各增量以开始联动时的 dp 为基准，不累加，未给出的轴为 0。
+- 完成、取消或出错都要调用 `runtime_end(targetId,token,keep=false)`。默认复原，`keep=true` 只保留当前窗口的显示效果。5 分钟无移动自动恢复。窗口换源或控件重建后重新匹配。运行操作需要脚本执行权限，联动不会重启脚本或写入源码。
+
+```json
+{"action":"runtime_move","targetId":"替换为运行窗口ID","token":"替换为联动凭据","changes":[{"index":3,"dx":16,"dy":8,"dw":12,"dh":0}]}
+```
+
+### 入口扫描与静态设计
+
+dev-1757 起可从工程入口编辑模块化脚本。先传 `{"action":"project_scan","path":"项目/main.js"}`，也可传工程目录、project.json 或 package.json。工作室沿本地静态引用查找布局，包括悬浮窗。按 layouts 中的 path、line 和 location 选定 layoutId，检查 warnings。动态拼接路径和运行时创建的控件可能无法识别。
+
+保持最初的 path，传 project_import 和 layoutId 取设计稿，用 edit 调整、preview 检查，再把改好的 document、原 path 与 layoutId 交给 project_rewrite。按 nextOffset 拼接 code，返回的 path 才是界面模块。只生成副本，不写盘、不运行脚本。源文件变更后重新扫描。
+
+1. 多页自由布局传 `{"version":2}` 取 `structuredContent.data.sample`、`rules` 和 `editRules`。空参数仍取 v1 纵向模板。由当前 MCP 客户端的 AI 生成设计稿，不要提交模型密钥。
+2. 传 `action=validate` 和完整的 `document`，先看 valid、errors，再查 warnings。v2 的 `action=preview` 默认返回第一页前 32 个控件，含相对和绝对坐标，按 `pageIds` 选 `pageId`，按 `nextOffset` 续读。需原图时传 `output=image`，可附 `data` 示例值与 `clickId`，读取 PNG 和 click 结果。真机离屏渲染不执行项目业务。
+3. 用户要求交稿时，传 `action=submit`、`document`、可选的 `title` 与 `engine`。返回 `status=queued` 和 `id` 表示已进收件箱。手机打开「编程器 → 其他 → 界面工作室」，在自由设计页点「更多 → MCP 收件箱」，纵向模板直接点「MCP 收件箱」。用户确认后才应用，不要把排队当作已应用或已运行。
+4. 仅需源码时传 `action=export`、`document` 和 `engine=rhino|quickjs|node`。按 `nextOffset` 续读 `code`。导出只返回文本，不会保存脚本。
+
+回归记录应使用首段 `build` 区分应用版本，`version` 是稿件格式。v1 直接传 `preview(output=image)` 可按临时升级的布局渲染，`upgradedForPreview=true` 表示未改原稿。升级时 v1 需提供 root 对象和 actions 数组，缺 document.version 时可用请求顶层 version=1。v2 的 pages 稿件直接 validate。
+
+dev-1754 可用 `schema(version=2,example=patterns)` 获取双页 sample。v2 的 symbols 定义复用组件，repeat.data 按行展开。edit 使用源 ID，setSymbol 改所有实例，detach 拆分实例或列表。展开后全稿至多 128 个控件。预览和运行使用展开 ID，例如 mix_1_name。backgroundImage 支持资源名，backgroundScale 可选 cover、contain、stretch。MCP 离屏预览不读取文件路径，请看 placeholderIds。
+
+用 sample 作 document，调用 `preview(output=image,steps=[{"op":"click","id":"open"},{"op":"input","id":"nickname","value":"夜航"},{"op":"slide","id":"volume","value":72},{"op":"check","id":"shuffle","value":true},{"op":"click","id":"back"}])`。允许 1 到 32 步，不能与 clickId 同传。检查 steps 和最后一页 PNG。预览只模拟稿件交互，无业务副作用，状态限本次请求。
+
+原生 Android 工程在 `ui_studio` 使用 `path` 指向脚本目录内 `res/layout[-限定符]/文件.xml`。先 android_read 取 nodes 和 sha256。android_preview 支持 dark、widthDp、heightDp 及临时 source 或 edits。android_edit 用 `edits:[{"id":"title","attrs":{"android:text":"收藏"}}]` 查看差异，确认后 android_apply 传相同 edits 和原 expectedSha256。android_rollback 传保存后的 expectedSha256。只对可信工程用 android_build（当前 expectedSha256、confirmBuild=true），android_build_status 传 jobId。构建会执行工程代码，成功后需手动安装。预览不会运行项目监听器，不支持 Compose 源码回写。
+
+已有项目使用 v2 单页组件，按以下顺序操作。
+
+- 页面和卡片等的 `background` 可填 `"linear-gradient(180deg,#7C5CFF,#22D3A6)"`，或在纯色底上设置 `"gradient":{"angle":90,"colors":["$brand","#22D3A6"]}`。支持 2 至 8 个等距色值，可引用已定义的主题色，默认 180 度向下。
+
+- `validate` 默认检查全稿。指定 `pageId` 后只对该页报告布局告警，结构校验仍覆盖全稿。`preview` 只报告展示页。用相同的 `document`、`pageId` 和 `widthDp`（240 至 800，默认稿件宽度）校验、预览和组件导出。`valid=true` 只表示结构正确，还要查 `layoutOk` 与 `warnings` 中的越界、重叠和小点击区。有意叠放可设 `allowOverlap=true`。
+- `export` 加 `mode=component` 与 `pageId`。布局告警不拦截导出。首段 `offset=0` 带 `warnings`，续段 `warningsOffset=0` 指向首段。各段都有 `layoutOk`、`pageId`、`widthDp` 和 `widthMode`。另看实际 `fitMode`。保持参数一致，按 `nextOffset` 续读到 null，只拼接 `code`。
+- 页面 `fitMode` 可选 `auto`、`proportional`、`width`。自动模式下，自由布局且没有自动高度项时等比缩放，其余页面按宽度重排。需要强制等比时用 `{"op":"update","id":"home","props":{"fitMode":"proportional"}}`。改好设计稿后重新导出组件。页面诊断及组件分段中的 `fitMode` 表示本次实际策略。
+- `proportional` 以稿件宽度为基准，同步调整横纵位置、宽高、字号、内边距、间距和圆角，适合固定比例卡片。阅读界面可用 `width`，保留字号和纵向尺寸，让 `autoHeight` 文本换行。在 `column` 内使用 `fillWidth`，横向等分使用 `weight`。
+- v2 所有控件都能声明 `action`。例如给整卡设置 `{"type":"setText","target":"status","value":"已打开"}`。单页导出默认只接业务事件。需要执行稿件动作时，给每次分段导出都传 `includeActions:true`。挂载时 `on[id]` 优先，未绑定时 `setText` 在组件内执行，跳页和关闭交给 `onAction(event)` 读取 `event.action`。组件不会自行关闭宿主。
+- `input.text` 是提示，`input.value` 是初始字符串，可用 `data` 覆盖。请勿写入真实密码。内边距单侧优先，再按 `paddingX` 或 `paddingY`、`padding`、`inset` 依次取值，均为 0 至 96 的整数 dp。
+- 原图预览使用 `dataMode:"partial"` 可跳过类型不匹配的示例值，按 ID 返回 `dataErrors`，默认 `strict`。预览表默认及上限均为 32 项。页面操作支持 `{"op":"movePage","id":"home","index":0}` 和 `{"op":"deletePage","id":"home"}`，保留至少一页，先处理指向待删页面的跳转。
+- 在原项目 UI 线程调用 `var m=require('./mine').mount(container,{data:{count:'42'},on:{history:openHistory}})`。实测父容器内容宽优先，未测量时依次用 `mount` 的 `widthDp`、导出宽、稿件宽。长文用 `autoHeight` 配合纵向排列，需要滚动时设 `scroll`。用 `m.get(id)` 取控件，离开页面调用 `m.dispose()`。
+- v2 窄屏标题可用 `{"op":"update","id":"title","props":{"autoHeight":true,"maxLines":2,"ellipsize":"end"}}`。仅 `text` 支持 `maxLines`（整数 1 至 64）与 `ellipsize`。限行默认尾部省略，设为 `none` 可隐藏省略号。固定高度可能放不下指定行数。要显示完整长文，使用自动高度并省略行数上限。
+- v2 页面、容器、控件可设 `paddingLeft`、`paddingTop`、`paddingRight`、`paddingBottom`（各为 0 至 96 的整数 dp）。缺省方向继承轴向或通用内边距。例如 `{"padding":12,"paddingLeft":20,"paddingRight":0}` 的上下各 12dp、左 20dp、右 0dp。请在新版中重新导出组件。
+- 挂载数据与 `m.update({count:'43'})` 按 ID 整批预检。开关和复选框传布尔值，进度与滑块传 0 至 100 的整数，分数或数字字符串会拒绝整批。预检失败时已有值不变。程序更新不触发业务点击。
+
+旧稿传 `action=upgrade` 和 v1 `document` 转换为 v2。编辑传 `action=edit`、完整 v2 `document` 和一个 `operation` 对象，如 `{"op":"update","id":"title","props":{"text":"我的工具"}}`。下一次调用使用返回的 `document`，不会自动保存。设 `includeDocument=false` 只取 changes 和摘要。
+
+修改旧脚本先用 `action=import_script,version=2,source=原文` 提取布局，再用 `edit` 调整设计稿。用 `action=rewrite_script`、同一份完整原文 `source` 和修改后的 `document` 生成保留原业务的副本。按 `nextOffset` 分段读取 `code` 至 null。`preserved=true`、`written=false` 表示仅返回副本，未写盘或执行。保留原 ID、类型和监听器，不用独立 `export` 覆盖旧脚本。
+
+旧内联 XML 用 v2 稿件回写时，检查首段 `appliedFields`、`designOnlyFields`、`unsupportedFields` 和 `skippedReasons`。模拟 `action` 留在设计稿，原监听器照常保留。可安全映射的卡片圆角等会写回。普通按钮的 `radius`、被绑定保护的圆角或无法映射的渐变会按 ID 列出跳过原因和替代办法，其他安全修改仍可写入副本。每组最多 32 项，`fieldsTruncated=true` 表示有省略。无法安全映射的布局改动（如 `layout`、`gap`、`autoHeight`）仍整批拒绝，请撤回冲突或导出组件。主题色引用会解析为实际颜色。DESIGN.md 可提供裸 YAML、Markdown 分节、列表或表格，导入后检查 summary。
+
+导入脚本或 JSON 用 `action=import_script`，静态 HTML 或 DESIGN.md 用 `action=import_stitch`。用 `source` 传正文，最多 256 KiB，不传本地路径或链接。只看导入结果摘要时设 `includeDocument=false`。需要完整参数时调用 `tool_schema({"tool":"ui_studio"})`。
+
 ## 高级版兼容入口
 
 | 高级版名称 | 本项目名称 | 参数与结果 |
@@ -140,7 +226,7 @@ INVALID_ARGUMENT 或缺参数时，人类可读的 message 仍会给「可用参
 | getUiLayout | get_ui_layout | 可选 windowId、displayId、packageName、maxNodes、maxDepth、timeoutMillis；返回 nodeCount、节点属性、窗口和诊断，XML 可选 |
 | captureScreen | capture_screen | 可选 format=png/jpg、quality=1..100、dataUri、maxWidth、timeoutMillis；返回 MCP image 和尺寸信息 |
 | checkSyntax | check_syntax | code 必填；可选 engine=rhino/quickjs/nodejs、name；只编译，返回 valid、errors、executed=false |
-| runScript | run_script | path/file/source 三选一；可选 engine、wait、timeoutSeconds、name、workingDirectory、config |
+| runScript | run_script | path/file/source 三选一；path/file 仅支持操作目录内的 .js 文件（.mjs/.auto/.xml 只能从手机运行）；可选 engine、wait、timeoutSeconds、name、workingDirectory、config |
 | learnAutoJsSkill | learn_aijspro_skill | 返回本说明 |
 | stopAllScripts | stop_all_scripts | 停止整个应用的脚本，包括非 MCP 启动的脚本 |
 | getMcpLog | get_mcp_log | 可选 maxChars（默认 20000，最大 200000）、executionId、channel=script/service/all |
@@ -358,7 +444,7 @@ config 支持：
 {"name":"run_script","arguments":{"file":"main.js","engine":"rhino","wait":true,"config":{"arguments":{"message":"hello"},"loopTimes":1}}}
 ```
 
-任务结果包含 `executionId`、`engine`、`status`，以及引擎提供的结果或错误。完整保存 `executionId`。服务重启后，旧 ID 返回 `SERVICE_RESTARTED`。`wait` 超时返回 `timedOut:true`，任务仍可运行。用 `get_execution` 查看状态，或用 `stop_script` 停止指定任务。
+任务结果包含 `executionId`、`engine`、`status`，以及引擎提供的结果或错误。完整保存 `executionId`。服务重启后，旧 ID 返回 `SERVICE_RESTARTED`。`wait` 超时返回 `timedOut:true`，任务仍可运行。用 `get_execution` 查看状态，或用 `stop_script` 停止指定任务。`stop_script` 返回 `stopRequested:true`，其中 `status:"STOPPING"` 只表示停止已受理，不代表已退出；再调用 `get_execution` 或 `wait_execution` 确认 `STOPPED` 终态（若停止前已自然结束，也可能是 `SUCCEEDED`/`FAILED`）。重复调用是安全的，返回 `alreadyStopping:true`。
 
 同步等待共用两个独立槽位。槽位满时返回 HTTP 503 `wait_busy`，可按 `Retry-After` 短暂退避。`run_script {wait:true}` 收到该错误时本次任务未提交，改用 `wait:false` 提交后获取执行 ID。
 
@@ -368,7 +454,7 @@ config 支持：
 
 全局 `read_apk_logs` 用 `nextAfterId` 作为下一次的 `afterId`，可设 `limit` 和 `maxChars`。轻量地址默认最多 30 条、总计 8,192 个 UTF-16 码元。`get_mcp_log` 不指定任务时可能包含其他脚本输出，`channel=service` 读取 MCP 服务最近 30 条请求记录，`channel=all` 同时读取。
 
-stopAllScripts 影响整个应用；只处理一个任务时使用 stop_script(executionId)。停止状态是 STOPPED，不属于脚本执行错误。
+stopAllScripts 影响整个应用；只处理一个任务时使用 stop_script(executionId)。停止状态是 STOPPED，不属于脚本执行错误。注意 `stop_script` 首次返回的 `STOPPING` 只是受理态：继续用 `get_execution`/`wait_execution` 确认 `STOPPED` 终态，不要把 `STOPPING` 当作已退出。
 
 ### 后台任务结果保留（dev-1378）
 
@@ -534,11 +620,78 @@ apk_workspace_open → apk_session_create → apk_resource_read（拿 targetVers
 
 APK 快照单包 512MiB、工作区总量 1GiB、最多 16 个工作区；每个工作区最多 8 个编辑会话，单会话最多 2000 个变更条目/512MiB；单条目分析上限 64MiB，普通文本 10MiB，大条目用 `apk_read_bytes` 分页；分页结果最多 80,000 项、16 个游标；工具响应上限 24MiB。旧 `mt_*` 名称只是 dispatch 兼容别名，不额外注册为规范工具。
 
+## 审阅暂存、局部编辑和整批回退
+
+在手机 MCP 页面打开「代码改动」和「应用历史」。先用 get_status 记下完整 deviceId，后续请求可带 expectedDeviceId，校验失败会在执行前返回 DEVICE_MISMATCH。状态页短码便于辨认，调用时使用完整 ID。它和每次服务启动变化的 executionServiceInstance 分开。
+
+1. workspace_open 打开相对操作目录的项目。记录 workspaceId 和 stagedRevision。用 workspace_read 分页读文件，保留 fileRevision（当前暂存字节的 SHA-256）。
+2. workspace_edit_file 传 workspaceId、expectedStagedRevision、path、expectedFileRevision、mode、writeText。唯一原文匹配用 replace_match，前后插入用 insert_before_match 或 insert_after_match，正则用 replace_regex，三者均传 matchText。正则遵守 RE2，替换文本按字面处理。replace_lines 传从 1 开始的 startLine 和 endLine，保留末行原有换行。
+3. 跨文件用 workspace_write_files，每批最多 32 项。示例 `{"workspaceId":"ws-…","expectedStagedRevision":"…","files":[{"path":"main.js","op":"edit","expectedFileRevision":"…","matchText":"old","writeText":"new"},{"path":"lib/help.js","op":"write","expectedFileRevision":"<missing>","content":"// new"}]}`。删除用 op=delete。任意一项冲突即保留整批原状，见 details.errors。HTTP 请求总计 256 KiB，项目最多 500 个文本文件、4 MiB。大文件建议传局部修改。
+4. workspace_diff 传 details=true 获取真实行号、上下文和统计。precise=false 表示超出精确计算预算。truncated=true 时把 nextCursor 作为 cursor 续读。continued=true 表示长行还有后续。只使用看完的 stagedRevision 作为 workspace_request_apply 的 expectedStagedRevision。旧调用可以不传版本，此时 reviewRevisionChecked=false。
+5. 默认写入已授权的真实文件，reviewOnPhone=true 则先进入 PENDING_APPROVAL。手机确认请求会换发版本，撤销申请后保留暂存。STAGED_REVISION_CONFLICT 需重读差异，SOURCE_CHANGED 需核对磁盘文件。手机回退会验证应用后未另存。RECOVERY_REQUIRED 请保留备份并核对 recoveryFailed 中的路径。
+
+## 项目技能书和运行证据
+
+- learn_aijspro_skill 可传 section、offset、maxChars。以 structuredContent.data.text 拼接，按 nextOffset 续读，回传 expectedSha256。目录、章节和全文仍可读取。
+- skills_list 的 projectPath 相对操作目录。同名先选项目，再选个人、内置。项目文件使用 skills/名称/SKILL.md，或在 docs/*.md 的 --- 头部标明 name 和 skill: true。可附 description、version、engines。仅把文档作为参考。个人收藏由手机用户保存，远程接口只读。
+- skill_read 传 name 和 source（project、personal、builtin）。续读回传 offset、expectedSha256，项目来源还要原 projectPath 和 expectedProjectId。变化时重新列目录。
+- execution_archive 传 executionId 保存状态和日志，可另传操作根内一个 path 导入 JSON、文本、PNG 或 JPEG。运行失败也能归档。检查 skipped，单文件 4 MiB，每次运行 16 MiB，总计 64 MiB，保留期跟随 MCP 历史。execution_artifacts 按 executionId 列出归档。execution_artifact_read 另传 artifactId、offset、maxBytes，按原字节 nextOffset 续读，逐页解码 base64 后校验 sha256。
+
+## APK 安装跟踪和自有版本比较
+
+apk_install 传 path 后记录 installationId。apk_install_status 等待系统确认，只有 installed 且 installationConfirmed 为真才算当前安装已确认。unverified 请核对系统信息。apk_install_cancel 取消可撤销请求，apk_install_list 查状态，apk_install_clear 只清结束记录。系统安装权限和最终确认由用户操作。
+
+两个自有测试包各用 apk_workspace_open 创建快照。apk_compare_versions 传 beforeWorkspaceId 和 afterWorkspaceId，area 可选 all、permissions、signature、entries、resources、methods。按 sections 中各自 nextOffset 指定单项续读，limit 1–40。未完成的扫描不能证明某项已删除。
+
 ## 手机终端与编译
 
 MCP 和应用内终端复用同一底层，默认使用手机应用 UID，无需占用三引擎运行槽。
 
 > B13：执行前先用 `shell_capabilities` 按所选 `backend` 自检；`terminal_exec` 是管道终端（`pty=false`），不提供全屏编辑器、交互 PTY 或完整作业控制。grep/cat/归档/python 的实际能力按当前后端探测，不把历史缺口当成所有设备的固定结论。`workingDirectory` 须在 MCP 操作目录内，命令只能访问所选身份实际有权限的文件。
+
+### Android 客体
+
+`android_vm` 默认使用 `backend: "internal"`（Android 13 ARM64，按需下载运行组件与系统镜像）。`backend: "vmos"` 操作手机上已连接的 VMOS+ 实例。先对选定后端调用 `capabilities` 读取支持的动作与参数，再用 `status` 核对实例。除 `capabilities/status/screenshot` 外均需 MCP 执行权限。
+
+#### 轻量 Android
+
+1. `runtimeAvailable=true` 表示控制接口可用。`runtimeIncluded=false` 表示运行库按需下载。若 `runtimeInstalled=false`，在停机时调用 `{"backend":"internal","action":"install_runtime"}`。该操作仅从已配置的局域网更新源下载固定 ZIP，校验后加载，无需另装 APK。禁止传 URL 或本地路径。`state=IMPORTING` 表示任务进行中，等待 `status.runtimeInstalled=true`，不要把提交请求当成安装完成。组件缺失时已有实例与镜像仍保留，可切换实例。`runtimeAvailable=false` 时请核对 Android 10 或以上的 64 位 ARM 系统。客体共享宿主内核及权限，只使用可信镜像与应用。旧独立版数据保留原处，不自动迁移。
+2. `imageInstalled=false` 时调用 `download_rom`，或在手机导入对应的 `.vrom` 系统镜像。与运行组件分步下载。`archiveKind` 为 `runtime` 或 `rom`，进度见 `archiveNote/archiveDone/archiveTotal`。待 `runtimeInstalled=true`、`imageInstalled=true` 且已选中实例再启动。若失败，读取 `lastError`。
+3. 停机后可用 `create` 加 `name` 新建独立数据实例，`select` 加 `instanceId` 切换实例，`rename` 还需提供 `name`。标识取自 `status.instances[].id`。删除仅在手机界面操作。
+4. `start` 默认 720×1280、4096 MiB。可传 `graphics` 为 `auto`、`software` 或 `gfxstream`，默认自动探测。实际模式看 `status.guestGraphics`，如回退查看 `gpu.fallbackReason`。网络或共享存储未探测时，`networkReady` 和 `storageReady` 可能缺失，不应当作已就绪。可传当前 `instanceId` 核对目标，`resolution: "phone"` 读取启动时手机主屏的实际像素。`virtualCpus` 已移除。`screenAvailable` 表示有帧可读，`bootCompleted` 表示系统已完成启动。配合 `screenshot` 验证实际桌面，启动异常用 `diagnose` 查只读日志末尾，`truncated=true` 表示仅返回最后 4096 个字符。
+5. `pause/resume` 必须传当前 `instanceId`，暂停只保留当前进程内存。`stop` 请求关机，继续核对 `status.state`。切换、暂停、继续或重启后，重新读取 `instanceId/sessionId`。
+
+```json
+{"backend":"internal","action":"start","resolution":"phone","memoryMiB":4096}
+```
+
+#### 轻量客体安装和互传
+
+先确认 `status.state=RUNNING`、`bootCompleted=true`。以下操作都须携带同一次状态中的 `instanceId` 与 `sessionId`，切换或重启后重新读取。文件通过只读文件描述符传输，无需 ADB。单文件最大 512 MiB。
+
+- `install_apk` 的 `path` 指向 MCP 操作目录内的单个可信 APK。核对 `installed=true` 和 `packageName`，`launchVerified=false` 表示尚未验证启动。安装可能更新客体内的同名应用。
+- `files` 仅列出 `/sdcard/Download/AIjsPro` 下的普通文件，不传 `directory`。用 `offset/limit` 分页，默认 32 项，每页最多 200 项。返回 `entries`、`total`、`nextOffset`。
+- `push` 从操作目录内的 `path` 传入，可用 `name` 指定客体文件名。用 `pull` 将指定 `name` 保存至操作目录内未占用的 `path`。两个方向均不覆盖同名文件。`name` 只允许单个可见文件名，最多 180 个 UTF-8 字节。
+
+```json
+{"backend":"internal","action":"files","instanceId":"从状态读取","sessionId":"从状态读取","offset":0,"limit":32}
+```
+
+#### 画面与输入
+
+两个后端都支持 `screenshot/tap/swipe/key/float`。坐标为客体截图左上角起算的非负整数像素。`tap` 传 `x/y`，`swipe` 再传 `endX/endY`。按键 `key` 支持 `home/back/power/volume_up/volume_down/enter`。`float` 传布尔 `show`，首次显示需手机已授予悬浮窗权限。`tapped:true` 或 `sent:true` 仅表示输入已发出，操作后重新截图确认效果。
+
+轻量运行时的截图在 `structuredContent` 返回 `instanceId/sessionId`。在后续输入、截图、开关小窗或启停会话（`pause/resume/stop`）时带回这两个值，防止把旧画面的操作发送到新会话。示例中的标识和坐标应替换为本次截图中的值。
+
+```json
+{"backend":"internal","action":"swipe","instanceId":"i12345678","sessionId":"从截图回读","x":360,"y":900,"endX":360,"endY":260}
+```
+
+#### VMOS+
+
+在 VMOS+ 启动 Android 15 客体并开启该实例的 ADB，进入「工具链 → VMOS+」填写本机端口，在客体内手动确认调试授权。用 `backend: "vmos"` 访问已连接的实例，`diagnose` 检测客体调试状态和权限。连接、断开和实例启停在手机端完成。
+
+仅 `vmos` 支持 `shell`（传 `command`）和 `cast_settings/display_settings`。此后端的 `install_apk`（传 MCP 操作目录内的 `path`）和 `files/push/pull` 通过已连接的 ADB 执行。文件操作的 `directory` 相对客体 Download 目录，`pull` 的目标文件必须不存在。客体未连接时调用失败，命令不会转到宿主执行。
 
 ### 终端后端：app / shizuku / adb
 
@@ -937,7 +1090,7 @@ apk_inject_gadget 的 preloadMode 有三个取值：**provider（默认）、dt_
 
 ### §11 `run_script` 超时与 Node 执行槽
 
-- MCP `run_script.timeoutSeconds` 上限 **600**；`wait:true` 最多等 600 秒，超时返回 `timedOut=true`，但脚本可能仍在运行。用 `get_execution`/`wait_execution`/`stop_script` 继续处理，**不要把 timedOut 当脚本终止**。
+- MCP `run_script.timeoutSeconds` 上限 **600**；`wait:true` 最多等 600 秒，超时返回 `timedOut=true`，但脚本可能仍在运行。用 `get_execution`/`wait_execution`/`stop_script` 继续处理，**不要把 timedOut 当脚本终止**。`stop_script` 返回 `stopRequested:true` 且通常 `status:"STOPPING"` 只是受理态；继续 `get_execution`/`wait_execution` 看 `STOPPED` 终态。
 - 按 `path` 运行的脚本原生超时是 **1 小时**（`nativeTimeoutMillis=3600000`），MCP 的 600 秒不会真杀脚本；需要停止要显式 `stop_script`。
 - Node 执行槽 **3 个**；第 4 个会等待（≤8 秒）后抛 `PoolBusyException`，不是「engine 不存在」。先停一个 Node 脚本或复用任务；C 正在改排队/补文案，先按现状处理。
 
@@ -1050,6 +1203,8 @@ apk_inject_gadget 的 preloadMode 有三个取值：**provider（默认）、dt_
 | engine 无效 | 传了 node / node24 / 大小写错误 | 可用 rhino、quickjs、nodejs（node24 是 nodejs 别名） |
 | run_script 成功但拿不到 result/logs | 没传 wait:true | 加 wait:true, timeoutSeconds:60；或事后 wait_execution |
 | wait=true 返回 timedOut=true | 脚本还在跑/死循环 | 不能当成成功；继续 wait_execution 或 stop_script |
+| run_script 报“只能运行存在的 .js 文件” | 传了 .mjs/.auto/.xml 或路径不存在 | MCP 目前仅支持操作目录内的 .js 文件；其它类型从手机运行 |
+| stop_script 返回 status=STOPPING | 停止已受理，尚未到达终态 | 用 get_execution/wait_execution 确认 STOPPED；重复 stop_script 返回 alreadyStopping=true |
 | workspace_write 后真实脚本没变 | 只改了私有工作区 | 继续调用 workspace_request_apply 并检查应用结果 |
 | get_ui_layout 返回空/失败 | 无障碍未开启或页面受保护 | 先确认无障碍；用 capture_screen 截图确认页面；看 diagnostics |
 | capture_screen 后点击坐标不对 | 截图被 maxWidth 缩小 | 用 sourceWidth/sourceHeight/scale 换算回原图坐标 |
@@ -1165,7 +1320,7 @@ apk_inject_gadget 的 preloadMode 有三个取值：**provider（默认）、dt_
 - `action=convert`：传 `from`/`to`/`point|rect` 换算。`action=clear` 清除标定。
 
 ## run_script 完整说明
-运行现有文件或内存源码（`path`/`file`/`source` 三选一；`source` 传源码字符串）；需要结果/错误日志时 `wait=true`。
+运行现有文件或内存源码（`path`/`file`/`source` 三选一；`source` 传源码字符串）；需要结果/错误日志时 `wait=true`。`path`/`file` 仅支持操作目录内存在的 `.js` 文件；`.mjs`、`.auto` 与非布局 `.xml` 目前只能从手机运行（MCP 会报参数错）。
 - `timeoutSeconds` 是 **MCP 等待上限**（1..600 秒，默认 60），**不是脚本生命周期**：`path` 脚本在 Node 宿主最长 1 小时；超过 600 秒请 `wait=false` 后轮询 `wait_execution`/`get_execution`。
 - **Node 执行池并发上限 3 个**、最多排队 5 个/30 秒，超过会返回带「并发上限 3 个」的启动失败，请串行或错峰。
 - 示例：`{"engine":"quickjs","source":"console.log(1)","wait":true,"timeoutSeconds":30}`
@@ -1258,31 +1413,51 @@ am start --display <id> -n <pkg>/<activity>
 - 每次 bump `UserServiceArgs.version` 会留一个孤儿 `:vd` 进程 + 一个孤儿 display；清理：`pkill -9 -f aijspro:vd`（Shizuku/root 身份）。
 ## ViewHost：脚本原生界面托管
 
-`viewhost_control` 是本程序内置入口，不需要下载原型或安装组件。它把 Rhino / `:script` 中的脚本 Activity、Dialog、Popup 的 View 放进可缩放悬浮窗。首先只声明这一范围；其他应用、Flutter 主界面和其他进程的 Node View 用虚拟屏等已有路径，不能跨 Binder 传真实 View。Compose 与不适合搬运的布局会给出明确拒绝。
+从 dev-1749 开始，`viewhost_control` 的 `start → launch` 在引擎进程内创建托管界面，不为它新建系统任务。传可读的相对脚本路径及会话 ID，脚本须声明 UI 模式，例如 `"ui rhino";`、`"ui quickjs";`、`"ui nodejs";`。兼容字段 `launchBehind:true` 表示后台托管启动。普通 `run_script` 仍按前台启动，事后 `host` 不会改变它原来的任务。脚本主动跳转其他应用或需要系统 Activity 返回结果时，请用普通运行。
+
+Rhino 和 QuickJS 在 `:script` 内托管。Node.js 需要 Android 8 及以上、Node 进程池和原生界面，必须经 `launch` 绑定。实际 View 留在对应 `:node24_N` 进程。其他应用、Flutter 主界面或未绑定的 Node 窗口不能由此接口托管。
+
+- **Android 11 及以上**可在同一个 `sessionId` 下连续 `launch` 多个脚本。Rhino、QuickJS、Node.js 共用一个悬浮面板，点标签切换。Node 目标的 `backend=node24_shared_surface`。需要从 MCP 切换时，对已托管的 `targetId` 再发 `host`，无需重启或重复 `launch`。
+- **Android 8 至 10** 的 Node 托管使用兼容后端 `node24_local_overlay`。同一时间只托管一个 Node 目标，不与 Rhino、QuickJS 混合展示。切换前先 `restore`。
+- 用 `state` 或 `targets` 检查每个目标的 `hosted` 与 `selected`。已托管的其他标签仍可保留在会话中。用 `query`、`tap`、`setText`、`snap` 时明确传入该脚本的 `targetId`。同窗模式的 `resize` 和 `fit` 作用于共用面板。
+
+启动后检查 `data.applied`、`data.hosted`，为每个脚本分别记录 `data.targetId` 和 `data.executionId`。`restore` 只还原界面，不停止脚本。传 `targetId` 还原指定目标，省略则还原本会话全部目标。脚本仍运行时可用同一 `targetId` 再 `host`。后台托管启动的源界面不出现在最近任务中。
+
+- 从 dev-1781 起，点小窗 × 或直接调用 `close`，还原成功后会请求停止本会话通过 `launch` 启动且仍在托管的所有脚本。外部通过 `targets → host` 接入的脚本只还原。`data.stopRequestedCount` 是已发出的停止请求数，用 `get_execution` 逐个确认终态。
+- 要让某个脚本继续运行，先用 `restore(targetId)` 单独还原它，再关闭会话。要单独结束运行，用 `stop_script` 传对应的 `executionId`。
 
 推荐按以下顺序使用。示例参数是工具的扁平 arguments，不再套 `params`：
 
 ```json
 {"name":"viewhost_control","arguments":{"action":"state"}}
 {"name":"viewhost_control","arguments":{"action":"start"}}
-{"name":"viewhost_control","arguments":{"action":"targets","sessionId":"start返回的sessionId"}}
-{"name":"viewhost_control","arguments":{"action":"host","sessionId":"同一sessionId","targetId":"targets返回的targetId"}}
+{"name":"viewhost_control","arguments":{"action":"launch","sessionId":"start返回的sessionId","path":"界面测试/edited-Node.js","timeoutSeconds":20}}
+{"name":"viewhost_control","arguments":{"action":"targets","sessionId":"同一sessionId"}}
+{"name":"viewhost_control","arguments":{"action":"host","sessionId":"同一sessionId","targetId":"同一targetId"}}
 {"name":"viewhost_control","arguments":{"action":"resize","sessionId":"同一sessionId","widthPx":720,"heightPx":0}}
 {"name":"viewhost_control","arguments":{"action":"query","sessionId":"同一sessionId","targetId":"同一targetId"}}
 {"name":"viewhost_control","arguments":{"action":"tap","sessionId":"同一sessionId","targetId":"同一targetId","text":"确定"}}
 {"name":"viewhost_control","arguments":{"action":"setText","sessionId":"同一sessionId","targetId":"同一targetId","index":0,"value":"示例文本"}}
-{"name":"viewhost_control","arguments":{"action":"restore","sessionId":"同一sessionId"}}
+{"name":"viewhost_control","arguments":{"action":"snap","sessionId":"同一sessionId","targetId":"同一targetId"}}
+{"name":"viewhost_control","arguments":{"action":"snap","sessionId":"同一sessionId","targetId":"同一targetId","whole":true}}
 {"name":"viewhost_control","arguments":{"action":"close","sessionId":"同一sessionId"}}
 ```
 
 - `state` 不自动启动；`start` 必须得到真实 ready。`created=false` 表示复用了现有会话。MCP 服务停止仅清理由本实例创建的会话，不使用“停止全部脚本”或关闭别人的原型服务。
-- 同名 Activity 必须按 `targetId` 区分。`targets` 只枚举当前目标进程中的脚本界面，服务默认不会自动搬走新界面，不更改其他窗口的可见性。
+- 同名 Activity 必须按 `targetId` 区分。`targets` 枚举当前进程的脚本界面和本会话明确托管的 Node 界面，服务默认不会自动搬走新界面，不更改其他窗口的可见性。
+- dev-1747 起，`launch`、`host`、`resize`、`fit` 自动展开本地面板。点小方块也能直接展开。只读查询与 `snap` 保持手动折叠。再次 `host` 当前目标可原尺寸恢复，无需重新启动脚本。
+- `state.winH=0` 表示自动高度。看 `window.mode`、`window.contentVisible` 和 `window.contentHeightPx` 判断共用面板是否展开及实际内容高度。折叠时内容高度为 0，其他窗口遮挡需另查。
+- `launch` 托管的脚本弹窗按所属页面隔离并跟随缩放。默认 `snap` 保持目标原尺寸，有弹窗时截弹窗。`whole:true` 截当前展开小窗的顶栏、页面和窗内弹窗，不能用整窗像素直接调用 `tap`。目标未选中或已折叠时返回 `TARGET_NOT_VISIBLE`，不会自动切页或展开。Node 整窗需 Android 11 以上，旧版返回 `VIEWHOST_WHOLE_UNSUPPORTED`。
 - `widthPx/heightPx` 是物理像素，`heightPx=0` 恢复自动高度。`fit` 的 `mode=scale` 等比，`mode=stretch` 独立轴拉伸；保留原内容自然尺寸，不触发页面响应式重排。最小浮窗尺寸规则仍生效，以返回的实际尺寸为准。
-- `query` 返回约300节点及 `truncated`。`tap` 的 `x/y` 是该目标自然 View 像素坐标，不是屏幕坐标；`text` 与 `x/y` 二选一。`setText.index` 是目标中的输入框顺序，不是 query 的节点编号。
+- `query` 最多返回 300 个节点及 `truncated`。dev-1782 起，三引擎保留未裁切的 `x/y/w/h/cx/cy`，`vis` 表示节点在当前目标视口内可见。`visibleBounds` 给出可见交集的 `left/top/right/bottom`，采用目标原始像素，右、下边界不包含在内。完全移出可见区域时为 `null`。该矩形不判断其他应用遮挡。
+- `tap` 用 `text` 或 `x/y`，二者选一。部分可见时优先用文字，或取 `visibleBounds` 的中心。折叠、非当前标签先用 `host` 选中。离屏匹配不点击，滚动后请重新查询。
+- `setText.index` 使用输入框的 `editIndex`，从 0 开始，包含离屏输入框，区别于节点序号 `i`。离屏返回 `NODE_NOT_VISIBLE`，禁用返回 `NODE_DISABLED`，不会改写其他输入框。密码框不回传明文。
 - `snap` 必填目标，可选相对操作目录的 PNG `path`，不得覆盖现有文件；省略路径按现有产出归置器放默认项目，返回实际路径/organized。只画所选 View（最多800万像素），不是全屏抓帧，特殊 Surface 内容可能无法由 View.draw 获取。没有申请录屏或无障碍权限。
 - `acceptedRevision` 只说明已接收，`appliedRevision` 说明 UI 队列和布局更新已完成，不等于首帧/FPS。`unknownOutcome=true`、超时、`applied=false` 时先读 state；不要直接重放 tap/setText。还原失败会保留恢复记录并明确报错，不能把 `ok=true` 一项当作关闭成功，要看 `active/closed/restored/applied`。
-- `timeoutSeconds` 同时覆盖队列等待和 ViewHost 执行，脚本回执最多另等 1.5 秒。
+- 普通操作默认且最多 3 秒，含排队和回执。仅 `launch` 冷启动默认 15 秒，最多 30 秒。返回的 `requestId` 用于定位请求。失败的布局请求记录为 `failedRevision`，不会持续显示正在应用。
+- `tap` 返回 `accepted=true, queued=true, applied=false` 代表已投递。用 `query` 回读文字或用 `targets` 确认窗口关闭，勿因尚未读到新文字重复点击。若窗口重建后仍可确认身份，沿用 ID 并重新 `host`。遇到 `TARGET_GONE` 应重新枚举。
+- 正常退出用 `close`。若超时先查 `state`，已失效的会话会自动清理。仍然卡住时调用 `{"action":"reset","sessionId":"原会话ID"}`，再 `start` 获取新 ID。`inactive` 表示旧路由已关闭，`restored=false` 和 `unknownOutcome=true` 表示尚未确认旧视图还原。重置会尝试正常关闭，请另查脚本终态。
 - 内置控制层仍使用 Rhino；原生 `ViewHostGeometry` 批量处理变换和子视图同步。没有把原型七个模块全部改写成 Java，也不据函数耗时宣称帧率提升。
 - `OVERLAY_PERMISSION_REQUIRED`：用户在 Android 设置手动授予浮窗权限。`VERSION_MISMATCH`：先关闭原会话，再启动新资产版本。`SESSION_MISMATCH/OWNER_MISMATCH/TARGET_GONE`：重新读取状态/targets，禁止猜 ID。当前没有通用跨引擎 View 搬运，也没有独立 zoom API。
 
-虚拟屏继续用 `vd_control`：`vdstatus` 查询已有内置屏，`vdstart/pip` 需要**外部 Shizuku** 已运行并由用户授权，尚未迁移到内置 ADB；没有授权不会自动申请或回退。预览通过原生 Surface，编码/上传走后台，触摸有序并按窗口租约隔离；`vdstop` 是显式停止整个内置虚拟屏，与只还原自身目标的 ViewHost `close` 不同。
+虚拟屏继续用 `vd_control`：`vdstatus` 查询已有内置屏，`vdstart/pip` 需要**外部 Shizuku** 已运行并由用户授权，尚未迁移到内置 ADB；没有授权不会自动申请或回退。预览通过原生 Surface，编码/上传走后台，触摸有序并按窗口租约隔离；`vdstop` 是显式停止整个内置虚拟屏，独立于 ViewHost `close` 不同。

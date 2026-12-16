@@ -77,10 +77,21 @@ void main() {
 
       final tools = await client.listTools();
       expect(tools.single.name, 'get_status');
-      final reply = await client.invoke('get_status', {'label': '手机 ✓'});
+      Map<String, dynamic>? copied;
+      final reply = await client.invoke(
+        'get_status',
+        {'label': '手机 ✓'},
+        onRequest: (request) => copied = request,
+      );
       expect(paths, everyElement('/mcp/core'));
       expect(methods, ['tools/list', 'tools/call']);
       expect(ids, [1, 2]);
+      expect(copied, {
+        'jsonrpc': '2.0',
+        'id': ids.last,
+        'method': methods.last,
+        'params': parameters.last,
+      });
       expect(parameters, [
         {},
         {

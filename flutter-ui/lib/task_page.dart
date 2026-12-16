@@ -11,9 +11,15 @@ class RuntimeTask {
     final rawEngine = (row['engine'] as String? ?? '').toLowerCase();
     final kind =
         rawKind == 'script' || rawKind == 'running' ? 'running' : rawKind;
-    final engine = rawEngine.contains('rhino')
-        ? 'Rhino'
-        : (rawEngine.contains('quickjs') ? 'QuickJS' : 'Node');
+    // Runtime receipts may carry canonical JavaScriptSource.ENGINE_* names or the display
+    // labels Node/QuickJS/Rhino; missing or unknown values stay pending instead of Node.
+    final engine = rawEngine.contains('quickjs')
+        ? 'QuickJS'
+        : rawEngine.contains('node')
+            ? 'Node'
+            : (rawEngine.contains('rhino') || rawEngine.endsWith('.engine'))
+                ? 'Rhino'
+                : '待确认';
     return RuntimeTask._(
       row['token'] as String,
       kind,
@@ -36,6 +42,33 @@ class RuntimeTask {
   }
 }
 
+class TaskEngineBadge extends StatelessWidget {
+  const TaskEngineBadge({super.key, required this.engine});
+  final String engine;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final (glyph, background, foreground) = switch (engine) {
+      'Rhino' => ('R', colors.tertiaryContainer, colors.onTertiaryContainer),
+      'QuickJS' => ('Q', colors.secondaryContainer, colors.onSecondaryContainer),
+      'Node' => ('N', colors.primaryContainer, colors.onPrimaryContainer),
+      _ => ('?', colors.surfaceContainerHighest, colors.onSurfaceVariant),
+    };
+    return Semantics(
+      label: engine,
+      excludeSemantics: true,
+      child: CircleAvatar(
+        radius: 22,
+        backgroundColor: background,
+        foregroundColor: foreground,
+        child: Text(glyph,
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+      ),
+    );
+  }
+}
+
 class TaskPage extends StatefulWidget {
   final bool active;
   final VoidCallback openDevice;
@@ -51,6 +84,9 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
   final notices = GlobalKey<ScaffoldMessengerState>();
   Timer? timer;
   Future<bool>? inFlight;
+  // Stop acknowledgements are asynchronous. A later task with the same script
+  // path must not keep a previous stop request pending.
+  final Set<String> unconfirmedStops = {};
   bool loading = false, loaded = false, changing = false, foreground = true;
   bool searching = false, runningExpanded = false, scheduledExpanded = false;
   String? error, operationError;
@@ -125,13 +161,16 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
           scheduledExpanded = pending.isNotEmpty;
         }
         running = active;
+        if (unconfirmedStops.isNotEmpty) {
+          unconfirmedStops.retainAll(active.map((t) => t.token));
+        }
         scheduled = pending;
         loaded = true;
         error = null;
       });
       return true;
     } catch (e) {
-      if (mounted) setState(() => error = e.toString());
+      if (mounted) setState(() => error = BridgeCall.readable(e));
       return false;
     } finally {
       if (mounted) setState(() => loading = false);
@@ -162,56 +201,46 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
         SnackBar(content: Text(text), behavior: SnackBarBehavior.floating));
   }
 
-  Future<void> stop(List<RuntimeTask> snapshot) async {
-    if (changing || error != null || snapshot.isEmpty) return;
-    // 直接停止：不弹确认框（停止是可恢复/可重跑的动作，用户明确要求少一步）。
-    final tokens = snapshot.map((t) => t.token).toSet();
-    if (!mounted) return;
-    setState(() {
-      changing = true;
-      operationError = null;
-    });
-    try {
-      await LocalBridge.call('stopTasks', {'tokens': tokens.toList()});
-      for (var i = 0; i < 8; i++) {
-        if (!mounted) return;
-        if (await refresh(requireFresh: true) &&
-            !running.any((t) => tokens.contains(t.token))) {
-          if (mounted) notice('所选脚本已结束');
-          return;
-        }
-        await Future<void>.delayed(const Duration(milliseconds: 250));
-      }
-      throw StateError('脚本仍在结束中，请稍后刷新确认');
-    } catch (e) {
-      if (mounted) setState(() => operationError = e.toString());
-    } finally {
-      if (mounted) setState(() => changing = false);
-    }
-  }
+  /// Stop-all still targets the whole host. Only the confirmation is scoped
+  /// to the pre-request snapshot, so a newly started script is never retried.
+  Future<void> stopAll() => stop(running, all: true);
 
-  /// task-165：停止全部脚本。走独立的 stopAllScripts 桥，不依赖任务页缓存的任务列表，
-  /// 因此列表过期/为空时也能把 :script / :native / 主进程脚本一起停掉（并清掉前台通知）。
-  Future<void> stopAll() async {
-    if (changing || error != null) return;
-    if (!mounted) return;
+  Future<void> stop(List<RuntimeTask> snapshot, {bool all = false}) async {
+    if (!mounted || changing || error != null || (!all && snapshot.isEmpty)) {
+      return;
+    }
+    final tokens = snapshot.map((t) => t.token).toSet();
     setState(() {
       changing = true;
       operationError = null;
     });
     try {
-      await LocalBridge.call('stopAllScripts', const <String, dynamic>{});
+      final accepted = all
+          ? await BridgeCall.value('stopAllScripts')
+          : await BridgeCall.value('stopTasks', {'tokens': tokens.toList()});
+      if (accepted != true) throw StateError('未能提交停止请求');
       for (var i = 0; i < 8; i++) {
+        if (i > 0) await Future<void>.delayed(const Duration(milliseconds: 250));
         if (!mounted) return;
-        if (await refresh(requireFresh: true) && running.isEmpty) {
-          if (mounted) notice('已停止全部脚本');
+        if (!await refresh(requireFresh: true)) break;
+        if (!mounted) return;
+        tokens.retainAll(running.map((t) => t.token));
+        if (tokens.isEmpty) {
+          if (!all) {
+            notice('所选脚本已结束');
+          } else if (running.isEmpty) {
+            notice('已停止全部脚本');
+          } else {
+            notice('仍有其他脚本在运行');
+          }
           return;
         }
-        await Future<void>.delayed(const Duration(milliseconds: 250));
       }
-      throw StateError('脚本仍在结束中，请稍后刷新确认');
+      // No terminal result yet. Return control to the user and let the
+      // existing periodic / manual refresh reconcile remaining tokens.
+      if (mounted) setState(() => unconfirmedStops.addAll(tokens));
     } catch (e) {
-      if (mounted) setState(() => operationError = e.toString());
+      if (mounted) setState(() => operationError = BridgeCall.readable(e));
     } finally {
       if (mounted) setState(() => changing = false);
     }
@@ -235,7 +264,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
         throw StateError('任务仍在列表中，请重试');
       if (mounted) notice('任务已取消');
     } catch (e) {
-      if (mounted) setState(() => operationError = e.toString());
+      if (mounted) setState(() => operationError = BridgeCall.readable(e));
     } finally {
       if (mounted) setState(() => changing = false);
     }
@@ -304,10 +333,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                   child: Text(search.text.isEmpty ? '空无一物' : searchLabel,
                       style: TextStyle(
                           fontSize: 15,
-                          color: Theme.of(context)
-                              .colorScheme
-                              .onSurface
-                              .withValues(alpha: .65)))))));
+                          color: Theme.of(context).colorScheme.onSurfaceVariant))))));
 
   Widget row(RuntimeTask task) => Column(children: [
         InkWell(
@@ -315,16 +341,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
             child: Padding(
                 padding: const EdgeInsets.fromLTRB(18, 8, 6, 8),
                 child: Row(children: [
-                  CircleAvatar(
-                      radius: 25,
-                      backgroundColor: task.engine == 'Rhino'
-                          ? const Color(0xfffd999a)
-                          : const Color(0xff99cc99),
-                      // C1（task-154）：白字在 #fd999a / #99cc99 上只有 2.06:1 / 1.83:1 ✗
-                      // ⇒ 用方案 A：深色文字（black87 与底色合成后 ≥ 4.5:1，见 test/contrast_test.dart）
-                      child: Text(task.engine == 'Rhino' ? 'R' : 'N',
-                          style: const TextStyle(
-                              fontSize: 22, color: Colors.black87))),
+                  TaskEngineBadge(engine: task.engine),
                   const SizedBox(width: 14),
                   Expanded(
                       child: Column(
@@ -339,20 +356,14 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                                 fontSize: 12,
-                                color: Theme.of(context)
-                                    .colorScheme
-                                    .onSurface
-                                    .withValues(alpha: .65))),
+                                color: Theme.of(context).colorScheme.onSurfaceVariant)),
                         if (task.path.isNotEmpty)
                           Text(task.path,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                   fontSize: 12,
-                                  color: Theme.of(context)
-                                      .colorScheme
-                                      .onSurface
-                                      .withValues(alpha: .55)))
+                                  color: Theme.of(context).colorScheme.onSurfaceVariant))
                       ])),
                   if (task.kind == 'running')
                     ActionIcon(
@@ -371,11 +382,9 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                               ? stop([task])
                               : cancel(task))
                 ]))),
-        Padding(
-            padding: const EdgeInsets.only(left: 82),
-            child: Divider(
-                height: 1,
-                color: Theme.of(context).dividerColor.withValues(alpha: .12)))
+        const Padding(
+            padding: EdgeInsets.only(left: 82),
+            child: Divider(height: 1))
       ]);
 
   @override
@@ -426,8 +435,17 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                             setState(() => operationError = null);
                             refresh();
                           },
-                          child: const Text('重试'))
-                    ])),
+                          child: Text(error != null ? '重试' : '刷新'))
+                    ]))
+              else if (unconfirmedStops.isNotEmpty)
+                Padding(
+                    padding: const EdgeInsets.fromLTRB(18, 0, 18, 8),
+                    child: Align(
+                        alignment: AlignmentDirectional.centerStart,
+                        child: Text(
+                            '已请求停止，等待 ${unconfirmedStops.length} 个脚本退出',
+                            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                color: Theme.of(context).colorScheme.onSurfaceVariant)))),
               Expanded(
                   child: RefreshIndicator(
                       onRefresh: () async {

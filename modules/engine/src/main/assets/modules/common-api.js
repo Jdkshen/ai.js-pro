@@ -32,6 +32,25 @@
             return object[name].apply(object, arguments);
         };
     }
+    if (quick) {
+        // Resolve lazily so non-settings scripts don't need a Java bridge call.
+        var settingsHost;
+        function scriptSettings() {
+            if (!settingsHost) settingsHost = type('com.stardust.autojs.core.pref.ScriptSettings').getHost();
+            return settingsHost;
+        }
+        g.settings = g.$settings = {
+            isEnabled: function (key) {
+                if (typeof key !== 'string') throw new TypeError('settings key must be a string');
+                return scriptSettings().isEnabled(key);
+            },
+            setEnabled: function (key, value) {
+                if (typeof key !== 'string') throw new TypeError('settings key must be a string');
+                if (typeof value !== 'boolean') throw new TypeError('settings value must be boolean');
+                scriptSettings().setEnabled(key, value);
+            }
+        };
+    }
     var backingFiles;
     function nativeFiles() {
         if (!backingFiles) {

@@ -180,6 +180,13 @@ final class PocWorkspace {
                 throw new IllegalStateException("分享必须通过后台文件操作执行");
             case "openWith":
                 return openWith(args);
+            case "previewFilePage": {
+                File file = readable(args.getString("path"));
+                PreviewWindow page = PreviewWindow.read(file, args.getLong("offset"),
+                        args.optBoolean("hex"), args.optString("version", ""));
+                return new JSONObject().put("size", page.size).put("version", page.version)
+                        .put("bytes", android.util.Base64.encodeToString(page.bytes, android.util.Base64.NO_WRAP));
+            }
             case "previewImage":
                 ImagePreviewActivity.open(activity, readable(args.getString("path")));
                 return Boolean.TRUE;

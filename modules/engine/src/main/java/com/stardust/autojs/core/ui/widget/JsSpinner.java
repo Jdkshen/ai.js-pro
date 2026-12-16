@@ -2,6 +2,8 @@ package com.stardust.autojs.core.ui.widget;
 
 import android.content.Context;
 import android.content.res.Resources;
+import android.content.res.TypedArray;
+import com.stardust.autojs.execution.HostedSpinnerDialog;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import android.util.AttributeSet;
@@ -21,28 +23,44 @@ public class JsSpinner extends androidx.appcompat.widget.AppCompatSpinner {
     private int mEntryTextStyle = -1;
     private int mEntryTextColor = 0;
 
+    private final boolean dialogMode;
+
     public JsSpinner(Context context) {
-        super(context);
+        this(context, (AttributeSet) null);
     }
 
     public JsSpinner(Context context, int mode) {
-        super(context, mode);
+        this(context, null, androidx.appcompat.R.attr.spinnerStyle, mode);
     }
 
     public JsSpinner(Context context, AttributeSet attrs) {
-        super(context, attrs);
+        this(context, attrs, androidx.appcompat.R.attr.spinnerStyle);
     }
 
     public JsSpinner(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
+        this(context, attrs, defStyleAttr, -1);
     }
 
     public JsSpinner(Context context, AttributeSet attrs, int defStyleAttr, int mode) {
-        super(context, attrs, defStyleAttr, mode);
+        this(context, attrs, defStyleAttr, mode, null);
     }
 
     public JsSpinner(Context context, AttributeSet attrs, int defStyleAttr, int mode, Resources.Theme popupTheme) {
         super(context, attrs, defStyleAttr, mode, popupTheme);
+        if (mode == -1) {
+            TypedArray a = context.obtainStyledAttributes(attrs,
+                    new int[] {android.R.attr.spinnerMode}, defStyleAttr, 0);
+            try { mode = a.getInt(0, -1); } finally { a.recycle(); }
+        }
+        dialogMode = mode == android.widget.Spinner.MODE_DIALOG;
+    }
+
+    @Override public boolean performClick() {
+        if (dialogMode) {
+            Boolean handled = HostedSpinnerDialog.performClick(this);
+            if (handled != null) return handled;
+        }
+        return super.performClick();
     }
 
 

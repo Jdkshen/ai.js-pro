@@ -216,6 +216,7 @@ function touchSandbox(useLegacy) {
 function editorPortSandbox() {
     const messages = [];
     const frames = [], committed = [], renderCalls = [];
+    let observer;
     const clipboard = {text: null};
     let focusCount = 0, keyboardCount = 0;
     let text = 'const a = 1;\nconst b = 2;';
@@ -231,6 +232,7 @@ function editorPortSandbox() {
     }
     const editor = {
         actionMode: '', completers: [],
+        container: {clientWidth: 390, clientHeight: 720},
         getValue: () => text,
         getSelectedText: () => text.slice(start, end),
         getSelectionRange: () => ({start: position(start), end: position(end)}),
@@ -282,7 +284,11 @@ function editorPortSandbox() {
         document: {
             getElementById(id) { return id === 'signature' ? signature : {style: {}}; }
         },
-        ResizeObserver: class { observe() {} },
+        ResizeObserver: class {
+            constructor(callback) { observer = this; this.fire = callback; }
+            observe(target) { this.target = target; }
+            disconnect() { this.target = null; }
+        },
         ace: {
             config: {set() {}},
             edit() { return editor; },
@@ -293,8 +299,9 @@ function editorPortSandbox() {
         },
         installAndroidEditorTouch(value) { value.actionMode = ''; },
         installEditorAppearance() {},
+        installEditorShortcut() { return {insertShortcut() {}}; },
         installEditorSearch() { return {close() {}}; },
-        installEditorPinch() { return {setFontSize() {}, destroy() {}}; },
+        installEditorPinch() { return {setFontSize() {}, fontSize: () => parseFloat(editor.getFontSize()), destroy() {}}; },
         EditorBridge: bridge
     };
     sandbox.window = sandbox;
@@ -302,7 +309,7 @@ function editorPortSandbox() {
     vm.runInContext(read('editorClipboard.js'), sandbox, {filename: 'editorClipboard.js'});
     vm.runInContext(read('editor.js'), sandbox, {filename: 'editor.js'});
     return {
-        sandbox, messages, clipboard, editor, committed, renderCalls,
+        sandbox, messages, clipboard, editor, committed, renderCalls, observer,
         frame() { const pending = frames.splice(0); pending.forEach(fn => fn()); },
         select(a, b) { start = a; end = b; },
         text: () => text,
@@ -334,7 +341,7 @@ function testInitialFrame() {
     let t = editorPortSandbox();
     vm.runInContext('currentSessionId="first";active=true;', t.sandbox);
     t.sandbox.port.commitInitialFrame('first', 7);
-    assert.deepEqual(t.renderCalls, [['resize', true], ['paint', true]]);
+    assert.deepEqual(t.renderCalls, [['resize', true]], 'forced resize paints only once');
     assert.equal(t.committed.length, 0);
     t.frame(); assert.equal(t.committed.length, 0, 'wait for Ace layout to reach the next frame');
     t.frame(); assert.deepEqual(t.committed, [['first', 7]]);
@@ -350,6 +357,56 @@ function testInitialFrame() {
     t.sandbox.port.commitInitialFrame('missing', 9);
     assert.equal(t.renderCalls.length, 0, 'an unopened document cannot reveal the WebView');
     return 'first frame render fence and cancelled/stale document guards';
+}
+
+function testLightweightEditorUpdates() {
+    const {editor, sandbox} = editorPortSandbox();
+    let range, reads = 0;
+    Object.assign(editor.session, {
+        doc: {positionToIndex(p) {reads++; return p.row * 100 + p.column;}},
+        getSelection: () => ({getRange: () => range, getCursor: () => range.end}),
+        getUndoManager: () => ({hasUndo: () => false, hasRedo: () => false}),
+        getBreakpoints: () => [], getScrollLeft: () => 0, getScrollTop: () => 0
+    });
+    for (const [row, column, count] of [[5000, 5, 1], [5000, 9, 1], [5002, 2, 2]]) {
+        reads = 0;
+        range = {start:{row:5000, column:5}, end:{row, column}};
+        const state = sandbox.port.snapshot(false);
+        assert.equal(state.start, 500005);
+        assert.equal(state.end, row * 100 + column);
+        assert.equal(reads, count);
+    }
+    let sent = 0;
+    editor.getValue = () => {sent++; return 'test';};
+    vm.runInContext('updateDocument(); worker={postMessage(){}}; largeFile=true; updateDocument()',sandbox);
+    assert.equal(sent, 0, 'do not join all lines without an active language document');
+    vm.runInContext('largeFile=false; updateDocument()',sandbox);
+    assert.equal(sent, 1);
+    return 'reuse same-line offsets and skip inactive language updates';
+}
+
+function testViewportChanges() {
+    const {editor, observer, sandbox, renderCalls} = editorPortSandbox();
+    assert.equal(observer.target, editor.container);
+    editor.renderer.$size = {width: 390, height: 720};
+    observer.fire();
+    editor.container.clientHeight = 0;
+    observer.fire();
+    assert.equal(renderCalls.length, 0, 'ignore unchanged and hidden surfaces');
+    editor.container.clientHeight = 360;
+    observer.fire();
+    editor.renderer.$size.height = 360;
+    observer.fire();
+    editor.container.clientWidth = 460;
+    observer.fire();
+    assert.deepEqual(renderCalls, [['resize', undefined], ['resize', undefined]]);
+    sandbox.cancelAnimationFrame = () => {};
+    editor.destroy = () => {};
+    sandbox.port.destroy();
+    assert.equal(observer.target, null);
+    observer.fire();
+    assert.equal(renderCalls.length, 2, 'ignore pending callbacks after teardown');
+    return 'resize only on real viewport changes and disconnect on destroy';
 }
 
 function testEditorPortIntegration() {
@@ -432,3 +489,5 @@ console.log('PASS:', testEditorPortIntegration());
 console.log('PASS:', testTouchModule());
 console.log('PASS:', testInitialAppearance());
 console.log('PASS:', testInitialFrame());
+console.log('PASS:', testViewportChanges());
+console.log('PASS:', testLightweightEditorUpdates());

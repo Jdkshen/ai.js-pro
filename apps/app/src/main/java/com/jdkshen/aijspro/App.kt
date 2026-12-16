@@ -45,13 +45,21 @@ import java.util.*
 class App : MultiDexApplication() {
     lateinit var dynamicBroadcastReceivers: DynamicBroadcastReceivers
         private set
+    private var liteRuntimeProcess = false
 
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(base)
+        val processName = currentProcessName()
+        // The guest provider starts before Application.onCreate. Keep its process independent
+        // of the host's Shizuku bridge, WebView, script engines and UI startup.
+        if (processName == "${base.packageName}:lite") {
+            liteRuntimeProcess = true
+            instance = WeakReference(this)
+            return
+        }
         // Shizuku 的 UserService（:vd）本身就是 shell 身份的服务进程，再跑一遍客户端初始化没必要，
         // 而且它在那个进程里可能抛异常 —— 一旦从 attachBaseContext 逃出去，makeApplication 失败，
         // Shizuku 会直接 System.exit(1)，服务永远回连不上（真机表现：客户端 8 秒后 VD_BIND_TIMEOUT）。
-        val processName = currentProcessName()
         val isVdProcess = processName != null && processName.endsWith(":vd")
         if (!isVdProcess) {
             // Shizuku delivers its binder only to the provider's process. Enable the SDK's
@@ -77,6 +85,7 @@ class App : MultiDexApplication() {
 
     override fun onCreate() {
         super.onCreate()
+        if (liteRuntimeProcess) return
         GlobalAppContext.set(this)
         // :vd 是 Shizuku 起的虚拟屏服务进程：只需要 GlobalAppContext（VdHost.serviceArgs 用），
         // 引擎/Flutter/日志/图片库一律不初始化，避免把 shell 进程拖重或抛异常。
@@ -86,6 +95,9 @@ class App : MultiDexApplication() {
             android.util.Log.i("App", ":vd 进程：跳过主进程初始化")
             return
         }
+        com.stardust.autojs.core.pref.ScriptSettings.install(
+            com.jdkshen.aijspro.autojs.api.SettingsModule(), packaged = false
+        )
         com.stardust.autojs.components.ComponentAutoProvisioner.setCatalogUrlResolver { host ->
             com.jdkshen.aijspro.network.UpdateSourceSettings.fileCatalogUrl(host)
         }

@@ -43,6 +43,7 @@ function applyBar() {
     postToWin(function () {
         try {
             var cDot = (barMode === "dot");
+            if (cDot && typeof vhReleaseEditor === "function") vhReleaseEditor();
             var hideZoom = !cDot && zoomBtnsHidden();          // 窄窗：− / + 让位给标题
             ["bTitle", "bFit", "bRestore", "bExit", "barLine"].forEach(function (id) {   // win[id] 走浮窗代理的 findView ✓
                 try { win[id].setVisibility(cDot ? 8 : 0); } catch (e0) { }
@@ -82,7 +83,63 @@ function applyBar() {
         } catch (e) { logAlways("applyBar fail: " + e); }
     });
 }
-function toggleBar() { barMode = (barMode === "dot") ? "full" : "dot"; applyBar(); }
+// Folding the title and minimizing the handle are independent gestures. An explicit
+// open restores both in one UI turn. Passive scans, queries and snaps never call it.
+function expandHostedPanel() {
+    if (barMode !== "dot" && !collapsed) return false;
+    cancelDragPreview();
+    barMode = "full";
+    collapsed = false;
+    showPanelNow();
+    applyBar();
+    updateTitle();
+    positionResizer();
+    // A dot can be dragged much nearer the bottom/right edge than the full panel.
+    // Measure after the new layout and correct only overflow, without resetting a drag.
+    var oldX = win.getX(), oldY = win.getY();
+    postOnWinAnimation(function () {
+        postOnWinAnimation(function () {
+            if (_dragActive || collapsed || barMode === "dot" || !panelShouldShow() ||
+                win.getX() !== oldX || win.getY() !== oldY || !win.root.isShown()) return;
+            var bounds = new android.graphics.Rect();
+            win.root.getWindowVisibleDisplayFrame(bounds);
+            if (bounds.isEmpty()) return;
+            var pos = java.lang.reflect.Array.newInstance(java.lang.Integer.TYPE, 2);
+            win.root.getLocationOnScreen(pos);
+            var dx = Math.max(bounds.left, Math.min(pos[0], bounds.right - win.root.getWidth())) - pos[0];
+            var dy = Math.max(bounds.top, Math.min(pos[1], bounds.bottom - win.root.getHeight())) - pos[1];
+            if (dx || dy) win.setPosition(oldX + dx, oldY + dy);
+        });
+    });
+    return true;
+}
+function toggleBar() {
+    if (barMode === "dot") {
+        expandHostedPanel();
+        var it = currentItem();
+        if (it) fitHosted(it);
+    } else {
+        barMode = "dot";
+        applyBar();
+    }
+}
+
+// View.getHeight() retains the last layout while GONE. Report only visible content.
+// These measurements belong to the :script window, not to a Node process's window.
+function localWindowState() {
+    var root = win.root, area = win.hostArea;
+    var visible = root.isShown() && root.getAlpha() > 0;
+    var expanded = barMode !== "dot" && !collapsed && panelShouldShow();
+    var content = visible && expanded && area.isShown() && area.getChildCount() > 0 &&
+        area.getWidth() > 0 && area.getHeight() > 0 && area.getGlobalVisibleRect(new android.graphics.Rect());
+    return {
+        backend: "script_overlay",
+        mode: !visible ? "hidden" : barMode === "dot" ? "dot" : collapsed ? "collapsed" : expanded ? "expanded" : "empty",
+        widthPx: visible ? root.getWidth() : 0, heightPx: visible ? root.getHeight() : 0,
+        contentVisible: !!content, contentWidthPx: content ? area.getWidth() : 0,
+        contentHeightPx: content ? area.getHeight() : 0, autoHeight: setH === 0
+    };
+}
 
 /* 面板显隐只跟"有没有托管项"走（轻量版，不动窗口尺寸，不会引起二次布局）。
  * 空面板 = 一块黑砖，必须在启动/清空/还原后立刻收起来。
@@ -549,15 +606,43 @@ win.bTitle.setOnClickListener(function () { postToWin(fold); });
 /* 顶栏几个按钮"看着没反应"，多半是此刻没托管界面（缩放/比例/还原全都作用在托管内容上）→ toast 说清楚 */
 function anyHosted() { for (var i = 0; i < reg.length; i++) if (reg[i].hosted && !reg[i].dead) return true; return false; }
 function toastHint(s) { try { toast(s); logAlways("提示 " + s); } catch (e) { logAlways("toast 失败: " + e); } }
+// Repeated taps retarget the current visual scale, without queuing a full layout per tap.
+function animateContentZoom(it, from, to) {
+    if (typeof VH_CONFIG === "undefined" || !(from > 0) || _dragActive || !(setW > 0)) {
+        fitHosted(it);
+        return;
+    }
+    var token = ++_zoomSeq, started = nowMs(), initialWidth = setW;
+    _zoomActive = true;
+    function tick() {
+        if (_zoomSeq !== token) return;
+        var t = Math.max(0, Math.min(1, (nowMs() - started) / 135));
+        var valid = currentItem() === it && it.hosted && !it.dead && !it.restoreFailure &&
+            !_dragActive && !collapsed && fitMode === "scale" && setW === initialWidth;
+        if (valid && t < 1) {
+            try {
+                appliedScale = to + (from - to) * (1-t) * (1-t);
+                applyDragGeomNow(initialWidth, 0, appliedScale);
+                if (postOnWinAnimation(tick)) return;
+            } catch (e) { logAlways("zoom preview: " + e); }
+        }
+        _zoomActive = false;
+        fitHosted(currentItem());
+    }
+    if (!postOnWinAnimation(tick)) _zoomActive = false;
+}
 function nudgeZoom(f) {
+    if (_dragActive) return;
+    if (fitMode === "stretch") { toastHint("拉伸模式请拖动右下角，或切换为等比缩放"); return; }
     var base = (zoomV > 0 ? zoomV : zoomMax);
     var v = base * f;
     if (v > zoomMax) v = zoomMax;
     if (v < 0.05) v = 0.05;
     var next = Math.round(v * 1000) / 1000;
     if (next === zoomV || (zoomV === 0 && next === Math.round(base * 1000) / 1000)) return;
-    zoomV = next;
-    var it = currentItem(); if (it) fitHosted(it);
+    var from = appliedScale || base;
+    zoomV = next >= zoomMax ? 0 : next;
+    var it = currentItem(); if (it) animateContentZoom(it, from, next);
     logVerbose("缩放 " + zoomV + "/" + zoomMax);
 }
 postToWin(function () {
@@ -570,7 +655,7 @@ win.bZoomIn.setOnClickListener(function () {
     postToWin(function () {
         var orig_ = zoomV;
         nudgeZoom(1.15);
-        if (zoomV === orig_) toastHint("已经是上限（刚好装下）");   // 上限就是"刚好装下"，到顶了再点也不动
+        if (zoomV === orig_ && fitMode !== "stretch" && !_dragActive) toastHint("已经是上限（刚好装下）");   // 上限就是"刚好装下"，到顶了再点也不动
     });
 });
 win.bFit.setOnClickListener(function () {
@@ -583,8 +668,12 @@ win.bFit.setOnClickListener(function () {
     });
 });
 win.bRestore.setOnClickListener(function () {
-    if (!anyHosted()) return toastHint("没有可还原的界面");        // 还原的是被搬进浮窗的视图；没托管就没得还原
-    postToWin(function () { restoreAll(); updateTitle(); });
+    var pending = reg.some(function(it) { return !it.dead && (it.hosted || it.restoreRecord); });
+    if (!pending && typeof vhNodeItems !== "undefined")
+        pending = vhNodeItems.some(function(it) { return it.hosted || it.restorePending; });
+    if (!pending) return toastHint("没有可还原的界面");
+    if (typeof vhRestoreRequested !== "undefined") { vhRestoreRequested=true; signalWake(); }
+    else postToWin(function () { restoreAll(); updateTitle(); });
 });
 /* ✕：**不在 UI 线程上收尾** —— 收尾要 sleep 等 UI 队列抽干，在 UI 线程上等于自己等自己；
    所以这里只插旗，由脚本线程的主循环（循环跑）来做。 */
@@ -596,27 +685,35 @@ function rebuildList() {
     postToWin(function () {
         try {
             win.tabRow.removeAllViews();
-            var hosted = reg.filter(function (x) { return x.hosted; });
+            var hosted = reg.filter(function (x) { return x.hosted && !x.dead; });
             if (!showTabs || hosted.length <= 1) win.tabRow.setVisibility(8);   // 列表关掉时一行都不占
             else {
                 win.tabRow.setVisibility(0);
                 for (var i = 0; i < hosted.length; i++) {
                     var it = hosted[i], on = (currentItem() === it);
                     var tv = new android.widget.TextView(context);
-                    tv.setText(it.name.length > 8 ? it.name.substring(0, 7) + "…" : it.name);
-                    tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10);
+                    tv.setText(it.name);
+                    tv.setContentDescription("托管 · " + it.name);
+                    tv.setGravity(android.view.Gravity.CENTER);
+                    tv.setSingleLine(true);
+                    tv.setSelected(on);
+                    tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11);
                     /* 两种主题两套配色：solid（整窗白）= 选中黑底白字、未选浅灰；dark/solid = 选中浅蓝底深字 */
                     if (skin === "white") {
                         tv.setTextColor(on ? C(0xffffffff) : C(0xff8a8a8e));
                     } else {
                         tv.setTextColor(on ? C(0xff0b0f14) : C(0xffb9cbdb));
                     }
-                    tv.setPadding(px(12), px(4), px(12), px(4));
-                    tv.setBackgroundColor(on ? (skin === "white" ? C(0xff111114) : C(0xff4fc3f7)) : C(0x00000000));
+                    tv.setPadding(px(6), px(7), px(6), px(7));
+                    var fill = new android.graphics.drawable.GradientDrawable();
+                    fill.setCornerRadius(px(10));
+                    fill.setColor(on ? (skin === "white" ? C(0xff111114) : C(0xff83d9ff)) : C(0x00000000));
+                    tv.setBackground(fill);
                     tv.setOnClickListener((function (x) {
                         return function () { postToWin(function () { cur = reg.indexOf(x); showOnly(x); }); dirty = true; };
                     })(it));
-                    win.tabRow.addView(tv);
+                    win.tabRow.addView(tv,new android.widget.LinearLayout.LayoutParams(0,-2,1));
+                    tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 }
             }
             updateTitle();

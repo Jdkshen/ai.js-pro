@@ -370,30 +370,48 @@
             if (typeof handler !== 'function') throw new TypeError('registerBroadcastReceiver: callback 必须是函数');
             const onError = (callback && typeof callback.onError === 'function') ? callback.onError
                 : (options && typeof options.onError === 'function' ? options.onError : null);
-            const meta = JSON.parse(String(receiverClass().register(context(), spec.actions, spec.categories,
-                spec.schemes, spec.permission, spec.exported, handler, onError, g.__aiModernScope || null)));
+            const bridge = quickReceiverBridge();
+            let token = 0;
+            let meta;
+            if (bridge) {
+                // No JS functions are passed to Java. Only the engine thread enters QuickJS.
+                if (!receiverDispatcher) receiverDispatcher = g.__aiRegisterCallback(deliverBroadcast);
+                token = ++nextReceiver;
+                meta = JSON.parse(String(bridge.registerBroadcast(spec.actions, spec.categories,
+                    spec.schemes, spec.permission, spec.exported, receiverDispatcher, token)));
+                receiverCallbacks.set(token, {handler, onError});
+            } else {
+                meta = JSON.parse(String(receiverClass().register(context(), spec.actions, spec.categories,
+                    spec.schemes, spec.permission, spec.exported, handler, onError, g.__aiModernScope || null)));
+            }
             const handle = {
                 id: meta.id, actions: meta.actions, categories: meta.categories, schemes: meta.schemes,
                 permission: meta.permission, exported: meta.exported, registeredAt: meta.registeredAt,
                 exportFlag: meta.exportFlag, active: true,
-                unregister() { handle.active = app.unregisterBroadcastReceiver(handle.id); return handle.active; },
+                unregister() { return app.unregisterBroadcastReceiver(handle.id); },
                 toString() { return handle.id; }
             };
-            receiverHandles.push(handle);
+            receiverHandles.set(handle.id, {handle, token});
             return handle;
         },
         unregisterBroadcastReceiver(idOrHandle) {
             const id = idOrHandle && typeof idOrHandle === 'object' && idOrHandle.id != null ? idOrHandle.id : idOrHandle;
             if (id == null || String(id).trim() === '') return false;
-            const removed = !!receiverClass().unregister(String(id).trim());
-            const handle = receiverHandles.find(item => item.id === String(id).trim());
-            if (handle) handle.active = false;
+            const key = String(id).trim();
+            const entry = receiverHandles.get(key);
+            if (!entry) return false;
+            const removed = entry.token ? !!quickReceiverBridge().unregisterBroadcast(key)
+                : !!receiverClass().unregister(key);
+            entry.handle.active = false;
+            receiverHandles.delete(key);
+            receiverCallbacks.delete(entry.token);
             return removed;
         },
         unregisterAllBroadcastReceivers() {
-            const count = Number(receiverClass().unregisterAll());
-            receiverHandles.forEach(item => { item.active = false; });
-            receiverHandles.length = 0;
+            let count = 0;
+            for (const id of Array.from(receiverHandles.keys())) {
+                if (app.unregisterBroadcastReceiver(id)) count++;
+            }
             return count;
         },
     };
@@ -412,7 +430,25 @@
         });
         return flags;
     }
-    const receiverHandles = [];
+    const receiverHandles = new Map(), receiverCallbacks = new Map();
+    let receiverDispatcher = 0, nextReceiver = 0, quickReceiver;
+    function quickReceiverBridge() {
+        if (!g.__engine__ || g.__engine__.name !== 'QuickJS' || typeof g.__aiRegisterCallback !== 'function') return null;
+        if (!quickReceiver) quickReceiver = java('com.stardust.autojs.engine.QuickJsApiExtensions')
+            .forEngine(Number(g.engines.myEngine().id));
+        return quickReceiver;
+    }
+    function deliverBroadcast(token, intent, message) {
+        const entry = receiverCallbacks.get(token);
+        if (!entry) return; // an event was queued before unregister()
+        try {
+            if (message) throw new Error(message);
+            entry.handler(intent);
+        } catch (err) {
+            if (entry.onError) entry.onError(err);
+            else if (g.console && g.console.error) g.console.error('BroadcastReceiver: ' + err);
+        }
+    }
     function receiverClass() {
         return java('com.stardust.autojs.core.content.ScriptBroadcastReceivers');
     }

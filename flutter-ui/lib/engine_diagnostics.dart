@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'app_theme.dart';
+
 /// Shows only observed state. An unknown pool occupancy must never become zero.
 class EngineDiagnosticsPanel extends StatelessWidget {
   const EngineDiagnosticsPanel({super.key, this.data, this.stale = false});
@@ -9,6 +11,9 @@ class EngineDiagnosticsPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final dark = colors.brightness == Brightness.dark;
+    final detail = TextStyle(color: colors.onSurfaceVariant);
     final value = data is Map ? data as Map : const {};
     final valid = value['schemaVersion'] == 1 && value['unavailable'] != true;
     final pool = value['nodePool'] is Map ? value['nodePool'] as Map : const {};
@@ -65,11 +70,19 @@ class EngineDiagnosticsPanel extends StatelessWidget {
                 const SizedBox(height: 8),
                 Text(
                   '${_name(item['engine'])}：${stale ? '状态未确认' : _availability(item['available'])}',
+                  style: TextStyle(
+                    color: switch (stale ? null : item['available']) {
+                      true => AppTheme.successFor(dark),
+                      false => AppTheme.warningFor(dark),
+                      _ => colors.onSurfaceVariant,
+                    },
+                  ),
                 ),
                 Text(
                   item['behaviorStatus'] == 'verified' && !stale
                       ? '接口行为：有验收记录，范围见对应版本报告'
                       : '接口行为：尚未逐项验证',
+                  style: detail,
                 ),
               ],
               if (prepareMs != null) ...[
@@ -80,6 +93,7 @@ class EngineDiagnosticsPanel extends StatelessWidget {
                 const SizedBox(height: 8),
                 Text(
                   '本进程 MCP 最近失败：${_name(failure['engine'])} · ${failure['type'] ?? '未知类型'}',
+                  style: TextStyle(color: colors.error),
                 ),
               ],
               const SizedBox(height: 8),

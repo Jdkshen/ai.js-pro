@@ -263,7 +263,7 @@ final class ComponentsBridge {
         item.put("compressedBytes", present ? size.compressed : 0L);
         item.put("entries", present ? size.entries : 0);
         item.put("sampleEntries", present ? size.samples : new org.json.JSONArray());
-        item.put("installed", !trimmed);
+        item.put("installed", ID_TEMPLATE.equals(def.id) ? present : !trimmed);
         item.put("trimmed", trimmed);
         item.put("stateSource", stateSource);
         item.put("readOnly", !def.removable);
@@ -280,7 +280,7 @@ final class ComponentsBridge {
     /** 组件上的补充说明：**只写有证据的话**（0 字节要说清为什么是 0）。 */
     private static String noteOf(Definition def, boolean present, boolean trimmed, ProjectState project) {
         if (ID_TEMPLATE.equals(def.id)) {
-            return present ? "" : "本机 App 里没有 assets/template.apk，打包页的模板来源会显示为不可用";
+            return present ? "" : "本机安装包未内置模板。首次打包可按需下载，也可在组件页预装「APK 运行时模板」。";
         }
         if (!present) {
             if (ID_OCR.equals(def.id)) {
@@ -461,6 +461,7 @@ final class ComponentsBridge {
         List<String> visible = new ArrayList<>();
         for (String id : visibleComponentIds(ids)) {
             if ("ocr".equals(id) || "apkbuilder".equals(id) || "xiangqi".equals(id)
+                    || "apk-template".equals(id) || "yolo-sample".equals(id)
                     || !ToolkitFileComponentRemover.isRemovalShell(root, id)) visible.add(id);
         }
         return visible;
@@ -496,6 +497,8 @@ final class ComponentsBridge {
         item.put("id", id);
         item.put("name", installed ? active.metadata().displayName()
                 : "ocr".equals(id) ? "OCR 组件" : "apkbuilder".equals(id) ? "打包组件"
+                : "apk-template".equals(id) ? "APK 运行时模板"
+                : "yolo-sample".equals(id) ? "YOLO 示例模型"
                 : "xiangqi".equals(id) ? "象棋组件" : id);
         item.put("version", installed ? active.version() : "");
         item.put("versionCode", installed ? active.metadata().versionCode()
@@ -646,7 +649,7 @@ final class ComponentsBridge {
         String id = args.optString("id", "").trim();
         if (id.isEmpty()) {
             return actionFailure(activity, "DEACTIVATE_BAD_ID", "缺少组件 id（参数 id 为空）",
-                    "传入列表里那一行的 id 字段（例如 ocr / apkbuilder）", METHOD_FILE_DEACTIVATE);
+                    "传入列表里那一行的 id 字段（例如 ocr / apk-template / yolo-sample）", METHOD_FILE_DEACTIVATE);
         }
         if (!ComponentMetadata.isSafeName(id)) {
             return actionFailure(activity, "DEACTIVATE_BAD_ID",

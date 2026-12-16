@@ -17,6 +17,9 @@ function vhCheckStartupDeadline() {
     if(typeof VH_CONFIG.startDeadlineMs!=="number"||!isFinite(VH_CONFIG.startDeadlineMs)||Date.now()>=VH_CONFIG.startDeadlineMs) {
         var expired=new Error("Request expired before ViewHost window creation");expired.viewhostCode="REQUEST_EXPIRED";throw expired;
     }
+    var active=JSON.parse(String(java.lang.System.getProperty("aijs.viewhost.v1.active")||"null"));
+    if(!active || active.sessionId!==VH_CONFIG.sessionId || active.generation!==VH_CONFIG.generation)
+        throw new Error("ViewHost reservation revoked");
 }
 try {
 vhCheckStartupDeadline();
@@ -33,10 +36,13 @@ vhCheckStartupDeadline();
 })();
 } catch (startupError) {
     try {
-        java.lang.System.setProperty(VH_CONFIG.namespace+"terminal", JSON.stringify({closed:true,restored:false,startFailure:String(startupError),startFailureCode:startupError.viewhostCode||"SERVICE_START_FAILED",at:Date.now()}));
         var raw=String(java.lang.System.getProperty("aijs.viewhost.v1.active")||"");
-        if(JSON.parse(raw).sessionId===VH_CONFIG.sessionId)java.lang.System.getProperties().remove("aijs.viewhost.v1.active",raw);
-        if(typeof win!=="undefined")ui.run(function(){win.close();});
+        var r=JSON.parse(raw||"null");
+        if(r && r.sessionId===VH_CONFIG.sessionId && r.generation===VH_CONFIG.generation) {
+            java.lang.System.setProperty(VH_CONFIG.namespace+"terminal", JSON.stringify({closed:true,restored:false,startFailure:String(startupError),startFailureCode:startupError.viewhostCode||"SERVICE_START_FAILED",at:Date.now()}));
+            java.lang.System.getProperties().remove("aijs.viewhost.v1.active",raw);
+        }
+        if(typeof win!=="undefined")ui.post(function(){win.close();});
     } catch(cleanupError){}
     throw startupError;
 }

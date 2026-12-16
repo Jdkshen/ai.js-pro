@@ -1668,7 +1668,35 @@
   }
 
   /* ---------------------------- 模块注册 ----------------------------- */
+  // Synchronous like the Pro API. Let the system decide whether a supported
+  // action is available on this device, including user-defined action IDs.
+  var systemActions = Object.freeze({
+    BACK: 1, HOME: 2, RECENTS: 3, NOTIFICATIONS: 4, QUICK_SETTINGS: 5, POWER_DIALOG: 6,
+    TOGGLE_SPLIT_SCREEN: 7, LOCK_SCREEN: 8, TAKE_SCREENSHOT: 9, KEYCODE_HEADSETHOOK: 10,
+    ACCESSIBILITY_BUTTON: 11, ACCESSIBILITY_BUTTON_CHOOSER: 12, ACCESSIBILITY_SHORTCUT: 13,
+    ACCESSIBILITY_ALL_APPS: 14, DISMISS_NOTIFICATION_SHADE: 15, DPAD_UP: 16, DPAD_DOWN: 17,
+    DPAD_LEFT: 18, DPAD_RIGHT: 19, DPAD_CENTER: 20, MENU: 21, MEDIA_PLAY_PAUSE: 22
+  });
+  function performGlobalAction(action) {
+    var id = typeof action === 'string'
+      ? systemActions[action.toUpperCase().replace(/^GLOBAL_ACTION_/, '')] : action;
+    if (!Number.isInteger(id) || id <= 0 || id > 2147483647) {
+      throw new TypeError('未知全局动作：' + String(action));
+    }
+    var result = automation('performGlobalAction', {actionId: id});
+    if (typeof result !== 'boolean') throw apiError('全局动作未返回执行状态');
+    return result;
+  }
   var extended = Object.assign({}, legacy, {
+    currentActivity: function () { return automation('currentActivity'); },
+    performGlobalAction: performGlobalAction,
+    openQuickSettings: function () { return performGlobalAction('quick_settings'); },
+    togglePowerDialog: function () { return performGlobalAction('power_dialog'); },
+    toggleSplitScreen: function () { return performGlobalAction('toggle_split_screen'); },
+    sendKeyCodeHeadsethook: function () { return performGlobalAction('keycode_headsethook'); },
+    triggerAccessibilityButton: function () { return performGlobalAction('accessibility_button'); },
+    triggerAccessibilityShortcut: function () { return performGlobalAction('accessibility_shortcut'); },
+    showLauncherAllApps: function () { return performGlobalAction('accessibility_all_apps'); },
     select: select,
     root: root,
     tree: tree,
@@ -1680,6 +1708,35 @@
     UiObject: Node,
     Rect: Rect,
     NotFoundError: NotFoundError,
+    currentPackage: function () {
+      var nodes = getDump();
+      return nodes.length ? rawString(nodes[0], 'packageName') || null : null;
+    },
+    clickText: async function (text, index) {
+      var node = select({ text: String(text) }).find().get(index == null ? 0 : index);
+      while (node && !node.clickable()) node = node.parent();
+      return !!node && node.click();
+    },
+    setText: async function (text, index) {
+      var node = select({ editable: true }).find().get(index == null ? 0 : index);
+      return !!node && node.setText(String(text));
+    },
+    inputText: async function (text, index) {
+      var node = select({ editable: true }).find().get(index == null ? 0 : index);
+      return !!node && node.setText((node.text() || '') + String(text));
+    },
+    scrollForward: async function (index) {
+      var node = select({ scrollable: true }).find().get(index == null ? 0 : index);
+      return !!node && node.scrollForward();
+    },
+    scrollBackward: async function (index) {
+      var node = select({ scrollable: true }).find().get(index == null ? 0 : index);
+      return !!node && node.scrollBackward();
+    },
+    nextEventOrNull: async function (event, options) {
+      try { return await legacy.nextEvent(event, options); }
+      catch (e) { if (/等待无障碍事件超时/.test(e.message)) return null; throw e; }
+    },
     dumpNodes: dumpNodes,
     nodes: dumpNodes,
     enableService: legacy.enableService,
@@ -1706,6 +1763,7 @@
   });
   extended.accessibility = extended;
   var uiSelectorModule = {
+    TraversalOrder: { Normal: 0, Reverse: 1, 0: 'Normal', 1: 'Reverse' },
     UiSelector: UiSelector,
     NodeView: NodeView,
     NotFoundError: NotFoundError,
@@ -1722,6 +1780,72 @@
     NodeView: NodeView,
     NotFoundError: NotFoundError
   };
+  // Preserve Java node identity or the bridge's guarded snapshot. Resolve children
+  // only on demand, never synthesize an accessibility action from screen coordinates.
+  class LazyUiObject {
+    constructor(javaObject, depth, indexInParent, rootNode, parent) {
+      if (!javaObject) throw typeError('LazyUiObject 需要无障碍节点');
+      this.javaObject = javaObject;
+      this._snapshot = javaObject instanceof Node || javaObject instanceof NodeView;
+      this.depth = depth == null ? (this._snapshot ? depthOf(javaObject._raw) : 0) : depth;
+      this.indexInParent = indexInParent == null ? (this._snapshot ? indexInParentOf(javaObject._raw) : 0) : indexInParent;
+      this.root = rootNode || this;
+      this.parent = parent || null;
+    }
+    _read(field, getter) {
+      var node = this.javaObject;
+      if (!this._snapshot) return node[getter]();
+      var value = node[field];
+      return typeof value === 'function' ? value.call(node) : value == null ? node._raw[field] : value;
+    }
+    get childCount() { return this._read('childCount', 'getChildCount'); }
+    get children() {
+      if (!this._children) {
+        var children = [], count = this.childCount;
+        for (var i = 0; i < count; ++i) {
+          var node = this._snapshot ? this.javaObject.child(i) : this.javaObject.getChild(i);
+          if (node) children.push(new LazyUiObject(node, this.depth + 1, i, this.root, this));
+        }
+        this._children = children;
+      }
+      return this._children;
+    }
+    get fullId() { return this._read('id', 'getViewIdResourceName'); }
+    get id() { var id = this.fullId; return id == null ? null : String(id).split('/').pop(); }
+    get boundsInScreen() {
+      if (this._snapshot) return this._read('bounds');
+      var rect = new (globalThis.$autojs.java.findClass('android.graphics.Rect'))();
+      this.javaObject.getBoundsInScreen(rect);
+      return rect;
+    }
+    setText(text) {
+      if (this._snapshot) return this.javaObject.setText(String(text));
+      var args = new (globalThis.$autojs.java.findClass('android.os.Bundle'))();
+      args.putCharSequence('ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE', String(text));
+      return this.javaObject.performAction(2097152, args);
+    }
+  }
+  var lazyFields = {text: 'getText', desc: 'getContentDescription', className: 'getClassName',
+    packageName: 'getPackageName', windowId: 'getWindowId', drawingOrder: 'getDrawingOrder',
+    maxTextLength: 'getMaxTextLength', inputType: 'getInputType', hintText: 'getHintText',
+    textSelectionStart: 'getTextSelectionStart', textSelectionEnd: 'getTextSelectionEnd',
+    isPassword: 'isPassword', isMultiLine: 'isMultiLine'};
+  BOOLEAN_FIELDS.forEach(function (key) { lazyFields[key] = 'is' + key[0].toUpperCase() + key.slice(1); });
+  Object.keys(lazyFields).forEach(function (name) {
+    var field = name === 'isPassword' ? 'password' : name === 'isMultiLine' ? 'multiLine' : name;
+    Object.defineProperty(LazyUiObject.prototype, name, {
+      get: function () { return this._read(field, lazyFields[name]); }
+    });
+  });
+  var lazyActions = {focus: 1, clearFocus: 2, select: 4, click: 16, longClick: 32,
+    accessibilityFocus: 64, clearAccessibilityFocus: 128, scrollForward: 4096,
+    scrollBackward: 8192, copy: 16384, paste: 32768, cut: 65536, expand: 262144, collapse: 524288, dismiss: 1048576};
+  Object.keys(lazyActions).forEach(function (key) {
+    LazyUiObject.prototype[key] = function () {
+      return this._snapshot ? this.javaObject[key]() : this.javaObject.performAction(lazyActions[key]);
+    };
+  });
+  globalThis.__ajsRegisterModule('lazy_ui_object', function () { return {LazyUiObject: LazyUiObject}; });
   globalThis.__ajsRegisterModule('accessibility', function () { return extended; });
   globalThis.__ajsRegisterModule('ui_selector', function () { return uiSelectorModule; });
   globalThis.__ajsRegisterModule('ui_object', function () { return uiObjectModule; });

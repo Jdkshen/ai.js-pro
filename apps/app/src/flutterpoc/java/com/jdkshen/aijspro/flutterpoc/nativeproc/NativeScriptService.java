@@ -50,9 +50,10 @@ import java.util.Map;
  * <ul>
  *   <li>客户端 -&gt; 服务：{@code what=1 RUN}，{@code msg.replyTo}=客户端 Messenger，
  *       data: {@link #KEY_PATH path}（脚本绝对路径）、{@link #KEY_WORK_DIR workDir}（工作目录，可空）、
- *       {@link #KEY_TOKEN token}（字符串，原样回显）；</li>
+ *       {@link #KEY_TOKEN token}（字符串，原样回显）、可选 {@link #KEY_PREFERRED_ENGINE preferredEngine}；</li>
  *   <li>客户端 -&gt; 服务：{@code what=2 STOP}，data: {@link #KEY_TOKEN token}；</li>
- *   <li>服务 -&gt; 客户端：{@code what=100 STARTED}，data: token / {@link #KEY_NAME name}；</li>
+ *   <li>服务 -&gt; 客户端：{@code what=100 STARTED}，data: token / {@link #KEY_NAME name} /
+ *       可选 {@link #KEY_ENGINE engine}（实际启动引擎，{@code JavaScriptSource.getEngineName()}）；</li>
  *   <li>服务 -&gt; 客户端：{@code what=101 FINISHED}，data: token；</li>
  *   <li>服务 -&gt; 客户端：{@code what=102 ERROR}，data: token / {@link #KEY_MESSAGE message}
  *       （脚本异常、被 STOP、或启动前校验失败）；</li>
@@ -121,6 +122,10 @@ public class NativeScriptService extends Service {
     public static final String KEY_TOKEN = "token";
     public static final String KEY_NAME = "name";
     public static final String KEY_MESSAGE = "message";
+    /** RUN data 里的可选项目首选引擎（原项目根 + 相对入口路径解析）。 */
+    public static final String KEY_PREFERRED_ENGINE = "preferredEngine";
+    /** STARTED 回执里的可选实际引擎名（JavaScriptSource.ENGINE_*）。 */
+    public static final String KEY_ENGINE = "engine";
     /** what=103 CONSOLE 的行内容键（可含多行，{@code \n} 分隔）。 */
     public static final String KEY_LINE = "line";
     /** what=103 CONSOLE 的等级键（android.util.Log 等级；批次取最高等级，旧客户端兼容）。 */
@@ -328,6 +333,11 @@ public class NativeScriptService extends Service {
                 cleanupStaleStaging(stagedDir);
             }
             JavaScriptFileSource source = new JavaScriptFileSource(stagedScript);
+            // 必须在首次 getEngineName 之前设置：与普通项目使用同一份项目首选引擎。
+            String preferredEngine = data.getString(KEY_PREFERRED_ENGINE);
+            if (preferredEngine != null && !preferredEngine.trim().isEmpty()) {
+                source.setPreferredEngine(preferredEngine.trim());
+            }
             state.name = source.getName();
             state.uiMode = isUiMode(source);
 
@@ -418,6 +428,9 @@ public class NativeScriptService extends Service {
         @Override
         public void onStart(ScriptExecution execution) {
             try {
+                if (execution != null && execution.getSource() != null) {
+                    mState.engine = execution.getSource().getEngineName();
+                }
                 reply(mState.replyTo, REPLY_STARTED, mState, mState.name, null);
                 // onStart 时引擎已创建、脚本还没开始跑，正好挂 console 监听（实时回主进程）。
                 attachConsoleForwarder(mState, execution);
@@ -838,6 +851,9 @@ public class NativeScriptService extends Service {
             Bundle data = new Bundle();
             // 主进程固定按 String 解包（见 PocNativeRunner）；输入兼容数值，输出统一字符串。
             data.putString(KEY_TOKEN, state == null ? "" : state.token);
+            if (state != null && state.engine != null && !state.engine.isEmpty()) {
+                data.putString(KEY_ENGINE, state.engine);
+            }
             if (name != null) {
                 data.putString(KEY_NAME, name);
             }
@@ -1005,6 +1021,8 @@ public class NativeScriptService extends Service {
         final String token;
         final Messenger replyTo;
         volatile String name = "";
+        /** onStart 时记录的实际引擎名（回执用）；未开跑前为空。 */
+        volatile String engine = "";
         ScriptExecution execution;
         boolean stopRequested;
         boolean finished;

@@ -23,6 +23,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletionService;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -207,8 +208,12 @@ public final class ToolkitComponentSources {
         for (String id : ordered) requireId(id);
         if (timeoutMillis < 1 || timeoutMillis > BATCH_TIMEOUT_MS) throw new IllegalArgumentException("批次超时无效");
         if (ordered.isEmpty()) return new JSONArray();
+        List<Thread> batchThreads = new CopyOnWriteArrayList<>();
         ExecutorService workers = Executors.newFixedThreadPool(Math.min(4, ordered.size()), r -> {
-            Thread t=new Thread(r,"toolkit-component-check");t.setDaemon(true);return t;
+            Thread thread = new Thread(r, "toolkit-component-check");
+            thread.setDaemon(true);
+            batchThreads.add(thread);
+            return thread;
         });
         CompletionService<JSONObject> completed = new ExecutorCompletionService<>(workers);
         Map<String,Future<JSONObject>> pending = new LinkedHashMap<>();
@@ -239,11 +244,28 @@ public final class ToolkitComponentSources {
         } catch(InterruptedException error) {
             interrupted=true; throw new InterruptedIOException("组件批量检查已取消");
         } finally {
-            for(Future<?> future:pending.values())if(!future.isDone())future.cancel(true);
+            // Drain the queue first. Cancelling running futures first can free
+            // a worker to start another network check during cancellation.
             workers.shutdownNow();
-            try { workers.awaitTermination(500,TimeUnit.MILLISECONDS); }
-            catch(InterruptedException error){interrupted=true;}
-            if(interrupted)Thread.currentThread().interrupt();
+            for (Future<?> future : pending.values()) {
+                if (!future.isDone()) future.cancel(true);
+            }
+            // active() can throw with the interrupt flag still set. Join the
+            // actual threads under one deadline, preserving any cancellation.
+            if (Thread.interrupted()) interrupted = true;
+            long cleanupDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500);
+            for (Thread thread : batchThreads) {
+                while (thread.isAlive()) {
+                    long remaining = cleanupDeadline - System.nanoTime();
+                    if (remaining <= 0) break;
+                    try {
+                        TimeUnit.NANOSECONDS.timedJoin(thread, remaining);
+                    } catch (InterruptedException error) {
+                        interrupted = true;
+                    }
+                }
+            }
+            if (interrupted) Thread.currentThread().interrupt();
         }
         JSONArray output=new JSONArray();
         for(String id:ordered) {

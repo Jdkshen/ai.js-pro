@@ -682,6 +682,7 @@
   var module = Object.assign({}, legacy, {
     version: '1.2.0',
     createWindow: createWindow,
+    create: createWindow,
     rawWindow: rawWindow,
     FloatingWindow: FloatingWindowImpl,
     closeAll: closeAll,

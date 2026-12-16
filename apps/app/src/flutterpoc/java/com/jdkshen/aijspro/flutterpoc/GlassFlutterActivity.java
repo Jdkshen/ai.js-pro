@@ -36,6 +36,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 注册 {@code autojs.local.bridge} 这一条 JSON 通道。
  */
 public class GlassFlutterActivity extends FlutterActivity {
+    private GuestTextureBridge guestTexture;
+
+    GuestTextureBridge guestTexture() {
+        if (guestTexture == null) throw new IllegalStateException("预览引擎已断开");
+        return guestTexture;
+    }
+
 
     private static final String TAG = "GlassFlutterPoc";
     /** task-91：返回键协商通道（Dart 侧 task-90 注册同名 handler）。 */
@@ -73,9 +80,15 @@ public class GlassFlutterActivity extends FlutterActivity {
         return true;
     }
 
+    // uiMode changes are handled in place. Repaint the area outside Flutter's surface, too.
+    private final AppThemeRepository.ThemeListener mWindowThemeListener =
+            palette -> updateWindowBackground(palette.isDark);
+
     @Override protected void onResume() {
         super.onResume();
-        updateWindowBackground(AppThemeRepository.get(this).isDark());
+        AppThemeRepository themes = AppThemeRepository.get(this);
+        themes.addListener(mWindowThemeListener);
+        updateWindowBackground(themes.isDark());
         sVisible = new java.lang.ref.WeakReference<>(this);
         if (!isFinishing()) PocFloatingBar.resumePermission(this);
         // F2：进程回到前台 + 无障碍状态（用户可能刚从系统设置回来）——都只在变化时发。
@@ -114,6 +127,7 @@ public class GlassFlutterActivity extends FlutterActivity {
     }
 
     @Override protected void onPause() {
+        AppThemeRepository.get(this).removeListener(mWindowThemeListener);
         if (sVisible.get() == this) sVisible.clear();
         super.onPause();
     }
@@ -123,7 +137,7 @@ public class GlassFlutterActivity extends FlutterActivity {
 
     @Override
     protected void onCreate(android.os.Bundle savedInstanceState) {
-        // task-86：首帧前 Android windowBackground 用深色，避免 Flutter 首帧（深色）之前的白闪。
+        // Use the saved app mode before Flutter draws its first frame.
         try {
             getWindow().setBackgroundDrawable(new ColorDrawable(
                     HostUiAppearance.surface(AppThemeRepository.get(this).isDark())));
@@ -196,6 +210,8 @@ public class GlassFlutterActivity extends FlutterActivity {
     @Override
     public void configureFlutterEngine(FlutterEngine flutterEngine) {
         super.configureFlutterEngine(flutterEngine);
+        if (guestTexture != null) guestTexture.close();
+        guestTexture = new GuestTextureBridge(getApplicationContext(), flutterEngine.getRenderer());
         BasicMessageChannel<String> channel = new BasicMessageChannel<>(
                 flutterEngine.getDartExecutor().getBinaryMessenger(),
                 PocBridge.CHANNEL, StringCodec.INSTANCE);
@@ -363,6 +379,10 @@ public class GlassFlutterActivity extends FlutterActivity {
         }
         mBridgeEvents = null;
         mLocalChannel = null;
+        if (guestTexture != null) {
+            guestTexture.close();
+            guestTexture = null;
+        }
         super.onDestroy();
     }
 

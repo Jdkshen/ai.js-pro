@@ -207,6 +207,13 @@
             android:configChanges="orientation|screenSize"/>
         <activity android:name=".ui.project.ProjectConfigActivity"/>
         <activity android:name=".ui.log.LogActivity" android:process=":script"/>
+        <!-- LocalActivityManager resolves this component without creating a document task. -->
+        <activity android:name="com.stardust.autojs.execution.ViewHostScriptExecuteActivity"
+            android:process=":script" android:exported="false"
+            android:taskAffinity=""
+            android:autoRemoveFromRecents="true"
+            android:configChanges="keyboardHidden|orientation|screenSize"
+            android:theme="@style/ScriptTheme" />
         <activity
             android:name=".ui.explorer.ImagePreviewActivity"
             android:exported="false"
@@ -219,6 +226,8 @@
         <service android:name=".ui.floating.layoutinspector.InspectorCaptureService"
             android:process=":script" android:exported="false"/>
         <receiver android:name=".autojs.key.VolumeKeyRelayReceiver" android:exported="false"/>
+        <provider android:name=".ui.editor.StudioLiveRegistry" android:authorities="${applicationId}.studio.live"
+            android:exported="false"/>
         <provider android:name=".mcp.McpAutomationProvider" android:authorities="${applicationId}.mcp.automation"
             android:process=":script" android:exported="false"/>
         <provider android:name=".mcp.McpToolkitProvider" android:authorities="${applicationId}.toolkit"
@@ -248,6 +257,9 @@
         <service android:name=".external.foreground.ForegroundService"/>
         <!-- task-177：内置 MCP HTTP 服务（原声明在 src/miuix/AndroidManifest.xml）。
              对齐 Pro：前台服务类型 dataSync|connectedDevice、划掉任务不停服（START_STICKY）。 -->
+        <activity android:name="com.jdkshen.aijspro.mcp.McpInstallActivity"
+            android:exported="false" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+        <receiver android:name="com.jdkshen.aijspro.mcp.ApkInstallResultReceiver" android:exported="false"/>
         <service android:name="com.jdkshen.aijspro.mcp.McpService"
             android:exported="false"
             android:stopWithTask="false"

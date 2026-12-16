@@ -165,7 +165,21 @@ private class AijsJavaStaticMethod(
 
     private fun convertArgument(type: Class<*>, value: Any?): Converted {
         if (value == null) return if (type.isPrimitive) INVALID else Converted(null, 1)
-        if (value is NativeJavaArray && type.isArray) return Converted(value.unwrap(), 20)
+        if (value is NativeJavaArray) {
+            // Array.setInt/getFloat 等和 System.arraycopy 的数组形参是 Object。
+            // 不能把 JS 包装器直接传给 Java，也不能给不兼容的数组重载加分。
+            val array = value.unwrap()
+            if (type.isInstance(array)) {
+                val score = when {
+                    type == array.javaClass -> 30
+                    type.isArray -> 20
+                    type == Any::class.java -> 1
+                    else -> 10 // Cloneable / Serializable
+                }
+                return Converted(array, score)
+            }
+            if (type.isArray) return INVALID
+        }
         if (value is Number) {
             val d = value.toDouble()
             val integral = isIntegral(d)

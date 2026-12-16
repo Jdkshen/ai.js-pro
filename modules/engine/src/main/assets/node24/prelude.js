@@ -658,7 +658,7 @@
     if (!listeners[type]) { listeners[type] = []; }
     listeners[type].push(handler);
     ensurePolling();
-    return function off() { off(type, handler); };
+    return function removeListener() { off(type, handler); };
   }
 
   function off(type, handler) {
@@ -1153,6 +1153,25 @@
     }
   });
   autojs.projectDir = projectDir;
+  Object.defineProperty(autojs, 'application', { get: function () {
+    return autojs.androidContext.getApplicationContext();
+  } });
+  Object.defineProperty(autojs, 'isReleaseMode', { get: function () {
+    var config = loadProjectConfigCompat();
+    return !!(config && config.buildInfo && config.buildInfo.isRelease());
+  } });
+  autojs.properties = new Map(Object.entries(globalThis.__ajsProperties || {}));
+  autojs.requireAutoJsVersion = function (minimum) {
+    var current = process.versions.autojspro || appCall('versionName', []);
+    var required = String(minimum);
+    if (!/^\d+(\.\d+)*$/.test(required)) throw new TypeError('版本号须为数字或点分版本号');
+    if (!/^\d+(?:\.\d+)*(?:[-+].*)?$/.test(current)) throw apiError('无法与 Auto.js Pro 版本比较：' + current);
+    var target = required.split('.').map(Number), actual = current.split(/[-+]/)[0].split('.').map(Number);
+    for (var i = 0; i < target.length; ++i) {
+      if ((actual[i] || 0) > target[i]) return;
+      if ((actual[i] || 0) < target[i]) throw apiError('需要版本 ' + required + '，当前 ' + current);
+    }
+  };
   autojs.scriptFile = scriptFile;
   autojs.keepRunning = keepRunning;
   autojs.stopRunning = stopRunning;
@@ -1263,6 +1282,8 @@
     getClipboard: function () { return appCall('getClipboard', []); },
     setClipboard: function (text) { return appCall('setClipboard', [toWire(String(text))]); },
     sendBroadcast: function (action) { return appCall('sendBroadcast', [toWire(action)]); },
+    registerBroadcastReceiver: function (filter) { return appCall('registerBroadcastReceiver', [toWire(filter)]); },
+    unregisterBroadcastReceiver: function (token) { return appCall('unregisterBroadcastReceiver', [token]); },
     isInstalled: function (pkg) { return appCall('isInstalled', [toWire(pkg)]); },
     toast: function (text) { appCall('toast', [toWire(String(text))]); }
   };
@@ -1729,6 +1750,10 @@
   }
 
   var enginesModule = {
+    broadcast: function (event) {
+      var args = Array.prototype.slice.call(arguments);
+      getRunningEngines().forEach(function (engine) { engine.emit.apply(engine, args); });
+    },
     myEngine: myEngine,
     getRunningEngines: getRunningEngines,
     all: getRunningEngines,
@@ -2153,13 +2178,24 @@
   })();
   var clipManagerModule = {
     setClip: function (text) { appModule.setClipboard(String(text)); },
-    getClip: function () { try { return appModule.getClipboard(); } catch (e) { return ''; } },
+    getClip: function () { return appModule.getClipboard(); },
     clearClip: function () { appModule.setClipboard(''); },
-    hasClip: function () { try { return appModule.getClipboard() !== ''; } catch (e) { return false; } },
-    clipboardManager: {
-      on: function () { return function () { }; },
-      off: function () { }
-    }
+    hasClip: function () { return appModule.getClipboard() !== ''; },
+    clipboardManager: (function () {
+      var events = new nativeEventsModule.EventEmitter(), detach, hold;
+      events.on('newListener', function (name) {
+        if ((name !== 'clip_changed' && name !== 'change') || detach) return;
+        appCall('observeClipboard', [true]);
+        hold = keepRunning();
+        detach = on('node_clip_changed', function () { events.emit('clip_changed'); events.emit('change'); });
+      });
+      events.on('removeListener', function (name) {
+        if (!detach || events.listenerCount('change') || events.listenerCount('clip_changed')) return;
+        detach(); detach = null; cancelKeepRunning(hold);
+        appCall('observeClipboard', [false]);
+      });
+      return events;
+    })()
   };
   // datastore：Pro 的异步 JSON key-value 存储（AES-GCM 加密可选）。
   // 宿主 $autojs.storages 只有同步 get/put/remove/clear 且值只能是字符串；
@@ -2483,6 +2519,7 @@
       stopAllOnVolumeUp: 'key_use_volume_control_running', noConsoleOnLaunch: 'key_dont_show_main_activity',
       foregroundService: 'key_foreground_service'};
     function call(action, name, value) {
+      if (typeof name !== 'string' || !name.trim()) throw new TypeError('settings 键必须是非空字符串');
       var request = {kind: 'ui', op: 'settings', domain: 'settings', action: action, name: name};
       if (action === 'set') {
         if (typeof value !== 'boolean') throw new TypeError('settings.' + name + '.value 需要 boolean');
@@ -2497,18 +2534,18 @@
       settings[name] = {key: keys[name], get value() {return call('get', name);},
         set value(value) {call('set', name, value);}};
     });
+    // 保持 Object.keys(settings) 只枚举五个带 .value 的内置项。
+    Object.defineProperties(settings, {
+      isEnabled: {value: function (key) { return call('get', key); }},
+      setEnabled: {value: function (key, value) { call('set', key, value); }}
+    });
     return settings;
   })();
   var powerManagerModule = {
-    isIgnoringBatteryOptimizations: function () { try { return true; } catch (e) { return false; } },
-    requestIgnoreBatteryOptimizations: function () { console.log('[Auto.js] requestIgnoreBatteryOptimizations 暂未实现'); },
-    isScreenOn: function () {
-      try { return domain('device', 'isScreenOn') === true; } catch (e) { }
-      try {
-        var pm = contextService('power');
-        return pm ? pm.isInteractive() : true;
-      } catch (e) { return true; }
-    },
+    isIgnoringBatteryOptimizations: function (pkg) { return appCall('isIgnoringBatteryOptimizations', [String(pkg || '')]); },
+    requestIgnoreBatteryOptimizations: function (force, pkg) { return appCall('requestIgnoreBatteryOptimizations', [String(pkg || ''), !!force]); },
+    isScreenOn: function () { return !!autojs.androidContext.getSystemService('power').isInteractive(); },
+    newWakeLock: function (level, tag) { return autojs.androidContext.getSystemService('power').newWakeLock(Number(level), String(tag)); },
     // task-179：宿主 PowerManager.wakeUp（失败时回退短时 ACQUIRE_CAUSES_WAKEUP wake lock）；
     // 权限/系统受限时由宿主抛中文错误，不静默吞掉。
     wakeUp: function () {
@@ -2518,19 +2555,105 @@
   };
   var axiosModule = (function () {
     var MAX_REDIRECTS = 5;
-    function request(method, url, data, config) {
-      return requestWithRedirects(method, url, data, config, MAX_REDIRECTS);
+    class AxiosError extends Error {
+      constructor(message, code, config, request, response) {
+        super(message);
+        this.name = 'AxiosError';
+        this.isAxiosError = true;
+        if (code) this.code = code;
+        if (config) this.config = config;
+        if (request) Object.defineProperty(this, 'request', {value: request});
+        if (response) {
+          this.response = response;
+          this.status = response.status;
+        }
+      }
+    }
+    class Cancel extends AxiosError {
+      constructor(message) {
+        super(message == null ? 'canceled' : String(message), 'ERR_CANCELED');
+        this.name = 'CanceledError';
+        this.__CANCEL__ = true;
+      }
+      toString() { return 'Cancel: ' + this.message; }
+    }
+    function isCancel(error) { return !!(error && error.__CANCEL__); }
+    class CancelToken {
+      constructor(executor) {
+        if (typeof executor !== 'function') throw new TypeError('CancelToken executor 必须是函数');
+        this.listeners = new Set();
+        var resolve;
+        this.promise = new Promise(done => { resolve = done; });
+        executor(message => {
+          if (this.reason) return;
+          this.reason = new Cancel(message);
+          resolve(this.reason);
+          this.listeners.forEach(listener => listener(this.reason));
+          this.listeners.clear();
+        });
+      }
+      throwIfRequested() { if (this.reason) throw this.reason; }
+      subscribe(listener) {
+        if (this.reason) listener(this.reason);
+        else this.listeners.add(listener);
+      }
+      unsubscribe(listener) { this.listeners.delete(listener); }
+      static source() {
+        var cancel;
+        var token = new CancelToken(fn => { cancel = fn; });
+        return {token, cancel};
+      }
+    }
+    function throwIfCanceled(config) {
+      if (config.cancelToken) config.cancelToken.throwIfRequested();
+      if (config.signal && config.signal.aborted) throw new Cancel();
+    }
+    class InterceptorManager {
+      constructor() { this.handlers = new Map(); this.nextId = 0; }
+      use(fulfilled, rejected, options) {
+        var id = this.nextId++;
+        this.handlers.set(id, {fulfilled, rejected, runWhen: options && options.runWhen});
+        return id;
+      }
+      eject(id) { this.handlers.delete(id); }
+      clear() { this.handlers.clear(); }
+    }
+
+    function transformRequest(data, headers) {
+      if (data == null || typeof data === 'string' || Buffer.isBuffer(data) ||
+          ArrayBuffer.isView(data) || data instanceof ArrayBuffer) return data;
+      var form = data instanceof URLSearchParams;
+      if (!Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) {
+        headers['Content-Type'] = form ? 'application/x-www-form-urlencoded;charset=utf-8' : 'application/json';
+      }
+      return form ? data.toString() : JSON.stringify(data);
+    }
+    function transformResponse(data, headers) {
+      if (typeof data === 'string' && (this.responseType === 'json' ||
+          (!this.responseType && /application\/json/i.test(headers['content-type'] || '')))) {
+        try { return JSON.parse(data); } catch (_) { /* Keep non-JSON responses readable. */ }
+      }
+      return data;
+    }
+    function transforms(config, key) {
+      var handlers = config[key] == null ? [] : [].concat(config[key]);
+      if (handlers.some(fn => typeof fn !== 'function')) throw new TypeError(key + ' 需要函数或函数数组');
+      return handlers;
     }
     function requestWithRedirects(method, url, data, config, redirectsLeft) {
       return new Promise(function (resolve, reject) {
+        throwIfCanceled(config);
         var parsed;
         try { parsed = new URL(String(url)); } catch (e) { reject(new Error('axios URL 非法：' + url)); return; }
+        if (!['https:', 'http:'].includes(parsed.protocol)) return reject(new Error('axios 仅支持 HTTP(S)'));
         var transport = parsed.protocol === 'https:' ? require('https') : require('http');
         var body = null;
-        var headers = Object.assign({}, (config && config.headers) || {});
-        if (data !== undefined && data !== null && method !== 'GET') {
-          if (typeof data === 'string') { body = data; }
-          else { body = JSON.stringify(data); headers['Content-Type'] = headers['Content-Type'] || 'application/json'; }
+        var headers = Object.assign({}, config.headers);
+        if (data !== undefined && data !== null && method !== 'GET' && method !== 'HEAD') {
+          if (typeof data === 'string' || Buffer.isBuffer(data)) body = data;
+          else if (ArrayBuffer.isView(data)) body = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+          else if (data instanceof ArrayBuffer) body = Buffer.from(data);
+          else throw new TypeError('transformRequest 需要返回字符串或二进制数据');
           headers['Content-Length'] = Buffer.byteLength(body);
         }
         var options = {
@@ -2538,51 +2661,226 @@
           hostname: parsed.hostname,
           port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
           path: parsed.pathname + parsed.search,
-          headers: headers,
-          rejectUnauthorized: false
+          headers: headers
         };
+        var token = config.cancelToken, signal = config.signal, active = true, stream;
+        if (token && (typeof token.subscribe !== 'function' || typeof token.unsubscribe !== 'function'))
+          throw new TypeError('cancelToken 需要 Axios CancelToken');
+        if (signal && (typeof signal.addEventListener !== 'function' || typeof signal.removeEventListener !== 'function'))
+          throw new TypeError('signal 需要 AbortSignal');
+        // A token can be shared by many requests. Detach on completion and
+        // transfer cancellation to the new socket on each redirect.
+        function cleanup() {
+          if (!active) return;
+          active = false;
+          if (token) token.unsubscribe(cancel);
+          if (signal) signal.removeEventListener('abort', abort);
+        }
+        function cancel(reason) {
+          if (!active) return;
+          cleanup();
+          reject(reason);
+          if (stream) stream.destroy(reason);
+          req.destroy(reason);
+        }
+        function abort() { cancel(new Cancel()); }
+        function fail(error) {
+          if (!active) return;
+          cleanup();
+          reject(error);
+        }
         var req = transport.request(options, function (res) {
-          // task-179：跟随 3xx 重定向（等同真实 axios 的 follow-redirects）；
-          // 网易云音乐链接会 302 到实际 mp3，不跟随会得到 0 字节文件。
+          if (!active) { res.destroy(); return; }
           var status = res.statusCode;
-          if (status >= 300 && status < 400 && res.headers.location && redirectsLeft > 0) {
+          if ([301, 302, 303, 307, 308].includes(status) && res.headers.location && config.maxRedirects !== 0) {
+            cleanup();
             res.resume();
+            if (redirectsLeft === 0) {
+              reject(new AxiosError('重定向次数超出上限', 'ERR_FR_TOO_MANY_REDIRECTS', config, req));
+              return;
+            }
             var next;
-            try { next = new URL(res.headers.location, parsed).toString(); }
+            try { next = new URL(res.headers.location, parsed); }
             catch (redirectError) { reject(new Error('axios 重定向地址非法：' + res.headers.location)); return; }
-            var nextMethod = (status === 301 || status === 302 || status === 303) ? 'GET' : method;
-            var nextData = (nextMethod === 'GET') ? undefined : data;
-            requestWithRedirects(nextMethod, next, nextData, config, redirectsLeft - 1).then(resolve, reject);
+            var get = status === 303 ? method !== 'HEAD' : (status === 301 || status === 302) && method === 'POST';
+            var nextConfig = Object.assign({}, config, {headers: Object.assign({}, config.headers)});
+            Object.keys(nextConfig.headers).forEach(function (key) {
+              if ((get && /^content-/i.test(key)) ||
+                  (next.origin !== parsed.origin && /^(authorization|proxy-authorization|cookie|host)$/i.test(key))) {
+                delete nextConfig.headers[key];
+              }
+            });
+            resolve(requestWithRedirects(get ? 'GET' : method, next, get ? undefined : data, nextConfig, redirectsLeft - 1));
             return;
           }
-          var responseType = config && config.responseType;
+          var responseType = config.responseType;
+          var response = {status: status, statusText: res.statusMessage, headers: res.headers, config};
+          // Keep the live socket available without serializing its circular graph into engine logs.
+          Object.defineProperty(response, 'request', {value: req});
+          res.on('error', fail);
           if (responseType === 'stream') {
-            resolve({ status: res.statusCode, headers: res.headers, data: res });
+            stream = res;
+            res.once('close', cleanup);
+            res.once('end', cleanup);
+            response.data = res;
+            resolve(response);
             return;
           }
           var chunks = [];
           res.on('data', function (chunk) { chunks.push(chunk); });
           res.on('end', function () {
+            if (!active) return;
+            cleanup();
             var buffer = Buffer.concat(chunks);
-            var text = buffer.toString('utf8');
-            var dataOut = text;
-            if ((res.headers['content-type'] || '').indexOf('application/json') >= 0) {
-              try { dataOut = JSON.parse(text); } catch (e) { dataOut = text; }
-            }
-            resolve({ status: res.statusCode, headers: res.headers, data: dataOut });
+            response.data = responseType === 'arraybuffer' ? buffer : buffer.toString('utf8');
+            resolve(response);
           });
         });
-        req.on('error', reject);
-        if (body !== null) req.write(body);
-        req.end();
+        req.on('error', fail);
+        try {
+          if (config.timeout > 0) req.setTimeout(config.timeout, function () {
+            cancel(new AxiosError(config.timeoutErrorMessage || 'axios 请求超时', 'ECONNABORTED', config, req));
+          });
+          if (signal) signal.addEventListener('abort', abort);
+          if (token) token.subscribe(cancel);
+          req.end(body);
+        } catch (error) {
+          req.destroy();
+          fail(error);
+        }
       });
     }
-    var axios = {
-      get: function (url, config) { return request('GET', url, undefined, config); },
-      post: function (url, data, config) { return request('POST', url, data, config); },
-      request: function (config) { return request((config && config.method) || 'GET', config && config.url, config && config.data, config); }
-    };
-    // task-179：ESM/TS 默认导入 interop——Auto.js Pro 内置 axios 支持 require('axios').default。
+    function acceptsStatus(status) { return status >= 200 && status < 300; }
+    function merge(base, cfg) {
+      var out = Object.assign({}, base, cfg);
+      // Only an explicit null opts into treating every HTTP response as data.
+      // An unset optional property must not disable the parent client's policy.
+      ['validateStatus', 'transformRequest', 'transformResponse'].forEach(function (key) {
+        if (out[key] === undefined) out[key] = base[key];
+        if (Array.isArray(out[key])) out[key] = out[key].slice();
+      });
+      out.headers = Object.assign({}, base.headers, cfg && cfg.headers);
+      out.params = out.params instanceof URLSearchParams
+        ? new URLSearchParams(out.params) : Object.assign({}, base.params, cfg && cfg.params);
+      return out;
+    }
+    function buildUri(c) {
+      var url = c.url || '';
+      if (c.baseURL && !/^[a-z]+:\/\//i.test(url)) {
+        url = c.baseURL.replace(/\/+$/, '') + '/' + url.replace(/^\/+/, '');
+      }
+      var params = c.params, query = '', serializer = c.paramsSerializer;
+      if (typeof serializer === 'function') query = serializer(params);
+      else if (serializer && typeof serializer.serialize === 'function') query = serializer.serialize(params, serializer);
+      else if (params instanceof URLSearchParams) query = params.toString();
+      else {
+        var search = new URLSearchParams(), indexes = serializer ? serializer.indexes : undefined;
+        Object.entries(params || {}).forEach(function (pair) {
+          var name = pair[0], value = pair[1];
+          function append(key, item) {
+            if (item != null) search.append(key, item instanceof Date ? item.toISOString() : item);
+          }
+          if (Array.isArray(value)) value.forEach(function (item, i) {
+            append(name + (indexes === null ? '' : indexes === true ? '[' + i + ']' : '[]'), item);
+          });
+          else append(name, value);
+        });
+        if (serializer && typeof serializer.encode === 'function') {
+          var encode = value => serializer.encode(value, encodeURIComponent);
+          query = Array.from(search, ([key, value]) => encode(key) + '=' + encode(value)).join('&');
+        } else query = search.toString();
+      }
+      if (query) {
+        url = url.split('#')[0];
+        url += (url.includes('?') ? '&' : '?') + query;
+      }
+      return url;
+    }
+    async function dispatch(config) {
+      if (!config || typeof config !== 'object') throw new TypeError('axios 请求拦截器需要返回配置对象');
+      throwIfCanceled(config);
+      try {
+        var limit = config.maxRedirects == null ? MAX_REDIRECTS : config.maxRedirects;
+        if (!Number.isInteger(limit) || limit < 0) throw new TypeError('maxRedirects 需要非负整数');
+        var validate = config.validateStatus === undefined ? acceptsStatus : config.validateStatus;
+        if (validate !== null && typeof validate !== 'function') throw new TypeError('validateStatus 需要函数或 null');
+        var outgoing = transforms(config, 'transformRequest'), incoming = transforms(config, 'transformResponse');
+        for (var transform of outgoing) config.data = transform.call(config, config.data, config.headers);
+        var response = await requestWithRedirects(String(config.method || 'get').toUpperCase(),
+          buildUri(config), config.data, config, limit);
+        var bodyStream = config.responseType === 'stream' && response.data;
+        throwIfCanceled(config);
+        for (var decode of incoming) {
+          response.data = decode.call(config, response.data, response.headers, response.status);
+        }
+        if (validate !== null && !validate(response.status)) {
+          var code = response.status >= 500 ? 'ERR_BAD_RESPONSE' : response.status >= 400 ? 'ERR_BAD_REQUEST' : null;
+          throw new AxiosError('HTTP ' + response.status, code, config, response.request, response);
+        }
+        return response;
+      } catch (error) {
+        if (bodyStream) bodyStream.resume();
+        if (!isCancel(error) && error instanceof Error) {
+          error.isAxiosError = true;
+          error.config = config;
+        }
+        throw error;
+      }
+    }
+    class Axios {
+      constructor(config) {
+        this.defaults = merge({validateStatus: acceptsStatus,
+          transformRequest: [transformRequest], transformResponse: [transformResponse]}, config);
+        this.interceptors = {request: new InterceptorManager(), response: new InterceptorManager()};
+      }
+      getUri(config) { return buildUri(merge(this.defaults, config)); }
+      create(config) { return createClient(merge(this.defaults, config)); }
+      // Legacy scripts may branch on response.status themselves. Keep this
+      // local to the derived client, including calls made by other modules.
+      createLegacy(config) { return this.create(merge({validateStatus: null}, config)); }
+      async request(urlOrConfig, opts) {
+        var config = merge(this.defaults, typeof urlOrConfig === 'string'
+          ? Object.assign({}, opts, {url: urlOrConfig}) : urlOrConfig);
+        config.method = String(config.method || 'get').toLowerCase();
+        // Snapshot both lists before awaiting. An eject during a request only
+        // affects later requests, never half of an existing promise chain.
+        var before = Array.from(this.interceptors.request.handlers.values()).reverse();
+        var after = Array.from(this.interceptors.response.handlers.values());
+        before = before.filter(entry => !entry.runWhen || entry.runWhen(config) !== false);
+        var result = Promise.resolve(config);
+        before.forEach(function (entry) { result = result.then(entry.fulfilled, entry.rejected); });
+        result = result.then(dispatch);
+        after.forEach(function (entry) { result = result.then(entry.fulfilled, entry.rejected); });
+        return result;
+      }
+    }
+    ['get', 'head', 'delete', 'options'].forEach(function (method) {
+      Axios.prototype[method] = function (url, config) {
+        return this.request(url, Object.assign({}, config, {method}));
+      };
+    });
+    ['post', 'put', 'patch'].forEach(function (method) {
+      Axios.prototype[method] = function (url, data, config) {
+        return this.request(url, Object.assign({}, config, {method, data}));
+      };
+    });
+    function createClient(config) {
+      var context = new Axios(config);
+      var client = context.request.bind(context);
+      for (var key of Object.getOwnPropertyNames(Axios.prototype)) {
+        if (key !== 'constructor') client[key] = key === 'request' ? client : Axios.prototype[key].bind(context);
+      }
+      Object.defineProperty(client, 'defaults', {enumerable: true, get: () => context.defaults,
+        set: value => { context.defaults = value; }});
+      client.interceptors = context.interceptors;
+      client.all = function (items) { return Promise.all(items); };
+      client.spread = function (fn) { return function (values) { return fn.apply(null, values); }; };
+      client.isAxiosError = function (error) { return !!(error && error.isAxiosError === true); };
+      client.isCancel = isCancel;
+      return client;
+    }
+    var axios = createClient({});
+    Object.assign(axios, {Axios, AxiosError, Cancel, CanceledError: Cancel, CancelToken});
     axios.default = axios;
     axios.__esModule = true;
     return axios;
@@ -3052,7 +3350,9 @@
   }
 
   function imageRead(path) {
-    var resolved = resolveImagePath(path, '图片路径');
+    if (typeof path === 'string' && path.startsWith('file://')) path = require('node:url').fileURLToPath(path);
+    var resolved = typeof path === 'string' && /^(asset|content):\/\//.test(path)
+      ? path : resolveImagePath(path, '图片路径');
     return wrapImage(imageHostCall('read', { path: resolved }));
   }
 
@@ -4285,7 +4585,74 @@
     };
   }
 
+  // Use a private file rather than serializing large byte arrays through the JSON bridge.
+  function withImageCodecFile(action) {
+    var fs = require('node:fs'), path = require('node:path');
+    var dir = fs.mkdtempSync(path.join(String(autojs.androidContext.getCacheDir().getAbsolutePath()), 'image-codec-'));
+    var file = path.join(dir, 'buffer.bin');
+    try { return action(file, fs); }
+    finally {
+      try { fs.unlinkSync(file); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+      fs.rmdirSync(dir);
+    }
+  }
+  function imageDecodeBuffer(buffer) {
+    if (buffer instanceof ArrayBuffer) buffer = Buffer.from(buffer);
+    if (!ArrayBuffer.isView(buffer) || !buffer.byteLength) throw new TypeError('需要非空图片字节');
+    return withImageCodecFile(function (file, fs) {
+      fs.writeFileSync(file, Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength));
+      return imageRead(file);
+    });
+  }
+  function imageDecode(str, encoding) {
+    return imageDecodeBuffer(Buffer.from(str, encoding || 'base64'));
+  }
+  function imageEncodeBuffer(img, format, quality) {
+    return withImageCodecFile(function (file, fs) {
+      if (!imageWrite(img, file, format || 'png', quality == null ? 100 : quality)) throw hostError('图片编码失败');
+      return fs.readFileSync(file);
+    });
+  }
+  function imageEncode(img, encoding, format, quality) {
+    return imageEncodeBuffer(img, format, quality).toString(encoding || 'base64');
+  }
+  async function imageLoad(url) {
+    if (!/^https?:\/\//i.test(url)) return imageRead(url);
+    var response = await fetch(url, { signal: AbortSignal.timeout(30000) });
+    if (!response.ok) throw hostError('图片下载失败 HTTP ' + response.status);
+    var chunks = [], size = 0;
+    for await (var chunk of response.body) {
+      size += chunk.byteLength;
+      if (size > 64 * 1024 * 1024) throw apiRangeError('图片下载超过 64 MiB');
+      chunks.push(chunk);
+    }
+    return imageDecodeBuffer(Buffer.concat(chunks));
+  }
+  function imageFindRegion(src, template, x, y, width, height, threshold) {
+    return imageFindImageSync(src, template, {
+      region: [x, y, width == null ? src.width - x : width, height == null ? src.height - y : height],
+      threshold: threshold
+    });
+  }
   var imageModule = {
+    loadImage: imageLoad,
+    encodeImage: promiseCall(imageEncode),
+    encodeImageSync: imageEncode,
+    encodeImageToBuffer: promiseCall(imageEncodeBuffer),
+    encodeImageToBufferSync: imageEncodeBuffer,
+    decodeImage: promiseCall(imageDecode),
+    decodeImageSync: imageDecode,
+    decodeImageFromBuffer: promiseCall(imageDecodeBuffer),
+    decodeImageFromBufferSync: imageDecodeBuffer,
+    findImageInRegion: promiseCall(imageFindRegion),
+    findImageInRegionSync: imageFindRegion,
+    ImageFeaturesImpl: ImageFeatures,
+    MAX_LEVEL_AUTO: -1,
+    FeatureDetectMethod: { SIFT: 1, ORB: 2, 1: 'SIFT', 2: 'ORB' },
+    FeatureMatcher: ['FLANNBASED', 'BRUTEFORCE', 'BRUTEFORCE_L1', 'BRUTEFORCE_HAMMING',
+      'BRUTEFORCE_HAMMINGLUT', 'BRUTEFORCE_SL2'].reduce(function (out, key, i) {
+        out[key] = i + 1; out[i + 1] = key; return out;
+      }, {}),
     Image: Image,
     ImageFeatures: ImageFeatures,
     readImage: promiseCall(imageRead),
@@ -4782,7 +5149,7 @@
         resolve(event);
       }
       accessibilityOn(key, listener);
-      var ms = Number(timeout);
+      var ms = Number(timeout && typeof timeout === "object" ? timeout.timeout : timeout);
       if (isFinite(ms) && ms > 0) {
         timer = setTimeout(function () {
           if (done) { return; }
@@ -5011,9 +5378,23 @@
     return module;
   }
   var dialogsModule = (function () {
-    // task-141：经 kind:"ui" op:"dialog" 走主进程 NodeUiDialogActivity（透明 Activity + AlertDialog）。
+    // Ordinary requests use NodeUiDialogActivity. With a ViewHost ticket the slot
+    // renders the same dialog locally and never starts a foreground Activity.
     // 简单方法（select/confirm/input…）同步等待最终结果；buildDialog/showDialog 使用真实异步 UI：
     // Activity 立刻回 shown 确认，之后的事件经 NodeUiBridgeFacade 广播 + prelude 轮询送达 JS。
+    // Leave the wire value absent until explicitly set. Ordinary apps default to
+    // app, whereas an embedded Activity has no app token and needs an overlay.
+    var defaultDialogType;
+    function checkedWindowType(type) {
+      if (type !== 'app' && type !== 'overlay') throw new TypeError('对话框窗口类型只支持 app / overlay');
+      return type;
+    }
+    function dialogWindowType(fields) {
+      // Legacy options.type may indicate the kind of content (e.g. multi_choice).
+      if (fields.windowType != null) return checkedWindowType(fields.windowType);
+      if (fields.type === 'app' || fields.type === 'overlay') return fields.type;
+      return defaultDialogType;
+    }
     var dialogSequence = 0;
     var dialogFacade = null;
     var dialogFacadeContext = null;
@@ -5045,7 +5426,7 @@
 
     function requestDialog(fields) {
       assertDialogFields(fields, 'options', 0);
-      var request = { kind: 'ui', op: 'dialog' };
+      var request = { kind: 'ui', op: 'dialog', windowType: dialogWindowType(fields) };
       if (fields) { for (var key in fields) { if (Object.prototype.hasOwnProperty.call(fields, key)) { request[key] = fields[key]; } } }
       var raw = globalThis.__autojsHostRaw(JSON.stringify(request));
       var response;
@@ -5227,6 +5608,11 @@
       if (options.progress && typeof options.progress === 'object') { return 'progress'; }
       if (options.items !== undefined) {
         var mode = options.itemsSelectMode;
+        if (mode == null) {
+          if (options.singleChoice === true && options.multiChoice === true) throw new TypeError('singleChoice and multiChoice cannot both be true');
+          if (options.singleChoice === true) mode = 'single';
+          if (options.multiChoice === true) mode = 'multi';
+        }
         if (mode === 'multi' || mode === 'multiChoice') { return 'multi_choice'; }
         if (mode === 'single' || mode === 'singleChoice') { return 'single_choice'; }
         return 'select';
@@ -5351,7 +5737,10 @@
       var dialog = this;
       var terminal = false;
 
-      function emit(eventType, args) { dialog._deliver(eventType, args); }
+      function emit(eventType, args) {
+        dialog._deliver(eventType, args);
+        if (eventType === 'any') dialog._deliver('action', args);
+      }
 
       if (type === 'multi_choice') {
         var indices = Array.isArray(data.indices) ? data.indices.map(function (value) { return dialogIndex(value); }) : [];
@@ -5364,6 +5753,7 @@
         var index = data.index === undefined || data.index === null ? -1 : dialogIndex(data.index);
         var text = data.text === undefined || data.text === null ? null : String(data.text);
         emit(type, [index, text, dialog]);
+        if (type === 'item_select' && data.keepOpen === true) return;
         emit('positive', [dialog]);
         emit('any', ['positive', dialog]);
         terminal = true;
@@ -5381,6 +5771,7 @@
         // 按钮先按文档触发 negative，再触发 cancel（示例的 .on('cancel') 依赖后者）。
         // 选择/输入类事件随后带取消值触发，监听这些事件的调用方仍能拿到 -1/null/空数组。
         emit('negative', [dialog]);
+        if (data.keepOpen === true) { emit('any', ['negative', dialog]); return; }
         emit('cancel', [dialog]);
         var negativeChoice = cancelEventArgs(dialog._dialogType, dialog);
         if (negativeChoice) { emit(negativeChoice[0], negativeChoice[1]); }
@@ -5410,7 +5801,7 @@
         terminal = true;
       }
 
-      if (terminal) {
+      if (terminal && data.keepOpen !== true) {
         if (!this._dismissDelivered) {
           this._dismissDelivered = true;
           emit('dismiss', [dialog]);
@@ -5524,6 +5915,7 @@
           if (Object.prototype.hasOwnProperty.call(options, key)) { copy[key] = options[key]; }
         }
         if (copy.content !== undefined && copy.message === undefined) { copy.message = copy.content; }
+        copy.windowType = dialogWindowType(copy);
         return new DialogHandle(copy, makeDialogToken(), inferDialogType(copy));
       });
     }
@@ -5533,11 +5925,13 @@
     }
 
     return {
+      get defaultDialogType() { return defaultDialogType || 'app'; },
+      setDefaultDialogType: function (type) { defaultDialogType = checkedWindowType(type); },
       alert: function (title, message) {
         var options = normalizeTitleMessage(title, message);
         return new Promise(function (resolve, reject) {
           try {
-            requestDialog({ dialogType: 'alert', title: options.title, message: options.message });
+            requestDialog({ dialogType: 'alert', windowType: dialogWindowType(options), title: options.title, message: options.message });
             resolve(true);
           } catch (error) {
             reject(error);
@@ -5548,7 +5942,7 @@
         var options = normalizeTitleMessage(title, message);
         return new Promise(function (resolve, reject) {
           try {
-            var response = requestDialog({ dialogType: 'confirm', title: options.title, message: options.message });
+            var response = requestDialog({ dialogType: 'confirm', windowType: dialogWindowType(options), title: options.title, message: options.message });
             resolve(response.canceled === true ? false : response.value === true);
           } catch (error) {
             reject(error);
@@ -5560,7 +5954,7 @@
         return new Promise(function (resolve, reject) {
           try {
             var response = requestDialog({
-              dialogType: 'prompt',
+              dialogType: 'prompt', windowType: dialogWindowType(options),
               title: options.title,
               message: options.message,
               defaultValue: defaultValue == null ? '' : String(defaultValue)
@@ -5891,6 +6285,12 @@
 
     return {
       notify: notify,
+      goToNotificationListenerSettings: function () {
+        var Intent = javaApi.findClass('android.content.Intent');
+        var intent = new Intent('android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS');
+        intent.addFlags(0x10000000);
+        autojs.androidContext.startActivity(intent);
+      },
       requestListeningNotifications: requestListeningNotifications,
       stopListeningNotifications: function () { return hostCall('stopListeningNotifications', {}); },
       update: function (id, options) { return notify(id, options); },
@@ -6374,7 +6774,8 @@
       var child, timer, result = '', error = '';
       var android = process.platform === 'android';
       try {
-        var executable = options.shell || (android ? '/system/bin/sh' : process.platform === 'win32' ? process.env.ComSpec : '/bin/sh');
+        var executable = options.root === true || options.type === 'root' ? 'su'
+          : options.shell || (android ? '/system/bin/sh' : process.platform === 'win32' ? process.env.ComSpec : '/bin/sh');
         var args = process.platform === 'win32' && /cmd(?:\.exe)?$/i.test(executable)
           ? ['/d','/s','/c',String(command)] : ['-c',String(command)];
         child = require('child_process').spawn(executable, args, {cwd:options.cwd || process.cwd(),
@@ -6407,6 +6808,17 @@
     });
   }
   process.once('exit',function(){shellJobs.forEach(function(job){job.kill();});});
+  function shellInput(op, args) {
+    var command = args.map(function (arg) {
+      if (typeof arg === 'number' && !Number.isFinite(arg)) throw new TypeError('非法坐标');
+      return "'" + String(arg).replace(/'/g, "'\\''") + "'";
+    }).join(' ');
+    return runShell('input ' + op + ' ' + command).then(function (result) {
+      if (result.code !== 0 || result.error) throw apiError(result.error || ('input 退出码 ' + result.code));
+    });
+  }
+  function shellTap(x, y) { return shellInput('tap', [+x, +y]); }
+  shellTap.tap = shellTap;
   var shellModule = {
     exec: function(command, options) {return runShell(command,options || {});},
     createShell: function(options) {
@@ -6424,13 +6836,33 @@
       }); return Promise.resolve(0);};
       return emitter;
     },
-    checkAccess: function () { return false; },
-    isRootAvailable: function () { return false; },
+    checkAccess: async function (type) {
+      if (type === 'shizuku' || type === 'adb') return shizukuModule.isAvailable() && shizukuModule.hasPermission();
+      if (!['root', 'su', 'shell', 'normal', undefined].includes(type)) return false;
+      var root = type === 'root' || type === 'su';
+      try {
+        var result = await runShell('id -u', { root: root, type: type, backend: '', shizuku: false, timeout: 10000 });
+        return result.code === 0 && (root ? result.result.trim() === '0' : /^\d+$/.test(result.result.trim()));
+      } catch (error) { return false; }
+    },
+    isRootAvailable: async function () {
+      var fs = require('node:fs'), path = require('node:path');
+      return (process.env.PATH || '').split(path.delimiter).concat(['/system/bin','/system/xbin','/sbin']).some(function (dir) {
+        if (!dir) return false;
+        try { fs.accessSync(path.join(dir, 'su'), fs.constants.X_OK); return true; } catch (error) { return false; }
+      });
+    },
+    getDefaultShellOptions: function () { return Object.assign({}, shellOptions); },
     setDefaultShellOptions: function (options) { shellOptions = Object.assign({}, options || {}); return true; },
-    Tap: unsupportedModule('shell.Tap', ['tap', 'press', 'swipe', 'longClick'], 'root shell 通道待接入').constructor === Object
-      ? { tap: function () { throw apiError('shell.Tap 需要 root，Node24 暂不支持'); } }
-      : {},
-    KeyEvent: { keyCode: function () { throw apiError('shell.KeyEvent 需要 root，Node24 暂不支持'); } }
+    Tap: shellTap,
+    Swipe: function (x1,y1,x2,y2,duration) {
+      var args = [+x1,+y1,+x2,+y2];
+      if (duration != null) args.push(+duration);
+      return shellInput('swipe', args);
+    },
+    SendKey: function (key) { return shellInput('keyevent', [key]); },
+    InputText: function (text) { return shellInput('text', [String(text).replace(/ /g, '%s')]); },
+    KeyEvent: { keyCode: function (key) { return shellInput('keyevent', [key]); } }
   };
 
 
@@ -6469,7 +6901,11 @@
       addDisposableTask: function (options) { return asyncCall('addDisposableTask', options); },
       addDailyTask: function (options) { return asyncCall('addDailyTask', options); },
       addWeeklyTask: function (options) { return asyncCall('addWeeklyTask', options); },
-      addIntentTask: function (options) { return asyncCall('addBroadcastIntentTask', options); },
+      addIntentTask: function (options) {
+        var activity = options && (options.type === 'activity_intent_task' || options.type === 'activity');
+        return asyncCall(activity ? 'addActivityIntentTask' : 'addBroadcastIntentTask', options);
+      },
+      addActivityIntentTask: function (options) { return asyncCall('addActivityIntentTask', options); },
       addBroadcastIntentTask: function (options) { return asyncCall('addBroadcastIntentTask', options); },
       getTimedTask: function (id) { return asyncCall('getTimedTask', null, Number(id)); },
       removeTimedTask: function (id) { return asyncCall('removeTimedTask', null, Number(id)); },
@@ -6800,7 +7236,33 @@
     }, this);
   }
 
+  class HandlerThread {
+    constructor(name) {
+      var Thread = javaApi.findClass('android.os.HandlerThread');
+      this.javaObject = new Thread(String(name || 'node-handler'));
+      this.javaObject.start();
+      this._cleanup = () => this.quit();
+      process.once('exit', this._cleanup);
+    }
+    get looper() { return this.javaObject.getLooper(); }
+    get handler() {
+      if (!this._handler) this._handler = new (javaApi.findClass('android.os.Handler'))(this.looper);
+      return this._handler;
+    }
+    quit() {
+      process.removeListener('exit', this._cleanup);
+      return this.javaObject.quitSafely();
+    }
+  }
+  var sharedHandler;
   globalThis.__ajsBuiltinModules = {
+    handler_thread: {
+      HandlerThread: HandlerThread,
+      get sharedHandlerThread() {
+        if (!sharedHandler || !sharedHandler.javaObject.isAlive()) sharedHandler = new HandlerThread('shared-handler-thread');
+        return sharedHandler;
+      }
+    },
     rhino: rhinoModule,
     app: appModule,
     device: deviceModule,
@@ -6844,6 +7306,7 @@
   autojs.clip_manager = clipManagerModule;
   autojs.datastore = datastoreModule;
   autojs.settings = settingsModule;
+  globalThis.$settings = settingsModule;
   autojs.power_manager = powerManagerModule;
   autojs.axios = axiosModule;
   autojs.accessibility = accessibilityModule;
@@ -7159,6 +7622,7 @@
       var originalLoad = NodeModule._load;
       NodeModule._load = function (request, parent, isMain) {
         if (typeof request === 'string') {
+          if (/^ui\/(activity|index|layout|res|util|view|web)(?:\.js)?$/.test(request)) request = 'ui';
           var registered = loadRegistered(request);
           if (registered !== undefined) { return registered; }
           var builtin = globalThis.__ajsBuiltinModules[request];

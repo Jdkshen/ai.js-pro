@@ -6,6 +6,9 @@ import android.os.Looper;
 import android.text.TextUtils;
 import android.util.Log;
 import android.view.ContextThemeWrapper;
+import android.view.View;
+import android.view.Window;
+import android.widget.FrameLayout;
 
 import com.afollestad.materialdialogs.MaterialDialog;
 import com.afollestad.materialdialogs.Theme;
@@ -14,6 +17,8 @@ import com.stardust.autojs.annotation.ScriptInterface;
 import com.stardust.autojs.annotation.ScriptVariable;
 import com.stardust.autojs.core.ui.dialog.BlockedMaterialDialog;
 import com.stardust.autojs.core.ui.dialog.JsDialogBuilder;
+import com.stardust.autojs.engine.JavaScriptEngine;
+import com.stardust.autojs.execution.ViewHostActivityOwner;
 import com.stardust.autojs.runtime.ScriptRuntime;
 import com.stardust.autojs.util.FloatingPermission;
 import com.stardust.util.ArrayUtils;
@@ -50,6 +55,7 @@ public class Dialogs implements AutoCloseable {
      */
     private final List<WeakReference<MaterialDialog>> mDialogs = new ArrayList<>();
     private final Object mDialogsLock = new Object();
+    private final HostedDialogLayer mHosted = new HostedDialogLayer();
     private boolean mClosed;
 
     @ScriptVariable
@@ -139,6 +145,9 @@ public class Dialogs implements AutoCloseable {
             throw new IllegalArgumentException("对话框类型不能为空");
         }
         switch (value) {
+            // Legacy scripts use the name of the AppCompat theme as the mode.
+            case "appcompat":
+                return TYPE_APP_OR_OVERLAY;
             case TYPE_OVERLAY:
             case TYPE_APP:
             case TYPE_APP_OR_OVERLAY:
@@ -146,7 +155,7 @@ public class Dialogs implements AutoCloseable {
                 return value;
             default:
                 throw new IllegalArgumentException("未知的对话框类型: " + type
-                        + "（可选 overlay / app / app-or-overlay / foreground-or-overlay）");
+                        + "（可选 overlay / app / app-or-overlay / foreground-or-overlay / appcompat）");
         }
     }
 
@@ -185,11 +194,20 @@ public class Dialogs implements AutoCloseable {
     }
 
     private Activity currentActivity() {
-        Context context = mRuntime.app.getCurrentActivity();
+        // currentActivity is shared by the process. A different script may have
+        // resumed since this script was attached. Never borrow its window.
+        JavaScriptEngine engine = mRuntime.engines.myEngine();
+        Object bound = engine == null ? null : engine.getTag("activity");
+        Context context = bound instanceof Activity
+                ? (Activity) bound : mRuntime.app.getCurrentActivity();
         if (!(context instanceof Activity)) {
             return null;
         }
         Activity activity = (Activity) context;
+        // LocalActivityManager's child is alive, but has no application window
+        // token. Returning null selects the existing permission-checked overlay
+        // for automatic modes, and preserves the explicit app-only contract.
+        if (activity.getParent() instanceof ViewHostActivityOwner) return null;
         // task-118：清掉已 finish/destroy 的 Activity，避免拿到旧主题（Theme.Black.NoTitleBar）
         // 给 MaterialDialog 用；文件列表运行 YOLO 时 dialogs.select inflate md_listitem 崩溃就是这条。
         return activity.isFinishing() || activity.isDestroyed() ? null : activity;
@@ -299,7 +317,12 @@ public class Dialogs implements AutoCloseable {
 
         @Override
         public MaterialDialog build() {
-            MaterialDialog dialog = super.build();
+            MaterialDialog dialog = new BlockedMaterialDialog(this) {
+                @Override public void show() { mOwner.showTracked(this, super::show); }
+                @Override protected void onStop() {
+                    try { super.onStop(); } finally { mOwner.mHosted.detach(this); }
+                }
+            };
             mOwner.trackDialog(dialog);
             return dialog;
         }
@@ -324,10 +347,23 @@ public class Dialogs implements AutoCloseable {
 
         @Override
         public MaterialDialog build() {
-            MaterialDialog dialog = super.build();
+            MaterialDialog dialog = new MaterialDialog(this) {
+                @Override public void show() { mOwner.showTracked(this, super::show); }
+                @Override protected void onStop() {
+                    try { super.onStop(); } finally { mOwner.mHosted.detach(this); }
+                }
+            };
             mOwner.trackDialog(dialog);
             return dialog;
         }
+    }
+
+    private void showTracked(MaterialDialog dialog, Runnable show) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            show.run();
+            return;
+        }
+        mHosted.show(dialog, show);
     }
 
     private void trackDialog(MaterialDialog dialog) {
@@ -342,7 +378,10 @@ public class Dialogs implements AutoCloseable {
                 closeNow = true;
             } else {
                 removeDeadDialogsLocked();
-                mDialogs.add(new WeakReference<>(dialog));
+                WeakReference<MaterialDialog> entry = new WeakReference<>(dialog);
+                mDialogs.add(entry);
+                // External hosts may bind after build() but before show().
+                trackHostedWindow(dialog, entry);
             }
         }
         if (closeNow) {
@@ -351,6 +390,75 @@ public class Dialogs implements AutoCloseable {
             // 再关，避免「刚关掉又被 show 出来」。
             closeDialogLater(dialog);
         }
+    }
+
+    private void trackHostedWindow(MaterialDialog dialog, WeakReference<MaterialDialog> entry) {
+        Window window = dialog.getWindow();
+        if (window == null) return;
+        // Construction order need not be show order. Track each attachment,
+        // including show() after dismiss(), without replacing script listeners.
+        window.getDecorView().addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View v) {
+                synchronized (mDialogsLock) {
+                    if (mClosed || !mDialogs.remove(entry)) return;
+                    mDialogs.add(entry);
+                }
+                mHosted.attach(dialog);
+            }
+
+            @Override public void onViewDetachedFromWindow(View v) {
+                mHosted.detach(dialog);
+            }
+        });
+    }
+
+    /** Rebind any dialogs that were already showing before the page was hosted. */
+    public void setHostedDialogContainer(FrameLayout container) {
+        if (Looper.myLooper() != Looper.getMainLooper())
+            throw new IllegalStateException("ViewHost dialog binding requires the main thread");
+        List<MaterialDialog> visible = new ArrayList<>();
+        synchronized (mDialogsLock) {
+            if (mClosed) container = null;
+            if (container != null) {
+                for (WeakReference<MaterialDialog> ref : mDialogs) {
+                    MaterialDialog dialog = ref.get();
+                    if (dialog != null) visible.add(dialog);
+                }
+            }
+        }
+        mHosted.bind(container, visible, false);
+    }
+
+    /** Only claim new dialogs. An existing external window may already be owned by JS. */
+    public void setExternalDialogContainer(FrameLayout container) {
+        if (Looper.myLooper() != Looper.getMainLooper())
+            throw new IllegalStateException("ViewHost dialog binding requires the main thread");
+        synchronized (mDialogsLock) {
+            if (mClosed) container = null;
+        }
+        mHosted.bind(container, java.util.Collections.emptyList(), container != null);
+    }
+
+    public boolean isHostedDialogDecor(View decor) {
+        return mHosted.owns(decor);
+    }
+
+    /** Called on the UI thread by this runtime's embedded ScriptExecuteActivity. */
+    public View topDialogRoot() {
+        synchronized (mDialogsLock) {
+            if (mClosed) return null;
+            for (int i = mDialogs.size() - 1; i >= 0; --i) {
+                MaterialDialog dialog = mDialogs.get(i).get();
+                if (dialog == null || !dialog.isShowing()) continue;
+                Window window = dialog.getWindow();
+                View decor = window == null ? null : window.peekDecorView();
+                if (decor != null && decor.isAttachedToWindow() && decor.isShown()) {
+                    View root = mHosted.root(dialog, decor);
+                    if (root != null) return root;
+                }
+            }
+        }
+        return null;
     }
 
     private void removeDeadDialogsLocked() {

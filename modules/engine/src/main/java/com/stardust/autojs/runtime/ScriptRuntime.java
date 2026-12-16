@@ -473,7 +473,8 @@ public class ScriptRuntime {
     public void loadJar(String path) {
         path = files.path(path);
         try {
-            ((AndroidClassLoader) ContextFactory.getGlobal().getApplicationClassLoader()).loadJar(new File(path));
+            AndroidClassLoader loader = (AndroidClassLoader) ContextFactory.getGlobal().getApplicationClassLoader();
+            ui.getDynamicLayoutInflater().addScriptClassLoader(loader.loadScriptJar(new File(path)));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -482,7 +483,8 @@ public class ScriptRuntime {
     public void loadDex(String path) {
         path = files.path(path);
         try {
-            ((AndroidClassLoader) ContextFactory.getGlobal().getApplicationClassLoader()).loadDex(new File(path));
+            AndroidClassLoader loader = (AndroidClassLoader) ContextFactory.getGlobal().getApplicationClassLoader();
+            ui.getDynamicLayoutInflater().addScriptClassLoader(loader.loadScriptDex(new File(path)));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -571,7 +573,8 @@ public class ScriptRuntime {
                         try {
                             manualEvents.emitSync("exit");
                         } catch (Throwable e) {
-                            console.error("exception on manual exit: ", e);
+                            if (!ScriptInterruptedException.causedByInterrupted(e))
+                                console.error("exception on manual exit: ", e);
                         }
                     }, EXIT_EMIT_TIMEOUT_MS, "manual events.emit(exit) flush");
                 }
@@ -596,7 +599,8 @@ public class ScriptRuntime {
                     // 下一 tick，B 的 destroy 清理来不及等它）。
                     exitEvents.emitSync("exit");
                 } catch (Throwable e) {
-                    console.error("exception on exit: ", e);
+                    if (!ScriptInterruptedException.causedByInterrupted(e))
+                        console.error("exception on exit: ", e);
                 }
             };
             // 把 exit 监听投递到脚本 Looper 串行执行并等待其完成：第三方 native UI 桥

@@ -103,6 +103,12 @@ internal object McpBaseline {
         return out
     }
 
+    /** Guest transport errors and Studio validation are independent of the APK signing toolchain. */
+    fun forToolkitFailure(view: JsonObject, code: String, tool: String = ""): JsonObject =
+        if (tool == "android_vm" || code == "VERSION_CONFLICT" || (code == "INVALID_ARGUMENT" && tool == "ui_studio"))
+            failureView(ToolkitIo.json("version" to view.tIntOrNull("version")))
+        else view
+
     fun jobs(retention: String, advice: String): JsonObject = ToolkitIo.json("retention" to retention, "advice" to advice)
 
     /**

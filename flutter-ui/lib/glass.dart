@@ -4,17 +4,15 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
+import 'workspace_palette.dart';
+
 abstract final class GlassStyle {
   static const panelRadius = 18.0;
 
-  static Color panelColor(bool dark) =>
-      dark ? const Color(0xff252e36) : const Color(0xfff8fbfe);
+  static Color panelColor(bool dark) => WorkspacePalette(dark).panel;
 
-  static BorderSide outline(bool dark) => BorderSide(
-        color: dark
-            ? const Color(0xffa8bfd3).withValues(alpha: .25)
-            : const Color(0xff576f85).withValues(alpha: .22),
-      );
+  static BorderSide outline(bool dark) =>
+      BorderSide(color: WorkspacePalette(dark).outline);
 
   static RoundedRectangleBorder shape(
     bool dark, {
@@ -42,6 +40,7 @@ class GlassSurface extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
+    final colors = Theme.of(context).colorScheme;
     final surface = Container(
         padding: padding,
         decoration: BoxDecoration(
@@ -49,15 +48,11 @@ class GlassSurface extends StatelessWidget {
           gradient: LinearGradient(
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
-              colors: dark
-                  ? [
-                      Colors.white.withValues(alpha: .12),
-                      Colors.white.withValues(alpha: .035)
-                    ]
-                  : [
-                      Colors.white.withValues(alpha: .80),
-                      Colors.white.withValues(alpha: .38)
-                    ]),
+              colors: [
+                (dark ? colors.surfaceContainerHigh : colors.surface)
+                    .withValues(alpha: .96),
+                colors.surfaceContainerLow.withValues(alpha: blur ? .70 : .90),
+              ]),
           border: border ? Border.fromBorderSide(GlassStyle.outline(dark)) : null),
         child: child);
     return Container(
@@ -85,8 +80,7 @@ class GlassBackground extends StatelessWidget {
 
   /// Window colour behind every glass surface. The refraction snapshot is
   /// baked over this colour so the lens material matches the screen.
-  static Color colourFor(bool dark) =>
-      dark ? const Color(0xff1c2022) : const Color(0xfff7f7f8);
+  static Color colourFor(bool dark) => WorkspacePalette(dark).canvas;
 
   static SystemUiOverlayStyle systemBarsFor(bool dark,
       {bool transparentStatusBar = false}) {

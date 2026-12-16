@@ -288,6 +288,52 @@ module.exports = function(runtime, global){
         runtime.accessibilityBridge.setWindowFilter(new com.stardust.autojs.core.accessibility.AccessibilityBridge.WindowFilter(filter));
     }
 
+    automator.switchToInputMethodWithId = function(id) {
+        return runtime.automator.switchToInputMethodWithId(String(id));
+    };
+    auto.getWindowRoot = function(window) {
+        if (window == null) return null;
+        var root = window.root;
+        return root == null ? null : com.stardust.automator.UiObject.Companion.createRoot(root);
+    };
+    auto.registerEvents = function(names) {
+        if (!Array.isArray(names) || !names.length) throw new TypeError('需要无障碍事件名数组');
+        function key(name) {
+            return String(name).toLowerCase().replace(/^type_/, '');
+        }
+        var subscriptions = Object.create(null);
+        names.forEach(function (name) {
+            if (!key(name)) throw new TypeError('事件名不能为空');
+            subscriptions[key(name)] = String(name);
+        });
+        var active = true;
+        function forward(event) {
+            if (!active || !event) return;
+            var type = Number(event.eventType);
+            var kind = key(event.kind || '');
+            var translated = type ? key(android.view.accessibility.AccessibilityEvent.eventTypeToString(type)) : '';
+            Object.keys(subscriptions).forEach(function (name) {
+                if (name === kind || name === translated || name === String(type) || name === 'accessibility_event') {
+                    emitter.emit(subscriptions[name], event);
+                }
+            });
+        }
+        function dispose() {
+            if (!active) return;
+            active = false;
+            runtime.events.removeListener('accessibility_event', forward);
+            emitter.removeAllListeners();
+        }
+        var emitter = global.events.__asEmitter__({dispose: dispose, unregister: dispose});
+        runtime.events.on('accessibility_event', forward);
+        return emitter;
+    };
+    auto.registerEvent = function(name, callback) {
+        if (typeof callback !== 'function') throw new TypeError('需要事件回调函数');
+        var emitter = auto.registerEvents([name]);
+        emitter.on(String(name), callback);
+        return emitter;
+    };
     global.auto = auto;
 
     global.__asGlobal__(runtime.automator, ['back', 'home', 'powerDialog', 'notifications', 'quickSettings', 'recents', 'splitScreen']);

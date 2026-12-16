@@ -14,6 +14,7 @@ import android.os.Looper;
 import android.os.Trace;
 import android.preference.PreferenceManager;
 import android.provider.Settings;
+import android.util.Base64;
 import android.util.Log;
 import android.view.WindowManager;
 
@@ -23,8 +24,13 @@ import com.jdkshen.aijspro.flutterpoc.nativeproc.PocNativeRunner;
 import com.jdkshen.aijspro.flutterpoc.scriptproc.HostConsoleSink;
 import com.jdkshen.aijspro.flutterpoc.scriptproc.PocScriptHost;
 import com.jdkshen.aijspro.model.sample.SampleFiles;
+import com.jdkshen.aijspro.storage.file.ScriptDirectory;
 import com.jdkshen.aijspro.theme.AppThemeRepository;
 import com.jdkshen.aijspro.tool.AccessibilityServiceTool;
+import com.jdkshen.aijspro.vm.AndroidGuestVm;
+import com.jdkshen.aijspro.vm.GuestFloatWindow;
+import com.jdkshen.aijspro.vm.GuestTransfer;
+import com.jdkshen.aijspro.vm.LiteGuestFiles;
 import com.stardust.autojs.execution.ScriptExecution;
 
 import org.json.JSONArray;
@@ -92,6 +98,17 @@ final class PocBridge {
                 thread.setDaemon(true);
                 return thread;
             });
+    private static final ExecutorService ANDROID_GUEST_CONTROL = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "poc-android-guest");
+        thread.setDaemon(true);
+        return thread;
+    });
+    // A preview can be compressing or transferring while the user touches the guest.
+    private static final ExecutorService GUEST_PREVIEW = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "poc-guest-preview");
+        thread.setDaemon(true);
+        return thread;
+    });
     // Directory polling must never block touch input, stop commands or catalogue
     // icon requests. Keep its FIFO separate from the catalogue reader.
     private static final ExecutorService DIRECTORY_READER = Executors.newSingleThreadExecutor(task -> {
@@ -127,6 +144,9 @@ final class PocBridge {
     private static ExecutorService readerFor(String method) {
         if (isMcpControl(method)) {
             return MCP_CONTROL;
+        }
+        if ("androidGuestVmControl".equals(method) || "androidVmosControl".equals(method)) {
+            return ANDROID_GUEST_CONTROL;
         }
         if ("toolkitCall".equals(method)) {
             return TOOL_READER;
@@ -180,6 +200,34 @@ final class PocBridge {
                 args = new JSONObject();
             }
             final String resolvedMethod = method;
+            if ("androidGuestVmControl".equals(method)) {
+                String op = args.optString("action");
+                if ("phone_share".equals(op)) {
+                    GuestPhoneShare.share(activity, args, (value, error) -> replier.reply(replyJson(value, error)));
+                    return;
+                }
+                if ("phone_settings".equals(op)) {
+                    String target;
+                    String screen = args.getString("op");
+                    if ("bluetooth".equals(screen)) target = Settings.ACTION_BLUETOOTH_SETTINGS;
+                    else if ("network".equals(screen)) target = Settings.ACTION_WIRELESS_SETTINGS;
+                    else if ("data".equals(screen)) target = Settings.ACTION_DATA_USAGE_SETTINGS;
+                    else throw new IllegalArgumentException("未知的手机设置");
+                    try { activity.startActivity(new Intent(target)); }
+                    catch (android.content.ActivityNotFoundException | SecurityException e) {
+                        throw new IllegalStateException("系统不支持此入口，请从手机设置中打开");
+                    }
+                    replier.reply(replyJson(new JSONObject().put("opened", true), null));
+                    return;
+                }
+            }
+            if ("androidGuestVmControl".equals(method) && ("texture_release".equals(args.optString("action"))
+                    || ("screen".equals(args.optString("action")) && args.optBoolean("texture")))) {
+                if (!(activity instanceof GlassFlutterActivity)) throw new IllegalStateException("此页面不支持硬件预览");
+                ((GlassFlutterActivity) activity).guestTexture().handle(args,
+                        (data, error) -> replier.reply(replyJson(data, error)));
+                return;
+            }
             // Asset traversal and PackageManager/icon decoding can take hundreds
             // of milliseconds. A Future in Dart does not move this handler off
             // Android's main thread; only the completed JSON reply belongs there.
@@ -190,8 +238,14 @@ final class PocBridge {
             if (isMcpControl(method) || "list".equals(method) || "scriptsRoot".equals(method) || "logs".equals(method)
                     || "localCatalog".equals(method) || "pluginIcon".equals(method) || "toolkitCall".equals(method)
                     || "componentsList".equals(method) || "componentsTrim".equals(method)
-                    || "projectLoad".equals(method)
+                    || "previewFilePage".equals(method)
+                    || "projectBuildList".equals(method) || "projectBuildUpdate".equals(method)
+                    || "projectBuildStatus".equals(method) || "projectBuildInstall".equals(method)
+                    || "projectBuildCancelInstall".equals(method)
+                    || "projectLoad".equals(method) || "mcpWorkspaceReview".equals(method)
+                    || "mcpSkillLibrary".equals(method)
                     || "androidToolchainStatus".equals(method) || "androidToolchainConfigure".equals(method)
+                    || "androidGuestVmControl".equals(method) || "androidVmosControl".equals(method)
                     || "componentsFileList".equals(method) || "componentsFileInstall".equals(method)
                     || "componentsFileDeactivate".equals(method)
                     // task-156：自动下载状态（只要读 <id>/active 与内存状态，毫秒级 ⇒ 落默认的
@@ -199,7 +253,9 @@ final class PocBridge {
                     || "componentsAutoStatus".equals(method) || "privilegeControl".equals(method)
                     || "privilegePairingControl".equals(method)) {
                 final JSONObject catalogArgs = args;
-                ExecutorService reader = readerFor(method);
+                ExecutorService reader = "androidGuestVmControl".equals(method)
+                        && "screen".equalsIgnoreCase(args.optString("action")) && args.optBoolean("preview")
+                        ? GUEST_PREVIEW : readerFor(method);
                 reader.execute(() -> {
                     String response;
                     Trace.beginSection("AJS.reader." + resolvedMethod);
@@ -368,6 +424,7 @@ final class PocBridge {
             case "shareFile":
             case "openWith":
             case "previewImage":
+            case "previewFilePage":
             case "previewMarkdown":
             case "aceOpenFile":
                 return new PocWorkspace(activity).execute(method, args);
@@ -453,6 +510,14 @@ final class PocBridge {
                 return com.jdkshen.aijspro.autojs.build.NativeApkCompiler.toolchainStatus(activity);
             case "androidToolchainConfigure":
                 return com.jdkshen.aijspro.autojs.build.NativeApkCompiler.configureToolchain(activity, args);
+            case "androidGuestVmControl":
+                return androidGuestVmControl(activity.getApplicationContext(), args);
+            case "androidVmosControl":
+                return androidVmosControl(activity.getApplicationContext(), args);
+            case "mcpWorkspaceReview":
+                return com.jdkshen.aijspro.mcp.McpWorkspaceReview.call(activity, args);
+            case "mcpSkillLibrary":
+                return com.jdkshen.aijspro.mcp.McpSkillLibrary.call(activity, args);
             case "mcpState":
             case "mcpSet":
             case "pluginStates":
@@ -492,6 +557,10 @@ final class PocBridge {
             case "nativePackagingRequest":
             case "pendingAction":
                 return PocIntegration.execute(activity, method, args);
+            case "projectBuildList":
+            case "projectBuildUpdate":
+            case "projectBuildCancelInstall":
+                return PocPackaging.execute(activity, method, args);
 
             // ---- 文件形态组件（task-153：files/components/<id>/ 的列表/安装/停用）----
             // ⚠️ 这三个**故意直接调 ComponentsBridge**，不经过 PocIntegration：PocIntegration 是 MCP
@@ -507,6 +576,7 @@ final class PocBridge {
                 return ComponentsBridge.execute(activity, method, args);
 
             // ---- 系统选择器 / 网络（异步回复）----------------------------------
+            case "androidVmDocument":
             case "importWorkspace":
             case "importPlugin":
             case "importResource":
@@ -571,6 +641,179 @@ final class PocBridge {
                 // 源码复查 ①(1a)：先留一条日志再抛 —— 否则「方法没登记」在真机上只有 Dart 侧那层，难以定位。
                 android.util.Log.w("GlassFlutterPoc", "PocBridge 未登记的方法（Flutter 路由名单缺）：" + method);
                 throw new UnsupportedOperationException("POC 尚未实现桥方法：" + method);
+        }
+    }
+
+    private static boolean hasGuestBootOptions(JSONObject args) {
+        return args.has("virtualCpus") || args.has("graphics") || args.has("resolution") || args.has("memoryMiB");
+    }
+
+    private static Integer guestInteger(JSONObject args, String name) throws JSONException {
+        if (!args.has(name)) return null;
+        Object raw = args.get(name);
+        if (raw instanceof Integer) return (Integer) raw;
+        if (raw instanceof Long && ((Long) raw).longValue() == ((Long) raw).intValue()) return ((Long) raw).intValue();
+        throw new IllegalArgumentException(name + " 必须是整数");
+    }
+
+    private enum AndroidGuestAction {
+        STATUS, START, STOP, PAUSE, RESUME, SCREEN, TAP, SWIPE, KEY, CREATE, SELECT, RENAME, REMOVE, FLOAT, INSTALL_RUNTIME, DOWNLOAD_ROM, DIAGNOSE, FILES
+    }
+
+    private enum AndroidVmosAction {
+        STATUS, CONNECT, DISCONNECT, SCREEN, TAP, SWIPE, KEY, FILES, FLOAT, DIAGNOSE, CAST_SETTINGS, DISPLAY_SETTINGS
+    }
+
+    private static JSONObject guestStatus(Context context, String backend) throws JSONException {
+        JSONObject value = "internal".equals(backend)
+                ? new JSONObject(AndroidGuestVm.status(context))
+                : new JSONObject(com.jdkshen.aijspro.vm.VmosGuestVm.status());
+        return value.put("overlayAllowed", android.provider.Settings.canDrawOverlays(context))
+                .put("floating", GuestFloatWindow.isShowing(backend));
+    }
+
+    private static JSONObject guestFloat(Context context, String backend, JSONObject args) throws JSONException {
+        boolean show = args.getBoolean("show");
+        AndroidGuestVm.Target expected = "internal".equals(backend) && (args.has("instanceId") || args.has("sessionId"))
+                ? guestTarget(context, args) : null;
+        if (show) {
+            if (!android.provider.Settings.canDrawOverlays(context)) {
+                throw new IllegalStateException("请先允许 AI.js Pro 显示悬浮窗");
+            }
+            GuestFloatWindow.show(context, backend, expected);
+        } else {
+            GuestFloatWindow.hide(backend, expected);
+        }
+        return guestStatus(context, backend);
+    }
+
+    private static Object androidVmosControl(Context context, JSONObject args) throws JSONException {
+        if (hasGuestBootOptions(args)) {
+            throw new IllegalArgumentException("内存和显示模式仅可用于启动内置虚拟机");
+        }
+        AndroidVmosAction action = AndroidVmosAction.valueOf(args.getString("action").toUpperCase(Locale.ROOT));
+        switch (action) {
+            case STATUS:
+                return guestStatus(context, "vmos");
+            case FLOAT:
+                return guestFloat(context, "vmos", args);
+            case DIAGNOSE:
+                return new JSONObject(com.jdkshen.aijspro.vm.GuestDiagnostics.probe(context, "vmos"));
+            case CAST_SETTINGS:
+            case DISPLAY_SETTINGS:
+                return new JSONObject(new GuestTransfer(context, "vmos").openSettings(args.getString("action")));
+            case FILES:
+                return new JSONObject(new GuestTransfer(context, "vmos").list(args.optString("directory", "")));
+            case CONNECT:
+                return new JSONObject(com.jdkshen.aijspro.vm.VmosGuestVm.connect(context, args.getInt("port")));
+            case DISCONNECT:
+                return new JSONObject(com.jdkshen.aijspro.vm.VmosGuestVm.disconnect());
+            case SCREEN:
+                return Base64.encodeToString(com.jdkshen.aijspro.vm.VmosGuestVm.screen(context), Base64.NO_WRAP);
+            case TAP:
+                com.jdkshen.aijspro.vm.VmosGuestVm.tap(context, args.getInt("x"), args.getInt("y"));
+                return true;
+            case SWIPE:
+                com.jdkshen.aijspro.vm.VmosGuestVm.swipe(context, args.getInt("x"), args.getInt("y"),
+                        args.getInt("endX"), args.getInt("endY"));
+                return true;
+            case KEY:
+                com.jdkshen.aijspro.vm.VmosGuestVm.key(context, args.getString("key"));
+                return true;
+            default:
+                throw new IllegalArgumentException("未知的 VMOS+ 操作");
+        }
+    }
+
+    private static AndroidGuestVm.Target guestTarget(Context context, JSONObject args) throws JSONException {
+        return AndroidGuestVm.target(context, args.has("instanceId") ? args.getString("instanceId") : null,
+                args.has("sessionId") ? args.getString("sessionId") : null);
+    }
+
+    private static Object androidGuestVmControl(Context context, JSONObject args) throws JSONException {
+        String setting = args.optString("action");
+        if ("guest_apps".equals(setting) || "guest_phone".equals(setting)) {
+            AndroidGuestVm.Target pin = new AndroidGuestVm.Target(
+                    args.getString("instanceId"), args.getString("sessionId"));
+            return AndroidGuestVm.guestSettings(context, setting, pin, args.getString("op"),
+                    args.optString("packageName"));
+        }
+        if ("guest_admin".equals(args.optString("action"))) {
+            AndroidGuestVm.Target pin = new AndroidGuestVm.Target(
+                    args.getString("instanceId"), args.getString("sessionId"));
+            return AndroidGuestVm.guestAdmin(context, pin, args.getString("op"));
+        }
+        AndroidGuestAction action = AndroidGuestAction.valueOf(args.getString("action").toUpperCase(Locale.ROOT));
+        if (args.has("virtualCpus")) throw new IllegalArgumentException("轻量运行时由系统调度 CPU");
+        if (hasGuestBootOptions(args) && action != AndroidGuestAction.START) {
+            throw new IllegalArgumentException("内存和显示模式仅可用于启动内置虚拟机");
+        }
+        switch (action) {
+            case STATUS:
+                return guestStatus(context, "internal");
+            case FILES: {
+                if (args.has("directory")) throw new IllegalArgumentException("轻量客体只支持固定的共享目录");
+                AndroidGuestVm.Target pin = new AndroidGuestVm.Target(
+                        args.getString("instanceId"), args.getString("sessionId"));
+                Integer offset = guestInteger(args, "offset"), limit = guestInteger(args, "limit");
+                return new JSONObject(new LiteGuestFiles(context, pin).list(offset == null ? 0 : offset, limit == null ? 80 : limit));
+            }
+            case FLOAT:
+                return guestFloat(context, "internal", args);
+            case DIAGNOSE:
+                return new JSONObject(AndroidGuestVm.diagnostics(context));
+            case INSTALL_RUNTIME:
+            case DOWNLOAD_ROM:
+                return new JSONObject(AndroidGuestVm.download(context, args.getString("action")));
+            case CREATE:
+            case SELECT:
+            case RENAME:
+            case REMOVE:
+                return new JSONObject(AndroidGuestVm.profile(context, args.getString("action"),
+                        args.optString("id", ""), args.optString("name", ""),
+                        args.has("localeMode") ? args.getString("localeMode") : null));
+            case START:
+                return new JSONObject(AndroidGuestVm.startGuest(context,
+                        guestInteger(args, "memoryMiB"), args.has("resolution") ? args.getString("resolution") : null,
+                        args.has("instanceId") ? args.getString("instanceId") : null,
+                        args.has("graphics") ? args.getString("graphics") : null));
+            case STOP:
+            case PAUSE:
+            case RESUME:
+                if (action != AndroidGuestAction.STOP && !args.has("instanceId")) {
+                    throw new IllegalArgumentException("暂停或继续需要指定实例");
+                }
+                return new JSONObject(AndroidGuestVm.session(context, args.getString("action"), guestTarget(context, args)));
+            case SCREEN:
+                if (args.optBoolean("preview")) {
+                    Object raw = args.get("sinceSeq");
+                    if (!(raw instanceof Long || raw instanceof Integer))
+                        throw new IllegalArgumentException("sinceSeq 必须是整数");
+                    AndroidGuestVm.Target target = new AndroidGuestVm.Target(
+                            args.getString("instanceId"), args.getString("sessionId"));
+                    AndroidGuestVm.Preview preview = AndroidGuestVm.preview(context, target, ((Number) raw).longValue(), args.optBoolean("fast"));
+                    JSONObject result = new JSONObject().put("frameSeq", preview.getFrameSeq())
+                            .put("unchanged", preview.getPng() == null && preview.getJpeg() == null);
+                    if (preview.getJpeg() != null)
+                        result.put("jpeg", Base64.encodeToString(preview.getJpeg(), Base64.NO_WRAP));
+                    if (preview.getPng() != null)
+                        result.put("png", Base64.encodeToString(preview.getPng(), Base64.NO_WRAP));
+                    return result;
+                }
+                byte[] png = AndroidGuestVm.screen(context, guestTarget(context, args));
+                return Base64.encodeToString(png, Base64.NO_WRAP);
+            case TAP:
+                AndroidGuestVm.tap(context, args.getInt("x"), args.getInt("y"), guestTarget(context, args));
+                return null;
+            case SWIPE:
+                AndroidGuestVm.swipe(context, args.getInt("x"), args.getInt("y"),
+                        args.getInt("endX"), args.getInt("endY"), guestTarget(context, args));
+                return null;
+            case KEY:
+                AndroidGuestVm.key(context, args.getString("key"), guestTarget(context, args));
+                return null;
+            default:
+                throw new IllegalArgumentException("未知的 Android 虚拟机操作");
         }
     }
 
@@ -865,9 +1108,24 @@ final class PocBridge {
     }
 
     private static JSONObject scriptsRoot(Activity activity, JSONObject args) throws Exception {
+        if (args.has("browse")) {
+            if (args.has("path") || !(args.get("browse") instanceof String))
+                throw new IOException("浏览目录不能同时修改脚本路径");
+            File storage = Environment.getExternalStorageDirectory().getCanonicalFile();
+            ScriptDirectory.Listing listing = ScriptDirectory.browse(args.getString("browse"), storage,
+                    new File(Pref.getScriptDirPath()), SampleFiles.sampleRoot(activity),
+                    args.optBoolean("showHidden"), args.has("newFolder") ? args.getString("newFolder") : null,
+                    MAX_ENTRIES);
+            return new JSONObject().put("path", listing.directory.getPath()).put("saved", false)
+                    .put("base", listing.base.getPath()).put("storage", storage.getPath())
+                    .put("writable", listing.directory.canWrite()).put("truncated", listing.truncated)
+                    .put("folders", new JSONArray(listing.folders));
+        }
         if (args.has("path")) {
             if (!(args.get("path") instanceof String)) throw new IOException("脚本目录必须是文字路径");
-            File directory = com.jdkshen.aijspro.storage.file.ScriptDirectory.prepare(args.getString("path"),
+            if (args.has("expectedRoot") && !new File(Pref.getScriptDirPath()).getCanonicalPath()
+                    .equals(args.getString("expectedRoot"))) throw new IOException("脚本目录已更改，请重新选择");
+            File directory = ScriptDirectory.prepare(args.getString("path"),
                     android.os.Environment.getExternalStorageDirectory(), SampleFiles.sampleRoot(activity));
             Pref.setScriptDirPath(directory.getPath());
         }

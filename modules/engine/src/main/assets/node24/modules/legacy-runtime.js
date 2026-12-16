@@ -233,16 +233,122 @@
   appModule.launchApp = launchApp;
   appModule.intent = makeIntent;
   appModule.makeIntent = makeIntent;
-  // task-54：脚本侧广播接收。Node24 宿主的 app op 目前没有「注册接收器 + 回调通道」这一路，
-  // 所以这里显式给出可辨识错误（typeof 仍是 function，调用时明确说清缺什么），不伪装成可用。
-  appModule.registerBroadcastReceiver = function () {
-    throw apiError('app.registerBroadcastReceiver 在 nodejs 引擎暂不可用：Node24 宿主缺少 kind:"app" action:"registerBroadcastReceiver" 与回调回传通道；rhino/quickjs 已支持');
+  var subscribe = appModule.registerBroadcastReceiver, unsubscribe = appModule.unregisterBroadcastReceiver;
+  var sendBroadcast = appModule.sendBroadcast, receivers = new Map();
+  appModule.registerBroadcastReceiver = function (filter, listener) {
+    if (listener != null && typeof listener !== 'function') throw new TypeError('广播回调需要函数');
+    if (typeof filter === 'string' || Array.isArray(filter)) {
+      var actions = [].concat(filter);
+      if (!actions.length || actions.some(function (a) { return typeof a !== 'string' || !a; }))
+        throw new TypeError('广播 action 不能为空');
+      filter = new (javaClass('android.content.IntentFilter'))();
+      actions.forEach(function (action) { filter.addAction(action); });
+    }
+    var receiver = new nativeEvents.EventEmitter();
+    var token = subscribe(filter);
+    var hold = autojs.keepRunning();
+    var detach = globalThis.__autojsOn(token, function (value) {
+      if (receivers.has(receiver)) receiver.emit('receive', globalThis.__ajsRawValue(value));
+    });
+    if (listener) receiver.on('receive', listener);
+    receiver.unregister = function () { return appModule.unregisterBroadcastReceiver(receiver); };
+    receivers.set(receiver, { token: token, hold: hold, detach: detach });
+    return receiver;
   };
-  appModule.unregisterBroadcastReceiver = function () {
-    throw apiError('app.unregisterBroadcastReceiver 在 nodejs 引擎暂不可用（rhino/quickjs 已支持）');
+  appModule.unregisterBroadcastReceiver = function (receiver) {
+    var info = receivers.get(receiver);
+    if (!info || !unsubscribe(info.token)) return false;
+    receivers.delete(receiver);
+    info.detach();
+    autojs.cancelKeepRunning(info.hold);
+    return true;
   };
   appModule.unregisterAllBroadcastReceivers = function () {
-    throw apiError('app.unregisterAllBroadcastReceivers 在 nodejs 引擎暂不可用（rhino/quickjs 已支持）');
+    Array.from(receivers.keys()).forEach(appModule.unregisterBroadcastReceiver);
+  };
+  function asIntent(value) {
+    return value && typeof value.getAction === 'function' ? value : makeIntent(value);
+  }
+  appModule.sendBroadcast = function (value) {
+    return sendBroadcast(typeof value === 'string' ? value : asIntent(value));
+  };
+  appModule.startService = function (value) { return androidContext().startService(asIntent(value)); };
+  var launchActivity = appModule.startActivity;
+  appModule.startActivity = function (value) {
+    if (typeof value === 'string') return launchActivity(value);
+    var intent = asIntent(value);
+    intent.addFlags(0x10000000);
+    return androidContext().startActivity(intent);
+  };
+  appModule.intentToShell = function (options) {
+    var args = [];
+    function quote(value) { return "'" + String(value).replace(/'/g, "'\\''") + "'"; }
+    function field(flag, value) { if (value != null) args.push(flag, quote(value)); }
+    if (options.packageName && options.className) field('-n', options.packageName + '/' + options.className);
+    else field('-p', options.packageName);
+    if (options.action) field('-a', options.action.includes('.') ? options.action : 'android.intent.action.' + options.action);
+    field('-d', options.data);
+    field('-t', options.type);
+    if (options.flags != null) field('-f', Number.isInteger(options.flags) ? options.flags : makeIntent({ flags: options.flags }).getFlags());
+    [].concat(options.category || []).forEach(function (category) { field('-c', category); });
+    Object.keys(options.extras || {}).forEach(function (key) {
+      var value = options.extras[key];
+      var type = typeof value === 'string' ? 's' : typeof value === 'boolean' ? 'z'
+        : Number.isSafeInteger(value) ? ((value | 0) === value ? 'i' : 'l') : Number.isFinite(value) ? 'f' : null;
+      if (!type) throw new TypeError('不支持的 Intent extra: ' + key);
+      args.push('--e' + type, quote(key), quote(value));
+    });
+    return args.join(' ');
+  };
+  appModule.parseUri = parseUri;
+  Object.defineProperty(appModule, 'packageName', { enumerable: true, get: currentPackageName });
+  appModule.uninstall = function (pkg) { return appUtils().uninstall(String(pkg)); };
+  appModule.openAppSettings = function (pkg) { return appUtils().openAppSetting(String(pkg || currentPackageName())); };
+  function filePath(path) {
+    var base = globalThis.__ajsScriptFile ? pathModule.dirname(globalThis.__ajsScriptFile) : globalThis.__ajsProjectDir;
+    return pathModule.resolve(base || process.cwd(), String(path).startsWith('file://') ? require('node:url').fileURLToPath(path) : path);
+  }
+  appModule.editFile = function (path) {
+    return new (javaClass('com.stardust.autojs.runtime.api.AppUtils'))(androidContext(), currentPackageName() + '.fileprovider').editFile(filePath(path));
+  };
+  appModule.getUriForFile = function (path) {
+    var file = new (javaClass('java.io.File'))(filePath(path));
+    return javaClass('androidx.core.content.FileProvider').getUriForFile(androidContext(), currentPackageName() + '.fileprovider', file);
+  };
+  function pmFlags(options, flags) {
+    if (typeof options === 'number') return options;
+    ['get', 'match'].forEach(function (prefix) {
+      if (!options || !options[prefix]) return;
+      if (!Array.isArray(options[prefix])) throw new TypeError(prefix + ' 需要数组');
+      options[prefix].forEach(function (name) {
+        var key = (prefix + '_' + name).toUpperCase();
+        var value = javaClass('android.content.pm.PackageManager')[key];
+        if (!Number.isInteger(value)) throw new TypeError('未知 PackageManager 常量 ' + key);
+        flags |= value;
+      });
+    });
+    return flags;
+  }
+  function asList(list) {
+    if (Array.isArray(list)) return list;
+    var result = [], count = list.size();
+    for (var i = 0; i < count; ++i) result.push(list.get(i));
+    return result;
+  }
+  appModule.getInstalledApps = function (opts) { return asList(appUtils().getInstalledApplicationList(pmFlags(opts, 128))); };
+  appModule.getInstalledPackages = function (opts) { return asList(appUtils().getInstalledPackageList(pmFlags(opts, 0))); };
+  appModule.getApkInfo = function (path, opts) {
+    return androidContext().getPackageManager().getPackageArchiveInfo(filePath(path), pmFlags(opts, 0));
+  };
+  appModule.sendEmail = function (options) {
+    var fields = ['cc', 'bcc', 'subject', 'text'].filter(function (key) { return options[key] != null; });
+    var query = fields.map(function (key) {
+      return (key === 'text' ? 'body' : key) + '=' + encodeURIComponent(String(options[key]));
+    }).join('&');
+    var intent = makeIntent({ action: 'android.intent.action.SENDTO',
+      data: 'mailto:' + encodeURIComponent(String(options.email || '')) + (query ? '?' + query : '') });
+    intent.addFlags(0x10000000);
+    return androidContext().startActivity(intent);
   };
   globalThis.app = appModule;
   globalThis.$app = appModule;

@@ -67,10 +67,10 @@ void correctness() {
                 rng() % 19, iteration % 2 != 0);
         for (int y = 0; y < f.height; ++y) for (int x = 0; x < f.width; ++x) f.set(x, y, rng());
         int x = rng() % f.width, y = rng() % f.height;
-        Query q{rng(), {}, iteration % 7 == 0 ? 255 : iteration % 7 == 1 ? 0 : int(rng() % 256),
+        Query q{static_cast<uint32_t>(rng()), {}, iteration % 7 == 0 ? 255 : iteration % 7 == 1 ? 0 : int(rng() % 256),
                 x, y, 1 + int(rng() % (f.width - x)), 1 + int(rng() % (f.height - y)), 1 + int(rng() % 100)};
         for (int p = 0, count = rng() % 12; p < count; ++p)
-            q.offsets.push_back({int(rng() % 31) - 15, int(rng() % 31) - 15, rng()});
+            q.offsets.push_back({int(rng() % 31) - 15, int(rng() % 31) - 15, static_cast<uint32_t>(rng())});
         if (iteration % 23 == 0) q.offsets.push_back({std::numeric_limits<int>::min(), 0, 0});
         if (iteration % 29 == 0) q.offsets.push_back({0, std::numeric_limits<int>::max(), 0});
         equal(f, q, "fuzz " + std::to_string(iteration));
@@ -96,6 +96,69 @@ void correctness() {
     equal(rotated, {0xff112233, {{0, -1, 0xffaabbcc}}, 0, 0, 0, rotated.width, rotated.height, 20000}, "90-degree frame");
     std::cout << "correctness: 3000 seeded frames + ROI/alpha/stride/rotation/extreme-offset cases PASS\n";
 }
+void premultipliedCorrectness() {
+    std::vector<uint8_t> straight(256 * 256);
+    for (int alpha = 1; alpha <= 255; ++alpha) {
+        for (int value = 0; value <= alpha; ++value) {
+            straight[alpha * 256 + value] = (value * 255 + alpha / 2) / alpha;
+        }
+    }
+    Frame raw(97, 83, 4, 13), decoded(97, 83, 4, 13);
+    auto setPremultiplied = [&](int x, int y, uint32_t color) {
+        raw.set(x, y, color);
+        const auto* bytes = raw.pixel(x, y);
+        const auto* lookup = straight.data() + bytes[3] * 256;
+        decoded.set(x, y, (uint32_t(lookup[bytes[0]]) << 16)
+                            | (uint32_t(lookup[bytes[1]]) << 8) | lookup[bytes[2]]);
+    };
+    for (int y = 0; y < raw.height; ++y) {
+        for (int x = 0; x < raw.width; ++x) {
+            setPremultiplied(x, y, x < 32 || x >= 64 ? 0xff102030 : 0x80102030);
+        }
+    }
+    setPremultiplied(35, 1, 0x800d2244);
+    setPremultiplied(33, 81, 0x800d2244);
+    setPremultiplied(96, 82, 0x00000000);
+
+    auto scan = [&](const Query& q) {
+        std::vector<int> out;
+        bool valid = aijs_color::scan<true>(raw.data(), raw.width, raw.height, raw.stride, 4, 0, 2,
+            q.color, q.offsets, q.threshold, q.x, q.y, q.width, q.height, [&](int x, int y) {
+                out.push_back(x); out.push_back(y); return out.size() / 2 < size_t(q.max);
+            }, straight.data());
+        return std::make_pair(valid, out);
+    };
+    auto compare = [&](const Query& q) {
+        const auto [valid, out] = scan(q);
+        if (!valid || out != reference(decoded, q)) {
+            throw std::runtime_error("premultiplied scan mismatch");
+        }
+    };
+
+    // Opaque SIMD lanes, mixed blocks, row padding, and scalar tails.
+    compare({0xff102030, {}, 0, 0, 0, 97, 83, 10000});
+    compare({0xff204060, {}, 1, 3, 1, 94, 82, 10000});
+    compare({0, {}, 0, 64, 75, 33, 8, 1});
+    // Positive and negative offsets crossing the ROI and alpha boundaries.
+    compare({0xff102030, {{5, 0, 0x1a4487}}, 0, 0, 0, 90, 83, 10000});
+    compare({0xff1a4487, {{-4, 0, 0xff102030}}, 0, 32, 1, 5, 1, 10000});
+    compare({0xff1a4487, {}, 0, 0, 0, 97, 83, 1});
+
+    raw.set(63, 32, 0x20500000);
+    if (scan({0xff010203, {}, 0, 0, 0, 97, 83, 10000}).first) {
+        throw std::runtime_error("invalid premultiplied anchor was not rejected");
+    }
+    if (scan({0xff204060, {{1, 0, 0xff000000}}, 0, 62, 32, 1, 1, 1}).first) {
+        throw std::runtime_error("invalid premultiplied offset was not rejected");
+    }
+    // A later invalid block cannot affect a result which has already been returned.
+    const auto [valid, out] = scan({0xff102030, {}, 0, 0, 0, 97, 83, 1});
+    if (!valid || out != std::vector<int>{0, 0}) {
+        throw std::runtime_error("early opaque result was lost");
+    }
+    std::cout << "premultiplied correctness: opaque/mixed ROI, offsets, tails and invalid bytes PASS\n";
+}
+
 volatile uint64_t checksum = 0;
 template<class Run> std::pair<double, double> timing(Run run) {
     for (int i = 0; i < 5; ++i) checksum += run().size();
@@ -128,4 +191,4 @@ void benchmark() {
     bench("pure-color-max-20000", dense, {0xffaabbcc, {},4,0,0,1280,720,20000});
     bench("small-roi-negative-offset", dense, {0xffaabbcc, {{-3,-1,0xffaabbcc}},0,100,100,60,50,20000});
 }
-int main() { correctness(); benchmark(); return 0; }
+int main() { correctness(); premultipliedCorrectness(); benchmark(); return 0; }

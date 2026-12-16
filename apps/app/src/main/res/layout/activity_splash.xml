@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- FusionIDE 启动页：深色品牌渐变 + 居中 Logo + 版本号。背景固定深色（品牌屏，不随主题切换）。 -->
+<!-- The window supplies the active app surface and SplashActivity applies the text palette. -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/splash_surface"
     android:layout_width="match_parent"
@@ -40,7 +40,7 @@
             android:layout_marginTop="20dp"
             android:letterSpacing="0.10"
             android:text="@string/app_name"
-            android:textColor="@color/splash_title"
+            android:textColor="@color/host_on_surface"
             android:textSize="34sp"
             android:textStyle="bold" />
 
@@ -51,7 +51,7 @@
             android:layout_marginTop="8dp"
             android:letterSpacing="0.06"
             android:text="@string/splash_tagline"
-            android:textColor="@color/splash_subtitle"
+            android:textColor="@color/host_on_surface"
             android:textSize="13sp" />
     </LinearLayout>
 
@@ -62,7 +62,7 @@
         android:layout_gravity="bottom|center_horizontal"
         android:layout_marginBottom="40dp"
         android:letterSpacing="0.08"
-        android:textColor="@color/splash_version_text"
+        android:textColor="@color/host_on_surface"
         android:textSize="12sp" />
 
 </FrameLayout>

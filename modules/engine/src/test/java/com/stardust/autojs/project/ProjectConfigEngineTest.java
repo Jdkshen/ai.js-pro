@@ -41,7 +41,29 @@ public class ProjectConfigEngineTest {
         ProjectConfig config = new Gson().fromJson("{\"type\":\"node\",\"engine\":\"quickjs\"}", ProjectConfig.class);
         assertEquals("quickjs", config.getEngine("main.js"));
         assertNull(new Gson().fromJson("{}", ProjectConfig.class).getEngine());
-    }    /**
+    }
+
+    @Test public void scriptOverrideUsesTheProjectRelativeEntryPath() {
+        ProjectConfig config = new Gson().fromJson(
+                "{\"main\":\"src/main.js\",\"engine\":\"quickjs\",\"scripts\":{"
+                        + "\"src/main.js\":{\"engine\":\"rhino\"},"
+                        + "\"notes.js\":{\"engine\":\"node\"}}}", ProjectConfig.class);
+        // The FW-01 lookup must use the original project-relative entry path (A2).
+        assertEquals("rhino", config.getEngine("src/main.js"));
+        assertEquals("node", config.getEngine("notes.js"));
+        assertEquals("quickjs", config.getEngine("src/notes.js"));
+        assertEquals("quickjs", config.getEngine("main.js"));
+        // A staged/absolute path is not a scripts key and must not match the relative override.
+        assertEquals("quickjs", config.getEngine("/private/staging/src/main.js"));
+    }
+
+    @Test public void blankScriptOverrideFallsBackToTheProjectEngine() {
+        ProjectConfig config = new Gson().fromJson(
+                "{\"engine\":\"quickjs\",\"scripts\":{\"src/main.js\":{\"engine\":\"  \"}}}",
+                ProjectConfig.class);
+        assertEquals("quickjs", config.getEngine("src/main.js"));
+    }
+    /**
      * 打包版日志桥开关（project.json -> launchConfig.logBridge）。
      * 默认必须是 false：没写这个字段的老工程/老产物绝不打开调试端口。
      */

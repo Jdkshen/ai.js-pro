@@ -64,6 +64,9 @@ struct EngineState {
     NativeFrameStore frames;
     std::mutex timersMutex;
     std::condition_variable timersCv;
+    // Guarded by timersMutex. A wakeup must survive the gap between draining the
+    // Java queue and starting the condition-variable wait.
+    bool hostTasksReady = false;
     std::unordered_map<int64_t, std::shared_ptr<TimerEntry>> timers;
     std::atomic<int64_t> nextTimerId{1};
 };
@@ -267,10 +270,11 @@ bool dispatchDueTimers(JSContext *context, EngineState *state, std::string *erro
     return true;
 }
 
-// Blocks until at least one timer is due or the engine is interrupted.
+// A posted host callback is work in its own right. Do not wait until the next
+// JS timer (which could itself unregister the callback) to dispatch it.
 void waitForNextTimer(EngineState *state) {
     std::unique_lock<std::mutex> lock(state->timersMutex);
-    while (!state->interrupted.load(std::memory_order_relaxed)) {
+    while (!state->hostTasksReady && !state->interrupted.load(std::memory_order_relaxed)) {
         const int64_t now = nowMillis();
         int64_t next = std::numeric_limits<int64_t>::max();
         for (const auto &entry : state->timers) {
@@ -284,8 +288,7 @@ void waitForNextTimer(EngineState *state) {
         if (next <= 0) {
             return;
         }
-        const int64_t slice = std::min<int64_t>(next, 25);
-        state->timersCv.wait_for(lock, std::chrono::milliseconds(slice));
+        state->timersCv.wait_for(lock, std::chrono::milliseconds(next));
     }
 }
 
@@ -559,7 +562,12 @@ void pumpJavaJsTasks(const std::shared_ptr<EngineState> &state, JSContext *conte
         env->ExceptionClear();
         return;
     }
-    for (int processed = 0; processed < 64; ++processed) {
+    {
+        std::lock_guard<std::mutex> lock(state->timersMutex);
+        state->hostTasksReady = false;
+    }
+    int processed = 0;
+    for (; processed < 64; ++processed) {
         if (state->exitRequested.load(std::memory_order_relaxed)
                 || state->interrupted.load(std::memory_order_relaxed)) break;
         if (env->CallIntMethod(state->host, countMethod) <= 0) {
@@ -608,6 +616,11 @@ void pumpJavaJsTasks(const std::shared_ptr<EngineState> &state, JSContext *conte
         JSContext *pendingContext = nullptr;
         while (JS_ExecutePendingJob(state->runtime, &pendingContext) > 0) {
         }
+    }
+    // Keep timer fairness under load, but never sleep on a partially drained queue.
+    if (processed == 64) {
+        std::lock_guard<std::mutex> lock(state->timersMutex);
+        state->hostTasksReady = true;
     }
 }
 
@@ -11859,12 +11872,32 @@ Java_com_stardust_autojs_engine_QuickJsNativeBridge_invokeJsCallback(
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_stardust_autojs_engine_QuickJsNativeBridge_notifyHostTask(
+        JNIEnv *, jclass, jlong handle) {
+    const auto state = findEngine(handle);
+    if (state == nullptr) return;
+    {
+        std::lock_guard<std::mutex> lock(state->timersMutex);
+        if (state->hostTasksReady) return;
+        state->hostTasksReady = true;
+    }
+    state->timersCv.notify_one();
+}
+
+static void interruptAndWake(EngineState *state) {
+    {
+        std::lock_guard<std::mutex> lock(state->timersMutex);
+        state->interrupted.store(true, std::memory_order_relaxed);
+    }
+    state->timersCv.notify_all();
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_stardust_autojs_engine_QuickJsNativeBridge_requestInterrupt(
         JNIEnv *, jclass, jlong handle) {
     const auto state = findEngine(handle);
     if (state != nullptr) {
-        state->interrupted.store(true, std::memory_order_relaxed);
-        state->timersCv.notify_all();
+        interruptAndWake(state.get());
     }
 }
 
@@ -11882,8 +11915,7 @@ Java_com_stardust_autojs_engine_QuickJsNativeBridge_destroy(
         state->closing.store(true, std::memory_order_release);
         gEngines.erase(it);
     }
-    state->interrupted.store(true, std::memory_order_relaxed);
-    state->timersCv.notify_all();
+    interruptAndWake(state.get());
     // The final in-flight JNI owner invokes releaseEngineState. This call is bounded
     // even when JS is currently waiting for an Android UI/Binder operation.
 }

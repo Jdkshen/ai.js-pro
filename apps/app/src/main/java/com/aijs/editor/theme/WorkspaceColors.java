@@ -1,27 +1,36 @@
 package com.aijs.editor.theme;
 
-/** Shared AI/AJ workspace colors. Keep the mirrored source byte-identical. */
+/** Native workspace roles, checked against flutter-ui/lib/workspace_palette.dart. */
 public final class WorkspaceColors {
     public static final float DISABLED_ALPHA = 0.38f;
-    public static final int TAB_INDICATOR = 0xFF73D89A;
+    public static final int LIGHT_CANVAS = 0xFFF3F4F9;
+    public static final int DARK_CANVAS = 0xFF101117;
     private static final WorkspaceColors LIGHT = new WorkspaceColors(false);
     private static final WorkspaceColors DARK = new WorkspaceColors(true);
 
+    public final int canvas, accent, onAccent, divider, outline, field, error;
     public final int background, drawer, toolbar, tabs, selectedTool;
     public final int primary, secondary, icons, popup, status, navigation, scrim;
 
     private WorkspaceColors(boolean dark) {
-        background = dark ? 0xFF1E1E1E : 0xFFFFFFFF;
-        drawer = dark ? 0xFF1F2123 : 0xFFFFFFFF;
-        toolbar = dark ? 0xFF181A1A : 0xFFF8F8F8;
-        tabs = dark ? 0xFF1E1E1E : 0xFFF5F5F5;
-        selectedTool = dark ? 0xFF303232 : 0xFFE0E0E0;
-        primary = dark ? 0xFFF1F3F4 : 0xFF212121;
-        secondary = dark ? 0xFFA6ABAF : 0xFF757575;
-        icons = dark ? 0xFFDDE1E4 : 0xFF616161;
-        popup = dark ? 0xFF333537 : 0xFFFFFFFF;
-        status = dark ? 0xFF090C12 : 0xFFE0E0E0;
-        navigation = dark ? 0xFF090C12 : 0xFFF5F5F5;
+        canvas = dark ? DARK_CANVAS : LIGHT_CANVAS;
+        accent = dark ? 0xFFB4A8FF : 0xFF5949C3;
+        onAccent = dark ? 0xFF241B51 : 0xFFFFFFFF;
+        divider = dark ? 0xFF2B2D38 : 0xFFE9EAF0;
+        outline = dark ? 0xFF2D2F3D : 0xFFE5E6EF;
+        field = dark ? 0xFF222431 : 0xFFF5F5FA;
+        error = dark ? 0xFFFFAEB3 : 0xFFA1273E;
+        drawer = dark ? 0xFF1B1D28 : 0xFFFDFDFF;
+        popup = dark ? 0xFF191B24 : 0xFFFFFFFF;
+        background = popup;
+        toolbar = drawer;
+        tabs = canvas;
+        selectedTool = dark ? 0xFF24223B : 0xFFF3F2FD;
+        primary = dark ? 0xFFF4F4FC : 0xFF1C1E2A;
+        secondary = dark ? 0xFFBAC0D0 : 0xFF505365;
+        icons = secondary;
+        status = canvas;
+        navigation = canvas;
         scrim = dark ? 0x78000000 : 0x33000000;
     }
 

@@ -51,6 +51,17 @@ class InrtWorkManagerModule {
 
     // ---- task-162：广播 Intent 任务 ----
 
+    fun queryTimedTasks() = getAllTasks()
+    fun queryIntentTasks() = getAllIntentTasks()
+
+    fun addIntentTask(options: Any?): InrtIntentTask {
+        val kind = optString(options, "type")
+        require(kind == null || kind == "broadcast" || kind == "broadcast_intent_task") {
+            "独立 APK 不支持此意图任务类型 $kind"
+        }
+        return addBroadcastIntentTask(options)
+    }
+
     fun addBroadcastIntentTask(options: Any?): InrtIntentTask {
         val path = requirePath(options)
         val action = requireString(options, "action", "action 不能为空，示例：android.intent.action.BATTERY_CHANGED")
@@ -61,7 +72,6 @@ class InrtWorkManagerModule {
         return task
     }
 
-    fun addIntentTask(options: Any?): InrtIntentTask = addBroadcastIntentTask(options)
 
     fun addActivityIntentTask(options: Any?): InrtIntentTask {
         throw IllegalArgumentException("addActivityIntentTask 需要无障碍活动监听，inrt 打包运行时暂不支持；请用 addBroadcastIntentTask")

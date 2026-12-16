@@ -130,7 +130,7 @@ export function verifyComponentZip(buffer, options = {}) {
     // ---- 1) zip 可读（读的时候就顺带校验长度与 CRC，见 readZip 注释）
     let zip;
     try {
-        zip = readZip(buffer);
+        zip = readZip(buffer, { checkLocalNames: true });
     } catch (error) {
         const detail = error instanceof ComponentFormatError
             ? error.code + " " + error.message
@@ -190,9 +190,10 @@ export function verifyComponentZip(buffer, options = {}) {
         normalized = validateManifest(manifest, options.safeNamePattern ? { safeNamePattern: options.safeNamePattern } : {});
         result.normalized = normalized;
         push("manifest-rules", "清单符合 v1 规则（镜像 ComponentManifest）", "pass",
-            "id=" + normalized.id + " version=" + normalized.version + " entry=" + normalized.entryClass
+            "id=" + normalized.id + " version=" + normalized.version
+            + (normalized.resource ? " resource=" + normalized.resource : " entry=" + normalized.entryClass
             + "#" + (normalized.method || "<未声明 method>") + " native.load=" + normalized.nativeLoad
-            + " abi=" + (normalized.nativeAbi || "<empty>") + " libraries=" + JSON.stringify(normalized.libraries));
+            + " abi=" + (normalized.nativeAbi || "<empty>") + " libraries=" + JSON.stringify(normalized.libraries)));
     } catch (error) {
         const code = error instanceof ComponentFormatError ? error.code : "MANIFEST_INVALID";
         push("manifest-rules", "清单符合 v1 规则（镜像 ComponentManifest）", "fail",
@@ -230,6 +231,23 @@ export function verifyComponentZip(buffer, options = {}) {
         } else {
             push("archive-name", "包文件名形如 <id>-component-<version>.zip", "pass", options.archiveName);
         }
+    }
+
+    // A resource archive has exactly one nonempty payload beside the manifest.
+    // Check the entry count as well as the map so duplicate names cannot pass.
+    if (normalized.resource) {
+        const payload = byName.get(normalized.resource);
+        const singleFile = zip.entries.length === 2 && payload && payload.size > 0;
+        const matches = singleFile && sha256Hex(payload.data) === manifest.files[normalized.resource].toLowerCase();
+        push("files-sha256", "唯一资源与清单 SHA-256 一致", matches ? "pass" : "fail",
+            !singleFile ? "只允许 component.json 和非空的 " + normalized.resource
+                : normalized.resource + (matches ? " 校验通过" : " SHA-256 不符"));
+        if (singleFile && normalized.id === "apk-template") {
+            const probe = probeZipMagic(payload.data);
+            push("template-zip", "轻量模板 ZIP 格式", probe.ok ? "pass" : "fail", probe.detail);
+        }
+        result.ok = checks.every((check) => check.level !== "fail");
+        return result;
     }
 
     // ---- 8) entry.dex

@@ -278,8 +278,8 @@ object NativeApkCompiler {
         require(gradleUserHome.isDirectory || gradleUserHome.mkdirs() || gradleUserHome.isDirectory) {
             "无法创建 Gradle 用户目录：$gradleUserHome"
         }
-        val task = config.getProperty("aijs.gradle.task", "assembleDebug")
-        require(Regex("[:A-Za-z_0-9]+").matches(task)) { "Gradle 编译任务名称无效" }
+        val task = config.getProperty("aijs.gradle.task", "assembleDebug").trim()
+        require(Regex(":?(?:[A-Za-z_0-9.-]+:)*[A-Za-z_0-9-]+").matches(task)) { "Gradle 编译任务名称无效" }
         val env = toolchains.environmentFor(jdk, sdk, directDistribution, gradleUserHome).toMutableMap()
         val temp = File(work, "gradle-tmp").apply { require(isDirectory || mkdirs()) { "无法创建 Gradle 临时目录：$this" } }
         env["TMPDIR"] = temp.path
@@ -310,22 +310,83 @@ object NativeApkCompiler {
         }
         libraryPath(nativeLibraries, inherited["LD_LIBRARY_PATH"])?.let { env["LD_LIBRARY_PATH"] = it }
         if (config.getProperty("aijs.gradle.offline").equals("true", ignoreCase = true)) argv += "--offline"
+        val explicit = config.getProperty("aijs.gradle.apk")?.trim()?.takeIf(String::isNotEmpty)
+            ?.let { configuredFile(root, it) }
+        val report = File.createTempFile("apk-outputs-", ".jsonl", work)
+        val observer = File(work, "apk-outputs.init.gradle").apply { writeText(gradleOutputObserver) }
+        env["AIJS_APK_OUTPUT_REPORT"] = report.path
+        env["AIJS_APK_TASK"] = task
+        // A task execution listener must run on every invocation, including incremental builds.
+        argv += listOf("--init-script", observer.path, "-Dorg.gradle.configuration-cache=false")
         run(terminal, root, "Gradle $task", argv, env, log, 900)
-        val explicit = config.getProperty("aijs.gradle.apk")?.takeIf(String::isNotBlank)
-        if (explicit != null) {
-            val artifact = configuredFile(root, explicit)
-            require(artifact.isFile && artifact.extension.equals("apk", true)) {
-                "Gradle 未生成配置的 APK：$artifact"
+        return selectGradleApk(report, explicit)
+    }
+
+    // Use the actual task graph. A directory scan can return stale APKs from a different
+    // module or variant, and comparing timestamps rejects valid UP-TO-DATE builds.
+    internal val gradleOutputObserver = """
+        if (gradle.parent == null) {
+            def report = new File(System.getenv("AIJS_APK_OUTPUT_REPORT"))
+            def target = System.getenv("AIJS_APK_TASK")
+            def separator = target.lastIndexOf(':')
+            def requested = target.substring(separator + 1)
+            def module = separator < 0 ? null : target.substring(0, separator)
+            if (module != null && !module.startsWith(':')) module = ':' + module
+            gradle.taskGraph.afterTask { task, state ->
+                if (state.failure || state.noSource ||
+                    (state.skipped && !state.upToDate && state.skipMessage != "FROM-CACHE")) return
+                if (!task.name.startsWith("package") && task.name != requested) return
+                if (module != null && task.project.path != module) return
+                if (requested.startsWith("assemble") && task.name.startsWith("package")) {
+                    def variant = requested.substring("assemble".length())
+                    def packaged = task.name.substring("package".length())
+                    if (!packaged.startsWith(variant) && !packaged.endsWith(variant)) return
+                }
+                task.outputs.files.files.each { output ->
+                    if (output.isDirectory()) output = new File(output, "output-metadata.json")
+                    if (output.isFile() && (output.name == "output-metadata.json" || output.name.endsWith(".apk"))) {
+                        def entry = [task: task.name, path: output.absolutePath]
+                        synchronized (report) {
+                            report.append(groovy.json.JsonOutput.toJson(entry) + '\n', 'UTF-8')
+                        }
+                    }
+                }
             }
-            return artifact
         }
-        val apks = root.walkTopDown().maxDepth(8)
-            .onEnter { !Files.isSymbolicLink(it.toPath()) &&
-                it.name !in setOf(".gradle", ".git", "node_modules", "intermediates") }
-            .filter { it.isFile && !Files.isSymbolicLink(it.toPath()) && it.name.endsWith("-debug.apk") &&
-                it.invariantSeparatorsPath.contains("/build/outputs/apk/") }.take(2).toList()
-        return apks.singleOrNull() ?: throw IOException(
-            "Gradle 编译完成，但无法确定唯一 APK。请在 local.properties 设置 aijs.gradle.apk")
+    """.trimIndent()
+
+    internal fun selectGradleApk(report: File, explicit: File?): File {
+        val candidates = linkedSetOf<File>()
+        fun add(file: File) {
+            if (file.isFile && file.extension.equals("apk", true) && !Files.isSymbolicLink(file.toPath())) {
+                candidates.add(file.canonicalFile)
+            }
+        }
+        report.forEachLine { line ->
+            val row = JSONObject(line)
+            val output = File(row.getString("path"))
+            if (output.name != "output-metadata.json") {
+                add(output)
+                return@forEachLine
+            }
+            if (!output.isFile || Files.isSymbolicLink(output.toPath())) return@forEachLine
+            val metadata = JSONObject(output.readText())
+            if (metadata.optJSONObject("artifactType")?.optString("type") != "APK") return@forEachLine
+            val variant = metadata.getString("variantName")
+            if (!row.getString("task").equals("package$variant", ignoreCase = true)) return@forEachLine
+            val directory = requireNotNull(output.parentFile).canonicalFile
+            val files = metadata.getJSONArray("elements")
+            for (i in 0 until files.length()) {
+                val apk = File(directory, files.getJSONObject(i).getString("outputFile"))
+                if (apk.canonicalFile.toPath().startsWith(directory.toPath())) add(apk)
+            }
+        }
+        if (explicit != null) {
+            return candidates.firstOrNull { it == explicit.canonicalFile }
+                ?: throw IOException("配置的 APK 不在本次 Gradle 任务的输出中，请检查 aijs.gradle.task 和 aijs.gradle.apk：$explicit")
+        }
+        return candidates.singleOrNull() ?: throw IOException(
+            "本次 Gradle 任务有 ${candidates.size} 个 APK 输出，请检查任务并在 local.properties 设置 aijs.gradle.apk")
     }
 
     private fun libraryPath(prefix: List<String>, inherited: String?): String? =

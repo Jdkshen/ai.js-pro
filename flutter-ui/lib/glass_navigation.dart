@@ -6,6 +6,28 @@ import 'package:flutter/rendering.dart';
 import 'app_theme.dart';
 import 'glass.dart';
 
+// A route can be laid out behind a fully opaque transition. Its boundary has
+// a size then, but no OffsetLayer for toImage() until it is actually painted.
+class _TrackBoundary extends RepaintBoundary {
+  const _TrackBoundary({required super.key, required super.child});
+
+  @override
+  RenderRepaintBoundary createRenderObject(BuildContext context) => _TrackLayer();
+}
+
+class _TrackLayer extends RenderRepaintBoundary {
+  VoidCallback? afterPaint;
+  bool get hasLayer => layer != null;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    super.paint(context, offset);
+    final callback = afterPaint;
+    afterPaint = null;
+    callback?.call();
+  }
+}
+
 /// Relative drag, continuous paging, then nearest-page snapping.
 /// The lens refracts the track while vector icons stay sharp above it.
 class GlassNavigation extends StatefulWidget {
@@ -45,6 +67,17 @@ class _GlassNavigationState extends State<GlassNavigation> {
   bool capturing = false;
   bool captureQueued = false;
   bool captureScheduled = false;
+  bool _routeVisible = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // A covered route rebuilds for theme changes without painting its layers.
+    // In particular, toImage() would still return the previous theme's pixels.
+    _routeVisible = (ModalRoute.isCurrentOf(context) ?? true) &&
+        TickerMode.valuesOf(context).enabled;
+    if (_routeVisible) _scheduleMaterial();
+  }
 
   @override
   void initState() {
@@ -67,6 +100,7 @@ class _GlassNavigationState extends State<GlassNavigation> {
   }
 
   void _scheduleMaterial() {
+    if (!_routeVisible) return;
     if (!mounted || !GlassRefraction.enabled) {
       // Refraction can be switched on before the shader was ever attempted
       // (or after a reset); try once, never retry a failed attempt.
@@ -93,39 +127,50 @@ class _GlassNavigationState extends State<GlassNavigation> {
   }
 
   Future<void> captureMaterial() async {
-    if (!mounted || !GlassRefraction.enabled) return;
+    if (!mounted || !_routeVisible || !GlassRefraction.enabled) return;
     final RenderObject? object =
         materialKey.currentContext?.findRenderObject();
-    if (object is! RenderRepaintBoundary) return;
+    if (object is! _TrackLayer || !object.attached || !object.hasSize) return;
+    if (!object.hasLayer) {
+      object.afterPaint = _scheduleMaterial;
+      return;
+    }
     final signature = (Theme.of(context).brightness, object.size);
     if (signature == materialSignature) return;
     if (capturing) {
       captureQueued = true;
       return;
     }
-    materialSignature = signature;
     capturing = true;
     final ui.Image? image = await GlassRefraction.snapshot(object);
     capturing = false;
-    if (!mounted) return;
+    // Never publish pixels captured before a theme change or resize.
+    if (!mounted || !_routeVisible || !object.attached || !object.hasSize ||
+        signature != (Theme.of(context).brightness, object.size)) {
+      image?.dispose();
+      captureQueued = false;
+      if (mounted) _scheduleMaterial();
+      return;
+    }
     // 折射素材抓取失败会静默回落，设备上无从判断；留一条诊断。
     if (image == null) {
       debugPrint('GlassRefraction: 素材快照失败，回落原有外观'
           '（${GlassRefraction.state}${GlassRefraction.failure == null ? '' : ' / ${GlassRefraction.failure}'}）');
-      // 首帧时导航条可能还没绘制出 layer，toImage 会空断言。签名已记账，
-      // 不清掉就永远不会再抓 —— 折射会永久回落。清签名并安排有限次重试。
-      materialSignature = null;
+      // Only publish successful captures.
       if (materialRetries < 8) {
         materialRetries++;
         _scheduleMaterial();
       }
     } else {
       materialRetries = 0;
-      setState(() => material = image);
+      setState(() {
+        materialSignature = signature;
+        material = image;
+      });
     }
     if (captureQueued) {
       captureQueued = false;
-      await captureMaterial();
+      _scheduleMaterial();
     }
   }
 
@@ -172,11 +217,12 @@ class _GlassNavigationState extends State<GlassNavigation> {
         final theme = Theme.of(context);
         final bool dark = theme.brightness == Brightness.dark;
         final bool rtl = Directionality.of(context) == TextDirection.rtl;
-        if (materialSignature != (theme.brightness, Size(box.maxWidth, height))) {
+        final current = materialSignature == (theme.brightness, Size(box.maxWidth, height));
+        if (_routeVisible && !current) {
           _scheduleMaterial();
         }
         double page() => currentPage().clamp(0.0, widget.labels.length - 1.0);
-        final ui.Image? source = GlassRefraction.enabled ? material : null;
+        final ui.Image? source = GlassRefraction.enabled && current ? material : null;
         final ui.FragmentProgram? shader =
             GlassRefraction.enabled ? GlassRefraction.program : null;
         return MediaQuery(
@@ -221,7 +267,7 @@ class _GlassNavigationState extends State<GlassNavigation> {
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(radius),
                     child: Stack(fit: StackFit.expand, children: <Widget>[
-                      RepaintBoundary(
+                      _TrackBoundary(
                         key: materialKey,
                         child: ColoredBox(
                           color: GlassBackground.colourFor(dark),
@@ -322,8 +368,14 @@ class _GlassNavigationPainter extends CustomPainter {
       if (source != null && shader != null) {
         debugPrint('GlassRefraction: 镜片装配失败，回落原有外观');
       }
-      canvas.drawRRect(lens, Paint()..color = GlassStyle.panelColor(dark));
     }
+    // Keep the selected glyph legible even if the GPU returns a texture
+    // from the previous theme on the first frame after a route transition.
+    canvas.drawRRect(
+        lens,
+        Paint()
+          ..color = GlassStyle.panelColor(dark)
+              .withValues(alpha: refracted ? .86 : 1.0));
     final active = AppTheme.primaryFor(dark);
     canvas.drawRRect(lens, Paint()..color = active.withValues(alpha: .15));
     canvas.drawRRect(

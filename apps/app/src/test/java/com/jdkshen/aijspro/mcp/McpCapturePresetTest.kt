@@ -2,8 +2,10 @@ package com.jdkshen.aijspro.mcp
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /** `capture_screen` 三种预设：默认参数、显式覆盖、未知模式兜底。 */
 class McpCapturePresetTest {
@@ -118,8 +120,39 @@ class McpCapturePresetTest {
     }
 
     @Test
+    fun explicitSaveFormatWinsAndAutoUsesExtension() {
+        val target = File("screen.jpeg")
+        assertEquals("png", McpCapturePreset.fileFormat(target, "png", "jpg"))
+        assertEquals("raw", McpCapturePreset.fileFormat(target, "raw", "png"))
+        assertEquals("jpg", McpCapturePreset.fileFormat(target, "auto", "png"))
+        assertEquals("jpg", McpCapturePreset.fileFormat(target, null, null))
+        assertEquals("png", McpCapturePreset.fileFormat(target, null, "png"))
+        assertEquals("jpg", McpCapturePreset.fileFormat(File("a.png"), "jpeg", null))
+        assertEquals(null, McpCapturePreset.fileFormat(null, null, "png"))
+        assertThrows(McpToolArgException::class.java) { McpCapturePreset.fileFormat(null, "raw", null) }
+    }
+
+    @Test
+    fun geometryDescribesActualCropAndIndependentRoundedScales() {
+        val requested = McpCapturePreset.Region(900, 0, 1260, 199)
+        val crop = requested.clippedTo(1080, 1920)
+        val result = com.google.gson.JsonObject()
+        crop.addGeometry(result, 180, 199, requested)
+        assertEquals("[900,0][1080,199]", result.get("region").asString)
+        assertTrue(result.get("regionClamped").asBoolean)
+        assertEquals(1.0, result.get("scale").asDouble, 0.0)
+        crop.addGeometry(result, 90, 99, crop)
+        assertFalse(result.get("regionClamped").asBoolean)
+        assertEquals(0.5, result.get("scale").asDouble, 0.0)
+        assertEquals(0.5, result.get("scaleX").asDouble, 0.0)
+        assertEquals(99.0 / 199, result.get("scaleY").asDouble, 0.0)
+    }
+
+    @Test
     fun regionRejectsBadInput() {
-        val cases = listOf("[1,2,3]", "\"10,20,30,40\"", "{\"x\":10,\"y\":20}", "[300,20,110,220]")
+        val cases = listOf("[1,2,3]", "\"10,20,30,40\"", "{\"x\":10,\"y\":20}", "[300,20,110,220]",
+            "[0.5,1,2,3]", "[-2147483648,0,2147483647,1]", "[4294967296,0,5,10]",
+            """{"x":2147483647,"y":1,"width":2,"height":10}""")
         for (text in cases) {
             var failed = false
             try { McpCapturePreset.parseRegion(com.google.gson.JsonParser().parse(text)) } catch (error: IllegalArgumentException) { failed = true }

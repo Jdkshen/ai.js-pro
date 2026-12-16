@@ -22,6 +22,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.autojs.source.engine.android.Node24GeneratedClasses;
 import com.stardust.autojs.core.console.ScriptRunLog;
+import com.stardust.autojs.execution.ViewHostActivityOwner;
 import com.stardust.autojs.core.console.ConsoleImpl;
 import java.io.BufferedReader;
 import java.io.File;
@@ -106,6 +107,7 @@ public final class NodeUiLocalSession {
     private static volatile boolean backHandled;
     private NodeUiLocalSession() {}
     private static final class Pending {
+        final String hostedTicket = NodeHostedWindow.ticket();
         String owner;
         String javaClassOwner;
         final CountDownLatch ready = new CountDownLatch(1);
@@ -157,18 +159,19 @@ public final class NodeUiLocalSession {
             }
             Intent intent = new Intent().setClassName(context.getPackageName(),
                     "com.jdkshen.aijspro.engine.NodeUiLocalActivity$Slot" + suffix.substring(suffix.length() - 1));
-            // A service needs NEW_TASK, but MULTIPLE_TASK creates another app card on
-            // every run. Reuse the host task unless the script explicitly requests one.
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             intent.putExtra("projectDir", projectDir);
             intent.putExtra("layoutId", request.optInt("layoutId"));
             intent.putExtra("layoutXml", request.optString("layoutXml"));
             intent.putExtra("hostResourcesOnly", request.optBoolean("hostResourcesOnly", false));
             intent.putExtra("token", opening.token);
             intent.putExtra("javaClassOwner", request.optString("javaClassOwner"));
-            int flags = request.optInt("flags", 0);
-            if (flags != 0) intent.addFlags(flags);
-            context.startActivity(intent);
+            if (opening.hostedTicket != null) {
+                NodeHostedWindow.launchLocal(context, intent, opening.hostedTicket, opening.token);
+            } else {
+                // Only ordinary UI launches enter the Android task stack.
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | request.optInt("flags", 0));
+                context.startActivity(intent);
+            }
             if (!opening.ready.await(10, TimeUnit.SECONDS)) {
                 throw new IllegalStateException("Node 进程内 Activity 加载超时");
             }
@@ -189,10 +192,12 @@ public final class NodeUiLocalSession {
         synchronized (STATE) {
             Pending opening = pending;
             if (opening == null || opening.error != null || !opening.token.equals(token)) return false;
+            if (!NodeHostedWindow.attached(opening.hostedTicket, source, root)) return false;
             boolean recreated = opening.recreating || opening.recreated || opening.attached;
             if (activity != source) IMAGE_LOADER.reset();
             activity = source;
             content = root;
+            StudioLiveRoot.activity(source, root, "node", source.getIntent().getStringExtra("projectDir"));
             views = ids;
             backHandled = opening.backHandled;
             opening.attached = true;
@@ -216,6 +221,7 @@ public final class NodeUiLocalSession {
             opening.error = String.valueOf(failure);
             opening.ready.countDown();
             if (!opening.attached) return;
+            NodeHostedWindow.detached(activity, false);
             // 已经显示过的会话在重建时失败：新 Activity 不会再来 attach，
             // 必须补终态 destroy，否则 pending/isShowing/keep-alive 会永久保留。
             pending = null;
@@ -227,11 +233,13 @@ public final class NodeUiLocalSession {
         }
     }
     public static void destroyed(Activity source) {
+        StudioLiveRoot.release(source);
         synchronized (STATE) {
             if (activity != source) return;
             Pending opening = pending;
             boolean recreation = !source.isFinishing()
                     && (source.isChangingConfigurations() || (opening != null && opening.recreating));
+            NodeHostedWindow.detached(source, recreation);
             if (recreation && opening != null) {
                 // Activity 重建（显式 recreate 或旋转/字体/深色模式等系统 config change）：
                 // 保留 pending token、callbacks、console(isShowing/keep-alive)，不投终态 destroy。
@@ -275,6 +283,12 @@ public final class NodeUiLocalSession {
     }
     public static boolean isShowing() { return pending != null || activity != null; }
     public static Activity getActivity() { return activity; }
+    // closeOpening invalidates pending before it posts the physical window detach.
+    static boolean ownsHostedActivity(Activity owner, String ticket) {
+        Pending current = pending;
+        return current != null && owner != null && activity == owner
+                && ticket != null && ticket.equals(current.hostedTicket) && current.error == null;
+    }
     public static View getContentView() { return content; }
 
     /**
@@ -286,7 +300,17 @@ public final class NodeUiLocalSession {
      * layout_margin/layout_gravity 等属性。id 仍由 inflater 的 IdHandler 写入，并按 XML 中的名字
      * 走 Ids.parse（与 ui.js 的 binding fallback 同一张表）。
      */
+    public static Context defaultThemeContext() {
+        final Context[] result = new Context[1];
+        runOnMainAndWait(() -> result[0] = resolveInflateContext(null), 10_000L, "defaultThemeContext");
+        return result[0];
+    }
+
     public static View inflateXml(String xml, ViewGroup parent, boolean attachToParent) {
+        return inflateXml(null, xml, parent, attachToParent);
+    }
+
+    public static View inflateXml(Context explicitContext, String xml, ViewGroup parent, boolean attachToParent) {
         if (xml == null || xml.trim().isEmpty()) {
             throw new IllegalArgumentException("ui.inflate 需要非空 XML 字符串");
         }
@@ -295,7 +319,7 @@ public final class NodeUiLocalSession {
         }
         final View[] result = new View[1];
         runOnMainAndWait(() -> {
-            Context themed = resolveInflateContext(parent);
+            Context themed = explicitContext != null ? explicitContext : resolveInflateContext(parent);
             ClassLoader loader = resolveGeneratedClassLoader(themed);
             result[0] = NodeUiHost.inflateInlineLayout(themed, xml, loader, parent, attachToParent);
         }, 10_000L, "inflate");
@@ -462,7 +486,7 @@ public final class NodeUiLocalSession {
             intent.putExtra("layoutXml", expandedXml);
         }
         try {
-            current.recreate();
+            if (!ViewHostActivityOwner.recreateLocal(current)) current.recreate();
         } catch (Throwable error) {
             resetRecreating(opening);
             if (error instanceof RuntimeException) throw (RuntimeException) error;
@@ -818,7 +842,7 @@ public final class NodeUiLocalSession {
         }
     }
 
-    private static void runOnMainAndWait(final Runnable task, long timeoutMs, String label) {
+    static void runOnMainAndWait(final Runnable task, long timeoutMs, String label) {
         FutureTask<Void> future = new FutureTask<>(task, null);
         if (Looper.myLooper() == Looper.getMainLooper()) {
             task.run();
@@ -909,6 +933,7 @@ public final class NodeUiLocalSession {
             Runnable release = () -> {
                 // finish() alone leaves the old hierarchy attached until a later
                 // lifecycle transaction, so it can still lay out after cancellation.
+                NodeHostedWindow.detached(closing, false);
                 detachNativeAdapters(closingContent);
                 closing.setContentView(new android.widget.FrameLayout(closing));
                 if (!closing.isFinishing()) closing.finish();
@@ -937,6 +962,24 @@ public final class NodeUiLocalSession {
         }
         public boolean loadImageInto(ImageView view, String address) throws Exception {
             return current().loadImageInto(view, address);
+        }
+        public android.graphics.Bitmap loadImageBitmap(View view, String address) throws Exception {
+            return current().loadImageBitmap(view, address);
+        }
+        public android.graphics.drawable.Drawable loadImageDrawable(View view, String address) throws Exception {
+            return current().loadImageDrawable(view, address);
+        }
+        public boolean loadImageIntoBackground(View view, String address) throws Exception {
+            return current().loadImageIntoBackground(view, address);
+        }
+        public boolean cancel(View view) {
+            return current().cancel(view);
+        }
+        public void clearMemoryCache() {
+            current().clearMemoryCache();
+        }
+        public void clearDiskCache() {
+            current().clearDiskCache();
         }
     }
 }

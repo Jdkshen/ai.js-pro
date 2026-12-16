@@ -187,6 +187,13 @@ public final class Node24Images implements AutoCloseable {
     /** Phase E：Raw 截图像素 direct buffer 单槽复用（不计入 Bitmap 预算；close() 释放）。 */
     private final RawPixelBufferSlot mRawPixels = new RawPixelBufferSlot();
 
+    private android.content.Context mContext;
+
+    Node24Images(android.content.Context context) {
+        this();
+        mContext = context;
+    }
+
     public Node24Images() {
         this(DEFAULT_MAX_LIVE_IMAGES, DEFAULT_MAX_IMAGE_PIXELS, DEFAULT_MAX_TOTAL_PIXELS);
     }
@@ -763,6 +770,32 @@ public final class Node24Images implements AutoCloseable {
 
     private JSONObject read(String path) throws Exception {
         ensureOpen();
+        if (path.startsWith("asset://") || path.startsWith("content://")) {
+            if (mContext == null) throw new IOException("读取 Android 图片需要 Context");
+            boolean asset = path.startsWith("asset://");
+            String name = asset ? path.substring(8).replaceFirst("^/+", "") : path;
+            if (asset && (name.isEmpty() || name.contains("\\") || java.util.Arrays.asList(name.split("/")).contains("..")))
+                throw new IllegalArgumentException("无效的 asset 图片路径");
+            File tmp = File.createTempFile("node-image-", ".bin", mContext.getCacheDir());
+            try {
+                try (java.io.InputStream in = asset ? mContext.getAssets().open(name)
+                        : mContext.getContentResolver().openInputStream(android.net.Uri.parse(path));
+                     java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+                    if (in == null) throw new IOException("无法读取图片：" + path);
+                    byte[] block = new byte[32768];
+                    long size = 0;
+                    for (int count; (count = in.read(block)) != -1; ) {
+                        size += count;
+                        if (size > MAX_FILE_BYTES) throw new IOException("图片超过文件大小限制");
+                        out.write(block, 0, count);
+                    }
+                }
+                // Use the same dimension, pixel budget and ICC handling as a local file.
+                return read(tmp.getAbsolutePath());
+            } finally {
+                if (!tmp.delete()) Log.w(TAG, "Cannot delete temporary image");
+            }
+        }
         File file = safeFile(path);
         if (!file.isFile()) {
             throw new IOException("图片文件不存在：" + path);

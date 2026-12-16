@@ -10,6 +10,7 @@
 | UI 标记 | `"ui";`（XML/E4X） | `"ui";`（XML 用字符串） | `"ui nodejs";`；或先声明 `"ui";` 再声明 `"nodejs";` |
 | 模块 | 内置 `require` + 相对/npm（jvm-npm） | 内置 `require` + 兼容模块 | Node 原生解析；`require('files')` 等被适配器接管 |
 | 选择器 | `selector()` 等，同步 | `selector()` 等，同步 | `select()` 查询 Promise；节点动作同步 |
+| 布尔设置 | `$settings` | `$settings` | `$settings` 或 `require('settings')` |
 | 截图 | `images.*`，同步 | `images.*`，同步 | `media_projection`/`accessibility`，Promise |
 | OCR/YOLO | `$ocr`/`yolo`，同步 | `$ocr`/`yolo`，同步 | `ocr` Promise；`yolo` 同步 |
 | UI/浮窗 | 传统 `ui` + `floaty` | 传统 `ui` + `floaty` | `ui.Activity` + `floating_window` |
@@ -131,6 +132,40 @@ ex.on('exception', (execution, error) => console.error(error));
 - 跨引擎通信走 `engines.myEngine().on/emit` 或 `engines.execScriptFile`；Node execution 事件为 `start/success/exception`，可先 `on` 后 `engine()` 等待真实 ID，`engines.stopAll()` 影响全局。
 - Rhino/QuickJS 的 `engines.execScript`/`execScriptFile` 返回 Java/JS execution，`all()` 是当前运行引擎；子脚本参数通过 `execArgv`/`config.arguments` 传，`path/workingDirectory/loopTimes` 的传播仍需逐项验证。
 
+### 3.6 $settings.isEnabled / $settings.setEnabled（Rhino / QuickJS / Node24）
+
+用 `$settings.isEnabled(key)` 同步读取布尔值，用 `$settings.setEnabled(key, value)` 写入。键名必须是非空字符串，值用 `true` 或 `false`。三引擎都接受下表的三种键名，同一行的名称对应同一个内置开关。
+
+| 内置键 | 驼峰别名与 Node 属性 | 高级版原始键 | 用途 |
+|---|---|---|---|
+| `stable_mode` | `stableMode` | `key_stable_mode` | 稳定模式 |
+| `enable_accessibility_service_by_root` | `enableAccessibilityServiceByRoot` | `key_enable_accessibility_service_by_root` | 是否尝试用 Root 启用无障碍服务 |
+| `stop_all_on_volume_up` | `stopAllOnVolumeUp` | `key_use_volume_control_running` | 音量上键停止所有脚本 |
+| `not_show_console` | `noConsoleOnLaunch` | `key_dont_show_main_activity` | 启动时隐藏日志界面 |
+| `foreground_service` | `foregroundService` | `key_foreground_service` | 前台服务 |
+
+方法调用还接受 `notShowConsole` 作为 `not_show_console` 的别名。主程序支持全部五项。独立 APK 支持前四项，读写 `foreground_service` 或其别名会报错。
+
+自定义键按原名保存，区分大小写，未写入时读取为 `false`。同一安装内的脚本跨引擎、跨进程共享这些值，重启后仍可读取。自定义键与宿主私有偏好分开存储，建议在键名前加项目名，避免脚本之间互相覆盖。
+
+```js
+// 三引擎通用。只写入示例项目自己的开关。
+$settings.setEnabled('demo.showHints', true);
+console.log($settings.isEnabled('demo.showHints')); // true
+console.log($settings.isEnabled('stop_all_on_volume_up'));
+```
+
+`stayAwake` 和 `stay_awake` 是两个独立的自定义键。写入任一键只保存脚本偏好，不会唤醒屏幕、保持常亮或授予系统权限。遇到旧版“未知的设置项”错误时，请检查运行脚本的宿主版本或独立 APK 的运行时模板。
+
+Node 的 `require('settings')` 提供同样的两个方法。方法不可枚举，`Object.keys(settings)` 仍只列出表中的五个驼峰属性。通过属性的 `.value` 访问内置开关，自定义键用方法读写。
+
+```js
+"nodejs";
+const settings = require('settings');
+console.log(settings.stopAllOnVolumeUp.value);
+console.log(settings.isEnabled('demo.showHints'));
+```
+
 ## 4. 无障碍、选择器与触控
 ```js
 // Node：查询是 Promise，节点动作是同步 boolean
@@ -199,6 +234,7 @@ img.recycle(); tpl.recycle(); cap.stop();
 - OCR：Node `createOCR`/`detect` 是 Promise，`release()` 是同步 boolean；Rhino/QuickJS 的 `$ocr.create`/`detect`/`release` 全部同步。MLKit 是内置离线中文；`ppocr` 参数只在 ppocr 后端生效，PP-OCR 资源受 ABI/打包约束。
 - **OCR 后端怎么选（2026-11-22 同帧实测，K40）**：同一帧上 `mlkit` 比 `ppocr` 快 **1.5–2.5x**（quickjs 268 vs 675 ms、rhino 499 vs 764 ms、nodejs 593 vs 880 ms），且返回更多行/字符；但两者**文字粒度不同**（mlkit 行更细），要吃逐行 bbox 的旧逻辑先对拍。`mlkit` 上把输入缩到 0.5 再识别约再省 32%（字符数不降、行数约 86%），`ppocr` 对输入尺寸不敏感（压尺寸收益 <15%）。ROI 裁剪在两个后端都会丢内容，除非目标区域已知。实测细节见 [落地报告](../reports/2026-11-22_架构建议落地_引擎对拍与组件一致性.md)。
 - YOLO：当前只支持 `backend:'opencv'`；Node `load({model|modelPath|modelAsset, labels, inputSize, threads})`，Rhino/QuickJS 主要用 `model`（也支持 `asset://`）；`detector.detect(image,{confidence,nms,region})` 返回含 `classId/label/score/bounds`（可选 `keypoints`）的数组。Node 用完 `release()/close()`，Rhino/QuickJS 用 `close()`；Node `yolo` 是同步宿主调用，`region` 会 clamp 到帧内。
+- YOLO 示例用 `model: "asset://sample/QuickJS 引擎/YOLO目标检测/DNN/models/yolo26_160.onnx"` 和 `inputSize: 160`。三引擎首次加载示例模型时自动下载并校验 `yolo-sample` 组件，以后可离线复用。首次加载请在脚本工作线程执行，也可先运行「YOLO运行环境测试.js」准备模型，无需录屏授权。自备的 ONNX 文件不会触发下载。
 - 权限：MediaProjection 需系统录屏授权（每次会话），无障碍截图需无障碍服务，模型/模板读取需文件权限；不要把“有 API”当成“已拿到授权”。
 
 ## 6. UI、浮窗、Node Java 桥、资源与 recreate

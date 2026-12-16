@@ -148,6 +148,35 @@ public class AceCodeEditorTest {
         assertEquals(draft, FileUtils.readFileToString(file, "UTF-8"));
         assertEquals("const second = 2;\n", ((AceCodeEditor)tabEditor.get(tabs[1])).getText());
     }
+    @Test public void closingTabsKeepsCurrentEditorAndSkipsEmptyCachedSession() throws Exception {
+        for (String name : new String[]{"second", "third"}) {
+            File next = new File(file.getParentFile(), name + ".js");
+            String source = "const " + name + " = 1;\n";
+            FileUtils.writeStringToFile(next, source, "UTF-8");
+            instrumentation.runOnMainSync(() -> {
+                call("attachFileTab", new Class<?>[]{File.class, String.class}, next, source);
+                editor = (AceCodeEditor) call("activeEditor", new Class<?>[0]);
+            });
+            snapshot();
+        }
+        Object[] tabs = editorTabs().toArray();
+        assertEquals(3, tabs.length);
+        Class<?>[] tabType = {tabs[0].getClass()};
+        assertEquals("\"const third = 1;\"", eval("editor.session.getLine(0)"));
+        eval("window.tabTransitions=[]; editor.on('changeSession', () => "
+                + "window.tabTransitions.push(editor.session.getLine(0))); true");
+        AtomicReference<Object> active = new AtomicReference<>();
+        instrumentation.runOnMainSync(() -> {
+            call("closeTab", tabType, tabs[0]);
+            active.set(call("activeEditor", new Class<?>[0]));
+        });
+        assertSame("Closing the first tab must leave the third active", editor, active.get());
+        assertEquals("[]", eval("window.tabTransitions"));
+        instrumentation.runOnMainSync(() -> call("closeTab", tabType, tabs[2]));
+        assertEquals("A cached neighbor should replace the closed tab directly",
+                "[\"const second = 1;\"]", eval("window.tabTransitions"));
+    }
+
     @Test public void closeButtonTargetsInactiveTabAndPreservesUnsavedChanges() throws Exception {
         File second = new File(file.getParentFile(), "second.js");
         FileUtils.writeStringToFile(second, "const second = 2;\n", "UTF-8");
@@ -175,6 +204,31 @@ public class AceCodeEditorTest {
         waitForTabCount(1);
         assertEquals(draft, FileUtils.readFileToString(file, "UTF-8"));
         assertEquals("const second = 2;\n", secondEditor.getText());
+    }
+
+    // The floating ball can sit directly on top of the left drawer's padding.
+    // Sample the rendered window, excluding unrelated system and app overlays.
+    private android.graphics.Bitmap drawerFrame(android.view.View drawer, int[] origin) throws Exception {
+        if (android.os.Build.VERSION.SDK_INT < 26) {
+            instrumentation.runOnMainSync(() -> drawer.getLocationOnScreen(origin));
+            return instrumentation.getUiAutomation().takeScreenshot();
+        }
+        CountDownLatch copied = new CountDownLatch(1);
+        AtomicReference<Integer> status = new AtomicReference<>();
+        AtomicReference<android.graphics.Bitmap> image = new AtomicReference<>();
+        instrumentation.runOnMainSync(() -> {
+            drawer.getLocationInWindow(origin);
+            android.view.View decor = activity.getWindow().getDecorView();
+            image.set(android.graphics.Bitmap.createBitmap(decor.getWidth(), decor.getHeight(),
+                    android.graphics.Bitmap.Config.ARGB_8888));
+            android.view.PixelCopy.request(activity.getWindow(), image.get(), result -> {
+                status.set(result);
+                copied.countDown();
+            }, new android.os.Handler(android.os.Looper.getMainLooper()));
+        });
+        assertTrue("Editor window did not produce a frame", copied.await(3, TimeUnit.SECONDS));
+        assertEquals(Integer.valueOf(android.view.PixelCopy.SUCCESS), status.get());
+        return image.get();
     }
 
     @Test public void workspaceThemeColorsFollowExistingAndNewRowsWithoutLosingDraft() throws Exception {
@@ -232,12 +286,11 @@ public class AceCodeEditorTest {
                 assertEquals(palette.textSecondary, inactive.getCurrentTextColor());
                 assertEquals(palette.textSecondary, inactiveClose.getCurrentTextColor());
                 int[] location = new int[2];
-                instrumentation.runOnMainSync(() -> drawer.getLocationOnScreen(location));
-                android.graphics.Bitmap picture = instrumentation.getUiAutomation().takeScreenshot();
+                android.graphics.Bitmap picture = drawerFrame(drawer, location);
                 assertNotNull(picture);
-                assertEquals("The visible drawer must use the app surface", palette.surfacePrimary,
-                        picture.getPixel(location[0] + 3, location[1] + drawer.getHeight() / 2));
                 try (java.io.FileOutputStream output = new java.io.FileOutputStream(new File(context.getCacheDir(), "workspace-theme-" + mode + ".png"))) {
+                    assertEquals("The visible drawer must use the app surface", palette.surfacePrimary,
+                            picture.getPixel(location[0] + 3, location[1] + drawer.getHeight() / 2));
                     picture.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, output);
                 } finally { picture.recycle(); }
                 snapshot(); assertEquals(draft, editor.getText());
@@ -416,6 +469,66 @@ public class AceCodeEditorTest {
         } while (SystemClock.uptimeMillis() < deadline);
         fail("Visible menu/dialog item not found: " + text);
     }
+    @Test public void pinchKeepsViewportFilledWhileFingersAreDown() throws Exception {
+        String original = editor.getText();
+        for (boolean dark : new boolean[]{true, false}) {
+            eval("EditorAppearance.setDark(" + dark + ");editor.session.setScrollTop(0);true");
+            for (boolean shrink : new boolean[]{true, false}) {
+                String geometry = "(()=>{const r=editor.container.getBoundingClientRect();"
+                        + "return {width:r.width,height:r.height,x:r.left,y:r.top,"
+                        + "font:parseFloat(editor.getFontSize()),line:editor.renderer.lineHeight,"
+                        + "scale:visualViewport.scale,transform:editor.container.style.transform};})()";
+                JSONObject before = new JSONObject(eval(geometry));
+                JSONObject held = new JSONObject(pinch(shrink ? 200 : 100, shrink ? 100 : 200, geometry));
+                Log.i("AcePinch", "dark=" + dark + " held=" + held);
+                for (String field : new String[]{"width","height","x","y","scale"}) {
+                    assertEquals("Viewport changed during pinch: " + field,
+                            before.getDouble(field), held.getDouble(field), .5);
+                }
+                assertEquals("", held.getString("transform"));
+                assertTrue("Lines must resize while fingers are down", shrink
+                        ? held.getDouble("line") < before.getDouble("line")
+                        : held.getDouble("line") > before.getDouble("line"));
+                snapshot();
+                assertEquals(held.getDouble("font"), editor.getTextSizeSp(), .01);
+                assertEquals(original, editor.getText());
+            }
+        }
+    }
+    @Test public void midDocumentPinchNeverPaintsTheOldOffsetWithTheNewFont() throws Exception {
+        for (int lines : new int[]{160, 1600}) {
+            StringBuilder text = new StringBuilder();
+            for (int n = 0; n < lines; n++) text.append("const row").append(n).append(" = 42;\n");
+            instrumentation.runOnMainSync(() -> {
+                editor.setInitialText(text.toString());
+                editor.setTextSizeSp(17);
+            });
+            snapshot();
+            eval("editor.session.setUseWrapMode(false);editor.session.setScrollTop(40*editor.renderer.lineHeight);"
+                    + "editor.renderer.updateFull(true);true");
+            SystemClock.sleep(200);
+            eval("(()=>{const r=editor.renderer,y=300/devicePixelRatio;"
+                    + "const pivot=(r.scrollTop+y)/r.lineHeight;window.drift=[];"
+                    + "window.sampleAnchor=()=>{const c=r.layerConfig;"
+                    + "drift.push(Math.abs(c.firstRowScreen+(c.offset+y)/c.lineHeight-pivot));};"
+                    + "r.on('afterRender',sampleAnchor);return true;})()");
+            String pitch = "(()=>{const r=editor.renderer,s=r.scroller;"
+                    + "return r.lineHeight*s.getBoundingClientRect().height/s.offsetHeight;})()";
+            try {
+                double preview = Double.parseDouble(pinch(300, 195, pitch));
+                double settled = Double.parseDouble(eval(pitch));
+                JSONArray drift = new JSONArray(eval("window.drift"));
+                Log.i("AcePinch","rows=" + lines + " preview=" + preview + " settled=" + settled + " drift=" + drift);
+                assertTrue(drift.length() > 0);
+                for (int n = 0; n < drift.length(); n++) {
+                    assertTrue("Anchor jumped during pinch: " + drift, drift.getDouble(n) < .15);
+                }
+                assertEquals("Preview uses the final line height", settled, preview, .1);
+            } finally {
+                eval("editor.renderer.off('afterRender',sampleAnchor);true");
+            }
+        }
+    }
     @Test public void pinchBothWaysThenTapLandsOnTheSameCharacter() throws Exception{
         String original=editor.getText();
         float initial=editor.getTextSizeSp();
@@ -430,6 +543,7 @@ public class AceCodeEditorTest {
         verifyTap(row,column,0);
     }
     @Test public void repeatedNativePinchesOnOneMiBFileKeepFramesAndHitTestingResponsive() throws Exception {
+        boolean profile = "true".equals(InstrumentationRegistry.getArguments().getString("profilePinch"));
         StringBuilder content=new StringBuilder("const head = (1 + 2);\n");
         for(int i=0;content.length()<1024*1024;i++)content.append("const row").append(i)
                 .append(" = {left: 12345, right: 'a longer line to exercise wrapping while zooming'};\n");
@@ -447,6 +561,11 @@ public class AceCodeEditorTest {
                     +"editor.renderer.onResize=function(force){if(force)pinchProbe.forcedResizes++;return pinchOriginal.resize.apply(this,arguments);};"
                     +"requestAnimationFrame(function tick(t){if(!pinchProbe.running)return;if(pinchProbe.last)pinchProbe.gaps.push(t-pinchProbe.last);pinchProbe.last=t;requestAnimationFrame(tick);});true");
             JSONObject result;
+            if (profile) {
+                try (java.io.InputStream input = instrumentation.getContext().getAssets().open("ace-pinch-timing.js")) {
+                    assertEquals("true", eval(org.apache.commons.io.IOUtils.toString(input, "UTF-8")));
+                }
+            }
             try {
                 for(int i=0;i<3;i++){pinch(90,210);pinch(210,40);}
                 SystemClock.sleep(150);
@@ -454,7 +573,13 @@ public class AceCodeEditorTest {
                         +"return {wrap:"+wrap+",frames:g.length,maxGap:g[g.length-1]||0,p95Gap:g[Math.floor(g.length*.95)]||0,"
                         +"fontChanges:f.length,fontP95:f[Math.floor(f.length*.95)]||0,fontMeasures:pinchProbe.fontMeasures,forcedResizes:pinchProbe.forcedResizes};})()"));
             } finally {
+                String timing = profile ? eval("window.stopPinchTiming()") : null;
                 eval("pinchProbe.running=false;editor.setFontSize=pinchOriginal.setFontSize;editor.renderer.updateFontSize=pinchOriginal.measure;editor.renderer.onResize=pinchOriginal.resize;true");
+                if (profile) {
+                    assertTrue("Expected pinch timing events", new JSONArray(timing).length() > 0);
+                    for(int i=0;i<timing.length();i+=3000)
+                        Log.i("AceTiming", (wrap?"wrap ":"plain ") + timing.substring(i, Math.min(i+3000, timing.length())));
+                }
             }
             Log.i("AcePerformance","nativePinch="+result);
             assertTrue("Pinching must keep producing frames: "+result,result.getInt("frames")>10);
@@ -462,6 +587,13 @@ public class AceCodeEditorTest {
             assertTrue("Pinching must avoid a 300ms stall: "+result,result.getDouble("maxGap")<300);
             snapshot();assertEquals(text,editor.getText());assertEquals("1",eval("visualViewport.scale"));
             assertEquals("Pinch preview must be cleared before single-finger taps","\"\"",eval("editor.container.style.transform"));
+            assertEquals("The replacement tokens must be visible after zoom", "true",
+                    eval("Array.from(editor.container.querySelectorAll('.ace_text-layer .ace_line')).some("
+                            +"line=>line.textContent.length>0 && line.getBoundingClientRect().height>0)"));
+            assertEquals("Zoom must restore automatic wrapping", Boolean.toString(wrap), eval("editor.session.getUseWrapMode()"));
+            if (wrap) assertEquals("Wrap at the final gutter width", "true",
+                    eval("(()=>{const r=editor.renderer;"
+                            +"return editor.session.getWrapLimit()===Math.floor((r.$size.scrollerWidth-2*r.$padding)/r.characterWidth)})()"));
             verifyTap(4,6);verifyTap(10,9);
         }
     }
@@ -491,7 +623,10 @@ public class AceCodeEditorTest {
         assertEquals("Tap row after pinch",row,position.getInt("row"));
         assertEquals("Tap column after pinch",column,position.getInt("column"));
     }
-    private void pinch(float from,float to){
+    private void pinch(float from,float to) throws Exception {
+        pinch(from, to, null);
+    }
+    private String pinch(float from,float to,String probe) throws Exception {
         int[] loc=new int[2];instrumentation.runOnMainSync(()->webView.getLocationOnScreen(loc));
         float center=loc[0]+webView.getWidth()/2f,y=loc[1]+Math.min(300,webView.getHeight()/2f);
         long time=SystemClock.uptimeMillis();
@@ -501,8 +636,14 @@ public class AceCodeEditorTest {
             float half=from+(to-from)*i/12;
             touch(time,MotionEvent.ACTION_MOVE,new float[]{center-half,center+half},new float[]{y,y});SystemClock.sleep(16);
         }
-        touch(time,MotionEvent.ACTION_POINTER_UP|(1<<MotionEvent.ACTION_POINTER_INDEX_SHIFT),new float[]{center-to,center+to},new float[]{y,y});
-        touch(time,MotionEvent.ACTION_UP,new float[]{center-to},new float[]{y});SystemClock.sleep(150);
+        try {
+            if (probe == null) return null;
+            SystemClock.sleep(100);
+            return eval(probe);
+        } finally {
+            touch(time,MotionEvent.ACTION_POINTER_UP|(1<<MotionEvent.ACTION_POINTER_INDEX_SHIFT),new float[]{center-to,center+to},new float[]{y,y});
+            touch(time,MotionEvent.ACTION_UP,new float[]{center-to},new float[]{y});SystemClock.sleep(150);
+        }
     }
     private void touch(long down,int action,float[] x,float[] y){
         MotionEvent.PointerProperties[] properties=new MotionEvent.PointerProperties[x.length];
@@ -537,6 +678,43 @@ public class AceCodeEditorTest {
         instrumentation.runOnMainSync(()->{editor.unfoldAll();editor.jumpToEnd();editor.insert("// edit");});snapshot();
         instrumentation.runOnMainSync(editor::undo);snapshot();assertEquals(text,editor.getText());
     }
+    @Test public void darkSelectionRemainsDistinctAcrossThemeChanges() throws Exception {
+        String source = "let message = 2;\nlog(message);\n// 中文";
+        instrumentation.runOnMainSync(() -> editor.setInitialText(source));
+        snapshot();
+        int nativeColor = com.jdkshen.aijspro.theme.AppThemePalette.dark(0xff7867dd).editorSelection;
+        String blue = "rgb(" + android.graphics.Color.red(nativeColor) + ", "
+                + android.graphics.Color.green(nativeColor) + ", " + android.graphics.Color.blue(nativeColor) + ")";
+        for (boolean dark : new boolean[]{true, false, true}) {
+            eval("editor.$appearance.setDark(" + dark + ");"
+                    + "editor.selection.setSelectionRange(new (ace.require('ace/range').Range)(0,4,0,11));true");
+            long deadline = SystemClock.uptimeMillis() + 3000;
+            String ready = "editor.container.classList.contains('ace_dark')===" + dark
+                    + " && !!document.querySelector('#editor .ace_selected-word')"
+                    + " && !!document.querySelector('#editor .ace_selection')";
+            while (!"true".equals(eval(ready)) && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(30);
+            assertEquals("true", eval(ready));
+            JSONObject styles = new JSONObject(eval("(()=>{const style=q=>getComputedStyle(document.querySelector(q));"
+                    + "return {text:editor.getSelectedText(),selection:style('.ace_selection').backgroundColor,"
+                    + "line:style('.ace_marker-layer .ace_active-line').backgroundColor,"
+                    + "word:style('.ace_selected-word').backgroundColor,"
+                    + "field:getComputedStyle(document.querySelector('#search-query'),'::selection').backgroundColor};})()"));
+            String fill = styles.getString("selection");
+            assertEquals("message", styles.getString("text"));
+            assertEquals(dark ? blue : "rgb(181, 213, 255)", fill);
+            assertNotEquals(styles.getString("line"), fill);
+            assertNotEquals(styles.getString("word"), fill);
+            if (dark) assertEquals(fill, styles.getString("field"));
+            assertEquals("true", eval("(()=>{editor.selection.setSelectionRange(new (ace.require('ace/range').Range)(0,4,2,5));"
+                    + "editor.renderer.updateFull(true);const parts=Array.from(document.querySelectorAll('#editor .ace_selection'));"
+                    + "return parts.length>1 && parts.every(p=>getComputedStyle(p).backgroundColor==="
+                    + JSONObject.quote(fill) + ") && editor.getSelectedText()===editor.getValue().slice(4);})()"));
+        }
+        snapshot();
+        assertEquals(source, editor.getText());
+        assertFalse(editor.canUndo());
+    }
+
     @Test public void matchingBracketGlyphsFollowTabsWrapFoldZoomAndTheme() throws Exception {
         String text="// 中文😀\nfunction sample() {\n\tconst value = (1 + 2);\n\treturn [value];\n}\n";
         instrumentation.runOnMainSync(()->editor.setInitialText(text));snapshot();
@@ -888,6 +1066,32 @@ public class AceCodeEditorTest {
         }while(SystemClock.uptimeMillis()<deadline);
         assertTrue("Previous editor must finish before writing restoration fixtures",destroyed[0]);
     }
+    @Test public void switchingTabsFinishesCompositionBeforeReplacingTheSession() throws Exception {
+        verifyTap(0,5,200);
+        waitForKeyboard(true);
+        // Reproduce the WebView ordering where Android finishes composition,
+        // but compositionend has not yet reached the Ace textarea at tab switch.
+        assertEquals("true",eval("(()=>{const t=editor.textInput.getElement();"
+                + "t.dispatchEvent(new CompositionEvent('compositionstart',{data:'文'}));"
+                + "t.setRangeText('文',t.selectionStart,t.selectionEnd,'end');"
+                + "t.dispatchEvent(new InputEvent('input',{data:'文',isComposing:true}));"
+                + "window.previousDoc=editor.session;return !!editor.textInput.inComposition;})()"));
+        assertTrue(eval("previousDoc.getLine(0)").contains("文"));
+        File next=new File(file.getParentFile(),"composition-helper.js");
+        String source="const helper = 2;\n";
+        FileUtils.writeStringToFile(next,source,"UTF-8");
+        instrumentation.runOnMainSync(()->{
+            call("attachFileTab",new Class<?>[]{File.class,String.class},next,source);
+            editor=(AceCodeEditor)call("activeEditor",new Class<?>[0]);
+        });
+        snapshot();
+        assertEquals("false",eval("!!editor.textInput.inComposition"));
+        assertTrue(eval("editor.textInput.getElement().value").contains("const helper = 2;"));
+        eval("editor.textInput.getElement().dispatchEvent(new CompositionEvent('compositionend',{data:'文'}));true");
+        assertTrue(eval("previousDoc.getLine(0)").contains("文"));
+        assertEquals("\"const helper = 2;\"",eval("editor.session.getLine(0)"));
+        waitForKeyboard(true);
+    }
     @Test public void switchingSmallTabsKeepsKeyboardWorkerAndHiddenSnapshotIndependent() throws Exception {
         String main="const item = { mainProperty: 1 };\nitem.";
         instrumentation.runOnMainSync(()->editor.setInitialText(main));snapshot();
@@ -921,8 +1125,9 @@ public class AceCodeEditorTest {
         Field view=AceCodeEditor.class.getDeclaredField("webView");view.setAccessible(true);webView=(WebView)view.get(editor);
         assertSame(shared,webView);waitForKeyboard(true);assertEquals("true",eval("editor.isFocused()"));
         JSONObject inputContext=new JSONObject(eval("(()=>{const t=editor.textInput.getElement();"
-                +"return {text:t.value,start:t.selectionStart,end:t.selectionEnd};})()"));
-        assertTrue("The keyboard surrounding text must belong to the selected file",
+                +"return {text:t.value,start:t.selectionStart,end:t.selectionEnd,composing:!!editor.textInput.inComposition,"
+                +"firstRow:editor.textInput.rowStart,lastRow:editor.textInput.rowEnd,firstLine:editor.session.getLine(0)};})()"));
+        assertTrue("The keyboard surrounding text must belong to the selected file: "+inputContext,
                 inputContext.getString("text").contains("const helper = 1;"));
         assertFalse("The keyboard must not retain another tab's word suggestions",
                 inputContext.getString("text").contains("mainProperty"));

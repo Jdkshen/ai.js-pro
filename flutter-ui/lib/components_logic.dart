@@ -27,6 +27,8 @@ String fileComponentNameForId(String id, {String fallback = ''}) {
     case 'apkbuilder':
     case 'apkbuild':
     case 'apk-build': return '打包组件';
+    case 'apk-template': return 'APK 运行时模板';
+    case 'yolo-sample': return 'YOLO 示例模型';
     case 'xiangqi': return '象棋组件';
     case 'privilege-adb': return '内置 ADB 组件';
     default: return fallback.isEmpty ? id : fallback;
@@ -41,7 +43,9 @@ String fileComponentSearchAliases(String id) {
     case 'ocr': return r'$ocr org.autojs.autojspro.plugin.ocr 文字识别';
     case 'apkbuilder':
     case 'apkbuild':
-    case 'apk-build': return 'com.jdkshen.apkbuilder.plugin 打包';
+    case 'apk-build': return 'com.jdkshen.apkbuilder.plugin 打包 SDK';
+    case 'apk-template': return '打包模板 独立 APK 编译 template.apk Rhino QuickJS Node.js';
+    case 'yolo-sample': return 'QuickJS 目标检测 图像识别 ONNX yolo26_160.onnx DNN';
     case 'xiangqi': return r'$pikafish com.jdkshen.xiangqi.plugin 象棋识别';
     default: return '';
   }
@@ -81,8 +85,20 @@ String fileComponentSummaryHint(FileComponentEntry item, AutoProvisionStatus? st
     return '打包模板不完整，请重新安装组件包。';
   if (!item.installed && fileComponentReasonCode(item) != '[COMPONENT_NOT_INSTALLED]')
     return '组件尚未就绪，请展开技术详情查看原因。';
+  if (status?.warnings.isNotEmpty == true && item.installed) return '组件已就绪，安装提示可在详情查看。';
+  switch (item.id) {
+    case 'apk-template':
+      return item.installed
+          ? '三引擎共用本地模板，可离线打包独立 APK。'
+          : '首次打包独立 APK 时自动下载，也可提前下载供离线使用。';
+    case 'yolo-sample':
+      return item.installed
+          ? 'QuickJS 目标检测示例可离线读取此模型。'
+          : '首次运行 QuickJS 目标检测示例时自动下载。';
+    case 'apkbuilder':
+      return '提供打包 SDK。仅需生成独立 APK 时，可用「APK 运行时模板」。';
+  }
   if (!item.installed) return '可下载组件包，或从 ZIP 文件安装。';
-  if (status?.warnings.isNotEmpty == true) return '组件已就绪，安装提示可在详情查看。';
   return '';
 }
 
@@ -266,7 +282,9 @@ String componentDescriptionText(ComponentEntry item) {
     case 'nodejs':
       return 'Node.js 脚本运行环境。裁剪后，打包产物无法运行 Node 脚本。';
     case 'template':
-      return '用于生成打包产物的运行时骨架，暂不支持裁剪。';
+      return item.presentOnDevice
+          ? '用于生成打包产物的运行时骨架，暂不支持裁剪。'
+          : '本机安装包未内置模板，可在组件页下载「APK 运行时模板」。';
     default:
       return item.desc;
   }

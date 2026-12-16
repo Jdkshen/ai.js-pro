@@ -319,6 +319,19 @@ class SimpleActionAutomator(private val mAccessibilityBridge: AccessibilityBridg
         val inputMethodManager = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
                 ?: return false
         val inputMethodId = findEnabledInputMethodId(inputMethodManager, packageName) ?: return false
+        return selectInputMethod(context, inputMethodManager, inputMethodId)
+    }
+
+    @ScriptInterface
+    fun switchToInputMethodWithId(inputMethodId: String): Boolean {
+        if (inputMethodId.isEmpty()) return false
+        val context = GlobalAppContext.get() ?: return false
+        val manager = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return false
+        if (manager.enabledInputMethodList.none { it.id == inputMethodId }) return false
+        return selectInputMethod(context, manager, inputMethodId)
+    }
+
+    private fun selectInputMethod(context: Context, inputMethodManager: InputMethodManager, inputMethodId: String): Boolean {
         try {
             inputMethodManager.setInputMethod(null, inputMethodId)
         } catch (e: Throwable) {

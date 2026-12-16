@@ -158,6 +158,24 @@ public class QuickJsJavaScriptEngine extends JavaScriptEngine {
         executionLifecycle().requestStop();
         executionLifecycle().cancelling();
         mInterruptRequested = true;
+        try {
+            interruptScript();
+        } finally {
+            // A UI script may already have returned from evaluate(). In that
+            // case interrupting QuickJS cannot produce another listener callback.
+            // Finish only the window still attached to this particular engine.
+            android.app.Activity host = mHostActivity;
+            if (host != null) {
+                host.runOnUiThread(() -> {
+                    if (mHostActivity == host && !host.isFinishing() && !host.isDestroyed()) {
+                        host.finish();
+                    }
+                });
+            }
+        }
+    }
+
+    private void interruptScript() {
         long handle = mNativeHandle;
         if (handle != 0) {
             QuickJsNativeBridge.requestInterrupt(handle);

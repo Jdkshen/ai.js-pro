@@ -67,6 +67,21 @@ class McpUiWindowTargetTest {
         assertEquals("WINDOW_TARGET_UNSUPPORTED", code("ui_global", """{"windowId":12,"action":"back"}"""))
         assertEquals("INVALID_WINDOW_TARGET", code("ui_click", """{"selector":{"windowId":12,"text":"Run"}}"""))
         assertEquals("INVALID_TOOL_ARGS", code("ui_input", """{"windowId":12,"text":null,"resourceId":"field"}"""))
+        for (arguments in listOf("""{"selector":{"text":"search"}}""", """{"text":null}""",
+            """{"text":false}""", """{"text":3}""", """{"text":{}}""", """{"text":[]}""")) {
+            assertEquals("INVALID_TOOL_ARGS", code("ui_input", arguments))
+        }
+    }
+
+    @Test
+    fun explicitEmptyInputIsValidButMissingSelectorsReportUnscopedActionErrors() {
+        for ((name, args) in listOf("ui_input" to """{"text":""}""", "ui_click" to "{}")) {
+            val response = McpAutomationTransport.local(name, json(args))
+            assertTrue(response.get("isError").asBoolean)
+            val data = response.getAsJsonObject("structuredContent")
+            assertFalse(data.get("success").asBoolean)
+            assertTrue(data.get("error").asString.contains("选择器"))
+        }
     }
 
     @Test

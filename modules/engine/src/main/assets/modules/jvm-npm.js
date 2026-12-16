@@ -137,9 +137,9 @@ module = (typeof module === 'undefined') ? {} : module;
     }
     if (Require.cache[file]) {
       return Require.cache[file];
-    } else if (file.endsWith('.js')) {
+    } else if (/\.js$/i.test(String(file))) {
       return Module._load(file, parent, core);
-    } else if (file.endsWith('.json')) {
+    } else if (/\.json$/i.test(String(file))) {
       return loadJSON(file);
     }
   }
@@ -151,8 +151,15 @@ module = (typeof module === 'undefined') ? {} : module;
       var result = resolveCoreModule(id, root) ||
         resolveAsFile(id, root, '.js') ||
         resolveAsFile(id, root, '.json') ||
-        resolveAsDirectory(id, root) ||
-        resolveAsNodeModule(id, root);
+        resolveAsDirectory(id, root);
+      // Private project storage is case sensitive even on devices where the
+      // original shared directory accepts a differently cased relative import.
+      if (!result && i === 0 && (id.indexOf('./') === 0 || id.indexOf('../') === 0)) {
+        var actual = Packages.com.stardust.autojs.engine.module.ProjectModulePath.resolve(
+          String(Require.root), String(root), String(id));
+        if (actual != null) result = String(actual);
+      }
+      if (!result) result = resolveAsNodeModule(id, root);
       if (result) {
         return result;
       }

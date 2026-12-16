@@ -90,6 +90,12 @@ module.exports = function (runtime, scope) {
                 logConfigurator.setMaxBackupSize(option(config.maxBackupSize, 5));
                 logConfigurator.setResetConfiguration(option(config.resetConfiguration, true));
                 logConfigurator.configure();
+                scope.__aijsLogConfig = {
+                    file: config.file ? files.path(config.file) : null, degraded: false,
+                    rootLevel: String(rootLevel).toUpperCase(),
+                    maxFileSize: option(config.maxFileSize, 512 * 1024),
+                    maxBackupSize: option(config.maxBackupSize, 5)
+                };
                 return;
             } catch (e3) {
                 // 有类但配置失败：继续走降级路径，不打断脚本。
@@ -116,6 +122,15 @@ module.exports = function (runtime, scope) {
             // 降级路径也失败时保持静默：日志配置不应该让脚本挂掉。
         }
     }
+
+    console.getGlobalLogConfig = function () {
+        var config = scope.__aijsLogConfig;
+        if (!config) return null;
+        var result = {};
+        Object.keys(config).forEach(function (key) { result[key] = config[key]; });
+        if (result.degraded) result.rootLevel = result.level;
+        return result;
+    };
 
     function option(value, def) {
         return value == undefined ? def : value;

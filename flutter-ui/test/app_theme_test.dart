@@ -22,6 +22,58 @@ void main() {
     final mode = dark ? 'dark' : 'light';
 
     group('AppTheme $mode', () {
+      testWidgets('transparent headers, tab labels and status icons remain legible',
+          (tester) async {
+        final theme = AppTheme.create(dark);
+        final background = GlassBackground.colourFor(dark);
+        await tester.pumpWidget(MaterialApp(
+          theme: theme,
+          home: GlassBackground(
+            child: DefaultTabController(
+              length: 2,
+              child: Scaffold(
+                appBar: AppBar(
+                  leading: const BackButton(),
+                  title: const Text('工具链'),
+                  bottom: const TabBar(tabs: [Tab(text: '编译'), Tab(text: '设置')]),
+                ),
+              ),
+            ),
+          ),
+        ));
+        await tester.pumpAndSettle();
+        for (final label in ['工具链', '编译', '设置']) {
+          final richText = tester.widget<RichText>(find.descendant(
+            of: find.text(label),
+            matching: find.byType(RichText),
+          ));
+          final color = richText.text.style!.color!;
+          expect(_contrast(Color.alphaBlend(color, background), background),
+              greaterThanOrEqualTo(4.5), reason: label);
+        }
+        final icon = tester.element(find.descendant(
+          of: find.byType(BackButton), matching: find.byType(Icon),
+        ));
+        expect(_contrast(IconTheme.of(icon).color!, background),
+            greaterThanOrEqualTo(3));
+        expect(theme.appBarTheme.systemOverlayStyle!.statusBarIconBrightness,
+            dark ? Brightness.light : Brightness.dark);
+      });
+
+      test('fields, descriptions and file icons keep contrast on both surfaces', () {
+        final theme = AppTheme.create(dark);
+        final colors = theme.colorScheme;
+        for (final bg in [colors.surface, colors.surfaceContainerLow,
+          GlassStyle.panelColor(dark), GlassBackground.colourFor(dark)]) {
+          for (final color in [colors.onSurface, colors.onSurfaceVariant,
+            colors.primary, colors.tertiary, theme.inputDecorationTheme.hintStyle!.color!]) {
+            expect(_contrast(color, bg), greaterThanOrEqualTo(4.5));
+          }
+        }
+        expect(theme.inputDecorationTheme.focusedBorder!.borderSide.color,
+            colors.primary);
+      });
+
       test('cards and overlays share readable glass surfaces', () {
         final theme = AppTheme.create(dark);
         final panelColor = GlassStyle.panelColor(dark);

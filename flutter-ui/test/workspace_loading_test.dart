@@ -43,6 +43,9 @@ void main() {
         case 'mcpState':
           data = {'running': false, 'liveRunning': false, 'port': 8872};
           break;
+        case 'mcpWorkspaceReview':
+          data = {'items': <dynamic>[]};
+          break;
         case 'localCatalog':
           data = {'items': <dynamic>[]};
           break;
@@ -130,22 +133,15 @@ void main() {
     await close(tester);
   });
 
-  testWidgets('brand cover mounts workspace immediately and blocks early taps', (tester) async {
-    var builds = 0, taps = 0;
-    await tester.pumpWidget(MaterialApp(home: SplashGate(
-        hold: const Duration(seconds: 1),
-        child: Builder(builder: (_) {
-          builds++;
-          return Center(child: TextButton(onPressed: () => taps++, child: const Text('workspace')));
-        }))));
-    expect(builds, 1, reason: 'workspace initialization must overlap the cover');
-    await tester.tap(find.text('workspace'), warnIfMissed: false);
-    expect(taps, 0);
-    await tester.pump(const Duration(seconds: 1));
+  testWidgets('native splash reveals the workspace without a second overlay', (tester) async {
+    await tester.pumpWidget(const GlassApp());
+    expect(find.byType(Home), findsOneWidget);
+    expect(find.byKey(const ValueKey('brand-splash')), findsNothing);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('workspace'));
-    expect(taps, 1);
-    expect(builds, 1, reason: 'revealing the workspace must retain its state');
+    expect(calls.where((method) => method == 'list').length, 1);
+    await tester.tap(find.byTooltip('打开菜单'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('drawer-header')), findsOneWidget);
     await close(tester);
   });
 

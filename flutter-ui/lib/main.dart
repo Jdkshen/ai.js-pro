@@ -22,12 +22,16 @@ import 'mcp_test_client.dart';
 // task-145（T2「组件管理」页）：纯逻辑与页面分开，逻辑可被 test/ 直接断言。
 import 'components_logic.dart';
 part 'browser.dart';
+part 'file_preview.dart';
+part 'directory_picker.dart';
 part 'workspace_creation.dart';
 part 'degraded.dart';
 part 'utility_pages.dart';
 part 'task_page.dart';
 part 'catalog_page.dart';
 part 'mcp_test_page.dart';
+part 'mcp_workspace_review.dart';
+part 'mcp_skill_library.dart';
 part 'computer_connection.dart';
 part 'service_drawer.dart';
 part 'settings_page.dart';
@@ -35,8 +39,16 @@ part 'device_page.dart';
 part 'privilege_page.dart';
 part 'permission_guide.dart';
 part 'project_page.dart';
+part 'apk_exports.dart';
 part 'toolkit_page.dart';
 part 'android_toolchain_page.dart';
+part 'android_guest_vm_page.dart';
+part 'android_guest_files.dart';
+part 'android_guest_cast.dart';
+part 'android_guest_parameters.dart';
+part 'android_guest_admin.dart';
+part 'android_guest_apps.dart';
+part 'android_guest_phone.dart';
 // task-145（T2）：新增「组件管理」页（只读列举 + 一键裁剪，不做下载）。
 part 'components_page.dart';
 
@@ -118,6 +130,21 @@ class NativeEditorGate {
   }
 
   static void release() => _opened = false;
+
+  static Future<bool> open(String path, {bool sample = false}) async {
+    if (!tryEnter()) return true;
+    var launched = false;
+    try {
+      final reply = sample
+          ? await LocalBridge.call('sampleAction', {'action': 'view', 'path': path})
+          : await LocalBridge.call('aceOpenFile', {'path': path, 'readOnly': false});
+      // A missing file returns normally but never triggers a resume event.
+      launched = reply is Map ? reply['exists'] != false : reply != false;
+      return launched;
+    } finally {
+      if (!launched) release();
+    }
+  }
 }
 
 Future<void> main() async {
@@ -282,9 +309,8 @@ class _GlassAppState extends State<GlassApp> with WidgetsBindingObserver {
     }
   }
 
-  ThemeData theme(bool isDark) {
-    return AppTheme.create(isDark);
-  }
+  late final _lightTheme = AppTheme.create(false);
+  late final _darkTheme = AppTheme.create(true);
 
   @override
   Widget build(BuildContext context) {
@@ -302,9 +328,11 @@ class _GlassAppState extends State<GlassApp> with WidgetsBindingObserver {
         scaffoldMessengerKey: messenger,
         navigatorObservers: [onceRoutes, logRouteObserver],
         debugShowCheckedModeBanner: false,
-        // The initial appearance is read before runApp, including the brand page.
-        theme: theme(false),
-        darkTheme: theme(true),
+        // The initial appearance is read before runApp.
+        theme: _lightTheme,
+        darkTheme: _darkTheme,
+        // Switch every surface and the native bars together, without a gray midpoint.
+        themeAnimationDuration: Duration.zero,
         themeMode: mode,
         // Keep the task/window fallback and Flutter root on the same opaque surface.
         color: GlassBackground.colourFor(dark),
@@ -316,12 +344,12 @@ class _GlassAppState extends State<GlassApp> with WidgetsBindingObserver {
             child: ColoredBox(
                 color: GlassBackground.colourFor(dark),
                 child: child!)),
-        home: widget.logOnly ? const LogPage() : SplashGate(
-            child: Home(
+        // SplashActivity already presents the brand. Show the workspace on frame one.
+        home: widget.logOnly ? const LogPage() : Home(
                 key: homeKey,
                 onTheme: (value) =>
                     setThemeMode(value ? ThemeMode.dark : ThemeMode.light),
-                onThemeLoaded: applyAppearance)));
+                onThemeLoaded: applyAppearance));
   }
 }
 
@@ -357,113 +385,6 @@ class ThemePreferenceScope extends InheritedWidget {
   bool updateShouldNotify(ThemePreferenceScope old) =>
       old.saving != saving || old.mode != mode ||
       (old.onSelected == null) != (onSelected == null);
-}
-
-/// Launch brand screen, laid out like the original `res/layout/activity_splash.xml`:
-/// the logo and the app name form one centred row 80 dp above the
-/// bottom, and a small progress row sits 24 dp above the bottom. Both bitmaps are
-/// the original APK's own drawables (`icon_autojs_logo`, `autojs`) and keep their
-/// alpha channel, so they composite on either theme's background.
-class BrandSplash extends StatelessWidget {
-  const BrandSplash({Key? key}) : super(key: key);
-
-  @override
-  Widget build(BuildContext context) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final background = GlassBackground.colourFor(dark);
-    final onBackground = Theme.of(context).colorScheme.onSurface;
-    final primary = AppTheme.primaryFor(dark);
-    return Scaffold(
-        backgroundColor: background,
-        body: Stack(children: [
-          Positioned(
-              left: 0,
-              right: 0,
-              bottom: 80,
-              child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Image.asset('assets/brand/icon_ai_js_pro.png',
-                        width: 56, height: 56),
-                    const SizedBox(width: 12),
-                    Text(_appDisplayName,
-                        style: TextStyle(
-                            fontSize: 26,
-                            fontWeight: FontWeight.w500,
-                            letterSpacing: 0.2,
-                            color: onBackground))
-                  ])),
-          Positioned(
-              left: 0,
-              right: 0,
-              bottom: 24,
-              child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    SizedBox(
-                        width: 12,
-                        height: 12,
-                        child: CircularProgressIndicator(
-                            strokeWidth: 2, color: primary)),
-                    const SizedBox(width: 4),
-                    // The original reads "检查登录状态"; this build never contacts
-                    // a login server, so the label names what actually happens.
-                    Text('正在准备脚本工作区',
-                        style:
-                            TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant))
-                  ]))
-        ]));
-  }
-}
-
-/// Briefly cover the first frames while mounting the workspace immediately.
-class SplashGate extends StatefulWidget {
-  final Widget child;
-  final Duration hold;
-  const SplashGate(
-      {Key? key,
-      required this.child,
-      this.hold = const Duration(milliseconds: 300)})
-      : super(key: key);
-  @override
-  State<SplashGate> createState() => _SplashGateState();
-}
-
-class _SplashGateState extends State<SplashGate> {
-  bool released = false;
-  Timer? timer;
-
-  @override
-  void initState() {
-    super.initState();
-    timer = Timer(widget.hold, () {
-      if (mounted) setState(() => released = true);
-    });
-  }
-
-  @override
-  void dispose() {
-    timer?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => Stack(fit: StackFit.expand, children: [
-        ExcludeSemantics(
-            excluding: !released,
-            child: IgnorePointer(ignoring: !released, child: widget.child)),
-        IgnorePointer(
-            ignoring: released,
-            child: ExcludeSemantics(
-                excluding: released,
-                child: AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 160),
-                    child: released
-                        ? const SizedBox.shrink()
-                        : const BrandSplash(key: ValueKey('brand-splash')))))
-      ]);
 }
 
 class Home extends StatefulWidget {
@@ -669,17 +590,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       } else if (action == 'edit' && pending['path'] is String) {
         // The packaged Ace editor is the editor: it runs as its own Activity, so the
         // pending-edit route hands the file straight to it instead of pushing a route.
-        // 与文件列表打开共用 [NativeEditorGate]，连点不会叠出多层编辑器 Activity。
-        if (!NativeEditorGate.tryEnter()) return;
-        var launched = false;
-        try {
-          await LocalBridge.call(
-              'aceOpenFile', {'path': pending['path'] as String});
-          launched = true;
-          if (mounted) setState(() => revision++);
-        } finally {
-          if (!launched) NativeEditorGate.release();
-        }
+        final path = pending['path'] as String;
+        final opened = await NativeEditorGate.open(path);
+        if (!mounted) return;
+        if (!opened) message(context, '文件不存在：$path');
+        setState(() => revision++);
       }
     } catch (_) {
       // A stale or unreadable request must never break the resume path.
@@ -878,13 +793,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       tooltip: '运行日志',
                       width: targetWidth,
                       height: 48,
-                      icon: const Icon(Icons.assignment),
+                      icon: const Icon(Icons.assignment_outlined),
                       onPressed: () => openUtility(const LogPage(), name: 'log')),
                   ActionIcon(
                       tooltip: 'API 文档',
                       width: targetWidth,
                       height: 48,
-                      icon: const Icon(Icons.bookmark),
+                      icon: const Icon(Icons.bookmark_border_rounded),
                       onPressed: () => openApiDocumentation(context)),
                   ActionIcon(
                       tooltip: searchLabel,
@@ -899,12 +814,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     final dark = Theme.of(context).brightness == Brightness.dark;
     return DecoratedBox(
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(GlassStyle.panelRadius),
         gradient: LinearGradient(
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
           colors: [
-            dark ? const Color(0xff26333e) : const Color(0xffe5eff9),
+            GlassBackground.colourFor(dark),
+            Theme.of(context).colorScheme.surfaceContainerHigh,
             GlassBackground.colourFor(dark),
           ],
         ),
@@ -916,6 +831,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               ? const EdgeInsets.fromLTRB(8, 0, 8, 8)
               : const EdgeInsets.fromLTRB(12, 0, 12, 8),
           child: GlassNavigation(
+            // A covered page can keep its old GPU layer until the route returns.
+            // Start with a fresh boundary, while preserving the selected page.
+            key: ValueKey(dark),
             controller: pages,
             icons: icons,
             labels: labels,
@@ -986,6 +904,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                                         key: scriptBrowser,
                                         root: boot!['scripts'],
                                         title: scriptDirectoryTitle(boot!['scripts']),
+                                        onRootChanged: (path) => setState(() {
+                                          boot = {...boot!, 'scripts': path};
+                                        }),
                                         active: activeTab == 0 && !drawerOpen,
                                         revision: revision)),
                                 _WorkspacePage(

@@ -4,6 +4,71 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class McpViewHostProtocolTest {
+    @Test fun wholeIsOptInAndStrictlyBooleanForSnapshotsOnly() {
+        val args = ToolkitIo.json("action" to "snap", "sessionId" to "mine", "targetId" to "p:3")
+        fun params() = McpViewHostProtocol.parse(args).body.getAsJsonObject("params")
+        assertFalse(params().has("whole"))
+        for (value in listOf(true, false)) {
+            args.addProperty("whole", value)
+            assertEquals(value, params().get("whole").asBoolean)
+        }
+        args.addProperty("whole", "true")
+        assertThrows(IllegalArgumentException::class.java) { params() }
+        args.addProperty("whole", 1)
+        assertThrows(IllegalArgumentException::class.java) { params() }
+        args.addProperty("whole", true)
+        args.addProperty("action", "query")
+        assertThrows(IllegalArgumentException::class.java) { params() }
+        val schema = McpViewHostProtocol.schema().getAsJsonObject("properties").getAsJsonObject("whole")
+        assertEquals("boolean", schema.get("type").asString)
+        assertFalse(schema.get("default").asBoolean)
+    }
+
+    @Test fun emergencyResetOnlyRevokesTheRequestedLiveSessionBeforeItsDeadline() {
+        val properties = java.util.Properties()
+        val ns = "aijs.viewhost.v1.session."
+        val key = "aijs.viewhost.v1.active"
+        val original = ToolkitIo.json("sessionId" to "session", "namespace" to ns).toString()
+        properties.setProperty(key, original)
+        properties.setProperty(ns+"heartbeat", "1")
+        properties.setProperty("viewhost.req.user", "keep")
+        assertFalse(McpViewHostRecovery.revoke(properties, "session", 1))
+        assertFalse(McpViewHostRecovery.revoke(properties, "foreign", Long.MAX_VALUE))
+        assertEquals(original, properties.getProperty(key))
+        assertTrue(McpViewHostRecovery.revoke(properties, "session", Long.MAX_VALUE))
+        assertNull(properties.getProperty(key))
+        assertNull(properties.getProperty(ns+"heartbeat"))
+        assertTrue(properties.getProperty(ns+"terminal").contains("CONTROL_TIMEOUT"))
+        assertEquals("keep", properties.getProperty("viewhost.req.user"))
+        assertFalse(McpViewHostRecovery.revoke(properties, "session", Long.MAX_VALUE))
+    }
+
+    @Test fun startingControllerAllowsColdInflationAndHonorsShorterDeadlines() {
+        val start = ToolkitIo.json("action" to "start")
+        assertEquals(6000L, McpViewHostProtocol.parse(start).timeoutMillis)
+        start.addProperty("timeoutSeconds", 20)
+        assertEquals(6000L, McpViewHostProtocol.parse(start).timeoutMillis)
+        start.addProperty("timeoutSeconds", 2)
+        assertEquals(2000L, McpViewHostProtocol.parse(start).timeoutMillis)
+    }
+
+    @Test fun resetIsSessionScopedAndNormalCommandsCannotInheritColdLaunchTimeouts() {
+        val args = ToolkitIo.json("action" to "reset")
+        assertThrows(IllegalArgumentException::class.java) { McpViewHostProtocol.parse(args) }
+        args.addProperty("sessionId", "mine")
+        assertEquals(3000L, McpViewHostProtocol.parse(args).timeoutMillis)
+        args.addProperty("targetId", "stray")
+        assertThrows(IllegalArgumentException::class.java) { McpViewHostProtocol.parse(args) }
+        for (action in listOf("close", "targets", "state", "query", "tap")) {
+            val req = ToolkitIo.json("action" to action, "sessionId" to "mine", "timeoutSeconds" to 30)
+            if (action=="query" || action=="tap") req.addProperty("targetId", "target")
+            if (action=="tap") req.addProperty("text", "OK")
+            assertEquals(3000L, McpViewHostProtocol.parse(req).timeoutMillis)
+        }
+        assertEquals(15000L, McpViewHostProtocol.parse(ToolkitIo.json("action" to "launch",
+            "sessionId" to "mine", "path" to "main.js")).timeoutMillis)
+    }
+
     @Test fun uncertainOutcomeIsReadFromTheBridgeAndTheNestedServiceResponse() {
         assertTrue(McpViewHostProtocol.hasUnknownOutcome(ToolkitIo.json("ok" to false, "unknownOutcome" to true)))
         val nested = ToolkitIo.json("data" to ToolkitIo.json("unknownOutcome" to true))
@@ -53,9 +118,25 @@ class McpViewHostProtocolTest {
     }
 
     @Test fun privatePrototypeCommandsCannotBeInvokedThroughThePublicContract() {
-        for (action in listOf("launch", "kill", "hostWindow", "startActivity", "banwake", "vhTestZoom"))
+        for (action in listOf("kill", "hostWindow", "startActivity", "banwake", "vhTestZoom"))
             assertThrows(IllegalArgumentException::class.java) { McpViewHostProtocol.parse(ToolkitIo.json("action" to action)) }
         assertThrows(IllegalArgumentException::class.java) { McpViewHostProtocol.parse(ToolkitIo.json("action" to "state", "requestId" to "forged")) }
+    }
+
+    @Test fun launchIsAnExplicitSessionScopedFileOnlyAction() {
+        val base = ToolkitIo.json("action" to "launch", "sessionId" to "own-session")
+        val ok = base.deepCopy().apply { addProperty("path", "目录/测试.js") }
+        val parsed = McpViewHostProtocol.parse(ok)
+        assertEquals("目录/测试.js", parsed.body.getAsJsonObject("params").get("path").asString)
+        assertThrows(IllegalArgumentException::class.java) { McpViewHostProtocol.parse(base) }
+        for (field in listOf("targetId", "launchTicket", "source", "name", "file", "x", "reload"))
+            assertThrows(IllegalArgumentException::class.java) {
+                McpViewHostProtocol.parse(ok.deepCopy().apply { addProperty(field, "injected") })
+            }
+        for (path in listOf("", "project.json", "bad\u0000file.js"))
+            assertThrows(IllegalArgumentException::class.java) {
+                McpViewHostProtocol.parse(ok.deepCopy().apply { addProperty("path", path) })
+            }
     }
 
     @Test fun fitAndTimeoutTypesMatchTheAdvertisedSchema() {

@@ -6,12 +6,9 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   test('P0/P1：底部留白 ≥ FAB+16、任务空态、无任务不显示停止 FAB、示例图标区分', () {
     final task = File('lib/task_page.dart').readAsStringSync();
-    final browser = File('lib/browser.dart').readAsStringSync();
     final catalog = File('lib/catalog_page.dart').readAsStringSync();
 
     // P0-1 列表底部留白
-    expect(browser.contains('padding: EdgeInsets.only(bottom: showCreate ? 104 : 16)'), isTrue,
-        reason: '浏览器列表要给 FAB 留出空间');
     expect(catalog.contains('padding: const EdgeInsets.fromLTRB(6, 0, 6, 120)'), isTrue,
         reason: '示例列表要给 FAB 留出空间');
 

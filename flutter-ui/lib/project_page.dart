@@ -67,6 +67,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
       name: TextEditingController()
   };
   Map<String, dynamic>? loaded, job;
+  bool finalRelease = false;
   Map<String, dynamic> baseline = {};
   String? error, statusError;
   int encryptLevel = 0, loadToken = 0, jobGeneration = 0;
@@ -517,6 +518,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
         'path': projectPath,
         'revision': revision,
         'compileSource': true,
+        if (finalRelease) 'releaseStage': 'final',
       });
       if (!mounted) return;
       if (value == null) throw StateError('没有返回编译任务');
@@ -1034,14 +1036,6 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                   helperText: helper,
                   helperMaxLines: 3,
                   suffixIcon: suffix,
-                  filled: true,
-                  fillColor: Theme.of(context).colorScheme.surfaceContainerHighest.withValues(alpha: .25),
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                  enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12),
-                      borderSide: BorderSide(color: Theme.of(context).colorScheme.outlineVariant.withValues(alpha: .6))),
-                  focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(12),
-                      borderSide: BorderSide(color: Theme.of(context).colorScheme.primary, width: 1.5)),
                   isDense: true)));
 
   /// task-86 修正（Lead 2026-11-10 读桥实现后抓到）：`projectLoad` 返回的是
@@ -1120,9 +1114,8 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
     };
     return Padding(padding: const EdgeInsets.only(bottom: 12),
         child: Material(
-            color: Color.alphaBlend(scheme.onSurface.withValues(alpha: .025), scheme.surface),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18),
-                side: BorderSide(color: scheme.outlineVariant.withValues(alpha: .45))),
+            color: scheme.surfaceContainer,
+            shape: GlassStyle.shape(scheme.brightness == Brightness.dark),
             clipBehavior: Clip.antiAlias,
             child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
               InkWell(
@@ -1169,12 +1162,14 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
         margin: const EdgeInsets.only(bottom: 20),
         padding: const EdgeInsets.all(18),
         decoration: BoxDecoration(
-            color: scheme.primary.withValues(alpha: .055),
+            color: scheme.primaryContainer,
             border: Border.all(color: scheme.primary.withValues(alpha: .14)),
             borderRadius: BorderRadius.circular(20)),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const WorkspaceFileIcon(file: {'directory': true, 'project': true}, size: 52),
+            WorkspaceFileIcon(
+                file: {'directory': true, 'project': true, 'name': segments.isEmpty ? title : segments.last},
+                size: 52),
             const SizedBox(width: 14),
             Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text(title,
@@ -1202,7 +1197,30 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                   await Clipboard.setData(ClipboardData(text: projectPath));
                   if (mounted) message(context, '项目路径已复制');
                 })
-          ])
+          ]),
+          Wrap(spacing: 12, crossAxisAlignment: WrapCrossAlignment.center, children: [
+            DropdownButton<bool>(
+              value: finalRelease,
+              items: const [
+                DropdownMenuItem(value: false, child: Text('试包')),
+                DropdownMenuItem(value: true, child: Text('正式包')),
+              ],
+              onChanged: busy || running ? null : (value) => setState(() => finalRelease = value!),
+            ),
+            TextButton.icon(
+              icon: const Icon(Icons.inventory_2_outlined),
+              label: const Text('构建记录与网页打包'),
+              onPressed: busy ? null : () async {
+                await Navigator.push(context, MaterialPageRoute<void>(
+                  builder: (_) => ApkExportsPage(path: projectPath),
+                ));
+                if (mounted) {
+                  job = null;
+                  await pollStatus();
+                }
+              },
+            ),
+          ]),
         ]));
   }
 
@@ -1268,7 +1286,12 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
     final id = job!['id'];
     setState(() => actionBusy = true);
     try {
-      await LocalBridge.call(method, {'id': id});
+      final result = await LocalBridge.call(method, {'id': id});
+      if (mounted && method == 'projectBuildInstall' && result is Map) {
+        if (job?['id'] == id) setState(() => job!['installation'] = result);
+        message(context, _installStatus(result));
+        return;
+      }
       if (mounted)
         message(
             context,
@@ -1308,7 +1331,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                     ? Icons.check_circle_outline
                     : Icons.error_outline,
                 color: status == 'success'
-                    ? Theme.of(context).colorScheme.primary
+                    ? AppTheme.successFor(Theme.of(context).brightness == Brightness.dark)
                     : Theme.of(context).colorScheme.error),
           const SizedBox(width: 8),
           Expanded(
@@ -1393,6 +1416,8 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
           const SizedBox(height: 6),
           SelectableText('SHA-256：${current['sha256']}',
               style: const TextStyle(fontSize: 11)),
+          if (current['installation'] is Map)
+            _InstallStatus(current['installation'] as Map),
           Wrap(spacing: 4, children: [
             TextButton.icon(
                 onPressed: () async {
@@ -1409,7 +1434,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                 icon: const Icon(Icons.share_outlined, size: 18),
                 label: const Text('分享 APK')),
             TextButton.icon(
-                onPressed: actionBusy
+                onPressed: actionBusy || current['installation']?['pending'] == true
                     ? null
                     : () => artifactAction('projectBuildInstall'),
                 icon: const Icon(Icons.install_mobile_outlined, size: 18),

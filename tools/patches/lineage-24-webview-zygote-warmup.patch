@@ -1,0 +1,33 @@
+diff --git a/core/java/android/webkit/WebViewZygote.java b/core/java/android/webkit/WebViewZygote.java
+--- a/core/java/android/webkit/WebViewZygote.java
++++ b/core/java/android/webkit/WebViewZygote.java
+@@ -49,6 +49,17 @@
+      */
+     @GuardedBy("sLock")
+     private static PackageInfo sPackage;
++
++    /**
++     * Tries to preload the provider for system startup. On failure the connection
++     * helper already logs and releases the child. A later request can retry.
++     * @hide
++     */
++    public static void warmUp() {
++        synchronized (sLock) {
++            connectToZygoteIfNeededLocked();
++        }
++    }
+ 
+     public static ZygoteProcess getProcess() {
+         synchronized (sLock) {
+diff --git a/services/core/java/com/android/server/webkit/SystemImpl.java b/services/core/java/com/android/server/webkit/SystemImpl.java
+--- a/services/core/java/com/android/server/webkit/SystemImpl.java
++++ b/services/core/java/com/android/server/webkit/SystemImpl.java
+@@ -264,7 +264,7 @@
+ 
+     @Override
+     public void ensureZygoteStarted() {
+-        WebViewZygote.getProcess();
++        WebViewZygote.warmUp();
+     }
+ 
+     @Override

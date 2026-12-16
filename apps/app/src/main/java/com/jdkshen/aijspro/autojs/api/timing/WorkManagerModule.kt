@@ -26,13 +26,30 @@ import org.mozilla.javascript.ScriptableObject
  */
 class WorkManagerModule {
 
+    private fun execution(options: Any?): ExecutionConfig {
+        fun number(key: String, default: Long): Long {
+            val raw = prop(options, key) ?: return default
+            val value = (raw as? Number)?.toDouble() ?: raw.toString().toDoubleOrNull()
+            require(value != null && value >= 0 && value <= 9007199254740991.0 && value % 1.0 == 0.0) {
+                "$key 需要非负整数"
+            }
+            return value.toLong()
+        }
+        val loops = number("loopTimes", 1)
+        require(loops <= Int.MAX_VALUE) { "loopTimes 超出范围" }
+        return ExecutionConfig(delay = number("delay", 0), interval = number("interval", 0), loopTimes = loops.toInt())
+    }
+
+    fun queryTimedTasks(): List<TimedTask> = getAllTasks()
+    fun queryIntentTasks(): List<IntentTask> = getAllIntentTasks()
+
     // ---------------- 添加任务 ----------------
 
     fun addDisposableTask(options: Any?): TimedTask {
         val path = requirePath(options)
         val date = prop(options, "date")
             ?: throw IllegalArgumentException("date 不能为空，支持毫秒时间戳或 2019-10-1T20:00:00 这样的字符串")
-        val task = TimedTask.disposableTask(toLocalDateTime(date), path, ExecutionConfig())
+        val task = TimedTask.disposableTask(toLocalDateTime(date), path, execution(options))
         TimedTaskManager.getInstance().addTaskSync(task)
         return task
     }
@@ -40,7 +57,7 @@ class WorkManagerModule {
     fun addDailyTask(options: Any?): TimedTask {
         val path = requirePath(options)
         val time = requireString(options, "time", "time 不能为空，格式示例：13:00")
-        val task = TimedTask.dailyTask(parseLocalTime(time), path, ExecutionConfig())
+        val task = TimedTask.dailyTask(parseLocalTime(time), path, execution(options))
         TimedTaskManager.getInstance().addTaskSync(task)
         return task
     }
@@ -57,9 +74,15 @@ class WorkManagerModule {
         if (timeFlag == 0L) {
             throw IllegalArgumentException("daysOfWeek 没有有效值，示例：['一', '三', '五']")
         }
-        val task = TimedTask.weeklyTask(parseLocalTime(time), timeFlag, path, ExecutionConfig())
+        val task = TimedTask.weeklyTask(parseLocalTime(time), timeFlag, path, execution(options))
         TimedTaskManager.getInstance().addTaskSync(task)
         return task
+    }
+
+    fun addIntentTask(options: Any?): IntentTask = when (val type = optString(options, "type")) {
+        null, "broadcast", "broadcast_intent_task" -> addBroadcastIntentTask(options)
+        "activity", "activity_intent_task" -> addActivityIntentTask(options)
+        else -> throw IllegalArgumentException("不支持的意图任务类型 $type")
     }
 
     fun addBroadcastIntentTask(options: Any?): IntentTask {

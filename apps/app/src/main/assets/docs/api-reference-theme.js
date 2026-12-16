@@ -8,7 +8,8 @@
         return channels[0] * .2126 + channels[1] * .7152 + channels[2] * .0722;
     }
     function readableAccent(hex, dark) {
-        const rgb = hex.match(/\w\w/g).map(x => parseInt(x, 16)), background = dark ? [36, 42, 45] : [240, 244, 244];
+        // Selected buttons use --tint, the lowest-contrast surface for accent text.
+        const rgb = hex.match(/\w\w/g).map(x => parseInt(x, 16)), background = dark ? [55, 50, 84] : [233, 230, 255];
         const bg = luminance(background), target = dark ? 255 : 0;
         for (let i = 0; i < 32; i++) {
             const fg = luminance(rgb);

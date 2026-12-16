@@ -299,6 +299,12 @@ internal class UiMatchCursor(private val requestedIndex: Int) {
         matchCount++
         return matchCount - 1 == requestedIndex
     }
+
+    /** Search pages include the requested match and subsequent matches in the same BFS order. */
+    fun acceptFromIndex(): Boolean {
+        matchCount++
+        return matchCount > requestedIndex
+    }
 }
 
 /**

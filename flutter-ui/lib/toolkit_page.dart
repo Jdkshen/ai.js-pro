@@ -126,7 +126,7 @@ class _ToolkitPageState extends State<ToolkitPage> {
         if (result != null) ...[
           const SizedBox(height: 16), Row(children: [Expanded(child: Text('结果', style: Theme.of(context).textTheme.titleMedium)),
             IconButton(tooltip: '复制结果', onPressed: text.isEmpty ? null : () => copyResult(text), icon: const Icon(Icons.copy_outlined))]),
-          Container(padding: const EdgeInsets.all(14), decoration: BoxDecoration(color: colors.primary.withAlpha(12), borderRadius: BorderRadius.circular(16)), child: SelectableText(text, style: const TextStyle(fontFamily: 'monospace', fontSize: 12, height: 1.5))),
+          Container(padding: const EdgeInsets.all(14), decoration: BoxDecoration(color: colors.surfaceContainerLow, border: Border.all(color: colors.outlineVariant), borderRadius: BorderRadius.circular(16)), child: SelectableText(text, style: const TextStyle(fontFamily: 'monospace', fontSize: 12, height: 1.5))),
           if (isGuide && data['hasMore'] == true) TextButton(onPressed: busy ? null : () => utility('reverse_guide', {'topic': data['selectedSection'], 'offset': data['nextOffset']}), child: const Text('继续阅读')),
           if ((result?['data']?['nextCursor']?.toString() ?? '').isNotEmpty && workspace != null) TextButton(onPressed: busy ? null : nextPage, child: const Text('下一页')),
         ], const SizedBox(height: 24),

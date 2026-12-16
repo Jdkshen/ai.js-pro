@@ -356,6 +356,7 @@ class McpService : Service() {
         fun workspaceStore(context: Context): McpWorkspaceStore {
             val scripts = File(Pref.getScriptDirPath()).canonicalFile
             val operation = File(scripts, McpSettings.operationPath(context)).canonicalFile
+            require(operation == scripts || operation.path.startsWith(scripts.path + File.separator)) { "操作目录无效" }
             return McpWorkspaceStore(context, operation)
         }
     }

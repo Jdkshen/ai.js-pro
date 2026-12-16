@@ -28,6 +28,7 @@ import com.stardust.autojs.engine.Node24JavaScriptEngine;
 import com.stardust.autojs.engine.QuickJsJavaScriptEngine;
 import com.stardust.autojs.engine.ScriptEngine;
 import com.stardust.autojs.engine.ScriptEngineManager;
+import com.stardust.autojs.engine.node24.StudioLiveRoot;
 import com.stardust.autojs.rhino.debug.Debugger;
 import com.stardust.autojs.rhino.debug.RhinoUiDebugPause;
 import com.stardust.autojs.runtime.ScriptRuntime;
@@ -41,7 +42,25 @@ import org.mozilla.javascript.ContinuationPending;
  * Created by Stardust on 2017/2/5.
  */
 
-public class ScriptExecuteActivity extends AppCompatActivity {
+public class ScriptExecuteActivity extends AppCompatActivity implements HostedSpinnerDialog.Host {
+    private android.widget.FrameLayout hostedDialogPlane;
+
+    private android.view.View externalHostedPage;
+
+    @Override public boolean hasExternalSpinnerHost(android.widget.Spinner spinner) {
+        if (externalHostedPage == null || hostedDialogPlane == null) return false;
+        // The same Activity may own other windows. Only redirect descendants of the hosted page.
+        for (android.view.View v = spinner; v != null; ) {
+            if (v == externalHostedPage || v == hostedDialogPlane) return true;
+            android.view.ViewParent parent = v.getParent();
+            v = parent instanceof android.view.View ? (android.view.View) parent : null;
+        }
+        return false;
+    }
+
+    @Override public boolean showHostedSpinner(android.widget.Spinner spinner) {
+        return HostedSpinnerDialog.show(spinner, hostedDialogPlane, null);
+    }
 
 
     private static final String LOG_TAG = "ScriptExecuteActivity";
@@ -78,7 +97,13 @@ public class ScriptExecuteActivity extends AppCompatActivity {
                 .addFlags(task.getConfig().getIntentFlags());
         try {
             if (debugger != null) debugger.attach(execution, false);
-            context.startActivity(i);
+            if (debugger == null && activityClass == ScriptExecuteActivity.class
+                    && ViewHostScriptExecuteActivity.requested(task.getConfig())) {
+                ViewHostScriptExecuteActivity.launchLocal(context, i, task.getConfig(),
+                        error -> execution.reportResult(null, error));
+            } else {
+                context.startActivity(i);
+            }
         } catch (RuntimeException | Error failure) {
             if (debugger != null) debugger.detach();
             throw failure;
@@ -99,6 +124,15 @@ public class ScriptExecuteActivity extends AppCompatActivity {
         return true;
     }
 
+    /** A queued or rejected Activity launch may never create an engine to interrupt. */
+    public static boolean stopPendingExecution(ScriptExecution execution) {
+        if (!(execution instanceof ActivityScriptExecution) || execution.getEngine() != null) return false;
+        ActivityScriptExecution pending = (ActivityScriptExecution) execution;
+        if (Looper.myLooper() == Looper.getMainLooper()) pending.stopBeforeAttach();
+        else return new Handler(Looper.getMainLooper()).post(pending::stopBeforeAttach);
+        return true;
+    }
+
     // FIXME: 2018/3/16 如果Activity被回收则得不到改进
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -109,7 +143,8 @@ public class ScriptExecuteActivity extends AppCompatActivity {
             return;
         }
         ScriptExecution execution = ScriptEngineService.getInstance().getScriptExecution(executionId);
-        if (execution == null || !(execution instanceof ActivityScriptExecution)) {
+        if (!(execution instanceof ActivityScriptExecution)
+                || ((ActivityScriptExecution) execution).mResultReported) {
             super.finish();
             return;
         }
@@ -143,8 +178,112 @@ public class ScriptExecuteActivity extends AppCompatActivity {
         emit("create", savedInstanceState);
     }
 
+    // Scripts call activity.setTheme() after AppCompat has already applied ScriptTheme to
+    // the Window. Only follow the change while the original solid default is still in use.
+    @Override
+    public void setTheme(int resId) {
+        android.view.View decor = mRuntime != null && Looper.myLooper() == Looper.getMainLooper()
+                && getWindow() != null ? getWindow().peekDecorView() : null;
+        android.graphics.drawable.Drawable current = decor == null ? null : decor.getBackground();
+        android.graphics.drawable.ColorDrawable before =
+                current instanceof android.graphics.drawable.ColorDrawable ? solidWindowBackground() : null;
+        super.setTheme(resId);
+        if (before == null || decor.getBackground() != current
+                || ((android.graphics.drawable.ColorDrawable) current).getColor() != before.getColor()) return;
+        android.graphics.drawable.ColorDrawable after = solidWindowBackground();
+        if (after != null && after.getColor() != before.getColor()) {
+            getWindow().setBackgroundDrawable(after);
+        }
+    }
+
+    private android.graphics.drawable.ColorDrawable solidWindowBackground() {
+        android.content.res.TypedArray attrs = getTheme().obtainStyledAttributes(new int[] {
+                android.R.attr.windowBackground, android.R.attr.windowIsTranslucent
+        });
+        try {
+            if (attrs.getBoolean(1, false)) return null;
+            android.graphics.drawable.Drawable background = attrs.getDrawable(0);
+            if (background instanceof android.graphics.drawable.ColorDrawable && background.getAlpha() == 255) {
+                return (android.graphics.drawable.ColorDrawable) background;
+            }
+            return null;
+        } finally {
+            attrs.recycle();
+        }
+    }
+
+    /** Query the script's modal surface without replacing its registered content. */
+    @androidx.annotation.Keep
+    public android.view.View getHostedDialogRoot() {
+        if (!(getParent() instanceof ViewHostActivityOwner) || mRuntime == null
+                || isFinishing() || isDestroyed()) return null;
+        android.view.View spinner = HostedSpinnerDialog.top(hostedDialogPlane);
+        return spinner != null ? spinner : mRuntime.dialogs.topDialogRoot();
+    }
+
+    /** External ViewHost moves this Activity's content, but must keep the Activity restorable. */
+    @androidx.annotation.Keep
+    public android.widget.FrameLayout attachExternalDialogs(android.view.View page) {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()
+                || getParent() instanceof ViewHostActivityOwner || mRuntime == null
+                || isFinishing() || isDestroyed() || page == null || hostedDialogPlane != null) return null;
+        android.view.View decor = getWindow().peekDecorView();
+        if (decor == null || page.getParent() == null
+                || page.getParent() != decor.findViewById(android.R.id.content)) return null;
+        android.widget.FrameLayout plane = new android.widget.FrameLayout(this);
+        plane.setClickable(false);
+        mRuntime.dialogs.setExternalDialogContainer(plane);
+        externalHostedPage = page;
+        hostedDialogPlane = plane;
+        return plane;
+    }
+
+    @androidx.annotation.Keep
+    public boolean ownsExternalDialogDecor(android.view.View decor) {
+        return externalHostedPage != null && mRuntime != null && mRuntime.dialogs.isHostedDialogDecor(decor);
+    }
+
+    @androidx.annotation.Keep
+    public void detachExternalDialogs(android.widget.FrameLayout plane) {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()
+                || externalHostedPage == null || plane == null || plane != hostedDialogPlane) return;
+        externalHostedPage = null;
+        hostedDialogPlane = null;
+        HostedSpinnerDialog.dismiss(plane);
+        if (mRuntime != null) mRuntime.dialogs.setExternalDialogContainer(null);
+    }
+
+    /** The controller passes a page-sized sibling of the script content, or null on restore. */
+    @androidx.annotation.Keep
+    public void setHostedDialogContainer(android.widget.FrameLayout container) {
+        if (!(getParent() instanceof ViewHostActivityOwner) || mRuntime == null) return;
+        if (container != null && (isFinishing() || isDestroyed())) return;
+        if (hostedDialogPlane != container) HostedSpinnerDialog.dismiss(hostedDialogPlane);
+        hostedDialogPlane = container;
+        mRuntime.dialogs.setHostedDialogContainer(container);
+    }
+
+    @Override public void onContentChanged() {
+        super.onContentChanged();
+        if (mScriptEngine == null || mScriptSource == null || isFinishing() || isDestroyed()) return;
+        android.view.ViewGroup content = getWindow().getDecorView().findViewById(android.R.id.content);
+        // Keep the actual child: ViewHost may reparent it outside android.R.id.content.
+        if (content != null && content.getChildCount() != 0) {
+            String engine = mScriptEngine instanceof QuickJsJavaScriptEngine ? "quickjs" :
+                    mScriptEngine instanceof Node24JavaScriptEngine ? "node" : "rhino";
+            StudioLiveRoot.activity(this, content.getChildAt(0), engine, mScriptSource.toString());
+        }
+    }
+
     public EventEmitter getEventEmitter() {
         return mEventEmitter;
+    }
+
+    /** Called on main immediately before a hosted input is queued or delivered. */
+    public final boolean isScriptInteractionAllowed() {
+        ActivityScriptExecution execution = mScriptExecution;
+        return execution != null && execution.getEngine() == mScriptEngine
+                && ScriptActivityBinding.canDispatch(mScriptEngine, execution.mResultReported);
     }
 
     /**
@@ -204,7 +343,7 @@ public class ScriptExecuteActivity extends AppCompatActivity {
             finishDebug(e);
             return;
         }
-        mExecutionListener.onException(mScriptExecution, e);
+        mScriptExecution.reportResult(null, e);
         super.finish();
     }
 
@@ -252,13 +391,7 @@ public class ScriptExecuteActivity extends AppCompatActivity {
         if (engine == null) {
             return;
         }
-        engine.put("activity", activity);
-        engine.setTag("activity", activity);
-        // QuickJS 的 put() 只收简单类型（对象会被忽略），因此宿主 Activity 另走一条通道：
-        // host bridge 拿到它以后会把 ui.layout 结果挂到本 Activity 的内容视图。
-        if (engine instanceof QuickJsJavaScriptEngine) {
-            ((QuickJsJavaScriptEngine) engine).setHostActivity(activity);
-        }
+        ScriptActivityBinding.attach(engine, activity);
     }
 
     private void prepare() {
@@ -287,17 +420,10 @@ public class ScriptExecuteActivity extends AppCompatActivity {
             finishDebug(error);
             return;
         }
-        ScriptExecutionListener listener = mExecutionListener;
         ActivityScriptExecution execution = mScriptExecution;
         mScriptExecution = null;
         mExecutionListener = null;
-        if (listener != null && execution != null) {
-            try {
-                listener.onException(execution, error);
-            } catch (Throwable callbackError) {
-                Log.w(LOG_TAG, "report UI script rejection failed", callbackError);
-            }
-        }
+        if (execution != null) execution.reportResult(null, error);
         finish();
     }
 
@@ -315,13 +441,16 @@ public class ScriptExecuteActivity extends AppCompatActivity {
         if (exception != null) {
             onException(exception);
         } else {
-            mExecutionListener.onSuccess(mScriptExecution, mResult);
+            mScriptExecution.reportResult(mResult, null);
         }
         super.finish();
     }
 
     @Override
     protected void onDestroy() {
+        detachExternalDialogs(hostedDialogPlane);
+        setHostedDialogContainer(null);
+        StudioLiveRoot.release(this);
         super.onDestroy();
         if (mDebugger != null && mDebugger.isUiPaused()) {
             requestDebugStop();
@@ -349,7 +478,7 @@ public class ScriptExecuteActivity extends AppCompatActivity {
             return;
         }
         try {
-            mScriptExecution.reportDebugResult(mResult, debugFailure(error));
+            mScriptExecution.reportResult(mResult, debugFailure(error));
         } finally {
             super.finish();
         }
@@ -369,18 +498,23 @@ public class ScriptExecuteActivity extends AppCompatActivity {
         Log.d(LOG_TAG, "onDestroy");
         if (mDebugger != null && mScriptExecution != null) {
             Throwable failure = mScriptEngine == null ? null : mScriptEngine.getUncaughtException();
-            mScriptExecution.reportDebugResult(mResult, debugFailure(failure));
+            mScriptExecution.reportResult(mResult, debugFailure(failure));
             mScriptExecution.mActivity = null;
             mDebugger.clearUiHost(this);
             mDebugger.detach();
+        } else if (mScriptExecution != null) {
+            // The system can destroy the window without calling finish().
+            // Report once, even if the script thread has no more JS to execute.
+            mScriptExecution.reportDestroyed();
         }
         if (mScriptEngine != null) {
             Throwable failure = null;
             try {
-                failure = mScriptEngine.getUncaughtException();
-                mScriptEngine.put("activity", null);
-                mScriptEngine.setTag("activity", null);
-                mScriptEngine.destroy();
+                try {
+                    failure = mScriptEngine.getUncaughtException();
+                } finally {
+                    ScriptActivityBinding.release(mScriptEngine);
+                }
             } catch (Throwable error) {
                 // P0 防御：destroy 链（engine -> ScriptRuntime.onExit）已对未初始化 runtime 的
                 // null 字段做判空；这里再兜一层，Activity 销毁失败绝不能把主进程带崩
@@ -539,13 +673,14 @@ public class ScriptExecuteActivity extends AppCompatActivity {
         }
     }
 
-    private static class ActivityScriptExecution extends ScriptExecution.AbstractScriptExecution {
+    static final class ActivityScriptExecution extends ScriptExecution.AbstractScriptExecution {
 
         private volatile ScriptEngine mScriptEngine;
         private final ScriptEngineManager mScriptEngineManager;
         private final Debugger mDebugger;
         private ScriptExecuteActivity mActivity;
-        private boolean mDebugResultReported;
+        private boolean mResultReported;
+        volatile boolean viewHostStopRequested;
 
         ActivityScriptExecution(ScriptEngineManager manager, ScriptExecutionTask task, Debugger debugger) {
             super(task);
@@ -553,27 +688,42 @@ public class ScriptExecuteActivity extends AppCompatActivity {
             mDebugger = debugger;
         }
 
+        // Serialized with Activity.onCreate() on the Android main thread.
+        void stopBeforeAttach() {
+            if (mResultReported) return;
+            if (mDebugger != null) stopDebugExecution();
+            else if (mScriptEngine != null) mScriptEngine.forceStop();
+            else reportResult(null, new ScriptInterruptedException());
+        }
+
+        void reportDestroyed() {
+            if (!mResultReported) reportResult(null, new ScriptInterruptedException());
+        }
+
         private void stopDebugExecution() {
-            if (mDebugResultReported) return;
+            if (mResultReported) return;
             if (mActivity != null) {
                 mActivity.requestDebugStop();
             } else {
                 try {
-                    reportDebugResult(null, new ScriptInterruptedException());
+                    reportResult(null, new ScriptInterruptedException());
                 } finally {
                     mDebugger.detach();
                 }
             }
         }
 
-        private void reportDebugResult(Object result, Throwable failure) {
-            if (mDebugResultReported) return;
-            mDebugResultReported = true;
+        void reportResult(Object result, Throwable failure) {
+            if (mResultReported) return;
+            mResultReported = true;
+            // forceStop() finishes the UI asynchronously. A normal finish callback
+            // following an explicit hosted stop must not turn it into a success.
+            if (failure == null && viewHostStopRequested) failure = new ScriptInterruptedException();
             try {
                 if (failure == null) getListener().onSuccess(this, result);
                 else getListener().onException(this, failure);
             } catch (RuntimeException error) {
-                Log.w(LOG_TAG, "report debug execution result failed", error);
+                Log.w(LOG_TAG, "report UI execution result failed", error);
             }
         }
 

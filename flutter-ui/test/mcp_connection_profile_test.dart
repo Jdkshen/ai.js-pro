@@ -70,6 +70,16 @@ void main() {
   String configurationUrl() =>
       jsonDecode(copied.last)['mcpServers']['ai-js-pro']['url'] as String;
 
+  testWidgets('设备卡显示型号与短码，仅点击后复制完整标识', (tester) async {
+    state.addAll({'deviceModel': 'MI 8', 'deviceShortCode': '32ABCD', 'deviceId': 'device-32ABCD-full'});
+    await mount(tester);
+    expect(find.text('MI 8 · 32ABCD'), findsOneWidget);
+    expect(find.textContaining('device-32ABCD-full'), findsNothing);
+    expect(copied, isEmpty);
+    await tap(tester, 'mcp-copy-device-id');
+    expect(copied, ['device-32ABCD-full']);
+  });
+
   testWidgets('profile switches displayed endpoints and clipboard together', (
     tester,
   ) async {

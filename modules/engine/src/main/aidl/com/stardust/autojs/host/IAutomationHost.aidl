@@ -42,4 +42,8 @@ interface IAutomationHost {
     // task-163：主进程 -> :script 的无障碍事件反向通道
     void registerEventListener(IAutomationHostCallback callback);
     void unregisterEventListener(IAutomationHostCallback callback);
+
+    // Append only. Existing Binder transaction indices must stay unchanged.
+    boolean performGlobalAction(int actionId);
+    String currentActivity();
 }

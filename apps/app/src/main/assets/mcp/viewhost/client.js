@@ -1,6 +1,6 @@
 /* Versioned, same-process client. Does not touch the user's original viewhost.* service. */
 var VERSION_PREFIX = "aijs.viewhost.v1.", INDEX_KEY = VERSION_PREFIX + "active";
-var ALLOWED = ["start","state","targets","host","resize","fit","query","tap","setText","snap","restore","close"];
+var ALLOWED = ["start","state","targets","host","resize","fit","query","tap","setText","snap","restore","close","reset"];
 function props() { return java.lang.System.getProperties(); }
 function read(key) { return String(java.lang.System.getProperty(key) || ""); }
 function write(key,value) { java.lang.System.setProperty(key,String(value)); }
@@ -30,56 +30,122 @@ function cleanupExpired() {
     for(var n=0;n<terminals.length;n++)if(n>=16||Date.now()-terminals[n].time>3600000)java.lang.System.clearProperty(terminals[n].key);
 }
 function namespace(session) { return VERSION_PREFIX+session+"."; }
-function currentState(record) {
-    if(!record)return {active:false,status:"inactive",assetVersion:null};
-    var hb=Number(read(record.namespace+"heartbeat")||0);
-    if(record.status==="ready" && hb && Date.now()-hb>30000)
-        return {active:false,status:"unresponsive",sessionId:record.sessionId,assetVersion:record.assetVersion,unknownOutcome:true};
-    return record;
+function staleReason(record) {
+    if (record.status==="starting") return Date.now()>=record.startDeadlineMs ? "START_TIMEOUT" : null;
+    if (record.status!=="ready") return record.status==="cleanup_failed" ? "CLEANUP_FAILED" : null;
+    var running=json(read(record.namespace+"running"));
+    if (running) return Date.now()>=running.deadline ? "REQUEST_TIMEOUT" : null;
+    var heartbeat=Number(read(record.namespace+"heartbeat")||record.startedAt||0);
+    if (!heartbeat || Date.now()-heartbeat>3000) return "HEARTBEAT_EXPIRED";
+    if (record.engineId && Date.now()-heartbeat>350) {
+        try {
+            var live=engines.all(), found=false;
+            for(var i=0;i<live.length;i++) if(String(live[i].id)===String(record.engineId))found=true;
+            if(live.length && !found)return "CONTROLLER_EXITED";
+        } catch(ignore) {} // Fall back to the bounded heartbeat check.
+    }
+    if (record.applying || (record.acceptedRevision>record.appliedRevision &&
+            record.acceptedRevision!==record.failedRevision)) return "REVISION_STALLED";
+    return null;
+}
+function same(record,other) {
+    return !!other && record.sessionId===other.sessionId && record.generation===other.generation &&
+        record.namespace===other.namespace && record.ownerId===other.ownerId;
+}
+// Revoke only the observed incarnation. The service restores views on its own
+// thread, even if the normal command queue is stalled. Never kill user engines.
+function revoke(record,reason) {
+    var raw=read(INDEX_KEY), current=json(raw);
+    if(!same(record,current)||!props().remove(INDEX_KEY,raw)) return false;
+    var evidence={at:Date.now(),reset:true,reason:reason,engineId:record.engineId,
+        closed:false,restored:false,unknownOutcome:true};
+    props().putIfAbsent(record.namespace+"terminal",JSON.stringify(evidence));
+    java.lang.System.clearProperty(record.namespace+"running");
+    java.lang.System.clearProperty(record.namespace+"heartbeat");
+    java.lang.System.clearProperty(record.namespace+"wake");
+    return true;
+}
+function inactive(record,reason,restored) {
+    return {ok:true,data:{active:false,status:"inactive",sessionId:record.sessionId,
+        reset:true,reason:reason,applying:false,restored:!!restored,unknownOutcome:!restored}};
+}
+function reset(record,request) {
+    var reason=staleReason(record);
+    if(!reason && record.status==="ready" && !read(record.namespace+"running")) {
+        var closed=ask(record,"close",{},Math.min(1200,request.timeoutMs),request);
+        if(closed.ok && closed.data.closed && closed.data.restored) {
+            // close has already restored the views. Do not wait for exit handlers.
+            return inactive(record,"CLOSED",true);
+        }
+    }
+    if(!revoke(record,reason||"RESET") && index() && !same(record,index()))
+        return fail("SESSION_MISMATCH","Session changed during reset",record.sessionId,false);
+    return inactive(record,reason||"RESET",false);
 }
 function ask(record,action,params,timeout,scope) {
     var seq=uuid(), req=record.namespace+"req."+seq, res=record.namespace+"res."+seq;
     var deadline=Math.min(Date.now()+timeout,scope&&typeof scope.deadlineMs==="number"?scope.deadlineMs:Infinity);
     if(Date.now()>=deadline)return fail("REQUEST_EXPIRED","Request expired before dispatch",record.sessionId,false);
-    var command={seq:seq,sessionId:record.sessionId,action:action,params:params||{},deadline:deadline,
+    var command={seq:seq,requestId:scope.requestId||seq,sessionId:record.sessionId,action:action,params:params||{},deadline:deadline,
         ownerOnly:!!(scope&&scope.ownerOnly),ownerId:scope&&scope.ownerId?String(scope.ownerId):null};
     write(req,JSON.stringify(command));write(record.namespace+"wake",seq);
     try {
         while(Date.now()<deadline) {
             var reply=json(read(res));
-            if(reply) { java.lang.System.clearProperty(res);return reply; }
+            if(reply) {
+                java.lang.System.clearProperty(res);
+                if(reply.error && (reply.error.code==="UI_TIMEOUT" || reply.error.code==="REQUEST_TIMEOUT") ||
+                        reply.data && reply.data.applying && reply.data.unknownOutcome) {
+                    reply.reset=revoke(record,"REQUEST_TIMEOUT");
+                    reply.unknownOutcome=true;
+                }
+                return reply;
+            }
             var terminal=json(read(record.namespace+"terminal"));
             if(terminal) return fail(terminal.startFailure?"SERVICE_START_FAILED":"SERVICE_EXITED",terminal.startFailure||"ViewHost service exited before replying",record.sessionId,!terminal.restored);
             sleep(15);
         }
     } finally {java.lang.System.clearProperty(req);}
-    return fail("REQUEST_TIMEOUT","Request may already have been applied; inspect state and revision before retrying",record.sessionId,true);
+    var expired=fail("REQUEST_TIMEOUT","Outcome unknown. Check state and start a new session before retrying",record.sessionId,true);
+    expired.reset=revoke(record,"REQUEST_TIMEOUT");
+    return expired;
 }
 function validSession(value) { return typeof value==="string" && /^[a-zA-Z0-9-]{1,80}$/.test(value); }
-function waitReady(record,timeout) {
+function waitReady(record,timeout,joining) {
     var deadline=Math.min(Date.now()+timeout,record.startDeadlineMs||Infinity);
     while(Date.now()<deadline) {
         var terminal=json(read(record.namespace+"terminal"));
         if(terminal)return fail(terminal.startFailureCode||"SERVICE_START_FAILED",terminal.startFailure||"Service exited during startup",record.sessionId,!terminal.restored);
         var active=index();
-        if(!active||active.sessionId!==record.sessionId)return fail("SESSION_LOST","Session reservation disappeared",record.sessionId,true);
+        if(!same(record,active))return fail("SESSION_LOST","Session reservation disappeared",record.sessionId,true);
         if(active.status==="ready")return {ok:true,data:active};
         sleep(20);
     }
+    // A second caller with a shorter deadline must not cancel the original startup.
+    if (!joining || Date.now()>=record.startDeadlineMs) revoke(record,"START_TIMEOUT");
     return fail("START_TIMEOUT","Service startup outcome is unknown; inspect state before retrying",record.sessionId,true);
 }
 function start(request) {
     var prior=index(), version=String(request.assetVersion||"v1");
+    var reason=prior && staleReason(prior);
+    if(prior && request.sessionId && request.sessionId!==prior.sessionId)
+        return fail("SESSION_MISMATCH","An independent service session is already reserved",request.sessionId,false);
+    if(reason) {
+        if(!revoke(prior,reason))return fail("SESSION_LOST","Session changed during recovery",prior.sessionId,false);
+        request.sessionId=null;
+        prior=null;
+    }
     if(prior) {
-        if(request.sessionId&&request.sessionId!==prior.sessionId)return fail("SESSION_MISMATCH","An independent service session is already reserved",request.sessionId,false);
         if(prior.assetVersion!==version)return fail("VERSION_MISMATCH","Close the existing session before starting the updated assets",prior.sessionId,false);
-        if(prior.status==="ready") { var reused=ask(prior,"state",{},request.timeoutMs,request);if(reused.ok)reused.data.created=false;return reused; }
-        var waiting=waitReady(prior,request.timeoutMs);if(waiting.ok)waiting.data.created=false;return waiting;
+        var existingTimeout=Math.min(request.timeoutMs,3000);
+        if(prior.status==="ready") { var reused=ask(prior,"state",{},existingTimeout,request);if(reused.ok)reused.data.created=false;return reused; }
+        var waiting=waitReady(prior,existingTimeout,true);if(waiting.ok)waiting.data.created=false;return waiting;
     }
     if(!android.provider.Settings.canDrawOverlays(context))return fail("OVERLAY_PERMISSION_REQUIRED","Grant overlay permission manually in Android settings",null,false);
     var session=request.sessionId||request.requestId||uuid();
     if(!validSession(session))return fail("INVALID_SESSION","Invalid sessionId",null,false);
-    var record={active:true,status:"starting",sessionId:session,namespace:namespace(session),assetVersion:version,
+    if(read(namespace(session)+"terminal"))return fail("SESSION_RETIRED","Start without a sessionId to allocate a new session",session,false);
+    var record={active:true,status:"starting",sessionId:session,generation:uuid(),namespace:namespace(session),assetVersion:version,
         startDeadlineMs:request.deadlineMs===undefined?Date.now()+request.timeoutMs:request.deadlineMs,
         ownerId:request.ownerId?String(request.ownerId):uuid(),startedAt:Date.now(),process:{pid:Number(android.os.Process.myPid()),name:String(context.getPackageName())+":script"}};
     if(Date.now()>=record.startDeadlineMs)return fail("REQUEST_EXPIRED","Request expired before reserving service",session,false);
@@ -91,9 +157,16 @@ function start(request) {
         props().remove(INDEX_KEY,raw);
         return fail("SERVICE_START_FAILED",e,session,false);
     }
-    var started=waitReady(record,request.timeoutMs);if(started.ok)started.data.created=true;return started;
+    var started=waitReady(record,request.timeoutMs);
+    if(started.ok) {started.data.created=true;if(reason)started.data.recoveredFrom=reason;}
+    return started;
 }
 function control(request) {
+    var reply=dispatch(request);
+    reply.requestId=request && request.requestId || uuid();
+    return reply;
+}
+function dispatch(request) {
     try {
         request=request||{};
         if(request.deadlineMs!==undefined) {
@@ -103,28 +176,39 @@ function control(request) {
         assertWorker();cleanupExpired();
         var action=String(request.action||"state");
         if(ALLOWED.indexOf(action)<0)return fail("UNSUPPORTED_ACTION","Unsupported viewhost action: "+action,request.sessionId,false);
-        var duration=Number(request.timeoutMs===undefined?15000:request.timeoutMs);
+        var limit=action==="start"?6000:3000;
+        var duration=Number(request.timeoutMs===undefined?limit:request.timeoutMs);
         if(!isFinite(duration)||duration<100||duration>30000)return fail("INVALID_ARGUMENT","timeoutMs must be 100..30000",request.sessionId,false);
+        if(!(action==="host" && request.params && request.params.launchTicket))duration=Math.min(duration,limit);
         if(request.deadlineMs!==undefined)duration=Math.min(duration,request.deadlineMs-Date.now());
         if(duration<=0)return fail("REQUEST_EXPIRED","Request expired before execution",request.sessionId,false);
         request.timeoutMs=Math.max(1,Math.floor(duration));
+        request.deadlineMs=Math.min(request.deadlineMs||Infinity,Date.now()+request.timeoutMs);
         if(action==="start")return start(request);
         var active=index();
         if(action==="state") {
             if(request.sessionId && (!active||request.sessionId!==active.sessionId)) {
                 var previous=validSession(request.sessionId)?json(read(namespace(request.sessionId)+"terminal")):null;
-                if(previous)return {ok:true,data:{active:false,status:"closed",sessionId:request.sessionId,terminal:previous}};
+                if(previous)return {ok:true,data:{active:false,status:previous.reset?"inactive":"closed",applying:false,sessionId:request.sessionId,terminal:previous}};
                 return fail("SESSION_MISMATCH","Requested session is not the active session",request.sessionId,false);
             }
             if(!active)return {ok:true,data:{active:false,status:"inactive"}};
-            if(active.status!=="ready")return {ok:true,data:currentState(active)};
+            var reason=staleReason(active);
+            if(reason && revoke(active,reason))return inactive(active,reason,false);
+            if(active.status!=="ready")return {ok:true,data:active};
             return ask(active,"state",{},request.timeoutMs,request);
         }
         if(!active)return fail("SERVICE_NOT_RUNNING","Call start first",request.sessionId,false);
         if(!request.sessionId || request.sessionId!==active.sessionId)return fail("SESSION_MISMATCH","Use the exact sessionId returned by start",request.sessionId,false);
-        if(active.status!=="ready")return fail("SERVICE_NOT_READY","Service is still starting",request.sessionId,true);
-        if(action==="close" && request.ownerOnly && (!request.ownerId || String(request.ownerId)!==active.ownerId))
+        if(request.ownerOnly && (!request.ownerId || String(request.ownerId)!==active.ownerId))
             return fail("OWNER_MISMATCH","Automatic cleanup owner does not own this service",request.sessionId,false);
+        if(action==="reset")return reset(active,request);
+        var stale=staleReason(active);
+        if(stale && revoke(active,stale)) {
+            if(action==="close")return inactive(active,stale,false);
+            return fail("SESSION_EXPIRED","Session expired: "+stale+". Call start again.",active.sessionId,true);
+        }
+        if(active.status!=="ready")return fail("SERVICE_NOT_READY","Service is still starting",request.sessionId,true);
         return ask(active,action,request.params||{},request.timeoutMs,request);
     } catch(e) { return fail("CLIENT_FAILED",e,request&&request.sessionId,true); }
 }

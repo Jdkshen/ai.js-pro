@@ -1,23 +1,49 @@
 package com.jdkshen.aijspro.ui.floating;
 
+import com.aijs.editor.theme.WorkspaceColors;
+import com.jdkshen.aijspro.theme.HostUiAppearance;
 import org.junit.Test;
 import java.util.Random;
 import static org.junit.Assert.*;
 
 public class FloatingUiStyleTest {
-    @Test public void floatingPrimaryRolesMatchTheActualFlutterWorkspaceTheme() throws Exception {
+    @Test public void nativeRolesMatchTheFlutterWorkspaceTheme() throws Exception {
         String dart = new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(
-                "../../flutter-ui/lib/app_theme.dart")), java.nio.charset.StandardCharsets.UTF_8);
-        java.util.regex.Matcher colors = java.util.regex.Pattern.compile(
-                "primaryFor\\(bool dark\\)\\s*=>\\s*dark\\s*\\? const Color\\(0x([0-9a-f]+)\\) : const Color\\(0x([0-9a-f]+)\\)")
-                .matcher(dart);
-        assertTrue("Flutter workspace primary role moved; update both presentations together", colors.find());
-        assertEquals((int) Long.parseLong(colors.group(1), 16), FloatingUiStyle.workspacePrimary(true));
-        assertEquals((int) Long.parseLong(colors.group(2), 16), FloatingUiStyle.workspacePrimary(false));
+                "../../flutter-ui/lib/workspace_palette.dart")), java.nio.charset.StandardCharsets.UTF_8)
+                .replace("Colors.white", "const Color(0xffffffff)");
         for (boolean dark : new boolean[]{false, true}) {
+            WorkspaceColors colors = WorkspaceColors.get(dark);
+            assertRole(dart, "canvas", dark, HostUiAppearance.surface(dark));
+            assertRole(dart, "canvas", dark, colors.status);
+            assertRole(dart, "canvas", dark, colors.navigation);
+            assertRole(dart, "panel", dark, colors.drawer);
+            assertRole(dart, "sheet", dark, FloatingUiStyle.workspaceSurface(dark));
+            assertRole(dart, "field", dark, colors.field);
+            assertRole(dart, "active", dark, colors.selectedTool);
+            assertRole(dart, "hairline", dark, colors.divider);
+            assertRole(dart, "outline", dark, colors.outline);
+            assertRole(dart, "ink", dark, colors.primary);
+            assertRole(dart, "muted", dark, colors.secondary);
+            assertRole(dart, "error", dark, colors.error);
             int primary = FloatingUiStyle.workspacePrimary(dark);
+            assertRole(dart, "accent", dark, primary);
+            assertRole(dart, "onAccent", dark, FloatingUiStyle.onColor(primary));
             assertTrue(CircularMenuPalette.contrast(FloatingUiStyle.onColor(primary), primary) >= 4.5);
+            for (int background : new int[]{colors.canvas, colors.popup, colors.drawer, colors.field}) {
+                for (int text : new int[]{primary, colors.primary, colors.secondary, colors.error}) {
+                    assertTrue(CircularMenuPalette.contrast(text, background) >= 4.5);
+                }
+            }
         }
+    }
+
+    private static void assertRole(String dart, String role, boolean dark, int nativeColor) {
+        String color = "const\\s+Color\\(0x([0-9a-fA-F]{8})\\)";
+        java.util.regex.Matcher colors = java.util.regex.Pattern.compile(
+                "get\\s+" + role + "\\s*=>\\s*dark\\s*\\?\\s*" + color + "\\s*:\\s*" + color)
+                .matcher(dart);
+        assertTrue("Missing workspace color: " + role, colors.find());
+        assertEquals(role, (int) Long.parseLong(colors.group(dark ? 1 : 2), 16), nativeColor);
     }
 
     @Test public void normalTextRemainsReadableForLightAndDarkSurfacesWithArbitraryThemeSeeds() {

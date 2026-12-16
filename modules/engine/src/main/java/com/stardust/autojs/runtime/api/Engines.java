@@ -5,10 +5,14 @@ import com.stardust.autojs.engine.JavaScriptEngine;
 import com.stardust.autojs.execution.ExecutionConfig;
 import com.stardust.autojs.execution.ScriptExecution;
 import com.stardust.autojs.execution.ScriptExecutionListener;
+import com.stardust.autojs.runtime.ScriptBridges;
 import com.stardust.autojs.runtime.ScriptRuntime;
 import com.stardust.autojs.script.AutoFileSource;
 import com.stardust.autojs.script.JavaScriptFileSource;
 import com.stardust.autojs.script.StringScriptSource;
+
+import java.util.ArrayList;
+import java.util.Set;
 
 /**
  * Created by Stardust on 2017/8/4.
@@ -49,7 +53,16 @@ public class Engines {
     }
 
     public Object all() {
-        return mScriptRuntime.bridges.toArray(mEngineService.getEngines());
+        return toScriptArray(mEngineService.getEngines(), mScriptRuntime.bridges);
+    }
+
+    static Object toScriptArray(Set<?> engines, ScriptBridges bridges) {
+        // ScriptEngineManager 增删引擎也锁这个集合。只在锁内取快照，脚本回调放在锁外。
+        ArrayList<?> snapshot;
+        synchronized (engines) {
+            snapshot = new ArrayList<>(engines);
+        }
+        return bridges.toArray(snapshot);
     }
 
     /**

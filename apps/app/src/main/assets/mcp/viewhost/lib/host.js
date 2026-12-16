@@ -22,10 +22,42 @@ function removeWrap(it) {
         } catch (eRestore) { logAlways("还原临时尺寸失败: " + eRestore); }
         it.savedLayout = null;
     }
-    postToWin(function () {
-        try { if (it.wrap) { var pw = it.wrap.getParent(); if (pw) pw.removeView(it.wrap); } } catch (e1) { }
-        try { if (it.v) { var pv = it.v.getParent(); if (pv) pv.removeView(it.v); } } catch (e2) { }
-    });
+    postToWin(function () { releaseDeadWrap(it); });
+}
+
+// Only a background ScriptExecuteActivity knows which dialogs this page owns.
+// The layer is a sibling of the content so default snapshots stay target-local.
+function bindPageDialogs(it) {
+    if (!it.background || !it.a || typeof it.a.setHostedDialogContainer !== "function") return;
+    var layer = new android.widget.FrameLayout(it.v.getContext());
+    it.wrap.addView(layer, new android.widget.FrameLayout.LayoutParams(it.vw, it.vh));
+    it.dialogLayer = layer;
+    it.a.setHostedDialogContainer(layer);
+}
+function unbindPageDialogs(it) {
+    if (!it.dialogLayer) return;
+    it.a.setHostedDialogContainer(null);
+    it.wrap.removeView(it.dialogLayer);
+    it.dialogLayer = null;
+}
+function releaseDeadWrap(it) {
+    unwatchFocus(it);
+    try {
+        unbindPageDialogs(it);
+        if (typeof VH_CONFIG !== "undefined" && it.v) {
+            if (it.cv && vhSame(it.cv.getTag(TAG_KEY),it.v)) it.cv.setTag(TAG_KEY,null);
+            if (it.ph && it.cv && vhSame(it.ph.getParent(),it.cv)) it.cv.removeView(it.ph);
+            if (it.wrap && vhSame(it.v.getParent(),it.wrap))
+                Packages.com.jdkshen.aijspro.viewhost.ViewHostGeometry.restoreTransforms(it.v);
+        }
+    } finally {
+        if (it.wrap) {
+            var parent = it.wrap.getParent();
+            if (parent) parent.removeView(it.wrap);
+            // A delayed callback must never pull the new Activity's View out of its new parent.
+            if (it.v) it.wrap.removeView(it.v);
+        }
+    }
 }
 
 /* ---- 窗口项（Dialog / PopupWindow）的清除时机 ----
@@ -57,7 +89,8 @@ function winAlive(it) {
             if (v && v.equals(it.decor)) { it.winIdx = i; return v.isAttachedToWindow(); }
         }
     } catch (e) { }
-    return false;
+    // A missing or temporarily unreadable table is not a detach notification.
+    return !!it.restoreRecord && !!it.decor && it.decor.isAttachedToWindow();
 }
 
 /* 摘掉失效窗口项：标 dead，post 到浮窗线程摘承载框并重排面板。 */
@@ -72,6 +105,7 @@ function dropWinItem(it, why_) {
         try {
             if (it.winLsn_) { try { it.decor.removeOnAttachStateChangeListener(it.winLsn_); } catch (e0) { } it.winLsn_ = null; }
             if (it.wrap || it.wasHosted) removeWrap(it);      // 摘 wrap + 摘内容 + 还折叠时的临时尺寸
+            if (it.wasHosted && typeof vhHideEndedHost === "function") vhHideEndedHost();
             it.wasHosted = false;
             it.wFlagsOff = false;                             // 窗口都没了，触摸/焦点参数不用还
         } catch (e) { logAlways("收窗口项失败: " + e); }
@@ -110,8 +144,25 @@ function pruneDead() {
     for (var i = 0; i < reg.length; i++) if (reg[i].dead) { has_ = true; break; }
     if (!has_) return false;
     var orig_ = (cur >= 0 && cur < reg.length) ? reg[cur] : null;
-    reg = reg.filter(function (x) { return !x.dead; });
+    var removedHost = false;
+    reg = reg.filter(function (x) {
+        if (!x.dead) return true;
+        if (typeof vhRetireTarget === "function") vhRetireTarget(x);
+        // Window detach is handled by dropWinItem. Activity death can also
+        // arrive via the runtime watchdog, which never calls sync().
+        if (x.a && (x.hosted || x.hosting || x.restoreRecord)) {
+            x.hosted = false; x.hosting = false; x.restoreRecord = null;
+            x.restoreOutcome = "target_gone";
+            removeWrap(x);
+            removedHost = true;
+        }
+        return false;
+    });
     cur = orig_ ? reg.indexOf(orig_) : -1;
+    if (removedHost) {
+        if (typeof vhHideEndedHost === "function") postToWin(vhHideEndedHost);
+        relayoutPanel();
+    }
     return true;
 }
 
@@ -196,12 +247,18 @@ function sync() {
     var seen = [];
     for (var i = 0; i < found.length; i++) {
         var a = found[i].a, cv = found[i].cv, item = null;
-        for (var j = 0; j < reg.length; j++) if (reg[j].a === a) { item = reg[j]; break; }
+        if (a.isDestroyed() || a.isFinishing()) continue;
+        // Rhino can wrap the same Java Activity in a different JS object on each scan.
+        for (var j = 0; j < reg.length; j++) {
+            if (!reg[j].dead && (reg[j].a === a || (reg[j].a && reg[j].a.equals && reg[j].a.equals(a)))) {
+                item = reg[j]; break;
+            }
+        }
         if (!item) {
             var held = null;
             try { held = cv.getTag(TAG_KEY); } catch (e) { }
             item = {
-                a: a, cv: cv, name: String(a.getClass().getSimpleName()),
+                a: a, cv: cv, name: String(a.getClass().getSimpleName()), background: !!found[i].background,
                 v: held ? held : cv.getChildAt(0), ph: null,
                 hosted: false, dead: false, autoTried: false, seq: ++_regSeq
             };
@@ -209,8 +266,8 @@ function sync() {
             dirty = true;
             logAlways((held ? "回收 " : "发现 ") + item.name);
         } else {
-            item.cv = cv;
-            if (!item.hosted && !item.dead && !item.hosting) {   // hosting=true 时别抢 item.v（见 doHost）
+            if (!item.restoreRecord) item.cv = cv;
+            if (!item.restoreRecord && !item.hosted && !item.dead && !item.hosting) {   // hosting=true 时别抢 item.v（见 doHost）
                 var h = null; try { h = cv.getTag(TAG_KEY); } catch (e) { }
                 item.v = h ? h : cv.getChildAt(0);
             }
@@ -224,15 +281,13 @@ function sync() {
     }
     for (var k = 0; k < reg.length; k++) {
         var it2 = reg[k], alive = false;
+        if (it2.nodeTab) continue;
         for (var s = 0; s < seen.length; s++) if (seen[s] === it2) { alive = true; break; }
         if (!alive) {
             if (it2.winIdx !== undefined && it2.winIdx !== null) continue;   // 窗口项交给下面的窗口存活检查
-            try { if (it2.a.isDestroyed() || it2.a.isFinishing()) it2.dead = true; } catch (e) { it2.dead = true; }
-            if (it2.hosted) {
-                removeWrap(it2);
-                it2.hosted = false;
-                logAlways("界面失效 → 移除 " + it2.name);
-            }
+            // Missing ActivityThread records during a scan are not proof of death.
+            // Preserve the live wrapper and its restoration record until confirmed.
+            try { if (it2.a.isDestroyed() || it2.a.isFinishing()) it2.dead = true; } catch (e) { }
         }
     }
         quickCheckWins();
@@ -245,7 +300,7 @@ function sync() {
     if (hideHost) {
         for (var h1 = 0; h1 < reg.length; h1++) {
             var ih = reg[h1];
-            if (!ih.hosted || ih.dead) continue;
+            if (!ih.hosted || ih.dead || ih.restoreFailure) continue;
             if (ih.hostWinIdx === undefined || ih.hostWinIdx === null) continue;
             if (hostWinTranslucent(ih)) continue;
             if (!activityForeground(ih.a)) { ih.backingOff = false; continue; }
@@ -259,14 +314,15 @@ function sync() {
                     logAlways("切回宿主 → 按「宿主不唤起」压回后台 " + ih.name);
                 }
             } else {
-                setHostWinHidden(ih.hostWinIdx, false, actDecor(ih));
+                if (typeof VH_CONFIG !== "undefined") vhRestoreWindowNow(ih.restoreRecord);
+                else setHostWinHidden(ih.hostWinIdx, false, actDecor(ih));
                 ih.hostWinIdx = null;
                 logAlways("切回宿主 → 显出宿主窗 " + ih.name);
             }
         }
     }
     /* 有项被移除（最常见是弹窗关掉）→ 立即重排，别留白。 */
-    if (pruneDead()) { dirty = true; relayoutPanel(); }
+    if (pruneDead()) dirty = true;
 }
 
 /* ---------------- 托管 / 还原（都在脚本线程上跑，安全） ---------------- */
@@ -299,107 +355,36 @@ function setWinFocus(on) {
     } catch (e) { logAlways("setWinFocus fail: " + e); }
 }
 
-/* 触摸观察：点到"非输入区"就把焦点交还宿主。
- * 判据不用猜键盘可见性（那两条路实测都不可靠），而是沿 getParent() 链看落点控件是不是 EditText：
- *   点到 Button/空白 → 链上没有 EditText → 交还焦点
- *   点到输入框     → 链上就是 EditText   → 保持焦点（输入法继续用）
- * 挂法：托管视图树的根 + 每个可点控件都挂同一个监听器（可点控件会消费事件，只挂根看不到它）。
- * 监听器 return false，不消费事件，原有点击/滑动逻辑不受影响。 */
-var TOUCH_KEY = 0x7f0f0f03;
-
-function chainHasEditText(item, v) {
-    var cur = v, guard = 0;
-    while (cur && guard++ < 80) {
-        try { if (cur instanceof android.widget.EditText) return true; } catch (e) { }
-        if (cur === item.v) break;
-        var p = null; try { p = cur.getParent(); } catch (e2) { }
-        cur = (p && (p instanceof android.view.View)) ? p : null;
-    }
-    return false;
-}
-
-function watchTouch(item) {
-    if (!item || !item.v || item._touch) return;
-    try {
-        item._touch = new android.view.View.OnTouchListener({
-            onTouch: function (v, ev) {
-                try {
-                    if (ev.getAction() === android.view.MotionEvent.ACTION_UP) fastScan(3000);   // 点完快扫 3s：冷弹窗（首次 inflate ~1.6s）也在快扫节奏内被发现
-                    if (ev.getAction() === android.view.MotionEvent.ACTION_DOWN && winFocused) {
-                        if (!chainHasEditText(item, v)) {
-                            logVerbose("点空区 → 还焦点（" + String(v.getClass().getSimpleName()) + "）");
-                            setWinFocus(false);
-                        }
-                    }
-                } catch (e) { }
-                return false;               // 不消费
-            }
-        });
-        /* 只挂「根 + 可点/可聚焦的叶子」：纯容器不消费触摸事件，全树逐个挂会白占约 30ms 搬运时间。
-           落点判断沿父链走（chainHasEditText），事件冒泡到根或可点控件，判据不受影响。 */
-        (function rec(v, depth) {
-            if (!v || depth > 14) return;
-            var worthBind = true;
-            try {
-                if (v instanceof android.view.ViewGroup) {
-                    worthBind = v.isClickable() || v.isFocusable() || v.isLongClickable();
-                }
-            } catch (e0) { }
-            if (worthBind && v.getTag(TOUCH_KEY) == null) {
-                try {
-                    v.setTag(TOUCH_KEY, java.lang.Boolean.TRUE);
-                    v.setOnTouchListener(item._touch);
-                } catch (e) { }
-            }
-            if (v instanceof android.view.ViewGroup) {
-                var g = v;
-                try { for (var i = 0; i < g.getChildCount(); i++) rec(g.getChildAt(i), depth + 1); } catch (e2) { }
-            }
-        })(item.v, 0);
-    } catch (e) { logAlways("watchTouch fail: " + e); }
+// A single active owner for automatic focus. Inactive tabs, restored views
+// and late releases from a previous editor cannot disable the selected tab.
+var vhLocalInputOwner = null;
+function releasePageInput(item) {
+    if (vhLocalInputOwner !== item) return;
+    vhLocalInputOwner = null;
+    if (focusMode === "auto" && (typeof vhNodeEditor === "undefined" || !vhNodeEditor))
+        setWinFocus(false);
 }
 function unwatchFocus(item) {
-    if (!item || !item._fo) return;
-    try {
-        if (item.v) item.v.getViewTreeObserver().removeOnGlobalFocusChangeListener(item._fo);
-    } catch (e) { }
-    item._fo = null;
+    if (!item) return;
+    item._inputRelay = null;
+    if (item.wrap && typeof item.wrap.releaseInput === "function") item.wrap.releaseInput();
+    releasePageInput(item);
 }
-
 function watchFocus(item) {
-    if (!item || !item.v || item._fo) return;
-    try {
-        item._fo = new android.view.ViewTreeObserver.OnGlobalFocusChangeListener({
-            onGlobalFocusChanged: function (oldF, newF) {
-                try {
-                    var need = false;
-                    if (newF) { try { need = (newF instanceof android.widget.EditText); } catch (e) { } }
-                    logVerbose("焦点 " + (newF ? String(newF.getClass().getSimpleName()) : "null") + " 输入法=" + (need ? 1 : 0));
-                    setWinFocus(need);
-                    if (need) {                       // 抢到窗口焦点后，再显式踢一下输入法，避免时序竞争
-                        var _et = newF;
-                        var _try = function (round) {
-                            try {
-                                if (!winFocused) {          // 窗口焦点还没真切到浮窗（WMS 往返要 1~2 帧）→ 等下一拍
-                                    if (round < 5) { new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(function () { _try(round + 1); }, 100); }
-                                    else logVerbose("showSoftInput 放弃：窗口焦点 500ms 没到位");
-                                    return;
-                                }
-                                var imm = context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
-                                var ok = imm.showSoftInput(_et, 0);
-                                logVerbose("showSoftInput(" + round + ") → " + ok);
-                                if (!ok && round < 2) {     // 输入法自己还没就绪 → 再踢一次
-                                    new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(function () { _try(round + 1); }, 120);
-                                }
-                            } catch (e2) { logAlways("showSoftInput fail: " + e2); }
-                        };
-                        _try(0);
-                    }
-                } catch (e3) { logAlways("focus cb fail: " + e3); }
-            }
-        });
-        item.v.getViewTreeObserver().addOnGlobalFocusChangeListener(item._fo);
-    } catch (e) { logAlways("watchFocus fail: " + e); }
+    if (!item || !item.wrap || item._inputRelay || typeof item.wrap.observeInput !== "function") return;
+    var relay = new android.view.View.OnFocusChangeListener({
+        onFocusChange: function (view, active) {
+            if (item._inputRelay !== relay) return;
+            if (!active) { releasePageInput(item); return; }
+            if (item.dead || !item.hosted || closed || shuttingDown || collapsed ||
+                    barMode === "dot" || focusMode !== "auto" || !view.isShown()) return;
+            if (!stackMode && item !== currentItem()) return;
+            vhLocalInputOwner = item;
+            setWinFocus(true);
+        }
+    });
+    item._inputRelay = relay;
+    item.wrap.observeInput(item.dialogLayer || null, relay);
 }
 var setW = px(648), setH = 0;   // 浮窗宽 / 托管区高 —— **单位是「1080 基准 px」**，经 px() 按当前分辨率等比换算
                                 // setW=px(648) 约屏幕的 60%；setH=0 = **不指定，交给内容撑**（等比模式下高度跟随
@@ -473,13 +458,23 @@ function positionResizer() {
         /* ⚠ 没有托管项时窗口就只有顶栏那么高，右下角那个 ◢ 会正正压在 ✕ 上（实测被指出过）——
            没内容可缩放，直接收起来；一旦托进来内容再显示（那时它在面板右下角，碰不到顶栏）。 */
         var any_ = !!findHosted();
-        win.bResize.setVisibility((showResizer && any_ && barMode !== "dot" && !collapsed) ? 0 : 8);
+        var visible = showResizer && any_ && barMode !== "dot" && !collapsed;
+        win.bResize.setVisibility(visible ? 0 : 8);
+        // The Node surface owns touch inside its rectangle. Reserve a strip
+        // outside it for the resize grip, without reducing the script viewport.
+        var item = currentItem(), bottom = 0;
+        if (visible && item && item.nodeTab && cornerStyle !== "none") {
+            var lp = win.bResize.getLayoutParams();
+            bottom = lp.height + lp.bottomMargin;
+        }
+        if (win.panel.getPaddingBottom() !== bottom) win.panel.setPadding(0, 0, 0, bottom);
     } catch (e) { }
 }
 
 /* 缩放调度：MOVE 只覆盖目标，一个动画帧最多应用一次；代号阻止松手后的旧帧回写。 */
 var _pendW = 0, _pendH = 0, _pendQueued = false;
-var _dragSeq = 0, _dragActive = false;
+var _dragSeq = 0, _dragActive = false, _nativeGrip = null;
+var _zoomSeq = 0, _zoomActive = false;
 var resizePerf = { moves: 0, mergedMoves: 0, frames: 0, fitPasses: 0,
     geometryUpdates: 0, attaches: 0, detaches: 0, maxFrameMs: 0, totalFrameMs: 0 };
 function postOnWinAnimation(fn) {
@@ -493,6 +488,12 @@ function postOnWinAnimation(fn) {
     return true;
 }
 function cancelDragPreview() {
+    _zoomSeq++;
+    _zoomActive = false;
+    if (_nativeGrip && _dragActive) {
+        _nativeGrip.cancel();
+        invalidateWinSize();
+    }
     _dragSeq++;
     _pendQueued = false;
     _dragActive = false;
@@ -522,6 +523,8 @@ function setHostedGeometry(it, sx, sy) {
         if (!it.wrap) { it.wrap = new android.widget.FrameLayout(context); it.wrap.setClipChildren(false); }
         var nativeResult = Packages.com.jdkshen.aijspro.viewhost.ViewHostGeometry.apply(
             it.v, it.wrap, it.vw, it.vh, sx, sy, fitMode === "stretch");
+        if (it.dialogLayer) Packages.com.jdkshen.aijspro.viewhost.ViewHostGeometry.apply(
+            it.dialogLayer, it.wrap, it.vw, it.vh, sx, sy, fitMode === "stretch");
         var flags = Number(nativeResult[1]);
         if (flags & 1) resizePerf.attaches++;
         if (flags & 2) resizePerf.detaches++;
@@ -558,6 +561,21 @@ function setHostedGeometry(it, sx, sy) {
 /* 纯尺寸变化不换父节点；只有成员增删才 add/remove，只有顺序变化才调整绘制次序。 */
 function syncHostChildren(wanted) {
     if (typeof VH_CONFIG !== "undefined") {
+        // Detaching a SurfaceView also releases its child SurfacePackage. Keep
+        // non-selected tabs attached but out of layout, input and accessibility.
+        if (!stackMode && showTabs) {
+            wanted = wanted.slice();
+            for (var i=0; i<reg.length; i++) {
+                var page=reg[i];
+                if (!page.hosted || page.dead || !page.wrap) continue;
+                var selected=wanted.indexOf(page.wrap)>=0;
+                if (!selected && page.nodeTab) vhReleaseEditor(page);
+                page.wrap.setVisibility(selected ? 0 : 8);
+                if (!selected && page.wrap.getParent()) wanted.push(page.wrap);
+            }
+            if (typeof vhPendingSurface !== "undefined" && vhPendingSurface &&
+                wanted.indexOf(vhPendingSurface)<0) wanted.push(vhPendingSurface);
+        }
         var nativeViews = java.lang.reflect.Array.newInstance(VH_VIEW_CLASS, wanted.length);
         for (var vi = 0; vi < wanted.length; vi++) nativeViews[vi] = wanted[vi];
         Packages.com.jdkshen.aijspro.viewhost.ViewHostGeometry.syncChildren(win.hostArea, nativeViews);
@@ -580,7 +598,7 @@ function syncHostChildren(wanted) {
     for (i = 0; i < wanted.length; i++) if (area.getChildAt(i) !== wanted[i]) { ordered = false; break; }
     if (!ordered) for (i = 0; i < wanted.length; i++) area.bringChildToFront(wanted[i]);
 }
-function applyDragGeomNow(w, h) {
+function applyDragGeomNow(w, h, previewZoom) {
     var started = nowMs(), targets = dragVisibleItems(), maxH = 0;
     if (!targets.length) return;
     var lpR = win.root.getLayoutParams();
@@ -590,7 +608,7 @@ function applyDragGeomNow(w, h) {
     setWinSizeCached(w, -2);
     /* 与正式排布共用 stackScale，保留手动 zoom 和 uniFit=false 的原有语义。 */
     for (var i = 0; i < targets.length; i++) {
-        var it = targets[i], z = stackScale(it, w, fitMode === "stretch" ? h : 0);
+        var it = targets[i], z = stackScale(it, w, fitMode === "stretch" ? h : 0, previewZoom);
         maxH = Math.max(maxH, setHostedGeometry(it, z.sx, z.sy));
     }
     var lpH = win.hostArea.getLayoutParams();
@@ -614,6 +632,43 @@ function applyDragGeom(nw, nh) {
 }
 var lastLiveW = 0, lastLiveH = 0;
 function bindResizer() {
+    if (typeof VH_CONFIG !== "undefined") {
+        // The listener belongs to our corner grip only. Snapshot the current page once;
+        // no script callbacks, view lookup, or cross-engine work during native MOVE.
+        var Resizer = Packages.com.jdkshen.aijspro.viewhost.ViewHostResizer;
+        _nativeGrip = new Resizer(win, win.root, win.hostArea, new Resizer.Listener({
+            begin: function (drag) {
+                cancelDragPreview();
+                var pages = dragVisibleItems(), box = hostedMaxBox();
+                drag.configure(minWinW(), px(240), px(4), box.w, box.h,
+                    fitMode === "stretch", uniFit, zoomV);
+                for (var i=0; i<pages.length; i++) {
+                    var it=pages[i];
+                    drag.addLayer(it.v, it.wrap, it.vw, it.vh);
+                    if (it.dialogLayer) drag.addLayer(it.dialogLayer, it.wrap, it.vw, it.vh);
+                }
+                _dragActive = true;
+            },
+            finish: function (w, h, moved, stats) {
+                _dragActive = false;
+                resizePerf.moves += Number(stats.moves);
+                resizePerf.mergedMoves += Number(stats.mergedMoves);
+                resizePerf.frames += Number(stats.frames);
+                resizePerf.geometryUpdates += Number(stats.geometryUpdates);
+                resizePerf.totalFrameMs += Number(stats.totalFrameMs);
+                resizePerf.maxFrameMs = Math.max(resizePerf.maxFrameMs, Number(stats.maxFrameMs));
+                if (moved && w > 0 && h > 0) {
+                    setW = _lastWinW = Number(w); _lastWinH = -2;
+                    setH = fitMode === "stretch" ? Number(h) : 0;
+                    pinSize(fitMode === "stretch");
+                    applySize(0, 0, true);
+                }
+                fitHosted(currentItem());
+            }
+        }));
+        win.bResize.setOnTouchListener(_nativeGrip);
+        return;
+    }
     var downX = 0, downY = 0, w0 = 0, h0 = 0, moved = false;
     function updateTarget(e) {
         var dx = e.getRawX() - downX, dy = e.getRawY() - downY;
@@ -627,7 +682,8 @@ function bindResizer() {
             var box = hostedMaxBox();
             if (box.w > 0 && box.h > 0) {
                 /* 用起点宽度加等效宽度增量，手动缩放后也不会在第一帧突然跳到另一个宽度。 */
-                var targetW = Math.abs(dy) > Math.abs(dx) ? w0 + dy * box.w / box.h : w0 + dx;
+                var dyWeight = dy ? (dy * dy) / (dx * dx + dy * dy) : 0;
+                var targetW = w0 + dx + dyWeight * (dy * box.w / box.h - dx);
                 nw = Math.max(minWinW(), Math.min(targetW, maxW)); nh = Math.round(nw * box.h / box.w);
             }
         }
@@ -765,7 +821,7 @@ function uniScale(targetW, targetH) {
     if (!box.w || !box.h) { var ci = currentItem(); if (ci) box = { w: ci.vw, h: ci.vh }; }
     return box.w > 0 && box.h > 0 ? autoScale(box.w, box.h, targetW, targetH) : 0;
 }
-function stackScale(it, targetW, targetH) {
+function stackScale(it, targetW, targetH, overrideZoom) {
     var vw = it.vw > 0 ? it.vw : device.width;
     var vh = it.vh > 0 ? it.vh : Math.round(device.height * 0.9);
     if (fitMode === "stretch") {
@@ -778,7 +834,8 @@ function stackScale(it, targetW, targetH) {
         return { sx: W / vw, sy: H / vh };
     }
     var fit = (uniFit ? uniScale(targetW, targetH) : 0) || autoScale(vw, vh, targetW, targetH);
-    var s = zoomV > 0 ? Math.min(zoomV, fit) : fit;
+    var zoom = typeof overrideZoom === "number" ? overrideZoom : zoomV;
+    var s = zoom > 0 ? Math.min(zoom, fit) : fit;
     return { sx: s, sy: s };
 }
 
@@ -836,7 +893,7 @@ function applyStackNow() {
 }
 var _fitQueued = false, _fitFollowupQueued = false, _fitPendingItem = null;
 function applyHostedLayoutNow() {
-    if (_dragActive) return;
+    if (_dragActive || _zoomActive) return;
     if (stackMode || !currentItem()) applyStackNow();
     else {
         var it = _fitPendingItem;
@@ -875,7 +932,7 @@ function showOnly(item) {
     postToWin(function () { try { applyFit(item); } catch (e) { logAlways("show fail: " + e); } });
 }
 
-function doHost(item) {
+function doHost(item, openPanel) {
     if (item.hosting) {
         /* 牌子超时接管：回调被丢弃或异常未复位时，之后每次 host 都会静默失败。 */
         if (Date.now() - (item.hostingAt || 0) < 2500) return false;
@@ -929,7 +986,8 @@ function doHost(item) {
     postToWin(function () {
         var _t0 = nowMs();
         try {
-            if (item.dead) {                                      // 搬运途中项失效 → 收手（否则会留个孤立的承载框）
+            if (item.dead || (typeof VH_CONFIG !== "undefined" && vhTargetGone(item))) {
+                item.dead = true; dirty = true;
                 item.hosting = false;
                 logAlways("host 放弃：项已失效（" + (item.name || "?") + "）");
                 return;
@@ -948,13 +1006,19 @@ function doHost(item) {
                 } catch (eM) { logAlways("量弹窗尺寸失败: " + eM); }
             }
             var p = v0.getParent();
-            if (typeof VH_CONFIG !== "undefined") vhRememberOriginal(item);
+            if (typeof VH_CONFIG !== "undefined") {
+                if (item.restoreRecord) throw Error("RESTORE_PENDING");
+                vhRememberOriginal(item);
+                vhHideOriginal(item);
+            }
             else if (!item.restoreRecord) item.restoreRecord = {
                 parent:p,index:p?p.indexOfChild(v0):-1,layout:v0.getLayoutParams()
             };
             if (p) p.removeView(v0);
             if (!item.wrap) {
-                item.wrap = new android.widget.FrameLayout(context);
+                item.wrap = typeof VH_CONFIG !== "undefined"
+                    ? new Packages.com.jdkshen.aijspro.viewhost.ViewHostInputFrame(context)
+                    : new android.widget.FrameLayout(context);
                 item.wrap.setClipChildren(false);        // 缩放的子视图会溢出 wrapper，别裁掉
             } else {
                 try { item.wrap.removeAllViews(); } catch (e) { }
@@ -969,15 +1033,20 @@ function doHost(item) {
             }
             item.v = v0;
             item.wrap.addView(v0, new android.widget.FrameLayout.LayoutParams(item.vw, item.vh));
+            if (typeof VH_CONFIG !== "undefined") bindPageDialogs(item);
             item.hosting = false;                        // 挂完了，sync() 可以接管
             /* 宿主窗口藏起来：托管后屏幕上只留浮窗，那个 Activity 一点不露（占位牌也看不见）。
                常量 hideHost 可关。窗口项（弹窗）走的是自带的那套，不重复处理。 */
-            hideHostWin(item);
+            // Background task already launched behind the user. Do not rewrite its
+            // flags/alpha, and do not accidentally hide an unrelated task.
+            if (!item.background && typeof VH_CONFIG === "undefined") hideHostWin(item);
             /* 焦点（对应原版 addView → floatWin.requestFocus() 的紧邻顺序）：
              * always 一直持有；auto 只在输入框获得焦点时抢（见 watchFocus）；never 从不抢 */
-            if (focusMode === "always") setWinFocus(true);
-            else { setWinFocus(false); if (focusMode === "auto") { watchFocus(item); watchTouch(item); } }
             item.hosted = true;
+            if (focusMode === "always") setWinFocus(true);
+            else if (focusMode === "auto") watchFocus(item);
+            if (typeof vhResumeLocalHost === "function") vhResumeLocalHost();
+            if (openPanel) expandHostedPanel();
             /* 面板必须在排布**之前**露出来：GONE 状态下 hostArea 宽高是 0，
              * 这一拍算出的缩放/落位全是兜底值 → 下一帧面板显出来又得重排一次，
              * 内容"先小后大"、窗口"先矮后高"就是这么闪的。 */
@@ -1038,11 +1107,11 @@ function doHost(item) {
             }
             dirty = true;
             signalWake();                                      // hosted 置位了 → 托管确认的轮询立刻醒，不用等 50ms 粗轮询
-        } catch (e) { item.hosting = false; item.hostFailure = String(e); if (item.restoreRecord) doUnhost(item); logAlways("host fail: " + e + "（v=" + (item.v ? "有" : "null") + " wrap=" + (item.wrap ? "有" : "null") + "）"); }
+        } catch (e) { item.hosting = false; item.hostFailure = String(e); if (item.restoreRecord) doUnhost(item,true); logAlways("host fail: " + e + "（v=" + (item.v ? "有" : "null") + " wrap=" + (item.wrap ? "有" : "null") + "）"); }
     });
     /* 退后台只在"需要"时才做：窗口不透明（原版 APK）→ 不退就是整屏黑；窗口能透（打了透明主题补丁）→ 不用退，
        后面那个应用一直在画，连那一瞬的黑都省了。autoBack=true 可强制一律退。 */
-    var needBack = autoBack || !hostWinTranslucent(item);
+    var needBack = !!item.a && !item.background && (autoBack || !hostWinTranslucent(item));
     if (needBack && (!autoName || item.name.indexOf(autoName) >= 0)) {
         backOff(item.a);
         item.backedOff = true;        // 记一笔：这趟退后台是我们干的 → ✕ 退出时要把它拉回前台
@@ -1061,23 +1130,33 @@ function doHost(item) {
     return true;
 }
 
-function doUnhost(item) {
+function doUnhost(item, immediate) {
     cancelDragPreview();
-    postToWin(function () {
-        var original = item.restoreRecord;
+    function performReturn() {
+        var original = item.restoreRecord, moving=false;
         try {
             if (typeof VH_CONFIG !== "undefined" && vhTargetGone(item)) {
-                var goneParent = item.v ? item.v.getParent() : null;
-                if (goneParent) goneParent.removeView(item.v);
-                if (item.v) Packages.com.jdkshen.aijspro.viewhost.ViewHostGeometry.restoreTransforms(item.v);
+                releaseDeadWrap(item);
                 item.restoreRecord = null; item.hosted = false; item.restoreOutcome = "target_gone";
                 item.wFlagsOff = false; item.hostWinIdx = null; dirty = true;
-                unwatchFocus(item); relayoutPanel(); return;
+                relayoutPanel(); return;
+            }
+            if (typeof VH_CONFIG !== "undefined") {
+                if (!original) throw Error("MISSING_RESTORE_RECORD");
+                if (original.window) {
+                    var winRecord=original.window;
+                    vhWindowEntry(winRecord);
+                    if (!vhSame(original.parent.getRootView(),winRecord.decor) ||
+                            (item.a && !vhSame(actDecor(item),winRecord.decor))) throw Error("WINDOW_REPLACED");
+                }
             }
             if (!original || !original.viewRestored) {
                 var current = item.v.getParent();
-                if (current) current.removeView(item.v);
                 if (!item.cv) throw new Error("Original content parent is missing");
+                if (typeof VH_CONFIG !== "undefined" && current && !vhSame(current,item.wrap) &&
+                        (item.hosted || !vhSame(current,original.parent))) throw Error("CONTENT_REPARENTED");
+                moving=true;
+                if (current) current.removeView(item.v);
                 if (item.ph && item.ph.getParent()) item.ph.getParent().removeView(item.ph);
                 cleanPlaceholders(item.cv);
                 var destination = original && original.parent ? original.parent : item.cv;
@@ -1092,9 +1171,10 @@ function doUnhost(item) {
                 item.cv.setTag(TAG_KEY,null);
                 try { item.v.requestFocus(); } catch(ignoredFocus){}
             }
+            unbindPageDialogs(item);
             item.hosted=false;item.restoreFailure=null;dirty=true;
             unwatchFocus(item);
-            try { win.disableFocus(); } catch(ignoredWindowFocus){}
+            if (focusMode === "always" && !findHosted()) setWinFocus(false);
             if(typeof VH_CONFIG !== "undefined") {
                 vhRestoreWindowNow(original);item.wFlagsOff=false;item.hostWinIdx=null;
             } else {
@@ -1106,7 +1186,7 @@ function doUnhost(item) {
             // A rejecting original parent must not strand a detached page or discard retry data.
             item.restoreRecord=original;item.restoreFailure=String(failure);
             if (typeof vhLastUiError !== "undefined") vhLastUiError="Restore failed: "+failure;
-            if(original && !original.viewRestored && item.wrap && item.v) {
+            if(moving && original && !original.viewRestored && item.wrap && item.v) {
                 try {
                     var failedParent=item.v.getParent();if(failedParent)failedParent.removeView(item.v);
                     item.wrap.addView(item.v,new android.widget.FrameLayout.LayoutParams(item.vw,item.vh));
@@ -1119,17 +1199,26 @@ function doUnhost(item) {
             }
             logAlways("unhost fail: "+item.restoreFailure);
         }
-    });
+    }
+    if (immediate) performReturn(); else postToWin(performReturn);
 }
 
 function restoreAll() {
     cancelDragPreview();
-    for (var i = 0; i < reg.length; i++) if (reg[i].hosted || reg[i].restoreRecord) doUnhost(reg[i]);
+    var expected=[];
+    for (var i=0;i<reg.length;i++) {
+        var item=reg[i];
+        if (!item.nodeTab && (item.hosted || item.restoreRecord)) {
+            expected.push(item);
+            doUnhost(item);
+        }
+    }
     /* 全还原 = 面板空了：没被显式钉过尺寸的话，把高度还给"按内容撑" ——
        否则窗口停在最后一页那么高、底下挂一片空黑（"东西都没了窗口还这么大"）。宽度留着你拖的那个值。 */
     if (!sizePinned) setH = 0;
     postToWin(function () { try { applyStack(); } catch (e) { } });   // 空面板重排：摘视图 + 高度还给"按内容撑" + 收起 ◢ 手柄
     cur = -1;
+    return expected;
 }
 
 /* 面板上可能不止一个界面（页面 + 叠在上面的弹窗）：列出可操作的候选，最上面优先 ——
@@ -1149,15 +1238,19 @@ function itemCandidates() {
 function findHosted() { for (var i = 0; i < reg.length; i++) if (reg[i].hosted && (!reg[i].dead)) return reg[i]; return null; }
 
 function currentItem() {
-    if (cur >= 0 && cur < reg.length && reg[cur].hosted) return reg[cur];
+    if (cur >= 0 && cur < reg.length && reg[cur].hosted && !reg[cur].dead) return reg[cur];
     return findHosted();
 }
 
 /* ---------------- 自省：控件树（坐标自己沿父链累加，不信框架的窗口映射） ---------------- */
 function walk(root, depth, ox, oy, out, pv) {
     if (!root || out.length > 300) return;
-    var x = ox + root.getLeft() - root.getScrollX();
-    var y = oy + root.getTop() - root.getScrollY();
+    // Scrolling moves the children, never the view's own hit box. Centered
+    // single-line Material buttons can have an internal scrollX over 500k.
+    // The selected root may be a centered modal. Its offset belongs to
+    // the host plane, not the natural coordinates used by tap and snap.
+    var x = depth === 0 ? ox : ox + root.getLeft();
+    var y = depth === 0 ? oy : oy + root.getTop();
     var w = root.getWidth(), h = root.getHeight();
     var cls = String(root.getClass().getSimpleName());
     var effVis = (pv === undefined || pv) && (root.getVisibility() === 0);   // 祖先不可见 → 自己也不算可见
@@ -1167,13 +1260,20 @@ function walk(root, depth, ox, oy, out, pv) {
         vis: effVis, click: root.isClickable(),
         en: root.isEnabled(), focus: root.isFocused()
     };
-    try { if (root instanceof android.widget.TextView) { var t = String(root.getText()); item.text = t.length > 40 ? t.substring(0, 40) + "…" : t; } } catch (e) { }
-    try { var idn = root.getId(); if (idn && idn !== -1) item.id = String(context.getResources().getResourceEntryName(idn)); } catch (e) { }
+    try { if (root instanceof android.widget.TextView && !(root.getTransformationMethod() instanceof android.text.method.PasswordTransformationMethod)) { var t = String(root.getText()); item.text = t.length > 40 ? t.substring(0, 40) + "…" : t; } } catch (e) { }
+    try {
+        var idn = root.getId();
+        if (idn && idn !== -1) {
+            var scriptName = Packages.com.stardust.autojs.core.ui.inflater.util.Ids.scriptIdName(idn);
+            item.id = scriptName == null ? String(root.getResources().getResourceEntryName(idn)) : String(scriptName);
+        }
+    } catch (e) { }
     var isGroup = (root instanceof android.view.ViewGroup);
     if (item.text || item.click || item.id || !isGroup) out.push(item);
     if (isGroup) {
         var g = root;
-        for (var k = 0; k < g.getChildCount(); k++) walk(g.getChildAt(k), depth + 1, x, y, out, effVis);
+        var childX = x - g.getScrollX(), childY = y - g.getScrollY();
+        for (var k = 0; k < g.getChildCount(); k++) walk(g.getChildAt(k), depth + 1, childX, childY, out, effVis);
     }
 }
 

@@ -97,8 +97,9 @@ class McpTestClient {
 
   Future<McpTestResult> invoke(
     String tool,
-    Map<String, dynamic> arguments,
-  ) async {
+    Map<String, dynamic> arguments, {
+    void Function(Map<String, dynamic>)? onRequest,
+  }) async {
     final elapsed = Stopwatch()..start();
     final requested = arguments['timeoutSeconds'];
     // The script and task tools accept an explicit wait of up to 600 seconds.
@@ -108,7 +109,7 @@ class McpTestClient {
     final reply = await _rpc('tools/call', {
       'name': tool,
       'arguments': arguments,
-    }, timeout);
+    }, timeout, onRequest: onRequest);
     final structured = reply['structuredContent'];
     return McpTestResult(
       payload: reply,
@@ -131,17 +132,24 @@ class McpTestClient {
   Future<Map<String, dynamic>> _rpc(
     String method,
     Map<String, dynamic> params,
-    Duration timeout,
-  ) async {
+    Duration timeout, {
+    void Function(Map<String, dynamic>)? onRequest,
+  }) async {
     if (_closed) throw const McpTestException('MCP 连接已关闭');
-    final id = _nextId++;
+    final payload = <String, dynamic>{
+      'jsonrpc': '2.0',
+      'id': _nextId++,
+      'method': method,
+      'params': params,
+    };
+    onRequest?.call(payload);
     final client = HttpClient()
       ..connectionTimeout = _connectTimeout
       ..findProxy = (_) => 'DIRECT';
     _activeClients.add(client);
 
     try {
-      return await _request(client, id, method, params).timeout(timeout);
+      return await _request(client, payload).timeout(timeout);
     } on TimeoutException {
       throw const McpTestException('等待 MCP 响应超时');
     } on SocketException {
@@ -156,18 +164,9 @@ class McpTestClient {
 
   Future<Map<String, dynamic>> _request(
     HttpClient client,
-    int id,
-    String method,
-    Map<String, dynamic> params,
+    Map<String, dynamic> payload,
   ) async {
-    final body = utf8.encode(
-      jsonEncode({
-        'jsonrpc': '2.0',
-        'id': id,
-        'method': method,
-        'params': params,
-      }),
-    );
+    final body = utf8.encode(jsonEncode(payload));
     final request = await client.postUrl(_endpoint)
       ..followRedirects = false
       ..persistentConnection = false
@@ -206,7 +205,7 @@ class McpTestClient {
     }
     if (decoded is! Map<String, dynamic> ||
         decoded['jsonrpc'] != '2.0' ||
-        decoded['id'] != id) {
+        decoded['id'] != payload['id']) {
       throw const McpTestException('MCP 响应与当前请求不匹配');
     }
     final error = _errorMessage(decoded['error']);

@@ -154,6 +154,7 @@ final class QuickJsHostBridge implements AutoCloseable,
      */
     private final OcrImageBuffer mOcrImageBuffer = new OcrImageBuffer();
     private final MutableOkHttp mHttpClient = new MutableOkHttp();
+    okhttp3.OkHttpClient quickHttpClient() { return mHttpClient.client(); }
     private final ArrayBlockingQueue<String> mSystemEventQueue = new ArrayBlockingQueue<>(256);
     // Shared event bus across all QuickJS engines (parent + workers). Each engine
     // subscribes its own queue; emit() fans out one pre-serialized JSON item to
@@ -410,7 +411,8 @@ final class QuickJsHostBridge implements AutoCloseable,
 
     public String modernModulesScript() {
         StringBuilder scripts = new StringBuilder();
-        String[] assets = { "modules/qjs-console-compat.js", "modules/qjs-sjbc.js", "modules/qjs-dialogs-compat.js", "modules/pro-modern-compat.js", "modules/pro-modern-platform.js", "modules/qjs-touch-capture.js", "modules/qjs-canvas.js", "modules/qjs-plugins.js", "modules/sift-api.js", "modules/ui-accessibility.js", "modules/common-api.js", "modules/common-device.js", "modules/common-color.js", "modules/common-lang.js", "modules/shizuku-api.js" };
+        String[] assets = { "modules/qjs-console-compat.js", "modules/qjs-sjbc.js", "modules/qjs-dialogs-compat.js", "modules/pro-modern-compat.js", "modules/pro-modern-platform.js", "modules/qjs-touch-capture.js", "modules/qjs-canvas.js", "modules/qjs-plugins.js", "modules/sift-api.js", "modules/ui-accessibility.js", "modules/common-api.js", "modules/common-device.js", "modules/common-color.js", "modules/common-lang.js", "modules/shizuku-api.js", "modules/qjs-studio-events.js",
+                "modules/pro-base64.js", "modules/opencv-api.js", "modules/qjs-pro-compat.js" };
         for (String path : assets) {
             try (InputStream input = mRuntime.uiHandler.getContext().getAssets().open(path);
                  ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
@@ -549,6 +551,8 @@ final class QuickJsHostBridge implements AutoCloseable,
         String event = mSystemEventQueue.poll();
         return event == null ? "" : event;
     }
+
+    long eventsGetTouchTimeout() { return mSystemTouchTimeoutMillis; }
 
     public void eventsSetTouchTimeout(int timeoutMillis) {
         mSystemTouchTimeoutMillis = Math.max(0, timeoutMillis);
@@ -1354,7 +1358,12 @@ final class QuickJsHostBridge implements AutoCloseable,
             if (isAssetPath(modelPath)) {
                 try {
                     // task-118：老脚本可能还引用已改名的示例根目录（QuickJS 新引擎 → QuickJS 引擎）。
-                    String assetName = resolveBundledAssetName(stripAssetPrefix(modelPath));
+                    String assetName = stripAssetPrefix(modelPath);
+                    // The default example model can be a downloaded component. Yolo handles
+                    // both sample names even when neither one exists inside the APK.
+                    if (!Yolo.isSampleModelAsset(assetName)) {
+                        assetName = resolveBundledAssetName(assetName);
+                    }
                     detector = mRuntime.yolo.createOpenCvFromAssets(assetName, inputWidth, inputHeight, threads);
                 } catch (IOException error) {
                     throw new IllegalArgumentException("无法读取 YOLO 模型: " + modelPath, error);
@@ -2773,17 +2782,7 @@ final class QuickJsHostBridge implements AutoCloseable,
         }
     }
 
-    /**
-     * Unified dialogs.build() bridge. Receives a JSON property bag, builds and
-     * shows a MaterialDialog on the main thread, and blocks the calling (script)
-     * thread until the user acts or the dialog is dismissed.
-     *
-     * Supported props: title, content, positiveText, negativeText, neutralText,
-     *                   inputHint, inputPrefill, inputAllowEmpty, cancelable
-     *
-     * Returns JSON: { "action": "positive"|"negative"|"neutral"|"cancel",
-     *                 "inputText": "..." }
-     */
+    /** Listeners queue events without synchronously entering the script from the UI thread. */
     private static final class ScriptDialogState {
         com.afollestad.materialdialogs.MaterialDialog dialog;
         final java.util.concurrent.ConcurrentLinkedQueue<String> events = new java.util.concurrent.ConcurrentLinkedQueue<>();
@@ -2794,6 +2793,45 @@ final class QuickJsHostBridge implements AutoCloseable,
                 events.add(new JSONObject().put("event", name).put("args", values).toString());
             } catch (JSONException error) { throw new IllegalStateException(error); }
         }
+
+        // Only bind XML we inflated ourselves. A caller-owned View may be
+        // reused outside the dialog and must retain its listeners unchanged.
+        void bindXmlEvents(View view) {
+            String id = com.stardust.autojs.core.ui.inflater.util.Ids.scriptIdName(view.getId());
+            if (id != null && !id.isEmpty()) {
+                if (!view.hasOnClickListeners() && (view.isClickable() || !(view instanceof android.view.ViewGroup))) {
+                    view.setOnClickListener(v -> customEvent("custom_view_click", id, v));
+                }
+                if (view instanceof android.widget.EditText) {
+                    ((android.widget.EditText) view).addTextChangedListener(new android.text.TextWatcher() {
+                        @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                        @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                        @Override public void afterTextChanged(android.text.Editable input) {
+                            customEvent("custom_view_text", id, view);
+                        }
+                    });
+                }
+            }
+            if (view instanceof android.view.ViewGroup) {
+                android.view.ViewGroup group = (android.view.ViewGroup) view;
+                for (int i = 0; i < group.getChildCount(); i++) bindXmlEvents(group.getChildAt(i));
+            }
+        }
+
+        private void customEvent(String event, String id, View view) {
+            if (dialog == null || !dialog.isShowing()) return;
+            try {
+                JSONObject data = new JSONObject().put("id", id);
+                if (view instanceof android.widget.TextView) {
+                    android.widget.TextView text = (android.widget.TextView) view;
+                    if (!(text.getTransformationMethod() instanceof android.text.method.PasswordTransformationMethod))
+                        data.put("text", text.getText().toString());
+                }
+                if (view instanceof android.widget.CompoundButton)
+                    data.put("checked", ((android.widget.CompoundButton) view).isChecked());
+                emit(event, id, data, new JSONObject().put("__dialog", true));
+            } catch (JSONException error) { throw new IllegalStateException(error); }
+        }
     }
     private final Map<Long, ScriptDialogState> mScriptDialogs = new ConcurrentHashMap<>();
 
@@ -2801,14 +2839,16 @@ final class QuickJsHostBridge implements AutoCloseable,
     public String dialogBuild(String propsJson) {
         try {
             final JSONObject props = new JSONObject(propsJson == null ? "{}" : propsJson);
-            // Resolve the same app/overlay context and permission policy as the Rhino API.
-            final com.afollestad.materialdialogs.MaterialDialog.Builder builder =
-                    mRuntime.dialogs.newBuilder(props.optString("type", null));
             final long id = mNextDialogId.getAndIncrement();
             final ScriptDialogState state = new ScriptDialogState();
             final JSONObject self = new JSONObject().put("__dialog", true);
             return runOnMainSync(mDialogHandler, () -> {
                 try {
+                    if (mCloseStarted.get()) throw new IllegalStateException("QuickJS 引擎已停止");
+                    // Resolve the owner on the UI thread. The embedded Activity has
+                    // no window token, so let Dialogs select the checked overlay.
+                    com.afollestad.materialdialogs.MaterialDialog.Builder builder =
+                            mRuntime.dialogs.newBuilder(props.optString("type", null));
                     if (props.has("title")) builder.title(props.optString("title"));
                     if (props.has("content")) builder.content(props.optString("content"));
                     String[] actions = { "positive", "negative", "neutral" };
@@ -2829,8 +2869,10 @@ final class QuickJsHostBridge implements AutoCloseable,
                     if (props.has("buttonRippleColor")) builder.buttonRippleColor(dialogColor(props.get("buttonRippleColor")));
                     if (props.has("contentLineSpacing")) builder.contentLineSpacing((float) props.getDouble("contentLineSpacing"));
                     builder.autoDismiss(props.optBoolean("autoDismiss", true));
-                    builder.cancelable(props.optBoolean("cancelable", true));
-                    builder.canceledOnTouchOutside(props.optBoolean("canceledOnTouchOutside", true));
+                    // Android re-enables cancellation when outside dismissal is enabled.
+                    boolean canCancel = props.optBoolean("cancelable", true);
+                    builder.cancelable(canCancel);
+                    builder.canceledOnTouchOutside(canCancel && props.optBoolean("canceledOnTouchOutside", true));
                     if (props.has("inputHint") || props.has("inputPrefill")) {
                         builder.input(props.optString("inputHint", ""), props.optString("inputPrefill", ""),
                                 props.optBoolean("inputAllowEmpty", true),
@@ -2842,10 +2884,18 @@ final class QuickJsHostBridge implements AutoCloseable,
                         String[] names = new String[items.length()];
                         for (int i = 0; i < names.length; i++) names[i] = items.optString(i);
                         builder.items(names);
-                        String mode = props.optString("itemsSelectMode", "select");
+                        boolean shorthand = props.isNull("itemsSelectMode");
+                        boolean single = Boolean.TRUE.equals(props.opt("singleChoice"));
+                        boolean multi = Boolean.TRUE.equals(props.opt("multiChoice"));
+                        if (shorthand && single && multi)
+                            throw new IllegalArgumentException("singleChoice and multiChoice cannot both be true");
+                        String mode = shorthand ? single ? "single" : multi ? "multi" : "select"
+                                : props.getString("itemsSelectMode");
+                        boolean immediate = shorthand && props.isNull("positive") && props.isNull("positiveText");
                         if ("single".equals(mode) || "singleChoice".equals(mode)) {
                             builder.itemsCallbackSingleChoice(props.optInt("itemsSelectedIndex", -1),
-                                    (dialog, view, index, label) -> { state.emit("single_choice", index, String.valueOf(label), self); return true; });
+                                    (dialog, view, index, label) -> { state.emit("single_choice", index, label == null ? "" : label.toString(), self); return true; });
+                            if (immediate && !props.optBoolean("autoDismiss", true)) builder.alwaysCallSingleChoiceCallback();
                         } else if ("multi".equals(mode) || "multiChoice".equals(mode)) {
                             JSONArray selected = props.optJSONArray("itemsSelectedIndex");
                             if (props.has("itemsSelectedIndex") && !props.isNull("itemsSelectedIndex") && selected == null)
@@ -2858,6 +2908,7 @@ final class QuickJsHostBridge implements AutoCloseable,
                                 state.emit("multi_choice", new JSONArray(Arrays.asList(indicesResult)), texts, self);
                                 return true;
                             });
+                            if (immediate) builder.alwaysCallMultiChoiceCallback();
                         } else if ("select".equals(mode)) {
                             builder.itemsCallback((dialog, view, index, label) -> state.emit("item_select", index, String.valueOf(label), self));
                         } else throw new IllegalArgumentException("Unknown itemsSelectMode: " + mode);
@@ -2872,18 +2923,32 @@ final class QuickJsHostBridge implements AutoCloseable,
                         builder.checkBoxPrompt(props.optString("checkBoxPrompt", ""), props.optBoolean("checkBoxChecked"),
                                 (button, checked) -> state.emit("check", checked, self));
                     }
+                    if (!props.isNull("customView") || !props.isNull("customViewXml")) {
+                        Object source = props.isNull("customView") ? props.getString("customViewXml") : props.get("customView");
+                        Object view = source instanceof String ? uiInflateView((String) source, null, false)
+                                : mJavaInterop.objectForHandle(props.getJSONObject("customView").getLong("__javaHandle"));
+                        if (!(view instanceof View) || ((View) view).getParent() != null)
+                            throw new IllegalArgumentException("customView 需要 XML 或未挂载的 View");
+                        if (source instanceof String) state.bindXmlEvents((View) view);
+                        builder.customView((View) view, props.optBoolean("wrapInScrollView", true));
+                    }
                     builder.onAny((dialog, which) -> {
                         String action = which.name().toLowerCase(Locale.ROOT);
                         if (which == com.afollestad.materialdialogs.DialogAction.POSITIVE && dialog.getInputEditText() != null)
                             state.emit("input", dialog.getInputEditText().getText().toString(), self);
                         state.emit(action, self);
                         state.emit("any", action, self);
+                        state.emit("action", action, self);
                     });
                     builder.showListener(dialog -> state.emit("show", self));
                     builder.cancelListener(dialog -> state.emit("cancel", self));
                     builder.dismissListener(dialog -> state.emit("dismiss", self));
                     state.dialog = builder.build();
                     mScriptDialogs.put(id, state);
+                    if (mCloseStarted.get()) {
+                        mScriptDialogs.remove(id);
+                        throw new IllegalStateException("QuickJS 引擎已停止");
+                    }
                     return new JSONObject().put("id", id).toString();
                 } catch (Throwable error) { return jsonError(describeError(error)); }
             }, jsonError("Timed out building dialog"));
@@ -2916,6 +2981,8 @@ final class QuickJsHostBridge implements AutoCloseable,
                     com.afollestad.materialdialogs.MaterialDialog dialog = state.dialog;
                     switch (method) {
                         case "show":
+                            if (mCloseStarted.get() || mScriptDialogs.get(request.getLong("id")) != state)
+                                throw new IllegalStateException("Dialog handle is closed");
                             if (!com.stardust.app.DialogUtils.isActivityContext(dialog.getContext()) && dialog.getWindow() != null)
                                 dialog.getWindow().setType(Build.VERSION.SDK_INT >= 26 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY : WindowManager.LayoutParams.TYPE_PHONE);
                             dialog.show(); return "true";
@@ -4657,6 +4724,7 @@ final class QuickJsHostBridge implements AutoCloseable,
                 prepareNow();
                 mWindowManager.addView(mRoot, mParams);
                 mShown = true;
+                com.stardust.autojs.engine.node24.StudioLiveRoot.overlay(mRoot, "quickjs", mOwnerEngineId, null);
                 OverlayRegistry.register(mOwnerEngineId, mOwnerTag, "quickjs",
                         OverlayRegistry.Kind.QUICKJS_FLOATY, mRoot, mWindowManager, mTouchable);
                 mRoot.setVisibility(mContentVisibility);
@@ -5230,6 +5298,12 @@ final class QuickJsHostBridge implements AutoCloseable,
     // ---- ui (Activity 承载 / fullscreen overlay 两种形态) ----
     private com.stardust.autojs.core.ui.inflater.DynamicLayoutInflater mUiInflater;
     private volatile View mUiRoot;
+    final QuickJsStudioEvents studioEvents = new QuickJsStudioEvents(this);
+
+    int bindStudioValue(View view, String type, long callback) {
+        if (mCloseStarted.get()) throw new IllegalStateException("QuickJS 引擎已停止");
+        return studioEvents.bind(mUiRoot, view, type, callback);
+    }
     /** overlay 窗口的根容器（UiOverlayRoot，包着内容视图和右上角关闭按钮）；Activity 模式为 null。 */
     private volatile View mUiWindowRoot;
     /** 用户主动关闭 overlay 的防抖标记（返回键 + ✕ 可能连续触发，只处理一次）。 */
@@ -6168,7 +6242,7 @@ final class QuickJsHostBridge implements AutoCloseable,
             for (Object arg : args) {
                 if (arg == null) {
                     encodedArgs.put(org.json.JSONObject.NULL);
-                } else if (arg instanceof String || arg instanceof Number || arg instanceof Boolean) {
+                } else if (QuickJsJavaInterop.isScalar(arg)) {
                     encodedArgs.put(arg);
                 } else {
                     long handle = mJavaInterop.putForScript(arg);
@@ -6380,9 +6454,9 @@ final class QuickJsHostBridge implements AutoCloseable,
 
     private com.stardust.autojs.core.ui.inflater.DynamicLayoutInflater uiInflater() {
         if (mUiInflater == null) {
-            com.stardust.autojs.core.ui.inflater.ResourceParser parser =
-                    new com.stardust.autojs.core.ui.inflater.ResourceParser(
-                            new com.stardust.autojs.core.ui.inflater.util.Drawables());
+            // Inflate and later attribute updates must resolve paths and project resources
+            // in the same script. A bare Drawables loses the working directory in QuickJS.
+            com.stardust.autojs.core.ui.inflater.ResourceParser parser = mRuntime.ui.getResourceParser();
             mUiInflater = new com.stardust.autojs.core.ui.inflater.DynamicLayoutInflater(parser);
             mUiInflater.setContext(mRuntime.uiHandler.getContext());
             // 列表支持（与 Rhino UI 相同注册方式）
@@ -6567,6 +6641,31 @@ final class QuickJsHostBridge implements AutoCloseable,
         });
     }
 
+    // setContentView(View) uses ui.layout's existing window-id and event-loop setup.
+    // The temporary handoff is engine-local and consumed once, on the UI thread.
+    private final java.util.concurrent.ConcurrentHashMap<String, View> pendingUiRoots =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    String stageUiRoot(View view) {
+        if (view == null || view.getParent() != null) {
+            throw new IllegalArgumentException("ui.setContentView 需要未挂载的 View");
+        }
+        String token = "view:" + java.util.UUID.randomUUID();
+        pendingUiRoots.put(token, view);
+        return token;
+    }
+
+    void discardUiRoot(String token) { pendingUiRoots.remove(token); }
+
+    private View inflateUiRoot(Context context, String xml) {
+        if (!xml.startsWith("view:")) return uiInflaterFor(context).inflate(xml);
+        View root = pendingUiRoots.remove(xml);
+        if (root == null || root.getParent() != null) {
+            throw new IllegalStateException("ui.setContentView 的 View 已失效或已经挂载");
+        }
+        return root;
+    }
+
     public String uiInflate(String xml) {
         // `"ui"` 模式的脚本跑在 ScriptExecuteActivity 里：界面就是 Activity 的内容视图
         // （按 Home 退到后台、返回键才结束），也不需要「显示在其他应用上层」权限。
@@ -6622,7 +6721,7 @@ final class QuickJsHostBridge implements AutoCloseable,
                 appContext, com.stardust.autojs.R.style.ScriptTheme);
         mDialogHandler.post(() -> {
             try {
-                View content = uiInflaterFor(overlayContext).inflate(xml);
+                View content = inflateUiRoot(overlayContext, xml);
                 WindowManager windowManager =
                         (WindowManager) mRuntime.uiHandler.getContext()
                                 .getSystemService(Context.WINDOW_SERVICE);
@@ -6678,6 +6777,8 @@ final class QuickJsHostBridge implements AutoCloseable,
                 params.x = 0;
                 params.y = 0;
                 windowManager.addView(container, params);
+                com.stardust.autojs.engine.node24.StudioLiveRoot.overlay(content, "quickjs", mOwnerEngineId, null);
+                studioEvents.clear();
                 mUiWindowRoot = container;
                 mUiRoot = content;
                 sUiOverlayRoot = container;
@@ -6741,7 +6842,8 @@ final class QuickJsHostBridge implements AutoCloseable,
 
     private String inflateIntoActivityNow(android.app.Activity host, String xml) {
         try {
-            View root = uiInflaterFor(host).inflate(xml);
+            View root = inflateUiRoot(host, xml);
+            studioEvents.clear();
             closeCanvasViews(mUiRoot);
             // 脚本从 overlay 模式切到 Activity UI（或上一次 run 的覆盖窗还在）：先摘掉旧窗口，
             // 否则覆盖窗会盖在 Activity 内容上，看起来就是两层界面重叠。
@@ -6874,6 +6976,8 @@ final class QuickJsHostBridge implements AutoCloseable,
     }
 
     public void uiClose() {
+        if (Looper.myLooper() == mDialogHandler.getLooper()) studioEvents.clear();
+        else mDialogHandler.post(studioEvents::clear);
         closeCanvasViews(mUiRoot);
         final android.app.Activity host = mUiHostActivity;
         if (host != null) {
@@ -6967,7 +7071,7 @@ final class QuickJsHostBridge implements AutoCloseable,
     }
 
     public void uiSetClickListener(int viewId, String id) {
-        mDialogHandler.post(() -> {
+        Runnable bind = () -> {
             View view = uiFind(id);
             if (view == null) {
                 return;
@@ -6998,7 +7102,11 @@ final class QuickJsHostBridge implements AutoCloseable,
                 } catch (JSONException ignored) {
                 }
             });
-        });
+        };
+        // A component may call performClick() immediately after mount, before
+        // the next loop turn. Keep dispatch queued, but register the listener now.
+        if (android.os.Looper.myLooper() == mDialogHandler.getLooper()) bind.run();
+        else mDialogHandler.post(bind);
     }
 
     public void uiSetDataSource(int viewId, String id, String dataJson) {
@@ -7655,6 +7763,17 @@ final class QuickJsHostBridge implements AutoCloseable,
         });
     }
 
+    void postBroadcastIntent(long callbackId, long token, Object intent) {
+        long handle = mJavaInterop.putForScript(intent);
+        try {
+            JSONObject ref = new JSONObject().put("__ref", handle).put("__class", intent.getClass().getName());
+            postJsCallback(callbackId, new JSONArray().put(token).put(ref).toString());
+        } catch (JSONException | RuntimeException e) {
+            mJavaInterop.releaseForScript(handle);
+            throw new IllegalStateException("广播回调入队失败", e);
+        }
+    }
+
     /** 在其它线程里安排一次脚本全局函数调用（页面里的 `rhino.call`）。 */
     public void postJsFunctionCall(String functionName, String argsJson) {
         enqueueJsTask("call", json -> {
@@ -7699,6 +7818,9 @@ final class QuickJsHostBridge implements AutoCloseable,
             JSONObject json = new JSONObject().put("kind", kind);
             encoder.encode(json);
             mJsTasks.add(json.toString());
+            // Publish first. Native only signals the event loop; the caller never enters JS.
+            long handle = mEngineHandle;
+            if (handle != 0) QuickJsNativeBridge.notifyHostTask(handle);
         } catch (JSONException impossible) {
             Log.w("QuickJsHostBridge", "Cannot enqueue JS task: " + kind, impossible);
         }

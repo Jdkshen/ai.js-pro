@@ -24,21 +24,32 @@ class PackagingTemplateRouteTest {
 
     @Test fun flutterBuildReadsTheSelectedTemplateWithoutAnApkInstallPrompt() {
         val worker = packagingWorker()
-        assertTrue(worker.contains("ApkBuilderPluginHelper.templateStatus(context)"))
-        assertTrue(worker.contains("ApkBuilderPluginHelper.openTemplateApk(context)"))
+        val nativeBranch = worker.indexOf("runNativeBuild(context,")
+        val selection = worker.indexOf("ApkBuilderPluginHelper.openTemplateSelection(context)")
+        assertTrue(nativeBranch >= 0 && selection > nativeBranch)
+        assertTrue(worker.contains("new ApkBuilder(selection.input,"))
         assertFalse(worker.contains("installPackagingPlugin"))
         assertFalse(worker.contains("PluginDownloads"))
     }
 
-    @Test fun missingTemplateStopsBuildWithRecoveryGuidance() {
-        val worker = packagingWorker()
-        val unavailable = worker.indexOf("if (!templateStatus.available)")
-        val readingProject = worker.indexOf("ProjectConfig.fromProjectDir")
-        assertTrue("模板检查应先于打包配置解析", unavailable >= 0 && readingProject > unavailable)
-        val failure = worker.substring(unavailable, readingProject)
-        assertTrue(failure.contains("throw new IOException"))
-        assertTrue(failure.contains("templateStatus.detail"))
-        assertTrue(failure.contains("组件页下载打包组件"))
+    @Test fun onlyExplicitBuildsCanStartDownloads() {
+        val helper = read("$app/main/java/com/jdkshen/aijspro/build/ApkBuilderPluginHelper.java")
+        assertTrue(helper.contains("selectTemplate(context, forceBundled, true)"))
+        assertTrue(helper.contains("OnDemandAssets.require(context,"))
+        assertTrue(helper.contains("OnDemandAssets.available(context,"))
+        assertTrue(helper.contains("组件页下载"))
+        val summary = helper.substringAfter("public static JSONObject templateSummary(").substringBefore("public static InputStream")
+        assertTrue(summary.contains("selectTemplate(context, forceBundled, false)"))
+        assertFalse(summary.contains("openTemplateSelection("))
+    }
+
+    @Test fun scriptAndFlutterFillSlimTemplateInTheSameWorkspaceOnce() {
+        val prepare = read("$app/main/java/com/jdkshen/aijspro/autojs/build/ApkBuilder.java")
+            .substringAfter("public ApkBuilder prepare()").substringBefore("return this;")
+        val extraction = prepare.indexOf("mApkPackager.unzip()")
+        val completion = prepare.indexOf("ensureTemplateLibs(")
+        assertTrue(extraction >= 0 && completion > extraction)
+        assertFalse(packagingWorker().contains("ensureTemplateLibs("))
     }
 
     @Test fun flutterShowsTheFailureAndCanRefreshBuildStatus() {
@@ -46,7 +57,7 @@ class PackagingTemplateRouteTest {
         assertTrue(source.contains("if (status == 'failed')"))
         assertTrue(source.contains("current['error']?.toString()"))
         assertTrue(source.contains("onPressed: statusBusy || submitting ? null : pollStatus"))
-        assertTrue(source.contains("刷新打包状态"))
+        assertTrue(source.contains("刷新编译状态"))
     }
 
     @Test fun cacheClearingDoesNotTouchTheManualOverride() {

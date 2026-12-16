@@ -213,13 +213,11 @@ public final class OpenCvYoloDetector implements AutoCloseable {
             long inferenceStarted = SystemClock.elapsedRealtimeNanos();
             output = mNet.forward();
             float inferenceMs = elapsedMs(inferenceStarted);
-            int[] shape = resolveOutputShape(output);
-            int rowCount = shape[0];
-            int colCount = shape[1];
-            rows = output.reshape(1, rowCount);
-            float[] raw = new float[rowCount * colCount];
+            OutputLayout layout = resolveOutputShape(output);
+            rows = output.reshape(1, layout.rows);
+            float[] raw = new float[layout.rows * layout.cols];
             rows.get(0, 0, raw);
-            return decode(raw, rowCount, colCount, width, height, scale, padX, padY,
+            return decodeResolvedOutput(raw, layout, width, height, scale, padX, padY,
                     confidence, preprocessMs, inferenceMs);
         } catch (Throwable error) {
             throw new IllegalStateException("OpenCV 5.0 DNN 推理失败：" + error.getMessage(), error);
@@ -230,8 +228,30 @@ public final class OpenCvYoloDetector implements AutoCloseable {
         }
     }
 
+    /** 输出逻辑形状与源布局；channelsFirst 时逻辑行 r 的字段 c 在 raw 的下标是 c*rows+r。 */
+    static final class OutputLayout {
+        final int rows;
+        final int cols;
+        final boolean channelsFirst;
+
+        OutputLayout(int rows, int cols, boolean channelsFirst) {
+            this.rows = rows;
+            this.cols = cols;
+            this.channelsFirst = channelsFirst;
+        }
+    }
+
+    private static OutputLayout resolveOutputShape(Mat output) {
+        int dims = output.dims();
+        int[] sizes = new int[dims];
+        for (int i = 0; i < dims; i++) {
+            sizes[i] = output.size(i);
+        }
+        return resolveOutputShape(sizes, output.total());
+    }
+
     /**
-     * 解析网络输出形状 → [rows, cols]。
+     * 解析网络输出形状 → rows、cols 与源布局标识，不修改数据。
      *
      * 端到端（NMS-free、模型自带 TopK）YOLO26 的输出约定是「每行一条检测」：
      *   · 检测：cols = 6 → [x1,y1,x2,y2,score,classId]
@@ -240,18 +260,30 @@ public final class OpenCvYoloDetector implements AutoCloseable {
      * 个别导出会把通道放前（[1,6,300] / [1,57,300]，转置形态）。端到端的行数恒为
      * TopK（默认 300），所以优先认「行数=300」的一侧；都不是 300 时取列数小的一侧。
      * 不认识的形状（如 [1,4+nc,8400] 未解码原始头）直接抛错，避免把垃圾行当检测。
+     *
+     * 方向规则（形状本身不携带布局元数据，以下为确定性的约定）：
+     *   · 3D 第一维必须为 1；2D 视为 [rows, cols]，与 3D 共用同一套判定；
+     *   · 一侧为 300 时该侧是行数：dim1=300 → 常规，dim2=300 → 转置（channelsFirst）；
+     *   · 两侧都像列宽且都不是 300：小的一侧是列宽（沿用旧规则）；dim1 更小 → 转置；
+     *   · 两侧相等时方向无法判定，统一按常规 [rows, cols]（channelsFirst=false）；
+     *   · 只有一侧能当列宽时沿用原唯一合法方向：dim1 是列宽 → 转置；
+     *   · 批量 != 1、维度数非 2/3、列宽不是 6 或 6+3K（K=1..100）、行数 > 1024、
+     *     或总元素数 != rows*cols 都拒绝。
      */
-    private static int[] resolveOutputShape(Mat output) {
+    static OutputLayout resolveOutputShape(int[] dims, long total) {
         final int end2endRows = 300;
         final int maxRows = 1024;   // 原始头行数 8400 会在这里被拒掉
-        int dims = output.dims();
-        long total = output.total();
-        int rows;
-        int cols;
-        if (dims == 3) {
-            int first = output.size(0);
-            int a = output.size(1);
-            int b = output.size(2);
+        if (dims == null) {
+            throw new IllegalStateException("不支持的 ONNX 输出形状：null");
+        }
+        int rank = dims.length;
+        long rows;
+        long cols;
+        boolean channelsFirst;
+        if (rank == 3) {
+            int first = dims[0];
+            int a = dims[1];
+            int b = dims[2];
             if (first != 1) {
                 throw new IllegalStateException("不支持的 ONNX 输出形状：["
                         + first + "," + a + "," + b + "]");
@@ -259,60 +291,75 @@ public final class OpenCvYoloDetector implements AutoCloseable {
             boolean aAsCols = isValidCols(a) && b <= maxRows;
             boolean bAsCols = isValidCols(b) && a <= maxRows;
             if (aAsCols && bAsCols) {
-                if (b == end2endRows) {          // [1, cols, 300] 转置形态
-                    rows = b;
-                    cols = a;
-                } else if (a == end2endRows) {   // [1, 300, cols] 常规形态
+                if (a == b) {                     // 等维方向不可判定：按常规行优先
                     rows = a;
                     cols = b;
+                    channelsFirst = false;
+                } else if (b == end2endRows) {    // [1, cols, 300] 转置形态
+                    rows = b;
+                    cols = a;
+                    channelsFirst = true;
+                } else if (a == end2endRows) {    // [1, 300, cols] 常规形态
+                    rows = a;
+                    cols = b;
+                    channelsFirst = false;
                 } else {                          // 都不是 300：取列数小的一侧
                     rows = Math.max(a, b);
                     cols = Math.min(a, b);
+                    channelsFirst = b > a;        // dim1 更小 → dim1 是列宽
                 }
             } else if (aAsCols) {                 // a 是列数，b 是行数
                 rows = b;
                 cols = a;
+                channelsFirst = true;
             } else if (bAsCols) {                 // b 是列数，a 是行数
                 rows = a;
                 cols = b;
+                channelsFirst = false;
             } else {
                 throw new IllegalStateException("不支持的 ONNX 输出形状：[1," + a + "," + b
                         + "]（端到端应为 [1,300,6] 或 [1,300,6+3K]；若是 [1,4+nc,8400] 原始头，请导出 end2end 版）");
             }
-        } else if (dims == 2) {
-            int r = output.rows();
-            int c = output.cols();
+        } else if (rank == 2) {
+            int r = dims[0];
+            int c = dims[1];
             // c 是列宽（常规 [rows, cols]）；r 是列宽（转置 [cols, rows]）
             boolean cAsCols = isValidCols(c) && r <= maxRows;
             boolean rAsCols = isValidCols(r) && c <= maxRows;
             if (cAsCols && rAsCols) {
                 // 300 既像 TopK 行数、又像 K=98 的姿态列宽：优先认 300 是行数
-                if (r == end2endRows) {
+                if (r == end2endRows) {           // 含 [300,300]：等维时按常规
                     rows = r;
                     cols = c;
+                    channelsFirst = false;
                 } else if (c == end2endRows) {
                     rows = c;
                     cols = r;
-                } else {
+                    channelsFirst = true;
+                } else {                          // 都不是 300：取列数小的一侧
                     rows = Math.max(r, c);
                     cols = Math.min(r, c);
+                    channelsFirst = r != c && c > r;   // r 更小 → r 是列宽
                 }
             } else if (cAsCols) {
                 rows = r;
                 cols = c;
+                channelsFirst = false;
             } else if (rAsCols) {
                 rows = c;
                 cols = r;
+                channelsFirst = true;
             } else {
                 throw new IllegalStateException("不支持的 ONNX 输出形状：[" + r + "," + c + "]");
             }
         } else {
-            throw new IllegalStateException("不支持的 ONNX 输出维度：" + dims);
+            throw new IllegalStateException("不支持的 ONNX 输出维度：" + rank);
         }
-        if (rows <= 0 || cols <= 0 || (long) rows * cols != total) {
+        if (rows <= 0 || cols <= 0 || rows > maxRows || !isValidCols((int) cols)
+                || (long) rows * cols != total) {
             throw new IllegalStateException("ONNX 输出形状解析失败（total=" + total + "）");
         }
-        return new int[]{rows, cols};
+        return new OutputLayout((int) rows, (int) cols, channelsFirst);
     }
 
     /** 合法列数：6（检测）或 6+3K（姿态，K=1..100）。 */
@@ -325,7 +372,43 @@ public final class OpenCvYoloDetector implements AutoCloseable {
     }
 
     /**
-     * 解码 YOLO26 ONNX 模型输出（端到端，模型自带 TopK）。
+     * 从网络原始输出（连续内存顺序）与原始形状进入生产解码路径。
+     * 先解析 rows/cols/布局，转置布局在此重排一次，再交给既有行优先 decode。
+     */
+    static float[] decodeOutput(float[] raw, int[] dims, int width, int height,
+                                float scale, int padX, int padY, float confidence,
+                                float preprocessMs, float inferenceMs) {
+        if (raw == null) {
+            throw new IllegalStateException("ONNX 输出为空");
+        }
+        return decodeResolvedOutput(raw, resolveOutputShape(dims, raw.length),
+                width, height, scale, padX, padY, confidence, preprocessMs, inferenceMs);
+    }
+
+    private static float[] decodeResolvedOutput(float[] raw, OutputLayout layout,
+                                                 int width, int height, float scale,
+                                                 int padX, int padY, float confidence,
+                                                 float preprocessMs, float inferenceMs) {
+        float[] rowMajor = layout.channelsFirst
+                ? toRowMajor(raw, layout.rows, layout.cols) : raw;
+        return decode(rowMajor, layout.rows, layout.cols, width, height, scale, padX, padY,
+                confidence, preprocessMs, inferenceMs);
+    }
+
+    /** 把 channels-first 的原始连续输出 [cols, rows] 重排成逻辑行优先 [rows, cols]。 */
+    private static float[] toRowMajor(float[] raw, int rows, int cols) {
+        float[] rowMajor = new float[rows * cols];
+        for (int r = 0; r < rows; r++) {
+            for (int c = 0; c < cols; c++) {
+                rowMajor[r * cols + c] = raw[c * rows + r];
+            }
+        }
+        return rowMajor;
+    }
+
+    /**
+     * 解码 YOLO26 ONNX 模型输出（端到端，模型自带 TopK）。raw 必须是行优先 [rows, cols]；
+     * 转置源布局在 decodeResolvedOutput 中已重排。
      *
      * 行布局（cols = 6 + 3K）：
      *   [x1, y1, x2, y2, score, classId, (kx1,ky1,kc1) ... (kxK,kyK,kcK)]

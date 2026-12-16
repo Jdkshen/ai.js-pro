@@ -53,15 +53,15 @@ public abstract class BaseActivity extends AppCompatActivity {
         super.onStart();
         if (shouldApplyThemeColorToStatusBar()
                 && (getWindow().getDecorView().getSystemUiVisibility() & View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN) == 0) {
-            // Miuix-style light status bar matching the surface-colored app bar.
-            int surface = com.google.android.material.color.MaterialColors.getColor(
-                    findViewById(android.R.id.content), com.google.android.material.R.attr.colorSurface);
+            com.jdkshen.aijspro.theme.AppThemePalette palette =
+                    com.jdkshen.aijspro.theme.AppThemeRepository.get(this).getPalette();
+            int surface = palette.windowBackground;
             getWindow().setStatusBarColor(surface);
             getWindow().setNavigationBarColor(surface);
             if (Build.VERSION.SDK_INT >= 23) {
                 int flags = com.jdkshen.aijspro.theme.AppThemePalette
                         .withoutHiddenSystemBars(getWindow().getDecorView().getSystemUiVisibility());
-                if (com.jdkshen.aijspro.theme.AppThemeRepository.get(this).isDark()) {
+                if (palette.isDark) {
                     getWindow().getDecorView().setSystemUiVisibility(flags & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
                 } else {
                     getWindow().getDecorView().setSystemUiVisibility(flags | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);

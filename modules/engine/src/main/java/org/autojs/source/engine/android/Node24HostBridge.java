@@ -19,6 +19,7 @@ import android.util.Log;
 import android.widget.Toast;
 
 import com.stardust.autojs.core.image.ImageWrapper;
+import com.stardust.autojs.core.pref.ScriptSettings;
 import com.stardust.autojs.engine.node24.NodeEngineBridgeClient;
 import com.stardust.autojs.runtime.ScriptRuntime;
 import com.stardust.autojs.runtime.api.Ocr;
@@ -227,6 +228,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
 
     // --- task-158：media 播放/音量/扫描（本进程 MediaPlayer，audio focus 由系统处理） ---
     private android.media.MediaPlayer mMusicPlayer;
+    private final Node24MediaPlayers independentPlayers = new Node24MediaPlayers(this::enqueueEventValue);
     private String mMusicPath;
     private static final String[] KNOWN_PLUGIN_PACKAGES = {
             "org.autojs.autojspro.plugin.ocr",
@@ -276,7 +278,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
         mProjectDir = projectDir;
         mAndroidContext = new com.stardust.autojs.core.ui.inflater.ScriptResourceContext(mContext, projectDir, mOverlayOwner);
         mOwnerEngineId = ownerEngineId;
-        mImages = new Node24Images();
+        mImages = new Node24Images(mContext);
         mAutomation = new Node24AutomationBridge(mContext, mImages);
         mProjection = new Node24CaptureConsentActivity.Session();
         mEngineBridge = new NodeEngineBridgeClient(mContext, ownerEngineId);
@@ -449,14 +451,8 @@ public final class Node24HostBridge implements Node24Engine.Host {
                     return error("runtime 不支持：" + runtimeAction);
                 }
                 case "ui": {
-                    // B 的 ui.js 约定：kind:"ui" 的返回必须是 NodeUiHost 原始 JSON（内含 {ok:true,...}），
-                    // 不能再包一层 {ok,value}。
-                    String raw = handleUiJson(request);
-                    try {
-                        return new JSONObject(raw);
-                    } catch (JSONException parseError) {
-                        return error("Node UI 宿主返回非法 JSON：" + raw);
-                    }
+                    if ("settings".equals(request.optString("op"))) return handleSettings(request);
+                    return uiResponse(request);
                 }
                 case "host":
                     return ok(new JSONObject().put("bridge", "node24-host").put("version", 2)
@@ -466,6 +462,44 @@ public final class Node24HostBridge implements Node24Engine.Host {
             }
         }
         return handleJava(request);
+    }
+
+    private JSONObject handleSettings(JSONObject request) throws Exception {
+        if (!"settings".equals(request.optString("domain", "settings"))) {
+            return error("settings 请求的 domain 必须是 settings");
+        }
+        Object name = request.opt("name");
+        if (!(name instanceof String)) return error("settings 键必须是非空字符串");
+        String key = (String) name;
+        String action = request.optString("action", "");
+        boolean write = "set".equals(action);
+        if (!write && !"get".equals(action)) return error("settings 仅支持 get/set");
+        Object value = request.opt("value");
+        if (write && !(value instanceof Boolean)) return error("settings.set 的 value 必须是 boolean");
+
+        if (ScriptSettings.isCustom(key)) {
+            if (write) ScriptSettings.setCustom(key, (Boolean) value);
+            return ok(ScriptSettings.getCustom(key));
+        }
+        // 独立 APK 没有主应用的 NodeUiBridgeService，由模板处理内置设置。
+        ScriptSettings.Host packaged = ScriptSettings.getPackagedHost();
+        if (packaged != null) {
+            if (write) packaged.setEnabled(key, (Boolean) value);
+            return ok(packaged.isEnabled(key));
+        }
+        // 主应用仍由主进程处理内置设置，包括启停前台服务等真实操作。
+        request.put("name", ScriptSettings.nodeName(key));
+        return uiResponse(request);
+    }
+
+    private JSONObject uiResponse(JSONObject request) throws Exception {
+        // ui.js 需要 NodeUiHost 原始 JSON，不能再包一层 {ok,value}。
+        String raw = handleUiJson(request);
+        try {
+            return new JSONObject(raw);
+        } catch (JSONException parseError) {
+            return error("Node UI 宿主返回非法 JSON：" + raw);
+        }
     }
 
     private JSONObject handleJava(JSONObject request) throws Exception {
@@ -2363,6 +2397,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
             return;
         }
         if (mWidgetRegistration != null) { mWidgetRegistration.close(); mWidgetRegistration = null; }
+        cleanupStep("Node app subscriptions", this::clearAppSubscriptions);
         cleanupStep("owned Java resources", mOwnedJavaResources::close);
         mOwnedNotificationKeys.clear();
         cleanupStep("no-arg cache", mNoArgCalls::close);
@@ -2481,6 +2516,63 @@ public final class Node24HostBridge implements Node24Engine.Host {
     // app / 宿主能力（最小面）
     // ------------------------------------------------------------------
 
+    private final java.util.Map<String, android.content.BroadcastReceiver> appReceivers = new java.util.HashMap<>();
+    private android.content.ClipboardManager.OnPrimaryClipChangedListener clipListener;
+
+    private synchronized void clearAppSubscriptions() {
+        for (android.content.BroadcastReceiver receiver : appReceivers.values()) {
+            try { mContext.unregisterReceiver(receiver); } catch (RuntimeException ignored) {}
+        }
+        appReceivers.clear();
+        if (clipListener != null) subscribeClipboard(false);
+    }
+
+    private android.content.ClipboardManager clipboard() {
+        android.content.ClipboardManager manager = (android.content.ClipboardManager)
+                mContext.getSystemService(Context.CLIPBOARD_SERVICE);
+        if (manager == null) throw new IllegalStateException("系统剪贴板不可用");
+        return manager;
+    }
+
+    private synchronized boolean subscribeClipboard(boolean enabled) {
+        if (enabled && clipListener == null) {
+            if (mClosed.get()) throw new IllegalStateException("脚本已结束");
+            android.content.ClipboardManager.OnPrimaryClipChangedListener listener =
+                    () -> enqueueEventValue("node_clip_changed", null);
+            clipboard().addPrimaryClipChangedListener(listener);
+            clipListener = listener;
+        } else if (!enabled && clipListener != null) {
+            clipboard().removePrimaryClipChangedListener(clipListener);
+            clipListener = null;
+        }
+        return true;
+    }
+
+    private synchronized String registerAppReceiver(android.content.IntentFilter filter) {
+        if (mClosed.get()) throw new IllegalStateException("脚本已结束");
+        if (filter.countActions() < 1) throw new IllegalArgumentException("广播过滤器至少需要一个 action");
+        String token = "node_broadcast_" + java.util.UUID.randomUUID();
+        android.content.BroadcastReceiver receiver = new android.content.BroadcastReceiver() {
+            @Override public void onReceive(Context context, Intent intent) {
+                if (mClosed.get() || intent == null) return;
+                try { enqueueEventValue(token, toWire(new Intent(intent))); }
+                catch (JSONException error) { Log.w(TAG,"Cannot forward broadcast",error); }
+            }
+        };
+        androidx.core.content.ContextCompat.registerReceiver(mContext, receiver, filter,
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED);
+        appReceivers.put(token, receiver);
+        return token;
+    }
+
+    private synchronized boolean unregisterAppReceiver(String token) {
+        android.content.BroadcastReceiver receiver = appReceivers.get(token);
+        if (receiver == null) return false;
+        mContext.unregisterReceiver(receiver);
+        appReceivers.remove(token);
+        return true;
+    }
+
     private Object appAction(JSONObject request) throws Exception {
         String action = request.optString("action", "");
         JSONArray args = request.optJSONArray("args");
@@ -2521,32 +2613,43 @@ public final class Node24HostBridge implements Node24Engine.Host {
                 }
             }
             case "getClipboard": {
-                final Object[] holder = new Object[1];
-                final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-                new android.os.Handler(Looper.getMainLooper()).post(() -> {
-                    try {
-                        android.content.ClipboardManager manager = (android.content.ClipboardManager)
-                                mContext.getSystemService(Context.CLIPBOARD_SERVICE);
-                        holder[0] = manager == null || manager.getText() == null
-                                ? "" : manager.getText().toString();
-                    } finally {
-                        latch.countDown();
-                    }
-                });
-                latch.await(2, java.util.concurrent.TimeUnit.SECONDS);
-                return holder[0] == null ? "" : holder[0];
+                android.content.ClipData clip = clipboard().getPrimaryClip();
+                if (clip == null || clip.getItemCount() == 0) return "";
+                CharSequence text = clip.getItemAt(0).getText();
+                return text == null ? "" : text.toString();
             }
             case "setClipboard": {
                 final String text = values.length > 0 && values[0] != null ? String.valueOf(values[0]) : "";
-                new android.os.Handler(Looper.getMainLooper()).post(() -> {
-                    android.content.ClipboardManager manager = (android.content.ClipboardManager)
-                            mContext.getSystemService(Context.CLIPBOARD_SERVICE);
-                    if (manager != null) manager.setPrimaryClip(
-                            android.content.ClipData.newPlainText("AI.js Pro", text));
-                });
+                clipboard().setPrimaryClip(android.content.ClipData.newPlainText("AI.js Pro", text));
                 return true;
             }
+            case "observeClipboard": return subscribeClipboard(Boolean.TRUE.equals(values[0]));
+            case "isIgnoringBatteryOptimizations":
+            case "requestIgnoreBatteryOptimizations": {
+                if (android.os.Build.VERSION.SDK_INT < 23) return true;
+                android.os.PowerManager power = (android.os.PowerManager)
+                        mContext.getSystemService(Context.POWER_SERVICE);
+                String pkg = String.valueOf(values[0]);
+                if (pkg.isEmpty()) pkg = mContext.getPackageName();
+                boolean ignored = power.isIgnoringBatteryOptimizations(pkg);
+                if (values.length == 1 || (ignored && !Boolean.TRUE.equals(values[1]))) return ignored;
+                Intent batteryRequest = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        android.net.Uri.fromParts("package", pkg, null));
+                batteryRequest.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                mContext.startActivity(batteryRequest);
+                // Launching Settings is not consent. Only report the actual grant state.
+                return power.isIgnoringBatteryOptimizations(pkg);
+            }
+            case "registerBroadcastReceiver": return registerAppReceiver((android.content.IntentFilter)values[0]);
+            case "unregisterBroadcastReceiver": return unregisterAppReceiver(String.valueOf(values[0]));
             case "sendBroadcast": {
+                if (values.length > 0 && values[0] instanceof Intent) {
+                    Intent broadcast = new Intent((Intent) values[0]);
+                    if (broadcast.getPackage() == null && broadcast.getComponent() == null)
+                        broadcast.setPackage(mContext.getPackageName());
+                    mContext.sendBroadcast(broadcast);
+                    return true;
+                }
                 String broadcastAction = values.length > 0 && values[0] != null ? String.valueOf(values[0]) : "";
                 if (broadcastAction.isEmpty()) throw new IllegalArgumentException("app.sendBroadcast 需要 action");
                 Intent intent = new Intent(broadcastAction);
@@ -3142,8 +3245,27 @@ public final class Node24HostBridge implements Node24Engine.Host {
     private Object handleMedia(JSONObject request) throws Exception {
         String action = request.optString("action", "");
         switch (action) {
+            case "player": {
+                Object value = onMediaThread(() -> independentPlayers.request(mContext, request));
+                return value instanceof android.media.MediaPlayer ? toWire(value) : value;
+            }
             case "play":
                 return playMusic(request);
+            case "setLooping":
+            case "setScreenOnWhilePlaying":
+                return onMediaThread(() -> {
+                    if (mMusicPlayer == null) throw new IllegalStateException("当前没有播放器");
+                    if ("setLooping".equals(action)) mMusicPlayer.setLooping(request.getBoolean("enabled"));
+                    else mMusicPlayer.setScreenOnWhilePlaying(request.getBoolean("enabled"));
+                    return true;
+                });
+            case "scanFile": {
+                File source = new File(request.getString("path"));
+                if (!source.isFile()) throw new java.io.FileNotFoundException("媒体文件不存在：" + source);
+                android.media.MediaScannerConnection.scanFile(mContext,
+                        new String[] {source.getAbsolutePath()}, null, null);
+                return true; // The system accepted this asynchronous request.
+            }
             case "pause":
                 return onMediaThread(new java.util.concurrent.Callable<Boolean>() {
                     @Override
@@ -3343,6 +3465,9 @@ public final class Node24HostBridge implements Node24Engine.Host {
 
     private void shutdownMediaThread() {
         releaseMusicPlayer();
+        if (mMediaHandler != null) {
+            mMediaHandler.post(independentPlayers::close);
+        }
         android.os.HandlerThread thread = mMediaThread;
         mMediaThread = null;
         mMediaHandler = null;

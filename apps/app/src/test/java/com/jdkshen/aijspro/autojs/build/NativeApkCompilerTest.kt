@@ -3,11 +3,14 @@ package com.jdkshen.aijspro.autojs.build
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
+import org.json.JSONObject
 import java.util.Properties
 import java.util.jar.Attributes
 import java.util.jar.JarEntry
@@ -42,6 +45,62 @@ class NativeApkCompilerTest {
         File(project, "AndroidManifest.xml").writeText("<manifest />")
         File(project, "settings.gradle.kts").writeText("rootProject.name = \"native\"")
         assertEquals(NativeApkCompiler.Route.GRADLE, NativeApkCompiler.detect(project))
+    }
+
+    @Test fun releaseUsesTheReportedVariantEvenWhenAnOldDebugApkExists() {
+        val root = temporaryFolder.newFolder()
+        val oldDebug = apk(root, "debug/app-debug.apk")
+        val release = apk(root, "release/custom-name.apk")
+        val report = outputs("packageRelease", metadata("release", release))
+        assertEquals(release.canonicalFile, NativeApkCompiler.selectGradleApk(report, null))
+        assertThrows(IOException::class.java) { NativeApkCompiler.selectGradleApk(report, oldDebug) }
+        report.writeText("")
+        assertThrows(IOException::class.java) { NativeApkCompiler.selectGradleApk(report, null) }
+    }
+
+    @Test fun splitAndIncrementalBuildsOnlyAcceptAnExplicitReportedOutput() {
+        val root = temporaryFolder.newFolder()
+        val arm = apk(root, "free/debug/app-arm64-debug.apk")
+        val x86 = apk(root, "free/debug/app-x86-debug.apk")
+        val report = outputs("packageFreeDebug", metadata("freeDebug", arm, x86))
+        assertThrows(IOException::class.java) { NativeApkCompiler.selectGradleApk(report, null) }
+        repeat(2) {
+            assertEquals(arm.canonicalFile, NativeApkCompiler.selectGradleApk(report, arm))
+        }
+    }
+
+    @Test fun differentVariantMetadataAndFilesOutsideItsOutputDirectoryAreRejected() {
+        val root = temporaryFolder.newFolder()
+        val debug = apk(root, "debug/app-debug.apk")
+        val manifest = metadata("debug", debug)
+        val report = outputs("packageRelease", manifest)
+        assertThrows(IOException::class.java) { NativeApkCompiler.selectGradleApk(report, null) }
+        apk(root, "outside.apk")
+        manifest.writeText(manifest.readText().replace("app-debug.apk", "../outside.apk"))
+        val wrongPath = outputs("packageDebug", manifest)
+        assertThrows(IOException::class.java) { NativeApkCompiler.selectGradleApk(wrongPath, null) }
+    }
+
+    @Test fun customTaskCanDeclareItsApkDirectly() {
+        val file = apk(temporaryFolder.newFolder(), "custom/renamed.apk")
+        val report = outputs("exportApk", file)
+        assertEquals(file.canonicalFile, NativeApkCompiler.selectGradleApk(report, file))
+    }
+
+    private fun apk(root: File, path: String) = File(root, path).apply {
+        requireNotNull(parentFile).mkdirs()
+        writeText("fixture")
+    }
+
+    private fun metadata(variant: String, vararg files: File): File {
+        val elements = files.joinToString { """{"outputFile":"${it.name}"}""" }
+        return File(files.first().parentFile, "output-metadata.json").apply {
+            writeText("""{"artifactType":{"type":"APK"},"variantName":"$variant","elements":[$elements]}""")
+        }
+    }
+
+    private fun outputs(task: String, file: File) = temporaryFolder.newFile().apply {
+        writeText(JSONObject().put("task", task).put("path", file.path).toString() + "\n")
     }
 
     @Test fun onlyRecognizesAnInstalledDistributionForTheWrapperUrl() {

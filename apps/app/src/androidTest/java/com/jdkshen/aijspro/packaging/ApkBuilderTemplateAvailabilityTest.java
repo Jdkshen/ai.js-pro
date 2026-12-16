@@ -9,34 +9,26 @@ import com.jdkshen.aijspro.build.ApkBuilderPluginHelper;
 import org.junit.Assume;
 import org.junit.Test;
 
-import java.io.IOException;
+import org.json.JSONObject;
 
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
 
-/**
- * 打包模板不再随主程序分发，所以「没装打包插件」必须给出可操作的提示，
- * 而不是让 ApkBuilder 抛一个看不懂的异常。
- *
- * <p>本机已经装了插件（或手动放了模板）时用例自动跳过：它验证的是缺失路径。
- */
+/** A read-only probe must describe recovery without triggering first-use provisioning. */
 public class ApkBuilderTemplateAvailabilityTest {
 
     @Test
-    public void missingTemplateExplainsHowToInstallIt() {
+    public void missingTemplateExplainsHowToInstallIt() throws Exception {
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
         Assume.assumeFalse("本机已有打包模板，跳过缺失提示用例",
                 ApkBuilderPluginHelper.isTemplateAvailable(context));
 
         assertFalse(ApkBuilderPluginHelper.templateStatus(context).available);
-        try {
-            ApkBuilderPluginHelper.openTemplateApk(context);
-            fail("模板不在位时 openTemplateApk 必须抛出可读异常");
-        } catch (IOException expected) {
-            String message = expected.getMessage();
-            assertTrue(message, message != null && message.contains("APK 打包插件"));
-            assertTrue(message, message.contains(ApkBuilderPluginHelper.manualTemplateFile().getPath()));
-        }
+        JSONObject status = ApkBuilderPluginHelper.templateSummary(context, false);
+        assertFalse(status.getBoolean("available"));
+        String recovery = status.getJSONArray("nextActions").getString(0);
+        assertTrue(recovery, recovery.contains("apk-template"));
+        assertTrue(recovery, recovery.contains("/sdcard/template.apk"));
+        assertFalse(ApkBuilderPluginHelper.isTemplateAvailable(context));
     }
 }

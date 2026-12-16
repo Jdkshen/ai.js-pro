@@ -5,11 +5,18 @@ module.exports = function(__runtime__, scope){
 
     events.__asEmitter__ = function(obj, thread){
         var emitter = thread ? events.emitter(thread) : events.emitter();
-        for(var key in emitter){
-            if(obj[key] == undefined && typeof(emitter[key]) == 'function'){
-                obj[key] = emitter[key].bind(emitter);
-            }
-        }
+        // Rhino exposes Java members (including non-event fields) as callable objects.
+        // Copy only the EventEmitter API and invoke each Java method with its real receiver.
+        ['on','once','addListener','emit','emitSync','eventNames','listenerCount','listeners',
+            'prependListener','prependOnceListener','removeAllListeners','removeListener',
+            'setMaxListeners','getMaxListeners'].forEach(function (key) {
+            if (obj[key] != null || typeof emitter[key] !== 'function') return;
+            obj[key] = function () {
+                var value = Function.prototype.apply.call(emitter[key], emitter, arguments);
+                return value === emitter ? obj : value;
+            };
+        });
+        if (obj.off == null) obj.off = obj.removeListener;
         return obj;
     }
     var keys = {

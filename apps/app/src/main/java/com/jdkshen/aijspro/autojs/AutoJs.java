@@ -213,7 +213,7 @@ public class AutoJs extends com.stardust.autojs.AutoJs {
         // AI.js Pro 的 $work_manager（定时任务）：实现类在 app 模块，引擎 init.js 负责暴露成全局变量
         runtime.putProperty("work_manager", new com.jdkshen.aijspro.autojs.api.timing.WorkManagerModule());
         // AI.js Pro 的 $settings（应用设置开关，PDF §2.28）
-        runtime.putProperty("settings", new com.jdkshen.aijspro.autojs.api.SettingsModule());
+        runtime.putProperty("settings", com.stardust.autojs.core.pref.ScriptSettings.getHost());
         return runtime;
     }
 

@@ -2,9 +2,11 @@ package com.jdkshen.aijspro.mcp
 
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import com.jdkshen.aijspro.vm.GuestHardware
 
 /** Parameter types shared by the public MCP tool definitions. */
 internal object McpToolSchema {
+    fun uiStudioSchema(): JsonObject = McpUiStudio.schema()
     fun viewhostControlSchema(): JsonObject = McpViewHostProtocol.schema()
     fun privilegeControlSchema(): JsonObject = objectSchema("action", "host", "port", "provider").apply {
         val p = getAsJsonObject("properties")
@@ -48,9 +50,9 @@ internal object McpToolSchema {
         // task-26：dev_screen_diff 的容差与缩小上限都是整数（否则会被 objSchema 声明成 string）。
         "tolerance", "maxDims",
         // 同类漏网（本次审计发现）：pid 是整数、keepLatest 是整数，之前都落进 string。
-        "pid", "keepLatest"
+        "pid", "keepLatest", "startLine", "endLine"
     )
-    private val booleanParams = setOf("wait", "create", "recursive", "applied", "dataUri", "includeInherited", "eof", "includeSystem", "exact", "details",
+    private val booleanParams = setOf("reviewOnPhone", "wait", "create", "recursive", "applied", "dataUri", "includeInherited", "eof", "includeSystem", "exact", "details",
         "measureScreenshot", "includeLogs",
         // 反馈 bug#1：withLogs 之前不在本表里 → 被默认声明成 string，客户端传布尔直接被拒，整个功能不可用。
         "withLogs",
@@ -95,6 +97,68 @@ internal object McpToolSchema {
         p.add("intervalMs",ToolkitIo.json("type" to "integer","minimum" to 0,"maximum" to 2000,"default" to 0))
         p.add("withCallback",ToolkitIo.json("type" to "boolean","default" to true))
         p.add("reset",ToolkitIo.json("type" to "boolean","default" to false))
+    }
+
+    fun androidVmSchema(): JsonObject = objectSchema("action", "backend", "instanceId", "sessionId", "memoryMiB", "graphics", "localeMode",
+        "resolution", "x", "y", "endX", "endY", "key", "command", "path", "directory", "name", "offset", "limit",
+        "show", required = arrayOf("action")).apply {
+        val p = getAsJsonObject("properties")
+        p.add("action", ToolkitIo.json("type" to "string", "enum" to McpGuestControls.actions))
+        p.add("backend", ToolkitIo.json("type" to "string", "enum" to listOf("internal", "vmos"),
+            "default" to "internal", "description" to "internal 使用按需下载的 Android 13 ARM64 运行组件 ZIP，无需另装 APK，vmos 使用手机已连接的 VMOS+ Android 15"))
+        p.add("memoryMiB", ToolkitIo.json("type" to "integer", "enum" to GuestHardware.memoryOptions, "description" to "内置启动，默认 4096 MiB"))
+        p.add("localeMode", ToolkitIo.json("type" to "string", "enum" to GuestHardware.initialLocales,
+            "description" to "限 internal 的 create。phone 跟随手机，zh-CN 首次中文优先，image 保留镜像语言。"))
+        p.add("graphics", ToolkitIo.json("type" to "string", "enum" to GuestHardware.graphicsOptions,
+            "description" to "内置启动渲染模式，默认 auto。以 status.guestGraphics 和 gpu.fallbackReason 为准"))
+        p.add("resolution", ToolkitIo.json("type" to "string", "enum" to GuestHardware.resolutions, "description" to "内置启动显示模式。phone 读取启动时的手机完整屏幕像素，status.phoneResolution 可预查，实际以截图为准"))
+        p.add("instanceId", ToolkitIo.json("type" to "string", "description" to "来自 status.instances[].id。select/rename/pause/resume 必填，start 可选以确认当前实例"))
+        p.add("sessionId", ToolkitIo.json("type" to "string", "description" to "内置客体会话标识。install_apk/files/push/pull 必须传当前 instanceId 和 sessionId。截图后可同时传入点击、按键或滑动"))
+        for (field in listOf("x", "y", "endX", "endY")) {
+            p.add(field, ToolkitIo.json("type" to "integer", "minimum" to 0, "description" to "客体截图像素"))
+        }
+        p.add("key", ToolkitIo.json("type" to "string", "enum" to McpGuestControls.keys))
+        p.add("command", ToolkitIo.json("type" to "string", "maxLength" to 8192, "description" to "客体 shell 命令"))
+        p.add("path", ToolkitIo.json("type" to "string", "description" to "手机 MCP 操作目录内文件。push 和 install_apk 为源，pull 为未占用的目标文件"))
+        p.add("directory", ToolkitIo.json("type" to "string", "description" to "仅 vmos，相对客体 Download 的子目录。internal 固定使用 Download/AIjsPro，不传 directory"))
+        p.add("name", ToolkitIo.json("type" to "string", "description" to "实例新名称或客体文件名"))
+        p.add("offset", ToolkitIo.json("type" to "integer", "minimum" to 0, "maximum" to 20000))
+        p.add("limit", ToolkitIo.json("type" to "integer", "minimum" to 1, "maximum" to 200, "description" to "files 默认 32 项，vmos 上限 100 项"))
+        p.add("show", ToolkitIo.json("type" to "boolean", "description" to "float 显示或隐藏小窗，不停止虚拟机"))
+        add("allOf", JsonArray().apply {
+            add(ToolkitIo.json("if" to ToolkitIo.json("required" to listOf("localeMode")),
+                "then" to ToolkitIo.json("properties" to ToolkitIo.json(
+                    "action" to ToolkitIo.json("const" to "create"), "backend" to ToolkitIo.json("const" to "internal")))))
+            for (field in listOf("memoryMiB", "resolution", "graphics")) {
+                add(ToolkitIo.json("if" to ToolkitIo.json("required" to listOf(field)),
+                    "then" to ToolkitIo.json("properties" to ToolkitIo.json(
+                        "action" to ToolkitIo.json("const" to "start"), "backend" to ToolkitIo.json("const" to "internal")))))
+            }
+            add(ToolkitIo.json("if" to ToolkitIo.json("properties" to ToolkitIo.json(
+                "action" to ToolkitIo.json("enum" to McpGuestControls.internalOnly))),
+                "then" to ToolkitIo.json("properties" to ToolkitIo.json("backend" to ToolkitIo.json("const" to "internal")))))
+            add(ToolkitIo.json("if" to ToolkitIo.json("properties" to ToolkitIo.json(
+                "action" to ToolkitIo.json("enum" to McpGuestControls.vmosOnly))),
+                "then" to ToolkitIo.json("required" to listOf("backend"),
+                    "properties" to ToolkitIo.json("backend" to ToolkitIo.json("const" to "vmos")))))
+            add(ToolkitIo.json("if" to ToolkitIo.json("required" to listOf("sessionId")),
+                "then" to ToolkitIo.json("properties" to ToolkitIo.json(
+                    "action" to ToolkitIo.json("enum" to McpGuestControls.scoped), "backend" to ToolkitIo.json("const" to "internal")))))
+            // Missing backend defaults to internal, including the explicit session requirement.
+            add(ToolkitIo.json("if" to ToolkitIo.json("properties" to ToolkitIo.json(
+                "action" to ToolkitIo.json("enum" to McpGuestControls.transfers),
+                "backend" to ToolkitIo.json("const" to "internal"))),
+                "then" to ToolkitIo.json("required" to McpGuestControls.identity,
+                    "not" to ToolkitIo.json("required" to listOf("directory")))))
+            add(ToolkitIo.json("if" to ToolkitIo.json("required" to listOf("backend"),
+                "properties" to ToolkitIo.json("backend" to ToolkitIo.json("const" to "vmos"))),
+                "then" to ToolkitIo.json("properties" to ToolkitIo.json(
+                    "offset" to ToolkitIo.json("maximum" to 499), "limit" to ToolkitIo.json("maximum" to 100)))))
+            for ((op, fields) in McpGuestControls.required) {
+                add(ToolkitIo.json("if" to ToolkitIo.json("properties" to ToolkitIo.json("action" to ToolkitIo.json("const" to op))),
+                    "then" to ToolkitIo.json("required" to fields)))
+            }
+        })
     }
 
     fun vdControlSchema():JsonObject=objectSchema("op","package","component","user","display","action","forceStop",
@@ -186,6 +250,10 @@ internal object McpToolSchema {
             addProperty("maximum", McpRunInput.WAIT_TIMEOUT_MAX_SECONDS)
             addProperty("default", 60)
             addProperty("description", McpRunInput.WAIT_TIMEOUT_DESCRIPTION)
+        }
+        getAsJsonObject("properties").apply {
+            getAsJsonObject("path").addProperty("description", "相对操作目录的现有 .js 文件路径；仅支持 .js（.mjs/.auto/.xml 目前只能从手机运行）")
+            getAsJsonObject("file").addProperty("description", "path 的别名；同样仅支持 .js 文件")
         }
         add("oneOf", JsonArray().apply {
             listOf("path", "file", "source").forEach { key ->

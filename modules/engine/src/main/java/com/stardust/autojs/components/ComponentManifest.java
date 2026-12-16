@@ -60,6 +60,8 @@ public final class ComponentManifest {
 
     public final String id;
     public final String version;
+    /** Non-empty only for a single, non-executable file component. */
+    public final String resource;
     public final String dexName;
     public final String entryClass;
     public final String pingMethod;
@@ -76,11 +78,12 @@ public final class ComponentManifest {
     public final String nativeAbi;
     public final List<String> nativeLibraries;
 
-    private ComponentManifest(String id, String version, String dexName, String entryClass,
+    private ComponentManifest(String id, String version, String resource, String dexName, String entryClass,
                               String pingMethod, String nativePingMethod, String entryMethod,
                               String nativeLoad, String nativeAbi, List<String> nativeLibraries) {
         this.id = id;
         this.version = version;
+        this.resource = resource;
         this.dexName = dexName;
         this.entryClass = entryClass;
         this.pingMethod = pingMethod;
@@ -126,6 +129,19 @@ public final class ComponentManifest {
         String id = requireDirName(root, "id");
         String version = requireDirName(root, "version");
 
+        if (root.has("resource")) {
+            String path = requireRelativeFileName(root, "resource", "");
+            boolean allowed = ("apk-template".equals(id) && "assets/template.apk".equals(path))
+                    || ("yolo-sample".equals(id) && "models/yolo26_160.onnx".equals(path));
+            if (!allowed || root.has("entry") || root.has("native")) {
+                throw new InvalidManifestException("MANIFEST_BAD_RESOURCE", "resource", "资源组件路径不匹配或带有执行入口");
+            }
+            return new ComponentManifest(id, version, path, "", "", "", "", "", LOAD_NONE, "",
+                    Collections.<String>emptyList());
+        }
+        if ("apk-template".equals(id) || "yolo-sample".equals(id)) {
+            throw new InvalidManifestException("MANIFEST_BAD_RESOURCE", "resource", "此组件只允许安装数据文件");
+        }
         JSONObject entry = root.optJSONObject("entry");
         if (entry == null) {
             throw new InvalidManifestException("MANIFEST_MISSING_ENTRY", "entry", "缺少 entry 段（至少要 entry.class）");
@@ -158,7 +174,7 @@ public final class ComponentManifest {
                         "native.abi 只允许 [A-Za-z0-9._-]，实际=" + nativeAbi);
             }
         }
-        return new ComponentManifest(id, version, dexName, entryClass, pingMethod, nativePingMethod,
+        return new ComponentManifest(id, version, "", dexName, entryClass, pingMethod, nativePingMethod,
                 entryMethod, nativeLoad, nativeAbi, libraries);
     }
 
@@ -180,6 +196,10 @@ public final class ComponentManifest {
             json.put("schema", SUPPORTED_SCHEMA);
             json.put("id", id);
             json.put("version", version);
+            if (!resource.isEmpty()) {
+                json.put("resource", resource);
+                return json.toString();
+            }
             JSONObject entry = new JSONObject();
             entry.put("dex", dexName);
             entry.put("class", entryClass);

@@ -286,6 +286,10 @@ public final class ComponentInstaller {
         try {
             files = ComponentArchive.extract(zip, tmp);
             // 3) 落地后逐条核对「清单说的东西真的在」
+            if (!metadata.manifest().resource.isEmpty() && files != 2) {
+                throw new ComponentException("RESOURCE_CONTENTS_INVALID", id, tmp.getAbsolutePath(),
+                        "资源组件只能包含清单和声明的资源文件");
+            }
             verifyExtracted(tmp, metadata);
             verified = verifyHashes(tmp, metadata.files());
             ComponentIntegrity.capture(tmp, metadata.files());
@@ -407,7 +411,7 @@ public final class ComponentInstaller {
     static void verifyExtracted(File versionDir, ComponentMetadata metadata) {
         ComponentManifest manifest = metadata.manifest();
         File dex = new File(versionDir, manifest.dexName);
-        if (!dex.isFile()) {
+        if (manifest.resource.isEmpty() && !dex.isFile()) {
             throw new ComponentException("DEX_MISSING", manifest.id, dex.getAbsolutePath(),
                     "组件包里没有清单声明的 dex（entry.dex=" + manifest.dexName + "）");
         }

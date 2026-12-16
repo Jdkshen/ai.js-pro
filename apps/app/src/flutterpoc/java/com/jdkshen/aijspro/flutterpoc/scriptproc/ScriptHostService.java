@@ -44,8 +44,8 @@ import java.util.Map;
  *
  * <p>与 Phase0 的 {@code :native}（{@code NativeScriptService}）的关系：
  * <ul>
- *   <li>协议<b>逐字一致</b>：RUN=1{path,workDir,token} + replyTo、STOP=2{token}、
- *       100 STARTED{token,name}、101 FINISHED{token}、102 ERROR{token,message}；
+ *   <li>协议<b>逐字一致</b>：RUN=1{path,workDir,token,preferredEngine?} + replyTo、STOP=2{token}、
+ *       100 STARTED{token,name,engine?}、101 FINISHED{token}、102 ERROR{token,message}；
  *       token 为 String 原样回显；用户主动停止固定回 102 + message「脚本已停止」；</li>
  *   <li>区别只在「宿主策略」：本服务接<b>所有脚本</b>（不再由 NativeProjectDetector 决定），
  *       统一先暂存到私有目录（{@link ScriptHostStaging}），普通脚本后台线程执行、
@@ -125,6 +125,8 @@ public class ScriptHostService extends Service {
     public static final String KEY_WORK_DIR = "workDir";
     public static final String KEY_TOKEN = "token";
     public static final String KEY_NAME = "name";
+    /** RUN data 里的可选项目首选引擎（原项目根 + 相对入口路径解析；requestFile 分支不使用）。 */
+    public static final String KEY_PREFERRED_ENGINE = "preferredEngine";
     public static final String KEY_MESSAGE = "message";
     /** what=103 CONSOLE 的行内容键（可含多行，{@code \n} 分隔）。 */
     public static final String KEY_LINE = "line";
@@ -474,6 +476,9 @@ public class ScriptHostService extends Service {
             source = com.jdkshen.aijspro.model.script.WorkspaceScriptSource.runnable(staged.scriptFile)
                     ? com.jdkshen.aijspro.model.script.WorkspaceScriptSource.create(staged.scriptFile)
                     : new JavaScriptFileSource(staged.scriptFile); // Project-configured Node entries can use other suffixes.
+            // 原项目根 + 相对入口路径解析出的首选引擎：必须在首次读 getEngineName 之前设置。
+            // requestFile 分支不做这一步：MCP 等调用方已经在 ScriptHostRequest 带上自己的 source 配置。
+            applyPreferredEngine(source, data.getString(KEY_PREFERRED_ENGINE));
             config = ExecutionConfig.getDefault();
             config.setWorkingDirectory(staged.workingDirectory.getAbsolutePath());
             }
@@ -954,6 +959,16 @@ public class ScriptHostService extends Service {
             Log.w(TAG, "读取引擎服务失败", error);
             return null;
         }
+    }
+
+    /**
+     * 文件分支给 JavaScript 源设置项目首选引擎（首行指令仍优先于 preferred engine）。
+     * 未知引擎名保持既有 JavaScriptSource 行为（抛 IllegalArgumentException，由 prepareRun 转 ERROR）。
+     */
+    private static void applyPreferredEngine(com.stardust.autojs.script.ScriptSource source, String engine) {
+        if (source == null || engine == null || engine.trim().isEmpty()) return;
+        if (!(source instanceof JavaScriptSource)) return;
+        ((JavaScriptSource) source).setPreferredEngine(engine.trim());
     }
 
     /** 所有回复都在这里统一组包；单个回复失败不能影响脚本本身，所以吞掉异常只记 logcat。 */

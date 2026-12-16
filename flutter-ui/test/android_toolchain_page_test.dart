@@ -55,6 +55,16 @@ void main() {
     ) async {
       final request = Map<String, dynamic>.from(jsonDecode(message!));
       calls.add(request);
+      if (request['method'] == 'androidVmosControl') {
+        return jsonEncode({
+          'ok': true,
+          'data': {
+            'state': 'DISCONNECTED',
+            'active': false,
+            'screenAvailable': false,
+          },
+        });
+      }
       if (request['method'] == 'toolkitCall') {
         final args = request['args'] as Map;
         final name = args['name'];
@@ -211,6 +221,22 @@ void main() {
       find.byKey(const ValueKey('components-toolkit-card-android-jdk')),
       findsNothing,
     );
+  });
+
+  testWidgets('opens VMOS+ from the toolchain runtime section', (tester) async {
+    await show(tester);
+    await tester.tap(find.text('运行与设置'));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('android-guest-vm-entry')),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const ValueKey('android-vmos-entry')));
+    await tester.pumpAndSettle();
+    expect(find.text('VMOS+'), findsOneWidget);
+    expect(find.text('未连接'), findsOneWidget);
+    expect(calls.last['method'], 'androidVmosControl');
+    expect(calls.last['args'], {'action': 'status'});
   });
 
   testWidgets(

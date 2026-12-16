@@ -32,6 +32,7 @@ public final class ApkTemplateInspector {
     public static final String SOURCE_SDCARD = "sdcard_override";
     public static final String SOURCE_HOST_CACHE = "host_cache";
     public static final String SOURCE_BUNDLED = "bundled_assets";
+    public static final String SOURCE_APK_TEMPLATE = "apk-template";
     public static final String SOURCE_NONE = "none";
     /** 模板里唯一需要读出来的条目。 */
     private static final String INIT_ENTRY = "assets/init.js";
@@ -75,8 +76,8 @@ public final class ApkTemplateInspector {
                         + "）生成的 APK 仍可能报 Can't resolve relative module ID \"./脚本.js\" when require() is used outside of a module。");
                 append(nextActions, "删除 " + "/sdcard/template.apk" + "（手动覆盖优先级最高）后重新打包");
                 append(nextActions, "删除宿主缓存 files/apk-builder/<versionCode>/template.apk 后重新打包");
-                append(nextActions, "升级宿主 app 到 dev-1401 或更新版本（内置模板应含 " + REQUIRE_ROOT_MARKER + "）");
-                append(nextActions, "或在打包调用中传 forceBundledTemplate=true，跳过前两级直接用 app 内置模板");
+                append(nextActions, "在组件页更新打包模板（apk-template）");
+                append(nextActions, "若使用完整打包组件，请确认已升级到与宿主兼容的版本");
             }
         }
 

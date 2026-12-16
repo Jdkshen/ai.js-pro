@@ -470,6 +470,26 @@ public final class AutomationHostClient implements RemoteAutomationBridge.Backen
     }
 
     @Override
+    public boolean performGlobalAction(int actionId) {
+        try {
+            return requireService().performGlobalAction(actionId);
+        } catch (android.os.RemoteException error) {
+            onCallFailed("performGlobalAction", error);
+            throw new IllegalStateException("Global action delivery failed", error);
+        }
+    }
+
+    @Override
+    public String currentActivity() {
+        try {
+            return requireService().currentActivity();
+        } catch (android.os.RemoteException error) {
+            onCallFailed("currentActivity", error);
+            throw new IllegalStateException("Activity lookup failed", error);
+        }
+    }
+
+    @Override
     public String screenshot(String targetPath) {
         try {
             String saved = requireService().screenshot(targetPath == null ? "" : targetPath);

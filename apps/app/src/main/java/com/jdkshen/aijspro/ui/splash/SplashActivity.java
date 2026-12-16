@@ -2,25 +2,23 @@ package com.jdkshen.aijspro.ui.splash;
 
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.Looper;
 import android.view.View;
 import android.view.animation.AnimationUtils;
 import android.widget.TextView;
 import androidx.annotation.Nullable;
 
 import com.jdkshen.aijspro.R;
+import com.jdkshen.aijspro.theme.AppThemePalette;
+import com.jdkshen.aijspro.theme.AppThemeRepository;
+import com.jdkshen.aijspro.theme.HostUiAppearance;
 import com.jdkshen.aijspro.ui.BaseActivity;
 
-/**
- * Created by Stardust on 2017/7/7.
- *
- * FusionIDE 品牌启动屏（2026-11-22）：固定深色品牌渐变 + 居中 Logo + 版本号，
- * 淡入/轻微缩放动画；不随浅色主题变成白底（品牌屏）。
- */
+/** Keep the logo, window and system bars on the same surface as the first Flutter frame. */
 public class SplashActivity extends BaseActivity {
 
     private static final String LOG_TAG = SplashActivity.class.getSimpleName();
-    /** 品牌动画播完再进 Flutter 首屏，太短会看到跳帧；太长拖慢冷启动。 */
-    private static final long INIT_TIMEOUT = 1100;
+    private static final long INIT_TIMEOUT = 400;
 
     private boolean mAlreadyEnterNextActivity = false;
     private boolean mPaused;
@@ -34,33 +32,32 @@ public class SplashActivity extends BaseActivity {
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        syncStatusBarWithSplashSurface();
-        init();
+        AppThemePalette palette = AppThemeRepository.get(this).getPalette();
+        HostUiAppearance.apply(getWindow(), palette.isDark);
+        init(palette);
         mHandler.postDelayed(SplashActivity.this::enterNextActivity, INIT_TIMEOUT);
     }
 
-    /** 启动屏是固定深色品牌屏：状态栏/导航栏同步深底浅色图标，不跟主题走。 */
-    private void syncStatusBarWithSplashSurface() {
-        android.view.Window window = getWindow();
-        window.setStatusBarColor(0xFF080D1B);
-        window.setNavigationBarColor(0xFF080D1B);
-        window.getDecorView().setSystemUiVisibility(0);
-    }
-
-    private void init() {
+    private void init(AppThemePalette palette) {
         setContentView(R.layout.activity_splash);
-        mHandler = new Handler();
+        mHandler = new Handler(Looper.getMainLooper());
+        // Explicit app mode can differ from the system resource qualifier on older Android.
+        TextView title = findViewById(R.id.splash_title);
+        TextView tagline = findViewById(R.id.splash_tagline);
+        TextView version = findViewById(R.id.splash_version);
+        int secondary = palette.isDark ? palette.textSecondary : palette.iconPrimary;
+        title.setTextColor(palette.textPrimary);
+        tagline.setTextColor(secondary);
+        version.setTextColor(secondary);
         findViewById(R.id.logo).startAnimation(
                 AnimationUtils.loadAnimation(this, R.anim.splash_logo_in));
-        animate(R.id.splash_title, 120);
-        animate(R.id.splash_tagline, 220);
-        TextView version = findViewById(R.id.splash_version);
+        animate(title, 40);
+        animate(tagline, 80);
         version.setText("v" + currentVersionName());
         version.startAnimation(AnimationUtils.loadAnimation(this, R.anim.splash_fade_in));
     }
 
-    private void animate(int id, long delayMs) {
-        View view = findViewById(id);
+    private void animate(View view, long delayMs) {
         android.view.animation.Animation animation =
                 AnimationUtils.loadAnimation(this, R.anim.splash_fade_in);
         animation.setStartOffset(delayMs);

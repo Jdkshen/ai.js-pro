@@ -48,20 +48,17 @@ public class JsDialogBuilder extends MaterialDialog.Builder {
         onAny((dialog, which) -> dispatch(() -> {
             switch (which) {
                 case NEUTRAL:
-                    emit("neutral", dialog);
-                    emit("any", "neutral", dialog);
+                    emitAction("neutral", dialog);
                     break;
                 case NEGATIVE:
-                    emit("negative", dialog);
-                    emit("any", "negative", dialog);
+                    emitAction("negative", dialog);
                     break;
                 case POSITIVE:
                     EditText editText = dialog.getInputEditText();
                     if (editText != null) {
                         emit("input", editText.getText().toString());
                     }
-                    emit("positive", dialog);
-                    emit("any", "positive", dialog);
+                    emitAction("positive", dialog);
                     break;
             }
         }));
@@ -70,6 +67,12 @@ public class JsDialogBuilder extends MaterialDialog.Builder {
             emit("dismiss", dialog);
         }));
         cancelListener(dialog -> dispatch(() -> emit("cancel", dialog)));
+    }
+
+    private void emitAction(String action, MaterialDialog dialog) {
+        emit(action, dialog);
+        emit("any", action, dialog);
+        emit("action", action, dialog);
     }
 
     private void dispatch(Runnable callback) {

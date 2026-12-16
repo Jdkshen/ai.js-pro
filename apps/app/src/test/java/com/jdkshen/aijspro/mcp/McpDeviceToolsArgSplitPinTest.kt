@@ -1,6 +1,7 @@
 package com.jdkshen.aijspro.mcp
 
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
 import java.io.File
 
@@ -20,8 +21,10 @@ class McpDeviceToolsArgSplitPinTest {
         val text = device()
         assertTrue("mode 校验必须走 McpToolArgException", text.contains("throw McpToolArgException(\"mode 必须是"))
         assertTrue("format 校验必须走 McpToolArgException", text.contains("throw McpToolArgException(\"format 必须是"))
-        assertTrue("截图过大（用户可用 jpg/maxWidth 修）也必须走 McpToolArgException",
-            text.contains("throw McpToolArgException(\"截图过大"))
+        val failure = assertThrows(McpToolArgException::class.java) {
+            McpScreenshotOutput.checkSize(16L * 1024 * 1024 + 1)
+        }
+        assertTrue(failure.message.orEmpty().contains("截图过大"))
     }
 
     @Test fun internalInvariantsAreNotReclassified() {

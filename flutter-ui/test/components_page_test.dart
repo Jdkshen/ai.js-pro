@@ -1683,6 +1683,8 @@ void main() {
     testWidgets('统一搜索只查询组件包，旧APK记录不会因包名搜索而显示', (tester) async {
       filePayload = fileListPayload(items: [
         ...sampleFileComponents(),
+        fileComponentJson(id: 'apk-template'),
+        fileComponentJson(id: 'yolo-sample', installed: true, version: '1.0.0'),
         fileComponentJson(id: 'xiangqi', name: 'xiangqi', dir: fileRoot + '/xiangqi'),
       ]);
       await tester.binding.setSurfaceSize(const Size(393, 2600));
@@ -1708,6 +1710,18 @@ void main() {
       expect(find.byKey(const ValueKey('components-file-card-apkbuilder')), findsOneWidget);
       expect(find.byKey(const ValueKey('components-file-card-ocr')), findsNothing);
       expect(find.text('打包组件'), findsOneWidget);
+      expect(find.text('APK 运行时模板'), findsNothing);
+      await tester.enterText(search, '打包模板');
+      await tester.pumpAndSettle();
+      expect(find.text('APK 运行时模板'), findsOneWidget);
+      expect(find.byIcon(Icons.android_outlined), findsOneWidget);
+      expect(find.textContaining('首次打包独立 APK'), findsOneWidget);
+      expect(find.text('打包组件'), findsNothing);
+      await tester.enterText(search, 'yolo26_160.onnx');
+      await tester.pumpAndSettle();
+      expect(find.text('YOLO 示例模型'), findsOneWidget);
+      expect(find.byIcon(Icons.center_focus_strong_outlined), findsOneWidget);
+      expect(find.textContaining('目标检测示例可离线'), findsOneWidget);
       await tester.enterText(search, 'org.test.ocr');
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('components-file-card-apkbuilder')), findsNothing);

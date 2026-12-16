@@ -14,6 +14,8 @@
         "lib/armeabi-v7a/libquickjs_jni.so"
     ],
     "opencv": [
+        "lib/arm64-v8a/libopencv_calib.so",
+        "lib/arm64-v8a/libopencv_compat.so",
         "lib/arm64-v8a/libopencv_core.so",
         "lib/arm64-v8a/libopencv_dnn.so",
         "lib/arm64-v8a/libopencv_features.so",
@@ -22,6 +24,12 @@
         "lib/arm64-v8a/libopencv_imgcodecs.so",
         "lib/arm64-v8a/libopencv_imgproc.so",
         "lib/arm64-v8a/libopencv_java5.so",
+        "lib/arm64-v8a/libopencv_metrics.so",
+        "lib/arm64-v8a/libopencv_objdetect.so",
+        "lib/arm64-v8a/libopencv_photo.so",
+        "lib/arm64-v8a/libopencv_stereo.so",
+        "lib/arm64-v8a/libopencv_video.so",
+        "lib/arm64-v8a/libopencv_videoio.so",
         "lib/arm64-v8a/libtbb.so",
         "lib/armeabi-v7a/libopencv_java5.so"
     ],

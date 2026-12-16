@@ -40,7 +40,8 @@ internal object McpUiActions {
         return findMatches(selector, maxResults, target)
     }
 
-    private fun findMatches(selector: McpUiSelector, maxResults: Int, target: McpUiWindowTarget?): JsonObject {
+    private fun findMatches(selector: McpUiSelector, maxResults: Int, target: McpUiWindowTarget?,
+                            offset: Int = 0): JsonObject {
         val service = AccessibilityService.instance ?: return unavailableService(target)
         return try {
             val resolved = target?.let { McpUiWindows.open(service, it) }
@@ -49,13 +50,13 @@ internal object McpUiActions {
                     .apply { addProperty("code", WINDOW_ROOT_UNAVAILABLE) }
             try {
                 val limit = maxResults.coerceIn(1, MAX_FIND_RESULTS)
-                val page = collectMatches(root, selector, limit, target)
+                val page = collectMatches(root, selector, limit, target, offset)
                 JsonObject().apply {
                     addProperty("success", true)
                     addProperty("count", page.matches.size)
                     addProperty("selector", selector.describe())
                     add("matches", JsonArray().apply {
-                        page.matches.forEachIndexed { index, snapshot -> add(snapshotJson(index, snapshot)) }
+                        page.matches.forEachIndexed { index, snapshot -> add(snapshotJson(offset + index, snapshot)) }
                     })
                     page.addMetadata(this)
                     resolved?.addMetadata(this)
@@ -318,7 +319,8 @@ internal object McpUiActions {
         val startedAt = System.nanoTime()
         fun elapsedMs() = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
         while (true) {
-            val result = findMatches(selector, 20, target)
+            // Start the page at the requested match, even when index exceeds the default result limit.
+            val result = findMatches(selector, 20, target, offset = selector.requestedIndex)
             if (result.get("success")?.asBoolean == true && (result.get("count")?.asInt ?: 0) > 0) {
                 result.addProperty("waitedMs", elapsedMs())
                 return result
@@ -404,8 +406,9 @@ internal object McpUiActions {
         matchesNode(node.windowId, node.packageName?.toString())
 
     private fun collectMatches(root: AccessibilityNodeInfo, selector: McpUiSelector,
-                               limit: Int, target: McpUiWindowTarget?): McpUiFindPage {
+                               limit: Int, target: McpUiWindowTarget?, offset: Int): McpUiFindPage {
         val matches = mutableListOf<UiNodeSnapshot>()
+        val cursor = UiMatchCursor(offset)
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var inspected = 0
@@ -420,7 +423,7 @@ internal object McpUiActions {
                 try {
                     if (target != null && !target.includes(node)) continue
                     val snapshot = snapshot(node, clipToDefaultDisplay = target == null)
-                    if (selector.matches(snapshot)) {
+                    if (selector.matches(snapshot) && cursor.acceptFromIndex()) {
                         if (matches.size == limit) {
                             extraMatchFound = true
                             break

@@ -234,6 +234,8 @@ public final class AceCodeEditor extends FrameLayout {
         js("editor.setTheme('ace/theme/" + themeName + "')");
     }
     public void insert(String text) { js("editor.insert(" + JSONObject.quote(text) + ")"); }
+    /** Native shortcut-bar insertion; "/" avoids forming a comment with adjacent text. */
+    public void insertShortcut(String symbol) { js("port.insertShortcut(" + JSONObject.quote(symbol) + ")"); }
     public void insert(int line, String text) { js("editor.session.insert({row:" + line + ",column:0}," + JSONObject.quote(text) + ")"); }
     public void jumpTo(int line, int column) { js("editor.gotoLine(" + (line + 1) + "," + column + ",true)"); }
     public void jumpToStart() { js("editor.navigateFileStart()"); }

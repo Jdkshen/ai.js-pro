@@ -40,4 +40,11 @@ public final class FloatingRunState {
     public boolean enabled(long now) {
         return now >= actionAfter && phase != Phase.STOPPING;
     }
+
+    /** Wake at the debounce/retry boundary even when it falls between normal status ticks. */
+    public long nextRefreshDelay(long now) {
+        if (now < actionAfter) return Math.min(1000L, actionAfter - now);
+        if (phase == Phase.STOPPING && now < pendingUntil) return Math.min(1000L, pendingUntil - now);
+        return 1000L;
+    }
 }

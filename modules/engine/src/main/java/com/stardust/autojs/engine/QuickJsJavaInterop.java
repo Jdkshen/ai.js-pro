@@ -93,7 +93,14 @@ final class QuickJsJavaInterop {
             return cached;
         }
         try {
-            Class<?> type = Class.forName(name, false, classLoader());
+            Class<?> type;
+            try {
+                type = Class.forName(name, false, classLoader());
+            } catch (ClassNotFoundException miss) {
+                // runtime.loadDex/loadJar install classes on the shared AndroidClassLoader.
+                type = Class.forName(name, false,
+                        org.mozilla.javascript.ContextFactory.getGlobal().getApplicationClassLoader());
+            }
             long handle = put(type);
             mClassHandles.put(name, handle);
             return handle;
@@ -117,6 +124,15 @@ final class QuickJsJavaInterop {
             return "";
         }
         Class<?> type = receiverType(receiver);
+        // JS concatenation probes valueOf() before toString(). Editable text
+        // classes expose a static valueOf(CharSequence) factory, which must
+        // never be mistaken for a no-argument conversion on the instance.
+        if (receiver instanceof CharSequence && "valueOf".equals(name)) {
+            for (Method method : methodsNamed(type, name)) {
+                if (!Modifier.isStatic(method.getModifiers()) && method.getParameterTypes().length == 0) return "m";
+            }
+            return "";
+        }
         if (!methodsNamed(type, name).isEmpty()) {
             return "m";
         }
@@ -539,6 +555,7 @@ final class QuickJsJavaInterop {
             // 整数值优先匹配 int/long（Rhino 同样会选最窄的整数重载，
             // 否则 String.valueOf(42) 会落到 valueOf(double) 变成 "42.0"）。
             boolean integral = isIntegral((Number) raw);
+            if (target == Number.class) return 4; // WorkManager task ids use java.lang.Number.
             if (target == int.class || target == Integer.class) {
                 return integral ? 7 : 4;
             }
@@ -734,7 +751,9 @@ final class QuickJsJavaInterop {
         if (value == null) {
             return JSONObject.NULL;
         }
-        if (value instanceof Boolean || value instanceof Number || value instanceof String) {
+        // AtomicLong/AtomicInteger also extend Number. They must retain identity so that
+        // operations like incrementAndGet() update the same object on every invocation.
+        if (isScalar(value)) {
             return value;
         }
         if (value instanceof Character) {
@@ -776,6 +795,12 @@ final class QuickJsJavaInterop {
         public String toString() {
             return "class " + type.getName();
         }
+    }
+
+    static boolean isScalar(Object value) {
+        return value instanceof String || value instanceof Boolean
+                || value instanceof Integer || value instanceof Long || value instanceof Short
+                || value instanceof Byte || value instanceof Double || value instanceof Float;
     }
 
     private static Class<?> receiverType(Object receiver) {

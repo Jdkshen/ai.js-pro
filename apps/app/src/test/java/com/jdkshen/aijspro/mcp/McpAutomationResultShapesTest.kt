@@ -73,7 +73,9 @@ class McpAutomationResultShapesTest {
     @Test fun transportFramesTheProbeAtTheSharedLocalAndIpcBoundary() {
         val provider = File("src/main/java/com/jdkshen/aijspro/mcp/McpAutomationProvider.kt").readText()
         assertTrue(provider.contains("return McpAutomationResultShapes.gestureProbe(McpDeviceTools.gestureProbe("))
-        assertTrue(provider.contains("if (ScriptProcessIdentity.suffix(context) == \":script\") return local(name, args)"))
+        assertTrue(provider.contains("if (ScriptProcessIdentity.suffix(context) == \":script\") return local(name, args, compact)"))
         assertTrue(provider.contains("McpAutomationTransport.local(method,"))
+        assertTrue(provider.contains("putBoolean(\"compact\", compact)"))
+        assertTrue(provider.contains("compact = extras?.getBoolean(\"compact\") == true"))
     }
 }

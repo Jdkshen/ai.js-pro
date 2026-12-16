@@ -44,12 +44,12 @@ import java.util.concurrent.atomic.AtomicInteger;
  * 运行桥：运行脚本/项目、运行中与定时任务列表、停止/取消任务、读取运行日志、
  * 打开定时任务设置。数据源全部用 ai-js-pro 自己的引擎与任务管理（不再反射原厂类）。
  *
- * <p>Phase1 P1 路由（见 {@link #runFile}）：{@code "auto";} 执行模式脚本默认留在主进程，门控
- * {@link #isAutoInScriptEnabled()} 打开（P1 验收后）即进 :script；使用本机截图/投屏能力的图色脚本
- * 留在主进程（隔离进程没有本地 MediaProjection 帧）；只有<b>项目运行</b>
- * （{@code runProject}，或入口是 main.js 且同目录有 project.json）里的 native 项目才走 Phase0 的
- * {@code :native}；其余脚本（含所有单文件 .js）默认走 {@code :script} 宿主进程
- * （{@link PocScriptHost}），:script 不可用时回退主进程引擎。
+ * <p>Phase1 P1 路由（见 {@link #runFile}）：{@code "ui";} 与 {@code "auto";} 执行模式脚本也走
+ * {@code :script} 宿主进程（门控 {@link #isAutoInScriptEnabled()} 关闭时 auto 留主进程）；
+ * 使用本机截图/投屏能力的图色脚本留在主进程（隔离进程没有本地 MediaProjection 帧）；
+ * 只有<b>项目运行</b>（{@code runProject}，或入口是 main.js 且同目录有 project.json）里的
+ * native 项目才走 Phase0 的 {@code :native}；其余脚本（含所有单文件 .js）默认走
+ * {@code :script} 宿主进程（{@link PocScriptHost}），:script 不可用时回退主进程引擎。
  * 任务列表/停止仍然统一走本类，token 用 {@code "script:<id>"} / {@code "native:<id>"} /
  * 纯数字（主进程引擎）区分。
  */
@@ -58,11 +58,8 @@ final class PocRuntime {
     private static final String TAG = "GlassFlutterPoc";
 
     /**
-     * Phase1 P1 AUTO 门控：默认 {@code false}（auto 执行模式脚本继续留主进程）。
-     *
-     * <p>远程自动化代理（task-20：:script -> 主进程 IAutomationHost）接好后，把这里打开即可让
-     * {@code "auto";} 脚本也走 :script；<b>P1 真机验收后打开</b>（Lead 统一决定，也可用
-     * {@link #setAutoInScriptEnabled(boolean)} 切换做调试）。
+     * Phase1 P1 AUTO 门控：task-159 起默认 {@code true}（auto 执行模式脚本也走 :script）。
+     * 关掉后 {@code "auto";} 脚本留主进程旧路径；可用 {@link #setAutoInScriptEnabled(boolean)} 切换。
      */
     private static volatile boolean sAutoInScriptEnabled = true; // task-159：Rhino :script 无障碍代理接入后默认启用
 
@@ -167,6 +164,12 @@ final class PocRuntime {
     static Object execute(Activity activity, String method, JSONObject args) throws Exception {
         switch (method) {
             case "run":
+                File candidate = new File(args.getString("path")).getCanonicalFile();
+                if (candidate.isFile() && com.jdkshen.aijspro.ui.editor.NativeLayoutFiles.accepts(candidate)) {
+                    activity.startActivity(com.jdkshen.aijspro.ui.editor.ProCodeEditorActivity.intent(activity,candidate)
+                            .putExtra(com.jdkshen.aijspro.ui.editor.ProCodeEditorActivity.EXTRA_DESIGN_LAYOUT,true));
+                    return Boolean.TRUE;
+                }
                 runScript(activity, args.getString("path"));
                 return Boolean.TRUE;
             case "runProject":
@@ -223,7 +226,10 @@ final class PocRuntime {
             return PocScriptHost.run(context, file, parent);
         }
         // 单文件脚本只有「main.js + 同目录 project.json」才按项目路由；其它一律不做 native 递归检测。
-        return runFile(context, file, parent, isProjectEntry(file, parent));
+        boolean projectEntry = isProjectEntry(file, parent);
+        // 项目入口按原项目根 + 相对入口路径解析首选引擎；普通散装脚本不套用同目录 project.json。
+        String preferredEngine = projectEntry ? PocPackaging.preferredEngineForScript(file) : null;
+        return runFile(context, file, parent, projectEntry, preferredEngine);
     }
 
     /**
@@ -244,7 +250,7 @@ final class PocRuntime {
     /**
      * 统一执行路由（Phase1 第一批，按优先级）：
      * <ol>
-     *   <li>{@code "ui";} 执行模式脚本 → 主进程（需要 Activity 承载 UI）；</li>
+     *   <li>{@code "ui";} 执行模式脚本 → {@code :script} 宿主进程（Activity 与执行登记同在该宿主）；</li>
      *   <li><b>项目运行</b>（{@code projectMode=true}）且是 native 项目（含 .so/.dex）
      *       → Phase0 的 {@code :native} 隔离进程 {@link PocNativeRunner}；</li>
      *   <li>其余调用本机截图/投屏能力的脚本（{@link ScreenCaptureScriptRouting}）→ 主进程，
@@ -262,27 +268,32 @@ final class PocRuntime {
      * <p>{@link PocScriptHost#run} 同步绑定失败（:script 服务未注册/系统不允许）时会抛
      * {@link IOException}，这里捕获后回退主进程引擎并提示一次，保证 manifest 未合入时点运行也有反应。
      *
-     * <p>回退到主进程引擎时走 {@link #executeFile(File, File)}：不打开 RunIntentActivity，
-     * 普通脚本后台线程跑、带 {@code "ui";} 的脚本由 ScriptExecuteActivity 承载。
+     * <p>回退到主进程引擎时走 {@link #executeFile(File, File)}：不打开 RunIntentActivity。
+     * UI 模式脚本仍由 :script 宿主内的 Activity/主 Looper 承载，不回退主进程。
      *
      * @param projectMode true 表示「项目运行」（runProject / main.js+project.json），只有这种才允许
      *                    NativeProjectDetector 递归判定
      */
     private static String runFile(Context context, File file, File workDir, boolean projectMode) throws IOException {
+        return runFile(context, file, workDir, projectMode, null);
+    }
+
+    private static String runFile(Context context, File file, File workDir, boolean projectMode,
+                                  String preferredEngine) throws IOException {
         // task-165：Flutter/悬浮条/宿主链路触发的运行统一拉前台通知（带停止脚本入口）。
         // 路由失败/脚本秒退时由 scheduleForegroundLeaseCheck 在 3s 内收掉。
         acquireForegroundLease(context);
         // UI source, execution registry and Activity must be created together in :script.
         // A binding/staging failure is reported instead of loading a native UI into the host.
         if (isUiModeScript(file)) {
-            return PocScriptHost.run(context, file, workDir);
+            return PocScriptHost.run(context, file, workDir, preferredEngine);
         }
         // native 项目继续保留原有隔离边界，不因入口中的截图调用加载进主进程。
         if (projectMode && NativeProjectDetector.isNativeProject(workDir)) {
-            return PocNativeRunner.run(context, file, workDir);
+            return PocNativeRunner.run(context, file, workDir, preferredEngine);
         }
         // Accessibility and MediaProjection now belong to the isolated execution process.
-        return PocScriptHost.run(context, file, workDir);
+        return PocScriptHost.run(context, file, workDir, preferredEngine);
     }
 
     /** 非致命提示：Toast 失败不能影响脚本执行主流程。 */
@@ -322,8 +333,8 @@ final class PocRuntime {
     /**
      * 是否 {@code "ui";} 执行模式脚本。
      *
-     * <p>Phase1 第一批：:script 宿主没有 Activity，UI 模式脚本先回退主进程 ScriptExecuteActivity；
-     * 判断方式同 {@link #isAutoModeScript(File)}（读首行执行模式标记，读失败按普通脚本）。
+     * <p>判断方式同 {@link #isAutoModeScript(File)}（读首行执行模式标记，读失败按普通脚本）。
+     * 命中后仍由 :script 宿主承载（见 {@link #runFile}），不再回主进程 ScriptExecuteActivity。
      */
     static boolean isUiModeScript(File file) {
         if (file == null) {
@@ -379,9 +390,16 @@ final class PocRuntime {
         }
         File mainFile = PocProjectEntry.resolve(project, projectConfig);
         Log.i(TAG, "运行项目入口：" + mainFile.getPath());
+        // 用配置入口的相对路径（与打包端同一个 key）解析：scripts 是相对路径，暂存目录绝对路径查不到。
+        // 开发期 Node 入口回退到根 main.node.js 时仍按配置 main 查，保持与打包选择一致。
+        Object configuredMainValue = projectConfig.opt("main");
+        String configuredMain = configuredMainValue == null || configuredMainValue == JSONObject.NULL
+                ? "main.js" : configuredMainValue.toString();
+        String preferredEngine = PocPackaging.preferredEngine(projectConfig, configuredMain);
+        if (preferredEngine.isEmpty()) preferredEngine = null;
         // 项目运行（有 project.json）：允许 native 递归检测。
-        // 路由：auto → 主进程；native 项目 → :native；其余 → :script（失败回退主进程）。
-        runFile(activity, mainFile, project, true);
+        // 路由：UI → :script；native 项目 → :native；其余 → :script（失败回退主进程）。
+        runFile(activity, mainFile, project, true, preferredEngine);
     }
 
     private static Object openTimedTaskSetting(Activity activity, String path) throws IOException {
@@ -721,36 +739,20 @@ final class PocRuntime {
      * （不含 "rhino" 字样），不能直接拿来做界面标签，否则头像永远显示 N。
      */
     private static String engineLabel(ScriptSource source) {
-        String name = source == null ? "" : String.valueOf(source.getEngineName());
-        if (name.contains("QuickJS")) {
-            return "QuickJS";
-        }
-        if (name.contains("Node24")) {
-            return "Node";
-        }
-        return "Rhino";
+        return PocScriptHost.engineLabel(source == null ? null : source.getEngineName());
     }
 
-    /** 定时/意图任务没有执行对象，按脚本首行引擎标记判断；读不出时按 Rhino 显示。 */
+    /**
+     * 定时/意图任务尚未启动，没有执行回执，只能按与运行入口一致的规则预测引擎
+     * （项目配置 → 首行指令 → .node.js 后缀 → Rhino）。未知/读不出时返回 ""（待确认）。
+     */
     private static String engineOf(String path) {
-        if (path == null || !path.toLowerCase(java.util.Locale.ROOT).endsWith(".js")) {
-            return "";
-        }
-        try (java.io.InputStream in = new java.io.FileInputStream(path)) {
-            byte[] buffer = new byte[4096];
-            int read = in.read(buffer);
-            String head = read <= 0 ? "" : new String(buffer, 0, read, StandardCharsets.UTF_8)
-                    .toLowerCase(java.util.Locale.ROOT);
-            if (head.contains("quickjs")) {
-                return "QuickJS";
-            }
-            if (head.contains("nodejs") || head.contains("// @engine node")) {
-                return "Node";
-            }
-        } catch (Throwable ignored) {
-            // 读不出（文件不存在/权限）就按 Rhino 显示，不影响任务列表
-        }
-        return "Rhino";
+        if (path == null || path.isEmpty()) return "";
+        String lower = path.toLowerCase(java.util.Locale.ROOT);
+        if (!lower.endsWith(".js") && !lower.endsWith(".mjs")) return "";
+        File file = new File(path);
+        if (!file.isFile()) return "";
+        return PocScriptHost.previewEngineLabel(file, PocPackaging.preferredEngineForScript(file));
     }
 
     // ---- 运行日志 --------------------------------------------------------

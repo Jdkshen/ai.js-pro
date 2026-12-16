@@ -1,0 +1,78 @@
+{
+  "commit": "a45f80b1aaa463d199c9056bb8dda7c01be5ece7",
+  "asset": "https://api.github.com/repos/yoro1836/wayondroid/releases/assets/684003261",
+  "apkSha256": "785ad82a1b135e7b85419c17b5098337a1f339847d8a837749d03474bda7207e",
+  "files": [
+    {
+      "name": "libc++_shared.so",
+      "size": 1253544,
+      "sha256": "cd61762848882a16c8244c964a6f396c0caa0b440588a210ce9cc4ab0e6d9f0c",
+      "needed": [
+        "libc.so",
+        "libm.so",
+        "libdl.so"
+      ]
+    },
+    {
+      "name": "libgfxstream_backend.so",
+      "size": 6719456,
+      "sha256": "f67e30a7c26cb4783df80c769e99b0536e0c6bf0f0125eed79808c65b062ceba",
+      "needed": [
+        "libdl.so",
+        "libnativewindow.so",
+        "liblog.so",
+        "libc++_shared.so",
+        "libm.so",
+        "libc.so"
+      ]
+    },
+    {
+      "name": "libvine_kumquat.so",
+      "size": 697360,
+      "sha256": "2b224cba1f90e29b1b1fa298b68b838f5a5b0b88c495450ebae2cca0cb822b61",
+      "needed": [
+        "libgfxstream_backend.so",
+        "libdl.so",
+        "libc.so"
+      ]
+    },
+    {
+      "name": "libvine_vk_gfxstream.so",
+      "size": 2426616,
+      "sha256": "d2076f2d1d2e799ba1129d8e9e8c7d7a757e15023679a4ae43010f67fd56e59c",
+      "needed": [
+        "libdrm.so",
+        "libcutils.so",
+        "libhardware.so",
+        "liblog.so",
+        "libnativewindow.so",
+        "libsync.so",
+        "libm.so",
+        "libdl.so",
+        "libc.so"
+      ]
+    },
+    {
+      "name": "liblite_gpu.so",
+      "size": 260792,
+      "sha256": "1fb0064d5777370ee4d4a4c3b4e114c3acd08279194c457cd5441c81ed224d5e",
+      "needed": [
+        "libandroid.so",
+        "libnativewindow.so",
+        "libvulkan.so",
+        "libm.so",
+        "libdl.so",
+        "libc.so"
+      ]
+    }
+  ],
+  "sourceSha256": "49a2c18507ced6a75cab1919ea4c0b82f6ba9889322a2fa56a7351ee016b9723",
+  "buildSha256": "4a1175f94f1e493ccdd922d73f74a3cddd7866ec6a85d653d2a2501f7359e05f",
+  "ahbImport": {
+    "commit": "7f77a8faf1d67311deec9d9a1e5301223c06a039",
+    "archive": "0ffb0424ca4f6c3f0c6459828a874256b185dbeaa32507d50c8c2047950ced80",
+    "script": "d44f052388d249a427240e76aab3b8694013186f34764f914fde6c3afb7fa560",
+    "patch": "5553641c15608cca9bcd10d1309582fe3d5d6da4540f7816f2851e762cb4d4bb",
+    "sha256": "f67e30a7c26cb4783df80c769e99b0536e0c6bf0f0125eed79808c65b062ceba"
+  }
+}

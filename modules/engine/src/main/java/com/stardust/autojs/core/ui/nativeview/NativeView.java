@@ -1,6 +1,7 @@
 package com.stardust.autojs.core.ui.nativeview;
 
 import android.graphics.PorterDuff;
+import android.graphics.drawable.Drawable;
 import android.view.View;
 import android.webkit.WebView;
 import android.widget.Button;
@@ -21,6 +22,8 @@ import org.mozilla.javascript.NativeJavaObject;
 import org.mozilla.javascript.NativeObject;
 import org.mozilla.javascript.ScriptRuntime;
 import org.mozilla.javascript.Scriptable;
+import org.mozilla.javascript.Undefined;
+import org.mozilla.javascript.Wrapper;
 
 public class NativeView extends NativeJavaObjectWithPrototype {
 
@@ -54,6 +57,7 @@ public class NativeView extends NativeJavaObjectWithPrototype {
     private final ViewAttributes mViewAttributes;
     private final View mView;
     private final ViewPrototype mViewPrototype;
+    private final com.stardust.autojs.runtime.api.Floaty mFloaty;
     /** 已做过"箭头参数适配"的方法对象缓存（按成员名）。 */
     private final java.util.HashMap<String, Object> mAdaptedMembers = new java.util.HashMap<>();
 
@@ -61,6 +65,7 @@ public class NativeView extends NativeJavaObjectWithPrototype {
         super(scope, view, staticType);
         mViewAttributes = ViewExtras.getViewAttributes(view, runtime.ui.getResourceParser());
         mView = view;
+        mFloaty = runtime.floaty;
         mViewPrototype = new ViewPrototype(mView, mViewAttributes, scope, runtime);
         prototype = new NativeJavaObjectWithPrototype(scope, mViewPrototype, mViewPrototype.getClass());
         prototype.setPrototype(new NativeObject());
@@ -85,6 +90,9 @@ public class NativeView extends NativeJavaObjectWithPrototype {
         }
         if (super.has(name, start)) {
             Object member = super.get(name, start);
+            if ("setBackground".equals(name) && member instanceof Function) {
+                return mAdaptedMembers.computeIfAbsent(name, key -> new BackgroundSetter((Function) member));
+            }
             if (member instanceof Function && (name.contains("Listener")
                     || name.equals("post") || name.equals("postDelayed")
                     || name.equals("postOnAnimation") || name.equals("postOnAnimationDelayed")
@@ -175,6 +183,29 @@ public class NativeView extends NativeJavaObjectWithPrototype {
         public Scriptable construct(Context cx, Scriptable scope, Object[] args) {
             return mOriginal.construct(cx, scope,
                     ArrowFunctionSupport.adaptArguments(cx, scope, args));
+        }
+    }
+
+    /** Never pass a Rhino function or wrapper across the Android UI queue. */
+    private static final class BackgroundSetter extends BaseFunction {
+        private final Function original;
+
+        BackgroundSetter(Function original) {
+            super(original.getParentScope(), ScriptFunctions.functionPrototype(original.getParentScope()));
+            this.original = original;
+        }
+
+        @Override
+        public Object call(Context cx, Scriptable scope, Scriptable thisObj, Object[] args) {
+            if (thisObj instanceof NativeView && args.length == 1) {
+                NativeView target = (NativeView) thisObj;
+                Object value = args[0] instanceof Wrapper ? ((Wrapper) args[0]).unwrap() : args[0];
+                if ((value == null || value instanceof Drawable) &&
+                        target.mFloaty.postWindowBackground(target.mView, (Drawable) value)) {
+                    return Undefined.instance;
+                }
+            }
+            return original.call(cx, scope, thisObj, args);
         }
     }
 

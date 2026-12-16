@@ -96,13 +96,13 @@ def prepareXiangqiProject = tasks.register('prepareXiangqiProject', Exec) {
     commandLine pythonExecutable, rootProject.file('tools/xiangqi-release.py').absolutePath, 'prepare'
 }
 
-// 整个工程都进插件（含 tools/tests/reports）：装机后 installProject() 才能还原出与宿主
-// 内置时代一致的工程；同时发布校验要求插件里就是「源码文件全集」。
+// 保留 tools/tests，排除本机未跟踪的运行报告，使本地和 GitHub 生成同一份源码清单。
 // 排除规则必须和 tools/xiangqi-release.py 的 source_files() 一致（点开头、编辑器备份等），
 // 否则 verify-apk 会看到多出来的文件。
 def stagePluginScripts = tasks.register('stagePluginScripts', Sync) {
     dependsOn prepareXiangqiProject
     from(xiangqiProjectDir) {
+        exclude 'reports/**'
         exclude { details -> details.relativePath.segments.any { it.startsWith('.') } }
         exclude '**/__pycache__/**', '**/node_modules/**', '**/*~', '**/*.scc'
         exclude '**/[Tt]humbs.db', '**/[Pp]icasa.ini'

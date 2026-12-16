@@ -19,6 +19,8 @@ import com.jdkshen.aijspro.external.fileprovider.AppFileProvider;
 import com.jdkshen.aijspro.model.sample.SampleFiles;
 import com.jdkshen.aijspro.model.script.ScriptFile;
 import com.jdkshen.aijspro.ui.explorer.MarkdownPreviewActivity;
+import com.jdkshen.aijspro.vm.AndroidGuestVm;
+import com.jdkshen.aijspro.vm.GuestDocument;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -63,7 +65,9 @@ final class PocIntegration {
     private static final int REQ_IMPORT_RESOURCE = 8803;
     private static final int REQ_IMPORT_PROJECT_ICON = 8804;
     private static final int REQ_IMPORT_PROJECT_SIGNING = 8805;
+    private static final int REQ_IMPORT_ANDROID_GUEST_IMAGE = 8806;
 
+    private static final int REQ_GUEST_DOCUMENT = 8807;
     private static final Map<Integer, PendingImport> PENDING = new HashMap<>();
 
     private PocIntegration() {
@@ -78,6 +82,7 @@ final class PocIntegration {
         final File target;
         final String mode;
         final Callback callback;
+        GuestDocument guest;
 
         PendingImport(Activity activity, File target, String mode, Callback callback) {
             this.activity = activity;
@@ -165,7 +170,8 @@ final class PocIntegration {
         return "importWorkspace".equals(method) || "importPlugin".equals(method)
                 || "importResource".equals(method) || "importCatalogResource".equals(method)
                 || "installPlugin".equals(method) || "computerPluginSet".equals(method)
-                || "importProjectIcon".equals(method) || "importProjectSigning".equals(method);
+                || "importProjectIcon".equals(method) || "importProjectSigning".equals(method)
+                || "importAndroidGuestImage".equals(method) || "androidVmDocument".equals(method);
     }
 
     static void startAsync(Activity activity, String method, JSONObject args, Callback callback)
@@ -201,6 +207,26 @@ final class PocIntegration {
                 pickSingle(activity, REQ_IMPORT_PROJECT_SIGNING, "projectSigning", dir, "*/*", callback);
                 return;
             }
+            case "androidVmDocument": {
+                PendingImport request = new PendingImport(activity, null, "vmDocument", callback);
+                request.guest = new GuestDocument(activity, args);
+                Intent picker = request.guest.intent();
+                synchronized (PENDING) {
+                    if (PENDING.containsKey(REQ_GUEST_DOCUMENT)) throw new IOException("请先完成当前文件选择");
+                    PENDING.put(REQ_GUEST_DOCUMENT, request);
+                }
+                try {
+                    activity.startActivityForResult(picker, REQ_GUEST_DOCUMENT);
+                } catch (RuntimeException e) {
+                    synchronized (PENDING) { PENDING.remove(REQ_GUEST_DOCUMENT); }
+                    throw e;
+                }
+                return;
+            }
+            case "importAndroidGuestImage":
+                pickSingle(activity, REQ_IMPORT_ANDROID_GUEST_IMAGE, "androidGuestVm",
+                        cacheDir(activity), "*/*", callback);
+                return;
             case "installPlugin":
                 installPlugin(activity, args, callback);
                 return;
@@ -229,7 +255,14 @@ final class PocIntegration {
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .setType(mime)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        activity.startActivityForResult(intent, requestCode);
+        try {
+            activity.startActivityForResult(intent, requestCode);
+        } catch (RuntimeException failure) {
+            synchronized (PENDING) {
+                PENDING.remove(requestCode);
+            }
+            throw failure;
+        }
     }
 
     static boolean onActivityResult(Activity activity, int requestCode, int resultCode, Intent data) {
@@ -240,8 +273,40 @@ final class PocIntegration {
         if (pending == null) {
             return false;
         }
+        if (pending.guest != null) {
+            Uri selected = data == null ? null : data.getData();
+            if (resultCode != Activity.RESULT_OK || selected == null) {
+                pending.callback.reply(null, null);
+                return true;
+            }
+            new Thread(() -> {
+                try {
+                    JSONObject result = pending.guest.complete(selected);
+                    MAIN.post(() -> pending.callback.reply(result, null));
+                } catch (Throwable failure) {
+                    MAIN.post(() -> pending.callback.reply(null, failure));
+                }
+            }, "poc-vm-document").start();
+            return true;
+        }
         if (resultCode != Activity.RESULT_OK || data == null) {
-            pending.callback.reply(cancelled(), null);
+            pending.callback.reply("androidGuestVm".equals(pending.mode) ? null : cancelled(), null);
+            return true;
+        }
+        if ("androidGuestVm".equals(pending.mode)) {
+            Uri uri = data.getData();
+            if (uri == null) {
+                pending.callback.reply(null, new IOException("没有选择系统镜像"));
+                return true;
+            }
+            new Thread(() -> {
+                try {
+                    JSONObject status = new JSONObject(AndroidGuestVm.importImage(activity.getApplicationContext(), uri));
+                    MAIN.post(() -> pending.callback.reply(status, null));
+                } catch (Throwable failure) {
+                    MAIN.post(() -> pending.callback.reply(null, failure));
+                }
+            }, "poc-import-android-guest").start();
             return true;
         }
         if ("projectIcon".equals(pending.mode) || "projectSigning".equals(pending.mode)) {
@@ -405,6 +470,9 @@ final class PocIntegration {
                         .put("schemaVersion", 1).put("unavailable", true));
             }
         }
+        String deviceId = com.jdkshen.aijspro.mcp.McpDeviceIdentity.id(activity);
+        diagnostics.put("deviceId", deviceId).put("deviceShortCode", deviceId.substring(0,8))
+                .put("deviceModel", android.os.Build.MODEL);
         return diagnostics.put("bindHost", "0.0.0.0")
                 .put("running", running)
                 .put("enabled", running)
@@ -1113,11 +1181,12 @@ final class PocIntegration {
                 bundledSampleAssetPath(activity, samples, disk)));
     }
 
-    private static String bundledSampleAssetPath(Activity activity, File samples, File disk)
+    static String bundledSampleAssetPath(Context context, File samples, File disk)
             throws IOException {
+        if (!disk.getPath().startsWith(samples.getPath() + File.separator)) return null;
         String assetPath = sampleAssetPath(samples, disk);
         // Downloaded examples have no packaged asset for the editor's reset action.
-        return assetExists(activity, assetPath) ? assetPath : null;
+        return assetExists(context, assetPath) ? assetPath : null;
     }
 
     /** 示例文件若还没落盘，从 assets 补齐同目录伴生文件；目录直接返回。 */
@@ -1148,12 +1217,12 @@ final class PocIntegration {
     }
 
     /** 示例文件是否还在 APK 内置 assets 里（历史下载副本只有磁盘、没有 asset）。 */
-    private static boolean assetExists(Activity activity, String assetPath) {
-        try (InputStream in = activity.getAssets().open(assetPath)) {
+    private static boolean assetExists(Context context, String assetPath) {
+        try (InputStream in = context.getAssets().open(assetPath)) {
             return true;
         } catch (IOException notAFile) {
             try {
-                String[] children = activity.getAssets().list(assetPath);
+                String[] children = context.getAssets().list(assetPath);
                 return children != null && children.length > 0;
             } catch (IOException error) {
                 return false;

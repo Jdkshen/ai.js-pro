@@ -243,16 +243,17 @@ public class MainActivity extends BaseActivity implements OnActivityResultDelega
 
     private void applyMainNavigationTheme() {
         if (mTabLayout == null) return;
-        boolean dark = com.jdkshen.aijspro.theme.AppThemeRepository.get(this).isDark();
-        int surface = dark ? android.graphics.Color.BLACK : 0xFFF7F7F7;
-        int normal = dark ? 0xAAFFFFFF : 0x82000000;
+        com.jdkshen.aijspro.theme.AppThemePalette palette = com.jdkshen.aijspro.theme.AppThemeRepository.get(this).getPalette();
+        boolean dark = palette.isDark;
+        int surface = palette.windowBackground;
+        int normal = palette.iconPrimary;
         mTabLayout.setBackgroundColor(surface);
         if (mTabLayout instanceof com.jdkshen.aijspro.ui.widget.GlassTabLayout) {
             ((com.jdkshen.aijspro.ui.widget.GlassTabLayout) mTabLayout).setGlassTheme(dark, surface);
         }
         mTabLayout.setTabIconTint(new android.content.res.ColorStateList(
                 new int[][] { new int[] { android.R.attr.state_selected }, new int[] {} },
-                new int[] { 0xFF009688, normal }));
+                new int[] { palette.accent, normal }));
         findViewById(R.id.app_bar).setBackgroundColor(surface);
         mViewPager.setBackgroundColor(surface);
         findViewById(R.id.home_content).setBackgroundColor(surface);

@@ -70,7 +70,11 @@ void main() {
         messenger.setMockDecodedMessageHandler<String>(LocalBridge.channel, (
           request,
         ) async {
-          expect((jsonDecode(request!) as Map)['method'], 'mcpState');
+          final method = (jsonDecode(request!) as Map)['method'];
+          if (method == 'mcpWorkspaceReview') {
+            return jsonEncode({'ok': true, 'data': {'items': []}});
+          }
+          expect(method, 'mcpState');
           return jsonEncode({
             'ok': true,
             'data': {'running': true, 'port': server.port},

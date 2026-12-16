@@ -138,6 +138,9 @@ public final class ComponentMetadata {
         String assetsScriptDir = optionalRelative(root, "assetsScriptDir", DEFAULT_ASSETS_SCRIPT_DIR);
         String modelsDir = optionalRelative(root, "modelsDir", "");
         Map<String, String> files = optionalFiles(root);
+        if (!manifest.resource.isEmpty() && (files.size() != 1 || !files.containsKey(manifest.resource))) {
+            throw invalid("MANIFEST_BAD_RESOURCE", "files", "资源组件需要且仅允许一个声明过 SHA-256 的资源");
+        }
         String notes = optionalString(root, "notes", "");
         return new ComponentMetadata(manifest, displayName, versionCode, minAppVersion, requiresRestart,
                 assetsScriptDir, modelsDir, files, notes);

@@ -128,7 +128,6 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
     private static final String PREF_TEXT_SIZE = "text_size_sp";
     private static final int MAX_RESTORED_TABS = 12;
     private static final long STOP_RETRY_MS = 2500L;
-    private static final int TAB_INDICATOR_COLOR = com.aijs.editor.theme.WorkspaceColors.TAB_INDICATOR;
     private static final int TAB_HEIGHT_DP = 40;
     private static final int ACTION_COPY = 0x5345;
     private static final int ACTION_CUT = 0x5346;
@@ -203,6 +202,17 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
     private int mLogLevel = Log.VERBOSE;
     private boolean mFileTreeDirty = true;
     private AppThemePalette mPalette;
+    private StudioDialog mStudio;
+    private NativeLayoutDialog mNativeLayout;
+    public static final String EXTRA_DESIGN_LAYOUT="designAndroidLayout";
+    private final androidx.activity.result.ActivityResultLauncher<String[]> studioPicker =
+            registerForActivityResult(new androidx.activity.result.contract.ActivityResultContracts.OpenDocument(), uri -> {
+                if (mStudio != null && uri != null) mStudio.importStitch(uri);
+            });
+
+    void chooseStudioFile() {
+        studioPicker.launch(new String[]{"*/*"});
+    }
     private final AppThemeRepository.ThemeListener mThemeListener = this::applyThemePalette;
 
     private Debugger mDebugger;
@@ -322,6 +332,10 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         if (intent == null) {
+            return;
+        }
+        if (mNativeLayout!=null && mNativeLayout.isShowing()) {
+            Toast.makeText(this,"请先保存或关闭当前布局，再打开其他文件",Toast.LENGTH_SHORT).show();
             return;
         }
         setIntent(intent);
@@ -644,6 +658,7 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
             mUnifiedLogText.setTextSize(12f);
             mUnifiedLogText.setTypeface(Typeface.MONOSPACE);
             mUnifiedLogText.setTextColor(mPalette.textPrimary);
+            mUnifiedLogText.setHighlightColor(mPalette.editorSelection);
             mUnifiedLogText.setTextIsSelectable(true);
             mUnifiedLogText.setPadding(dp(10), dp(6), dp(10), dp(6));
             mUnifiedLogScroll = new ScrollView(this);
@@ -1587,6 +1602,12 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
             tab.editor.getEditorView().post(() -> showPausedLocation(tab));
         }
         updateToolbarState();
+        if(getIntent().getBooleanExtra(EXTRA_DESIGN_LAYOUT,false)
+                && getIntent().getStringExtra(EXTRA_PATH)!=null
+                && tab.file.equals(canonical(new File(getIntent().getStringExtra(EXTRA_PATH))))) {
+            getIntent().removeExtra(EXTRA_DESIGN_LAYOUT);
+            tab.editor.getEditorView().post(() -> { if(mActiveTab==tab)openAndroidLayout(tab); });
+        }
     }
 
     private void refreshTabs() {
@@ -1671,7 +1692,7 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
         CharSequence state = dirty ? "未保存" : null;
         if (!TextUtils.equals(ViewCompat.getStateDescription(tab.label), state)) ViewCompat.setStateDescription(tab.label, state);
         ((GradientDrawable) tab.dirtyMark.getBackground()).setColor(mPalette.accent);
-        int indicator = selected ? TAB_INDICATOR_COLOR : Color.TRANSPARENT;
+        int indicator = selected ? mPalette.accent : Color.TRANSPARENT;
         if (tab.indicatorColor != indicator) { tab.indicatorColor = indicator; tab.indicator.setBackgroundColor(indicator); }
     }
 
@@ -1741,9 +1762,16 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
     }
 
     private void closeTabs(List<EditorTab> targets) {
-        boolean activeClosed = targets.contains(mActiveTab);
         int previousIndex = mTabs.indexOf(mActiveTab);
-        for (EditorTab tab : targets) if (mTabs.remove(tab)) tab.editor.destroy();
+        boolean activeClosed = previousIndex >= 0 && targets.contains(mActiveTab);
+        if (!mTabs.removeAll(targets)) return;
+        // Queue the replacement on the shared WebView before closing the active
+        // session. A cached tab can then take over without an empty Ace document.
+        if (activeClosed && !mTabs.isEmpty()) {
+            int next = targets.size() == 1 ? Math.max(0, previousIndex - 1) : previousIndex;
+            selectTab(mTabs.get(Math.min(next, mTabs.size() - 1)));
+        }
+        for (EditorTab tab : targets) tab.editor.destroy();
         if (mTabs.isEmpty()) {
             mActiveTab = null;
             mEditorContainer.removeAllViews();
@@ -1751,8 +1779,7 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
             finish();
             return;
         }
-        if (activeClosed) selectTab(mTabs.get(Math.max(0, Math.min(previousIndex, mTabs.size() - 1))));
-        else refreshTabs();
+        if (!activeClosed) refreshTabs();
         saveEditorSession();
     }
 
@@ -1790,20 +1817,9 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
     }
 
     private void closeTab(EditorTab tab) {
-        int index = mTabs.indexOf(tab);
-        if (index < 0) return;
+        if (!mTabs.contains(tab)) return;
         if (tab == mDebugTab) stopCurrentExecution();
-        tab.editor.destroy();
-        mTabs.remove(tab);
-        if (mTabs.isEmpty()) {
-            mActiveTab = null;
-            mEditorContainer.removeAllViews();
-            saveEditorSession();
-            finish();
-            return;
-        }
-        selectTab(mTabs.get(Math.max(0, Math.min(index, mTabs.size() - 1))));
-        saveEditorSession();
+        closeTabs(Collections.singletonList(tab));
     }
 
     private void openWorkspaceDrawer() {
@@ -2246,26 +2262,218 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
     }
 
     private void showOtherMenu(View anchor) {
-        String[] items = {"项目", "打包单文件", "搜索Java包/类", "信息", "字体大小",
-                "界面主题", "用其他应用打开", "设计", "另存为…"};
+        java.util.LinkedHashMap<String, Runnable> actions = new java.util.LinkedHashMap<>();
+        actions.put("项目", this::openProjectConfig);
+        actions.put("打包单文件", this::buildApk);
+        actions.put("界面工作室", this::showStudio);
+        actions.put("设计", this::showDesigner);
+        actions.put("搜索Java包/类", this::searchJavaClass);
+        actions.put("信息", this::showEditorInfo);
+        actions.put("字体大小", this::selectTextSize);
+        actions.put("界面主题", this::selectTheme);
+        actions.put("用其他应用打开", () -> Scripts.INSTANCE.openByOtherApps(mActiveTab.file));
+        actions.put("另存为…", this::saveActiveAs);
         if (mActiveTab != null && !TextUtils.isEmpty(mSampleAssetDirectory)
                 && sampleAssetPathFor(mActiveTab.file) != null) {
-            items = Arrays.copyOf(items, items.length + 1);
-            items[items.length - 1] = "重置当前示例";
+            actions.put("重置当前示例", this::confirmResetSample);
         }
+        String[] items = actions.keySet().toArray(new String[0]);
         showAnchoredMenu(anchor, items, null, which -> {
-            if (mActiveTab == null) return;
-            if (which == 0) openProjectConfig();
-            else if (which == 1) buildApk();
-            else if (which == 2) searchJavaClass();
-            else if (which == 3) showEditorInfo();
-            else if (which == 4) selectTextSize();
-            else if (which == 5) selectTheme();
-            else if (which == 6) Scripts.INSTANCE.openByOtherApps(mActiveTab.file);
-            else if (which == 7) showDesigner();
-            else if (which == 8) saveActiveAs();
-            else confirmResetSample();
+            if (mActiveTab != null) actions.get(items[which]).run();
         });
+    }
+
+    private boolean openAndroidLayout(EditorTab tab) {
+        if (tab==null || !NativeLayoutFiles.accepts(tab.file)) return false;
+        if (mNativeLayout!=null) return true;
+        tab.editor.withSnapshot(() -> {
+            if (mActiveTab!=tab || isFinishing() || isDestroyed() || mNativeLayout!=null) return;
+            mNativeLayout=new NativeLayoutDialog(this,mPalette,tab.file,tab.savedText,expandedText(tab),version->{
+                if (!mTabs.contains(tab))return;
+                tab.savedText=version;
+                tab.dirtyMarkerShown=false;
+                tab.editor.setInitialText(version);
+                tab.editor.markTextAsSaved(version);
+                refreshTabs();
+                updateToolbarState();
+            });
+            mNativeLayout.setOnDismissListener(d -> { if (mNativeLayout==d) mNativeLayout=null; });
+            mNativeLayout.show();
+        });
+        return true;
+    }
+
+    void showStudio() {
+        EditorTab tab = mActiveTab;
+        if (openAndroidLayout(tab)) return;
+        if (tab == null) return;
+        tab.editor.withSnapshot(() -> {
+            if (mActiveTab != tab || isFinishing() || isDestroyed() || mStudio != null) return;
+            mStudio = new StudioDialog(this, mPalette, tab.file, expandedText(tab), target -> {
+                com.jdkshen.aijspro.model.explorer.Explorers.workspace().notifyChildrenChanged(
+                        new com.jdkshen.aijspro.model.explorer.ExplorerDirPage(target.getParentFile(), null));
+                openFile(target);
+            });
+            mStudio.setOnDismissListener(d -> { if (mStudio == d) mStudio = null; });
+            mStudio.show();
+        });
+    }
+
+    File studioRoot(File input) {
+        if (mExternalFile!=null && mExternalFile.equals(input)) return null;
+        return mWorkspaceRoot!=null && isWithin(input,mWorkspaceRoot) ? mWorkspaceRoot : input.getParentFile();
+    }
+
+    java.util.Map<File,String> studioBuffers() {
+        java.util.Map<File,String> buffers=new java.util.HashMap<>();
+        for (EditorTab tab:mTabs) {
+            if (tab!=mActiveTab && hasUnsavedChanges(tab)) buffers.put(canonical(tab.file),expandedText(tab));
+        }
+        return buffers;
+    }
+
+    // The design can include unsaved Ace edits. Compare disk and editor snapshots separately.
+    void stageStudioEdit(File file, String baseline, String code, boolean save,
+                         java.util.function.Consumer<Boolean> completion) {
+        // Every terminal path must release the dialog's input lock, even if a tab disappeared
+        // or the editor snapshot timed out while the write was in flight.
+        java.util.concurrent.atomic.AtomicBoolean finished=new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.function.Consumer<Boolean> done=ok -> {
+            if (finished.compareAndSet(false,true)) completion.accept(ok);
+        };
+        StudioDialog expected=mStudio;
+        if (expected==null || file==null || baseline==null || (!save && code==null)) { done.accept(false); return; }
+        new Thread(() -> {
+            try {
+                if (!file.isFile() || file.length()>512*1024 || !file.equals(file.getCanonicalFile()))
+                    throw new IOException("源文件已移动或过大");
+                String disk=FileUtils.readFileToString(file,"UTF-8");
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed() || mStudio!=expected || !expected.isShowing()) {
+                        done.accept(false);
+                        return;
+                    }
+                    EditorTab opened=null;
+                    for (EditorTab tab:mTabs) if (file.equals(canonical(tab.file))) { opened=tab; break; }
+                    if (!disk.equals(opened==null ? baseline : opened.savedText)) {
+                        toast("源文件已被修改，请重新加载后再设计");
+                        done.accept(false);
+                        return;
+                    }
+                    EditorTab target=opened!=null ? opened : attachFileTab(file,disk,false);
+                    target.editor.withSnapshot(() -> {
+                        if (!mTabs.contains(target) || mStudio!=expected || !expected.isShowing()) {
+                            done.accept(false);
+                            return;
+                        }
+                        if (!baseline.equals(expandedText(target)) || !disk.equals(target.savedText)
+                                || !file.equals(canonical(target.file))) {
+                            toast("模块内容已变化，请重新进入界面工作室");
+                            done.accept(false);
+                            return;
+                        }
+                        if (!save) {
+                            applyStudioText(target,baseline,code,disk,done);
+                            return;
+                        }
+                        if (code==null && (!baseline.equals(disk) || hasUnsavedChanges(target))) {
+                            toast("请先处理未保存的编辑，再回退版本");
+                            done.accept(false);
+                            return;
+                        }
+                        if (target.file.equals(mExternalFile)) {
+                            toast("外部文档请先另存到项目目录再设计");
+                            done.accept(false);
+                            return;
+                        }
+                        saveStudioVersion(expected,target,baseline,disk,code,done);
+                    },() -> done.accept(false));
+                });
+            } catch (IOException | SecurityException error) {
+                runOnUiThread(() -> {
+                    if (mStudio==expected) toast("读取模块失败  "+error.getMessage());
+                    done.accept(false);
+                });
+            }
+        },"studio-check-source").start();
+    }
+
+    private void saveStudioVersion(StudioDialog expected,EditorTab target,String baseline,
+                                   String disk,String code,java.util.function.Consumer<Boolean> done) {
+        File file=target.file;
+        new Thread(() -> {
+            try {
+                String written=NativeLayoutFiles.scriptVersion(getFilesDir(),file,NativeLayoutFiles.sha(disk),code);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed() || !mTabs.contains(target) || !file.equals(target.file)) {
+                        done.accept(false);
+                        return;
+                    }
+                    if (!disk.equals(target.savedText)) {
+                        toast("保存期间文件版本已变化，请重新加载");
+                        done.accept(false);
+                        return;
+                    }
+                    target.savedText=written;
+                    target.studioBase=null;
+                    target.editor.markTextAsSaved(written);
+                    // Never overwrite keystrokes made while the atomic write was in flight.
+                    target.editor.withSnapshot(() -> {
+                        if (!mTabs.contains(target) || !file.equals(target.file)) {
+                            done.accept(false);
+                            return;
+                        }
+                        if (!baseline.equals(expandedText(target)) || mStudio!=expected || !expected.isShowing()) {
+                            target.dirtyMarkerShown=hasUnsavedChanges(target);
+                            refreshTabs();
+                            updateToolbarState();
+                            toast("磁盘已更新，保留了编辑器的新修改，请核对后再保存");
+                            done.accept(false);
+                            return;
+                        }
+                        applyStudioText(target,baseline,written,null,done);
+                    },() -> done.accept(false));
+                });
+            } catch (IllegalArgumentException | SecurityException | java.nio.channels.OverlappingFileLockException error) {
+                runOnUiThread(() -> {
+                    if (mStudio==expected) toast((code==null?"回退失败  ":"保存失败  ")+error.getMessage());
+                    done.accept(false);
+                });
+            }
+        },"studio-save-source").start();
+    }
+
+    // setText records a normal undoable Ace edit. Only a staged edit still needs saving.
+    private void applyStudioText(EditorTab target,String baseline,String code,String pendingBase,
+                                 java.util.function.Consumer<Boolean> done) {
+        File file=target.file;
+        selectTab(target);
+        target.studioBase=pendingBase;
+        target.editor.setText(code);
+        target.editor.withSnapshot(() -> {
+            if (!mTabs.contains(target) || !file.equals(target.file)) {
+                done.accept(false);
+                return;
+            }
+            if (!code.equals(expandedText(target))) {
+                toast(pendingBase==null?"磁盘已更新，编辑器内容不一致，请核对":"请检查模块内容，编辑结果与预览不一致");
+                done.accept(false);
+                return;
+            }
+            target.dirtyMarkerShown=hasUnsavedChanges(target);
+            refreshTabs();
+            updateToolbarState();
+            done.accept(true);
+            int first=0;
+            while (first<code.length() && first<baseline.length() && code.charAt(first)==baseline.charAt(first)) first++;
+            final int row=(int)code.substring(0,first).chars().filter(ch -> ch=='\n').count();
+            final int col=first-code.lastIndexOf('\n',first-1)-1;
+            // Jump after a newly attached editor has restored its viewport.
+            target.editor.getEditorView().post(() -> {
+                if (mActiveTab==target && !isDestroyed()) target.editor.jumpTo(row,col);
+            });
+            if (pendingBase!=null) toast("已带回 "+target.file.getName()+"，尚未保存");
+        },() -> done.accept(false));
     }
 
     private void openProjectConfig() {
@@ -2422,8 +2630,16 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
     }
 
     private void showDesigner() {
-        if (mActiveTab == null) return;
-        String xml = extractUiLayout(expandedText(mActiveTab));
+        EditorTab tab = mActiveTab;
+        if (openAndroidLayout(tab)) return;
+        if (tab == null) return;
+        tab.editor.withSnapshot(() -> {
+            if (mActiveTab == tab && !isFinishing() && !isDestroyed()) previewLayout(expandedText(tab));
+        });
+    }
+
+    private void previewLayout(String source) {
+        String xml = extractUiLayout(source);
         if (xml == null) {
             toast("没有找到 ui.layout(...) 或 setViewFromXml(...) 布局");
             return;
@@ -2653,6 +2869,7 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
 
     private void runCurrent() {
         EditorTab tab = mActiveTab;
+        if (openAndroidLayout(tab)) return;
         if (tab == null || mRunSnapshotPending) return;
         mRunSnapshotPending = true;
         updateRunActions();
@@ -2682,24 +2899,39 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
     private boolean runSavedCurrent() {
         EditorTab tab = mActiveTab;
         if (tab == null) return false;
+        return runEditorFile(tab.file,true);
+    }
+
+    // Called only after the user has chosen “保存并运行” and the write-once export succeeded.
+    boolean runStudioSavedCopy(File file) {
+        return mStudio!=null && mStudio.isShowing() && file.isFile() && runEditorFile(file,false);
+    }
+
+    boolean runStudioPreview(File file) {
+        if (mStudio==null || !mStudio.isShowing() || !new File(getCacheDir(),"studio-preview").equals(file.getParentFile()))
+            return false;
+        return runEditorFile(file,false);
+    }
+
+    private boolean runEditorFile(File file,boolean showLogs) {
         refreshLogHostState();
         if (hasEditorExecution()) {
             toast("请先停止编辑器正在运行的脚本");
             return false;
         }
-        String token = tab.file.isFile() ? HostScripts.runScriptWithToken(this, tab.file.getPath()) : null;
+        String token = file.isFile() ? HostScripts.runScriptWithToken(this, file.getPath()) : null;
         if (token != null) {
             finishDebugSession(false);
             mHostExecutionToken = token;
             toast("已交由脚本宿主进程运行");
-            showLogPanel();
+            if (showLogs) showLogPanel();
             return true;
         }
         // 非 flutterPoc 构建 / 宿主不可用：保持原来的 Pro 主进程路径。
         try {
-            if (startLocalExecution(tab.file)) {
+            if (startLocalExecution(file)) {
                 toast("脚本已启动");
-                showLogPanel();
+                if (showLogs) showLogPanel();
                 return true;
             }
             toast("脚本未能启动，请重试");
@@ -2729,19 +2961,24 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
     private boolean saveTab(EditorTab tab, boolean showToast) {
         try {
             String source = expandedText(tab);
-            FileUtils.writeStringToFile(tab.file, source, "UTF-8");
+            if (tab.studioBase!=null) {
+                NativeLayoutFiles.scriptVersion(getFilesDir(),tab.file,NativeLayoutFiles.sha(tab.studioBase),source);
+            } else if (NativeLayoutFiles.accepts(tab.file)) {
+                NativeLayoutFiles.apply(this,tab.file,NativeLayoutFiles.sha(tab.savedText),source);
+            } else FileUtils.writeStringToFile(tab.file, source, "UTF-8");
             if (mExternalUri != null && tab.file.equals(mExternalFile) && hasUnsavedChanges(tab)) {
                 ExternalEditorDocument.write(getContentResolver(), mExternalUri, source);
                 mExternalDraftDirty = false;
             }
             tab.savedText = source;
+            tab.studioBase = null;
             tab.dirtyMarkerShown = false;
             tab.editor.markTextAsSaved(source);
             refreshTabs();
             updateToolbarState();
             if (showToast) toast("已保存");
             return true;
-        } catch (IOException | SecurityException error) {
+        } catch (IOException | SecurityException | IllegalArgumentException error) {
             Toast.makeText(this, "保存失败：" + error.getMessage()
                     + (mExternalUri == null ? "" : "\n修改仍在编辑器中，可通过菜单「另存为…」保存副本"), Toast.LENGTH_LONG).show();
             return false;
@@ -2807,6 +3044,7 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
                 }
                 tab.file = target;
                 tab.savedText = source;
+                tab.studioBase = null;
                 tab.dirtyMarkerShown = false;
                 tab.editor.markTextAsSaved(source);
                 getIntent().putExtra(EXTRA_PATH, target.getPath());
@@ -2897,7 +3135,7 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
         } else if ("End".equals(label)) {
             editor.jumpToLineEnd();
         } else {
-            editor.insert(label);
+            editor.insertShortcut(label);
         }
     }
 
@@ -3042,6 +3280,7 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
         if (mConsoleView != null) ConsoleThemeHelper.apply(mConsoleView, palette);
         if (mUnifiedLogText != null) {
             mUnifiedLogText.setTextColor(palette.textPrimary);
+            mUnifiedLogText.setHighlightColor(palette.editorSelection);
             if (previous != null && previous.isDark != palette.isDark) {
                 renderUnifiedLogSnapshot(followsLatestUnifiedLog());
             }
@@ -3137,6 +3376,8 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
 
     @Override
     protected void onDestroy() {
+        if (mStudio != null) mStudio.dismiss();
+        if (mNativeLayout != null) mNativeLayout.dismiss();
         mUnifiedLogHandler.removeCallbacks(mRefreshLogHostState);
         detachUnifiedLog();
         // Activity 销毁后不再合并日志/排版，避免 Runnable 持有已销毁界面。
@@ -3171,7 +3412,9 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
         content.setBackground(background);
 
         boolean tabAnchor = anchor instanceof TextView && mTabs.stream().anyMatch(tab -> tab.label == anchor);
-        PopupWindow popup = new PopupWindow(content, dp(tabAnchor ? 244 : 196),
+        ScrollView menuScroll = new ScrollView(this);
+        menuScroll.addView(content);
+        PopupWindow popup = new PopupWindow(menuScroll, dp(tabAnchor ? 244 : 196),
                 ViewGroup.LayoutParams.WRAP_CONTENT, true);
         popup.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         popup.setOutsideTouchable(true);
@@ -3246,6 +3489,7 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
         input.setSingleLine(true);
         input.setTextColor(mPalette.textPrimary);
         input.setHintTextColor(mPalette.textSecondary);
+        input.setHighlightColor(mPalette.editorSelection);
         return input;
     }
 
@@ -3367,6 +3611,7 @@ public final class ProCodeEditorActivity extends ComponentActivity implements Ac
         File file;
         final AceCodeEditor editor;
         String savedText;
+        String studioBase;
         boolean dirtyMarkerShown;
         boolean viewStateRestored;
         TextView label;

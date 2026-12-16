@@ -58,6 +58,7 @@ public class UI extends ProxyObject {
         mContext = context;
         mRuntime = runtime;
         mResourceParser = new ResourceParser(new Drawables());
+        mResourceParser.getDrawables().setWorkingDirectory(() -> runtime.files.cwd());
         mDynamicLayoutInflater = new DynamicLayoutInflater(mResourceParser);
         mDynamicLayoutInflater.setContext(context);
         mDynamicLayoutInflater.registerViewAttrSetter(JsImageView.class.getName(),

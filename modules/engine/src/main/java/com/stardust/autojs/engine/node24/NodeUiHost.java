@@ -364,8 +364,14 @@ public final class NodeUiHost {
                 }
             }
             case "dialog": {
-                // task-141：主进程对话框（NodeUiDialogActivity），同步等待用户操作结果。
                 try {
+                    JSONObject hosted = NodeHostedWindow.dialog(request);
+                    if (hosted != null) return hosted;
+                    if ("overlay".equals(request.optString("windowType"))
+                            && android.os.Build.VERSION.SDK_INT >= 23
+                            && !android.provider.Settings.canDrawOverlays(context)) {
+                        throw new SecurityException("悬浮对话框需要悬浮窗权限");
+                    }
                     return NodeUiActivityClient.get().dialog(context, request);
                 } catch (Throwable error) {
                     return new org.json.JSONObject().put("ok", false)
@@ -910,6 +916,9 @@ public final class NodeUiHost {
             clearCloseRequested();
             return NodeUiLocalSession.show(context, projectDir, request);
         }
+        if (NodeHostedWindow.ticket() != null) {
+            throw new IllegalStateException("ViewHost 只支持 Node 进程内原生界面，无法托管兼容模式布局，已阻止前台回退");
+        }
         final ProjectResourceBundle bundle = bundleOf(context, projectDir);
         final String inlineXml = request.optString("layoutXml", "").trim();
         final boolean inline = !inlineXml.isEmpty();
@@ -1097,6 +1106,7 @@ public final class NodeUiHost {
                         sOverlayView.setFocusableInTouchMode(false);
                     }
                     manager.addView(sOverlayView, overlayParams(sOverlayTouchable));
+                    StudioLiveRoot.overlay(content, "node", sOverlayOwnerEngineId, projectDir);
                     // task-218：统一登记，引擎结束/owner 清理时可 closeByOwner。
                     OverlayRegistry.register(sOverlayOwnerEngineId, sOverlayOwnerTag,
                             "nodejs", OverlayRegistry.Kind.NODE_UI,

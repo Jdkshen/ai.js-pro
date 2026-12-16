@@ -186,23 +186,10 @@ internal object McpDeviceTools {
         if (!McpCapturePreset.isKnownMode(mode)) throw McpToolArgException("mode 必须是 fastest、fast、balanced 或 quality")
         val requestedRegion = McpCapturePreset.parseRegion(region)
         val requestedSaveTarget = McpCapturePreset.resolveSaveTarget(savePath)
-        val resolvedSaveFormat = McpCapturePreset.resolveSaveFormat(saveFormat, requestedSaveTarget != null)
-        val rawRequested = resolvedSaveFormat == "raw"
-        if (rawRequested && requestedSaveTarget == null) throw McpToolArgException("saveFormat=raw 需要 savePath")
-        // saveFormat 是**落盘格式**：只有真要写文件时才参与 inline 编码格式的决策。
-        // ★ 之前它在「没给 savePath」时也返回 png（resolveSaveFormat 的缺省分支），
-        //   于是 format ?: autoFormat 永远拿到 "png"，把 mode 预设想给的 jpg 覆盖掉
-        //   ⇒ 表现为「quality/maxWidth 生效、format 不生效」（2026-11-13 真机 7 条验收暴露）。
-        //   raw 仍独立（不看 format）；auto 仍按扩展名；没落盘目标时交给 preset。
-        val autoFormat = when {
-            requestedSaveTarget == null || rawRequested -> null
-            resolvedSaveFormat == "auto" ->
-                if (requestedSaveTarget.extension.lowercase() in setOf("jpg", "jpeg")) "jpg" else "png"
-            else -> resolvedSaveFormat
-        }
-        val effective = McpCapturePreset.resolve(mode, format ?: autoFormat, quality, maxWidth, timeoutMillis)
-        val resolvedFormat = effective.format
-        if (resolvedFormat !in setOf("png", "jpg", "jpeg")) throw McpToolArgException("format 必须是 png、jpg 或 jpeg")
+        val fileFormat = McpCapturePreset.fileFormat(requestedSaveTarget, saveFormat, format)
+        val effective = McpCapturePreset.resolve(mode, format, quality, maxWidth, timeoutMillis)
+        if (effective.format !in setOf("png", "jpg", "jpeg")) throw McpToolArgException("format 必须是 png、jpg 或 jpeg")
+        val resolvedFormat = plan.responseFormat(effective.format, format != null, fileFormat)
         if (effective.quality !in 1..100 || effective.maxWidth !in 0..4096 || effective.timeoutMillis !in 500..15000) {
             throw McpToolArgException("quality 必须在 1～100、maxWidth 在 0～4096、timeoutMillis 在 500～15000")
         }
@@ -215,12 +202,16 @@ internal object McpDeviceTools {
         val output = captured.output
         val captureMs = captured.captureMs
         try {
-            val mime = if (rawRequested) "application/octet-stream" else if (resolvedFormat == "png") "image/png" else "image/jpeg"
+            val mime = when (resolvedFormat) {
+                "raw" -> "application/octet-stream"
+                "png" -> "image/png"
+                else -> "image/jpeg"
+            }
             var encodeMs = 0L
-            fun encodeTo(destination: OutputStream): Int {
+            fun encodeTo(destination: OutputStream, encoding: String): Int {
                 val encodeStartedAt = System.currentTimeMillis()
                 val limited = McpScreenshotOutput.LimitedStream(destination)
-                if (rawRequested) {
+                if (encoding == "raw") {
                     // CV 流水线沿用 RGBA8888 行优先、stride = width*4、无文件头的原始像素布局。
                     val size = output.width.toLong() * output.height * 4
                     McpScreenshotOutput.checkSize(size)
@@ -228,10 +219,10 @@ internal object McpDeviceTools {
                     output.copyPixelsToBuffer(buffer)
                     limited.write(buffer.array())
                 } else {
-                    val compression = if (resolvedFormat == "png") Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+                    val compression = if (encoding == "png") Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
                     check(output.compress(compression, effective.quality, limited)) { "截图编码失败" }
                 }
-                encodeMs = System.currentTimeMillis() - encodeStartedAt
+                encodeMs += System.currentTimeMillis() - encodeStartedAt
                 return limited.size
             }
             var writeMs = 0L
@@ -239,43 +230,37 @@ internal object McpDeviceTools {
                 file.parentFile?.mkdirs()
                 ToolkitIo.atomic(file) { temp -> FileOutputStream(temp).buffered().use(writer) }
             }
-            val encoded: String?
-            val size: Int
-            if (plan.inline) {
-                val bytes = ByteArrayOutputStream().use { out ->
-                    encodeTo(out)
-                    out.toByteArray()
-                }
-                if (saveTarget != null) {
-                    val writeStartedAt = System.currentTimeMillis()
-                    writeFile(saveTarget) { it.write(bytes) }
-                    writeMs = System.currentTimeMillis() - writeStartedAt
-                }
-                size = bytes.size
-                encoded = Base64.encodeToString(bytes, Base64.NO_WRAP)
-            } else {
+            val inlineBytes = if (plan.inline) ByteArrayOutputStream().use { out ->
+                encodeTo(out, resolvedFormat)
+                out.toByteArray()
+            } else null
+            var savedSize = 0
+            if (saveTarget != null) {
                 val writeStartedAt = System.currentTimeMillis()
-                var written = 0
-                writeFile(checkNotNull(saveTarget)) { written = encodeTo(it) }
-                // 编码器直接流式写入文件，encodeMs 包含这些写入，writeMs 记录其余文件开销。
-                writeMs = (System.currentTimeMillis() - writeStartedAt - encodeMs).coerceAtLeast(0)
-                size = written
-                encoded = null
+                val beforeFileEncode = encodeMs
+                writeFile(saveTarget) { stream ->
+                    if (inlineBytes != null && fileFormat == resolvedFormat) {
+                        stream.write(inlineBytes)
+                        savedSize = inlineBytes.size
+                    } else {
+                        savedSize = encodeTo(stream, checkNotNull(fileFormat))
+                    }
+                }
+                writeMs = (System.currentTimeMillis() - writeStartedAt - (encodeMs - beforeFileEncode)).coerceAtLeast(0)
             }
+            val size = inlineBytes?.size ?: savedSize
+            val encoded = inlineBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
             // W4 task-26：把这一帧记进进程内帧缓存（只留一帧），供 dev_screen_diff 的「上一帧」基线使用。
-            val previousFrameRemembered = rememberFrame(output, "capture_screen", if (resolvedFormat == "png") "png" else "jpg")
+            val previousFrameRemembered = rememberFrame(output, "capture_screen", resolvedFormat)
             val metadata = JsonObject().apply {
                 addProperty("success", true); addProperty("width", output.width); addProperty("height", output.height)
                 addProperty("sourceWidth", bitmap.width); addProperty("sourceHeight", bitmap.height)
-                addProperty("scale", output.width.toDouble() / (if (requestedRegion == null) bitmap.width else requestedRegion.width))
+                captured.region.addGeometry(this, output.width, output.height, requestedRegion)
                 if (requestedRegion != null) {
                     addProperty("cropped", true)
-                    // 裁剪区域（已按屏幕边界夹取）与块内坐标换算用这两个字段
-                    addProperty("region", "[${requestedRegion.left},${requestedRegion.top}][${requestedRegion.right},${requestedRegion.bottom}]")
-                    addProperty("regionClamped", captured.regionClamped)
-                    addProperty("regionNote", "输出图内坐标 = 屏幕坐标 - 区域左上角，再乘 scale；用 get_ui_layout 的节点 bounds 可直接减区域左上角")
+                    addProperty("regionNote", "屏幕坐标减实际 region 左上角，再按横纵方向分别乘 scaleX 和 scaleY")
                 }
-                addProperty("mimeType", mime); addProperty("format", if (resolvedFormat == "png") "png" else "jpg")
+                addProperty("mimeType", mime); addProperty("format", resolvedFormat)
                 addProperty("size", size); addProperty("method", "accessibility")
                 addProperty("mode", effective.mode)
                 addProperty("modeNote", effective.note)
@@ -283,15 +268,16 @@ internal object McpDeviceTools {
                     addProperty("saved", true)
                     addProperty("path", saveTarget.absolutePath)
                     if (organized != null) add("organized", organized)
-                    addProperty("saveFormat", resolvedSaveFormat)
+                    addProperty("saveFormat", fileFormat)
+                    addProperty("savedSize", savedSize)
                     addProperty("writeMs", writeMs)
-                    if (rawRequested) addProperty("rawLayout", "RGBA8888 行优先，stride=width*4，无文件头（${output.width}x${output.height}，共 $size 字节）")
+                    if (fileFormat == "raw") addProperty("rawLayout", "RGBA8888 行优先，stride=width*4，无文件头（${output.width}x${output.height}，共 $savedSize 字节）")
                 }
                 addProperty("captureMs", captureMs); addProperty("encodeMs", encodeMs)
                 addProperty("previousFrameRemembered", previousFrameRemembered)
                 addProperty("totalMs", System.currentTimeMillis() - startedAt)
                 add("effective", JsonObject().apply {
-                    addProperty("format", if (resolvedFormat == "png") "png" else "jpg")
+                    addProperty("format", resolvedFormat)
                     addProperty("quality", effective.quality); addProperty("maxWidth", effective.maxWidth)
                     addProperty("timeoutMillis", effective.timeoutMillis)
                 })
@@ -307,7 +293,7 @@ internal object McpDeviceTools {
         val source: Bitmap,
         val output: Bitmap,
         val captureMs: Long,
-        val regionClamped: Boolean,
+        val region: McpCapturePreset.Region,
         val recycle: List<Bitmap>,
     )
 
@@ -320,32 +306,27 @@ internal object McpDeviceTools {
             throw IllegalStateException("直接无障碍截图需要 Android 11+；旧系统请通过 run_script 使用 requestScreenCapture/captureScreen")
         }
         val startedAt = System.currentTimeMillis()
+        val recycle = ArrayList<Bitmap>(3)
         val bitmap = AccessibilityScreenCapturer().capture(timeoutMillis.toLong())
+        recycle.add(bitmap)
         val captureMs = System.currentTimeMillis() - startedAt
-        var scaled: Bitmap? = null
-        var cropped: Bitmap? = null
-        val region = requestedRegion?.let {
-            McpCapturePreset.Region(
-                it.left.coerceIn(0, bitmap.width - 1),
-                it.top.coerceIn(0, bitmap.height - 1),
-                it.right.coerceIn(it.left + 1, bitmap.width),
-                it.bottom.coerceIn(it.top + 1, bitmap.height),
-            )
+        try {
+            val region = requestedRegion?.clippedTo(bitmap.width, bitmap.height)
+                ?: McpCapturePreset.Region(0, 0, bitmap.width, bitmap.height)
+            val cropped = if (region.width == bitmap.width && region.height == bitmap.height) bitmap
+                else Bitmap.createBitmap(bitmap, region.left, region.top, region.width, region.height)
+            if (cropped !== bitmap) recycle.add(cropped)
+            val output = if (maxWidth > 0 && cropped.width > maxWidth) {
+                val height = (cropped.height.toLong() * maxWidth / cropped.width).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(cropped, maxWidth, height, true)
+            } else cropped
+            if (output !== cropped && output !== bitmap) recycle.add(output)
+            return CapturedFrame(bitmap, output, captureMs, region, recycle)
+        } catch (failure: Throwable) {
+            // A failed capture never reaches the caller's finally block.
+            recycle.forEach { runCatching { it.recycle() } }
+            throw failure
         }
-        val croppedBitmap = if (region == null) bitmap else Bitmap.createBitmap(
-            bitmap, region.left, region.top, region.width, region.height).also { cropped = it }
-        val output = if (maxWidth > 0 && croppedBitmap.width > maxWidth) {
-            Bitmap.createScaledBitmap(croppedBitmap, maxWidth,
-                (croppedBitmap.height.toLong() * maxWidth / croppedBitmap.width).toInt().coerceAtLeast(1), true).also { scaled = it }
-        } else croppedBitmap
-        val recycle = ArrayList<Bitmap>()
-        scaled?.takeIf { it !== bitmap && it !== cropped }?.let { recycle.add(it) }
-        cropped?.takeIf { it !== bitmap }?.let { recycle.add(it) }
-        if (bitmap !in recycle) recycle.add(bitmap)
-        val regionClamped = requestedRegion != null && region != null && (
-            region.left != requestedRegion.left || region.top != requestedRegion.top ||
-                region.right != requestedRegion.right || region.bottom != requestedRegion.bottom)
-        return CapturedFrame(bitmap, output, captureMs, regionClamped, recycle)
     }
 
     /** 位图 → ARGB 像素帧（拷贝一份，位图随后可回收）。 */
@@ -506,6 +487,9 @@ internal object McpDeviceTools {
         val (effectiveMaxWidth, sizeSource) = ToolkitScreenDiff.resolveMaxWidth(maxDims, previous?.frame?.width, preset.maxWidth)
         val captured = runCatching { captureFrame(preset.timeoutMillis, requestedRegion, effectiveMaxWidth) }
             .getOrElse { error ->
+                if (error is McpToolArgException) {
+                    return ToolkitScreenDiff.invalidArgumentFailure(error.message ?: "region 无效", "region")
+                }
                 return ToolkitScreenDiff.failure(
                     "CAPTURE_FAILED",
                     "截图失败：${error.message ?: error.javaClass.simpleName}",
@@ -558,7 +542,6 @@ internal object McpDeviceTools {
                 effectiveTolerance, toleranceSource, normalizedMode,
             ).apply {
                 addProperty("captureMs", captured.captureMs)
-                addProperty("regionClamped", captured.regionClamped)
                 // task-28（①a）：把「这一次是按什么预设/什么尺寸抓的」写出来，调用方据此对齐两次调用。
                 addProperty("captureMode", normalizedCaptureMode)
                 addProperty("captureFormat", capturedFormat)
@@ -566,9 +549,8 @@ internal object McpDeviceTools {
                 addProperty("captureMaxWidth", effectiveMaxWidth)
                 addProperty("sourceWidth", captured.source.width)
                 addProperty("sourceHeight", captured.source.height)
-                addProperty("scale", captured.output.width.toDouble() / captured.source.width)
+                captured.region.addGeometry(this, captured.output.width, captured.output.height, requestedRegion)
                 if (requestedRegion != null) {
-                    addProperty("region", "[${requestedRegion.left},${requestedRegion.top}][${requestedRegion.right},${requestedRegion.bottom}]")
                     addProperty("regionNote", "两次调用必须用同一个 region/maxDims，否则尺寸不一致会被拒绝（SIZE_MISMATCH）")
                 }
                 addProperty("baselineAgeMs", if (explicitPath) -1L else previous?.let { System.currentTimeMillis() - it.capturedAt } ?: -1L)

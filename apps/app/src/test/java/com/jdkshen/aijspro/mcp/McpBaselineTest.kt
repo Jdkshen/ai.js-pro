@@ -169,6 +169,25 @@ class McpBaselineTest {
      * task-38（①④）：失败信封**始终**带失败专用裁剪版 baseline（版本 + recovery，体积远小于完整版）。
      */
     @Test
+    fun staleLayoutDoesNotSuggestInstallingAnApkSigner() {
+        val missing = McpBaseline.toolchain(readiness(false, listOf("apksigner"), emptyList()))
+        val cached = McpBaseline.failureView(McpBaseline.assemble(17, "/r", null, JsonObject(),
+            missing, McpBaseline.jobs("6h", "")))
+        val conflict = McpBaseline.forToolkitFailure(cached, "VERSION_CONFLICT")
+        assertEquals(17, conflict["version"].asInt)
+        assertFalse(conflict.has("recovery"))
+        assertFalse(conflict.has("missing"))
+        assertEquals(conflict, McpBaseline.forToolkitFailure(cached, "INVALID_ARGUMENT", "ui_studio"))
+        assertEquals(conflict, McpBaseline.forToolkitFailure(cached, "VM_ADB_NOT_READY", "android_vm"))
+        assertEquals(conflict, McpBaseline.forToolkitFailure(cached, "IO_ERROR", "android_vm"))
+        assertEquals(cached, McpBaseline.forToolkitFailure(cached, "INVALID_ARGUMENT", "apk_sign"))
+        assertFalse(McpBaseline.failureText("布局版本已变化", conflict, "VERSION_CONFLICT", null).contains("apksigner"))
+        val signing = McpBaseline.forToolkitFailure(cached, "COMPONENT_MISSING")
+        assertTrue(signing["recovery"].asString.contains("apksigner"))
+        assertEquals("apksigner", signing.getAsJsonArray("missing").single().asString)
+    }
+
+    @Test
     fun failureViewIsSmallAndAlwaysSelfRescuing() {
         val missing = readiness(false, allComponents, emptyList())
         val full = McpBaseline.assemble(

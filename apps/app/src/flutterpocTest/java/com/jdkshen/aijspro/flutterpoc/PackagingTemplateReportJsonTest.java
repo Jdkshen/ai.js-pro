@@ -60,6 +60,14 @@ public class PackagingTemplateReportJsonTest {
     }
 
     @Test
+    public void componentPathDoesNotLookLikeAnEmbeddedTemplate() throws Exception {
+        Object job = newJob();
+        call(job, "templateSource", new Class<?>[] { String.class },
+                "/data/user/0/com.jdkshen.aijspro/files/components/apk-template/1.0.0/assets/template.apk");
+        assertEquals("打包模板组件（复用宿主运行库）", jsonOf(job).optString("templateLabel"));
+    }
+
+    @Test
     public void fileRoundTripKeepsTemplateFields() throws Exception {
         Object job = newJob();
         call(job, "templateSource", new Class<?>[] { String.class }, "components/apkbuilder/template.apk");

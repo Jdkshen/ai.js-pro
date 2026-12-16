@@ -34,6 +34,7 @@ class _McpTestPageState extends State<McpTestPage> {
   bool _canceled = false;
   int? _port;
   int _attempt = 0;
+  int _reviewRevision = 0;
 
   bool get _busy => _loading || _running;
 
@@ -62,6 +63,7 @@ class _McpTestPageState extends State<McpTestPage> {
     setState(() {
       _loading = true;
       _connectionError = null;
+      _reviewRevision++;
     });
     _client?.close();
     _client = null;
@@ -340,15 +342,13 @@ class _McpTestPageState extends State<McpTestPage> {
     setState(() {
       _running = true;
       _resetResult();
-      _request = {
-        'jsonrpc': '2.0',
-        'id': 1,
-        'method': 'tools/call',
-        'params': {'name': tool.name, 'arguments': args},
-      };
     });
     try {
-      final result = await client.invoke(tool.name, args);
+      final result = await client.invoke(
+        tool.name,
+        args,
+        onRequest: (request) => _request = request,
+      );
       if (!mounted || attempt != _attempt) return;
       final payload = result.payload;
       final formatted = _pretty.convert(
@@ -360,6 +360,9 @@ class _McpTestPageState extends State<McpTestPage> {
       );
       setState(() {
         _result = result;
+        if (tool.name.startsWith('workspace_')) {
+          _reviewRevision++;
+        }
         _preview = formatted.length > 14000
             ? '${formatted.substring(0, 14000)}\n…'
             : formatted;
@@ -508,8 +511,6 @@ class _McpTestPageState extends State<McpTestPage> {
         schema['default']?.toString() ??
         (kind == 'array' ? '[]' : (kind == 'object' ? '{}' : null));
     final decoration = InputDecoration(
-      filled: true,
-      fillColor: Theme.of(context).colorScheme.surfaceContainerLowest,
       labelText: required ? '$name（必填）' : name,
       helperText: schema['description']?.toString(),
       helperMaxLines: 3,
@@ -564,21 +565,12 @@ class _McpTestPageState extends State<McpTestPage> {
   }
 
   Widget _panel(BuildContext context, Widget child) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    final background = GlassStyle.panelColor(
-      theme.brightness == Brightness.dark,
-    );
+    final colors = Theme.of(context).colorScheme;
     return Material(
-      color: background,
+      color: colors.surfaceContainer,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(14),
-        side: BorderSide(
-          color: Color.alphaBlend(
-            colors.outline.withValues(alpha: .68),
-            background,
-          ),
-        ),
+        side: BorderSide(color: colors.outlineVariant),
       ),
       clipBehavior: Clip.antiAlias,
       child: Padding(padding: const EdgeInsets.all(12), child: child),
@@ -605,7 +597,11 @@ class _McpTestPageState extends State<McpTestPage> {
               Icon(
                 _serviceRunning == true ? Icons.link : Icons.link_off,
                 size: 22,
-                color: _connectionError != null ? colors.error : colors.primary,
+                color: _connectionError != null
+                    ? colors.error
+                    : _serviceRunning == true
+                    ? AppTheme.successFor(theme.brightness == Brightness.dark)
+                    : colors.onSurfaceVariant,
               ),
               const SizedBox(width: 10),
               Expanded(
@@ -635,6 +631,19 @@ class _McpTestPageState extends State<McpTestPage> {
               _connectionError!,
               style: TextStyle(color: colors.error),
             ),
+          Divider(height: 10, color: colors.outlineVariant),
+          if (widget.active)
+            Row(children: [
+              Expanded(child: _WorkspaceReviewLink(key: ValueKey(_reviewRevision))),
+              const SizedBox(height: 28, child: VerticalDivider(width: 12)),
+              TextButton.icon(
+                icon: const Icon(Icons.menu_book_outlined, size: 20),
+                label: const Text('技能书'),
+                onPressed: () => Navigator.push<void>(context, MaterialPageRoute(
+                  builder: (_) => const McpSkillLibraryPage(),
+                )),
+              ),
+            ]),
           Divider(height: 10, color: colors.outlineVariant),
           if (_serviceRunning == false)
             FilledButton.tonal(
@@ -676,7 +685,7 @@ class _McpTestPageState extends State<McpTestPage> {
         backgroundColor: GlassStyle.panelColor(
           theme.brightness == Brightness.dark,
         ),
-        side: BorderSide(color: theme.colorScheme.outline),
+        side: BorderSide(color: theme.colorScheme.outlineVariant),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
       ),
       child: Row(
@@ -731,11 +740,7 @@ class _McpTestPageState extends State<McpTestPage> {
               fontFamily: 'monospace',
               fontFamilyFallback: monoFontFallback,
             ),
-            decoration: InputDecoration(
-              labelText: '请求参数（JSON 对象）',
-              filled: true,
-              fillColor: Theme.of(context).colorScheme.surfaceContainerLowest,
-            ),
+            decoration: const InputDecoration(labelText: '请求参数（JSON 对象）'),
             onChanged: (_) => _jsonEdited = true,
             minLines: 3,
             maxLines: 9,
@@ -781,7 +786,7 @@ class _McpTestPageState extends State<McpTestPage> {
       width: double.infinity,
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
-        color: colors.surfaceContainerLowest,
+        color: colors.surfaceContainerLow,
         borderRadius: BorderRadius.circular(10),
         border: Border.all(color: colors.outlineVariant),
       ),
@@ -804,7 +809,7 @@ class _McpTestPageState extends State<McpTestPage> {
         ? colors.error
         : _canceled
         ? colors.onSurfaceVariant
-        : colors.primary;
+        : AppTheme.successFor(theme.brightness == Brightness.dark);
     final responseText = preview == null
         ? null
         : _responseBody(
@@ -944,7 +949,7 @@ class _McpTestPageState extends State<McpTestPage> {
                 Theme.of(context).brightness == Brightness.dark,
               ),
               border: Border(
-                top: BorderSide(color: Theme.of(context).colorScheme.outline),
+                top: BorderSide(color: Theme.of(context).colorScheme.outlineVariant),
               ),
             ),
             child: SafeArea(

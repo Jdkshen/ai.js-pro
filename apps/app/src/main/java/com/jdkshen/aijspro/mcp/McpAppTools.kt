@@ -13,8 +13,7 @@ import android.os.Build
 import android.provider.Settings
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
-import com.jdkshen.aijspro.external.fileprovider.AppFileProvider
-import com.stardust.util.ApkInstallActivity
+import com.google.gson.JsonParser
 import com.stardust.util.IntentUtil
 import java.io.File
 import java.net.URI
@@ -28,7 +27,7 @@ import java.util.Locale
  * 全部走 PackageManager / 系统 Intent，**不需要 root**：
  * - 列应用 / 应用详情：读取 PackageManager（依赖 manifest 的 QUERY_ALL_PACKAGES 才能看到全部应用）；
  * - 启动应用 / 打开设置 / 打开链接：普通 startActivity；
- * - 安装：只打开系统安装器（ApkInstallActivity 负责「安装未知应用」授权流程），
+ * - 安装：只打开系统安装器（McpInstallActivity 负责「安装未知应用」授权流程），
  *   **安装必须由用户在系统界面确认，绝不静默安装、不声称静默安装**；
  * - 卸载：只打开系统卸载确认界面，**绝不静默卸载**。
  *
@@ -267,13 +266,14 @@ internal object McpAppTools {
     /**
      * app_install：打开系统 APK 安装器（不是静默安装）。
      *
-     * 先把 APK 交给 ApkInstallActivity：Android 8+ 若未允许「安装未知应用」会先跳到该授权页，
+     * 先把 APK 交给 McpInstallActivity：Android 8+ 若未允许「安装未知应用」会先跳到该授权页，
      * 允许后返回自动打开系统安装器；安装/取消必须由用户在系统界面确认。
      */
     fun openApkInstaller(context: Context, args: JsonObject): JsonObject = runTool("app_install") {
         val apk = requireApkFile(
             args.stringOrNull("path") ?: throw IllegalArgumentException("缺少参数 path"),
         )
+        val digest = ToolkitIo.sha(apk)
         val pm = context.packageManager
         val archive = try {
             pm.getPackageArchiveInfo(apk.absolutePath, 0)
@@ -285,33 +285,42 @@ internal object McpAppTools {
         }
         val unknownSourcesAllowed =
             Build.VERSION.SDK_INT < Build.VERSION_CODES.O || pm.canRequestPackageInstalls()
-        try {
-            ApkInstallActivity.start(context, apk.absolutePath, AppFileProvider.AUTHORITY)
-        } catch (error: ActivityNotFoundException) {
-            throw IllegalStateException("系统没有可用的 APK 安装界面：${apk.absolutePath}")
-        } catch (error: SecurityException) {
-            throw IllegalStateException("系统拒绝了打开 APK 安装界面的请求：${describe(error)}")
-        }
-        JsonObject().apply {
-            addProperty("success", true)
-            addProperty("installerOpened", true)
+        val record = ApkInstallTracker.submit(context, apk, archive.packageName,
+            versionCodeOf(archive), archive.versionName, digest)
+        val submitted = record.getString("status") != ApkInstallPolicy.FAILED
+        installInfo(context, record).apply {
+            addProperty("success", submitted)
+            addProperty("submitted", submitted)
+            // Compatibility flag: launch was requested. The status field is authoritative.
+            addProperty("installerOpened", submitted)
+            addProperty("installerOpenedMeaning", "仅表示已请求启动安装流程，实际进度请查询 status。")
             addProperty("requiresUserConfirmation", true)
             addProperty("silentInstall", false)
-            addProperty("apkPath", apk.absolutePath)
             addProperty("sizeBytes", apk.length())
-            addProperty("packageName", archive.packageName)
-            addProperty("versionName", archive.versionName ?: "")
-            addProperty("versionCode", versionCodeOf(archive))
             addProperty("unknownSourcesAllowed", unknownSourcesAllowed)
             addProperty("requiresRoot", false)
-            addProperty("note", if (unknownSourcesAllowed) {
-                "已打开系统安装器；是否安装必须由用户在系统界面确认，本工具不会静默安装"
+            addProperty("note", if (!submitted) record.optString("hint") else if (unknownSourcesAllowed) {
+                "已请求打开安装页，如未出现请将 AI.js Pro 切到前台。请在系统界面确认后用 apk_install_status 查询实际结果。"
             } else {
                 "系统尚未允许本应用安装未知来源应用：安装流程会先跳到「安装未知应用」设置页，允许后返回继续；" +
                     "最终仍需用户在系统界面确认，不会静默安装"
             })
         }
     }
+
+    // A visible package may predate this request, even when the version matches.
+    private fun installInfo(context: Context, row: org.json.JSONObject): JsonObject =
+        JsonParser().parse(row.toString()).asJsonObject.apply {
+            val info = runCatching { context.packageManager.getPackageInfo(row.getString("packageName"), 0) }.getOrNull()
+            addProperty("currentPackageVisible", info != null)
+            addProperty("currentVersionName", info?.versionName)
+            addProperty("currentVersionCode", info?.let(::versionCodeOf))
+            addProperty("installationConfirmed", row.getString("status") == ApkInstallPolicy.INSTALLED)
+            addProperty("success", true)
+        }
+
+    private fun installationId(args: JsonObject) =
+        requireNotNull(args.stringOrNull("installationId")?.takeIf { it.isNotBlank() }) { "缺少 installationId" }
 
     /** app_uninstall：打开系统卸载确认界面（不是静默卸载）。 */
     fun uninstallIntent(context: Context, args: JsonObject): JsonObject = runTool("app_uninstall") {
@@ -354,6 +363,24 @@ internal object McpAppTools {
         "app_open_settings", "app_settings", "open_app_settings" -> openSettings(context, args)
         "app_open_url", "app_url", "open_url" -> openUrl(context, args)
         "apk_install", "app_install", "app_install_apk", "install_apk" -> openApkInstaller(context, args)
+        "apk_install_status" -> runTool(name) {
+            installInfo(context, ApkInstallTracker.status(context, installationId(args)))
+        }
+        "apk_install_cancel" -> runTool(name) {
+            val row = ApkInstallTracker.cancel(context, installationId(args))
+            installInfo(context, row).apply { addProperty("success", row.optBoolean("cancelled")) }
+        }
+        "apk_install_list" -> runTool(name) {
+            val items = JsonArray()
+            ApkInstallTracker.records(context).forEach { items.add(installInfo(context, it)) }
+            JsonObject().apply { addProperty("success", true); add("items", items) }
+        }
+        "apk_install_clear" -> runTool(name) {
+            JsonObject().apply {
+                addProperty("success", true)
+                addProperty("removedCount", ApkInstallTracker.clear(context))
+            }
+        }
         "apk_uninstall", "app_uninstall", "uninstall_app" -> uninstallIntent(context, args)
         else -> null
     }

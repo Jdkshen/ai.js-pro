@@ -1023,54 +1023,57 @@ class _CatalogPageState extends State<CatalogPage> {
     final description = '${name(item)} ${summary(item)} $key'.toLowerCase();
     final ocr = description.contains('ocr');
     final zip = description.contains('zip');
-    final tint = ocr
-        ? const Color(0xff247da8)
+    final colors = Theme.of(context).colorScheme;
+    final (tint, ink) = ocr
+        ? (colors.tertiaryContainer, colors.onTertiaryContainer)
         : zip
-            ? const Color(0xff866fbe)
-            : const Color(0xff008f91);
+            ? (colors.secondaryContainer, colors.onSecondaryContainer)
+            : (colors.primaryContainer, colors.onPrimaryContainer);
+    final coverDecoration = BoxDecoration(
+      gradient: LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: [colors.surfaceContainer, tint],
+      ),
+    );
+    final inset = BoxDecoration(
+      borderRadius: BorderRadius.circular(22),
+      color: colors.surface,
+    );
     final symbol = ocr
         ? Icons.document_scanner_outlined
         : zip
             ? Icons.folder_zip_outlined
             : Icons.extension_outlined;
-    Widget fallback() => Icon(symbol, color: Colors.white, size: 58);
+    Widget fallback({bool insetIcon = false}) => Icon(symbol,
+        color: insetIcon ? colors.primary : ink, size: 58);
     // task-142：清单里的 iconPath（W2 把组件图标转 PNG 落到缓存，给绝对路径）优先
     final iconPath = manifestOf(item)?['iconPath']?.toString() ?? '';
     if (iconPath.isNotEmpty) {
       return Container(
           height: height,
           width: double.infinity,
-          decoration: BoxDecoration(
-              gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [tint.withValues(alpha: .68), tint])),
+          decoration: coverDecoration,
           child: Center(
               child: Container(
                   padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(22),
-                      color: Colors.white.withValues(alpha: .91)),
+                  decoration: inset,
                   child: Image.file(File(iconPath),
                       width: 58,
                       height: 58,
                       fit: BoxFit.contain,
-                      errorBuilder: (_, __, ___) => fallback()))));
+                      errorBuilder: (_, __, ___) => fallback(insetIcon: true)))));
     }
     return Container(
         height: height,
         width: double.infinity,
-        decoration: BoxDecoration(
-            gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [tint.withValues(alpha: .68), tint])),
+        decoration: coverDecoration,
         child: Stack(children: [
           Positioned(
               right: -28,
               top: -24,
               child: Icon(symbol,
-                  size: 148, color: Colors.white.withValues(alpha: .10))),
+                  size: 148, color: ink.withValues(alpha: .10))),
           Positioned(
               left: -12,
               bottom: -20,
@@ -1080,7 +1083,7 @@ class _CatalogPageState extends State<CatalogPage> {
                   decoration: BoxDecoration(
                       shape: BoxShape.circle,
                       border: Border.all(
-                          width: 2, color: Colors.white.withValues(alpha: .18))))),
+                          width: 2, color: ink.withValues(alpha: .18))))),
           Center(
               child: FutureBuilder<String?>(
                   future: installed(item) == true
@@ -1091,14 +1094,12 @@ class _CatalogPageState extends State<CatalogPage> {
                     try {
                       return Container(
                           padding: const EdgeInsets.all(10),
-                          decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(22),
-                              color: Colors.white.withValues(alpha: .91)),
+                          decoration: inset,
                           child: Image.memory(base64Decode(snapshot.data!),
                               width: 58,
                               height: 58,
                               fit: BoxFit.contain,
-                              errorBuilder: (_, __, ___) => fallback()));
+                              errorBuilder: (_, __, ___) => fallback(insetIcon: true)));
                     } catch (_) {
                       return fallback();
                     }
@@ -1391,7 +1392,12 @@ class _CatalogPageState extends State<CatalogPage> {
     ]);
   }
 
-  Widget pluginCard(Map item, double coverHeight) => GlassSurface(
+  Widget pluginCard(Map item, double coverHeight) {
+    final colors = Theme.of(context).colorScheme;
+    final statusColor = !pluginDisabled(item) && installed(item) == true
+        ? AppTheme.successFor(colors.brightness == Brightness.dark)
+        : colors.onSurfaceVariant;
+    return GlassSurface(
       key: ValueKey('plugin-${pluginIdentity(item)}'),
       blur: false,
       padding: EdgeInsets.zero,
@@ -1425,10 +1431,7 @@ class _CatalogPageState extends State<CatalogPage> {
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                   fontSize: 11,
-                                  color: Theme.of(context)
-                                      .textTheme
-                                      .bodySmall
-                                      ?.color)),
+                                  color: colors.onSurfaceVariant)),
                           const Spacer(),
                           // task-142：下载进度（真实桥的 receivedBytes/totalBytes）
                           if (downloading.containsKey(package(item)))
@@ -1497,11 +1500,7 @@ class _CatalogPageState extends State<CatalogPage> {
                                             ? Icons.install_mobile_outlined
                                             : Icons.help_outline,
                                 size: 14,
-                                color: pluginDisabled(item)
-                                    ? Theme.of(context).disabledColor
-                                    : installed(item) == true
-                                        ? Theme.of(context).colorScheme.primary
-                                        : null),
+                                color: statusColor),
                             const SizedBox(width: 4),
                             Expanded(
                                 child: Text(pluginStatus(item),
@@ -1509,11 +1508,7 @@ class _CatalogPageState extends State<CatalogPage> {
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
                                         fontSize: 11,
-                                        color: pluginDisabled(item)
-                                            ? Theme.of(context).disabledColor
-                                            : installed(item) == true
-                                                ? Theme.of(context).colorScheme.primary
-                                                : null))),
+                                        color: statusColor))),
                             if (canRetryPlugin(item))
                               IconButton(
                                   tooltip: '重新安装：${name(item)}',
@@ -1542,6 +1537,7 @@ class _CatalogPageState extends State<CatalogPage> {
                           ])
                         ])))
           ])));
+  }
 
   /// 卡片上的启用开关。状态一律来自桥的持久化结果；未确认时不渲染这个控件。
   Widget pluginToggle(Map item, {bool detail = false}) {
@@ -1595,10 +1591,10 @@ class _CatalogPageState extends State<CatalogPage> {
                 width: 36,
                 height: 36,
                 decoration: BoxDecoration(
-                  color: colors.primary.withValues(alpha: .09),
+                  color: colors.primaryContainer,
                   borderRadius: BorderRadius.circular(11),
                 ),
-                child: Icon(resourceIcon(item), size: 20, color: colors.primary),
+                child: Icon(resourceIcon(item), size: 20, color: colors.onPrimaryContainer),
               ),
               const SizedBox(width: 10),
               Expanded(

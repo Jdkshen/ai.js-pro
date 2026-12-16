@@ -22,6 +22,26 @@ import static org.junit.Assert.*;
  */
 public class Node24SelectorBridgeTest {
 
+    @Test public void globalActionAndActivityUseReadyBackend() throws Exception {
+        FakeBackend backend = new FakeBackend();
+        Node24AutomationBridge bridge = newBridge(backend);
+        try {
+            JSONObject req = new JSONObject().put("action", "performGlobalAction").put("actionId", 5);
+            JSONObject result = bridge.handle(req);
+            assertTrue(result.getBoolean("ok"));
+            assertFalse(result.getBoolean("value"));
+            assertEquals(5, backend.actionId);
+            assertError(bridge.handle(req.put("actionId", 4.25)), "actionId");
+            assertError(bridge.handle(req.put("actionId", "6")), "actionId");
+            assertEquals(5, backend.actionId);
+            assertEquals("test.Activity", bridge.handle(new JSONObject()
+                    .put("action", "currentActivity")).getString("value"));
+            backend.ready = false;
+            assertFalse(bridge.handle(req.put("actionId", 6)).getBoolean("ok"));
+            assertEquals(5, backend.actionId);
+        } finally { bridge.close(); }
+    }
+
     @Test public void selectorIsRequiredAndMustBeAJsonObject() throws Exception {
         FakeBackend backend = new FakeBackend();
         Node24AutomationBridge bridge = newBridge(backend);
@@ -776,6 +796,14 @@ public class Node24SelectorBridgeTest {
         @Override public boolean recents() {
             return false;
         }
+
+        int actionId;
+        @Override public boolean performGlobalAction(int actionId) {
+            this.actionId = actionId;
+            return false;
+        }
+
+        @Override public String currentActivity() { return "test.Activity"; }
 
         @Override public boolean notifications() {
             return false;

@@ -1,0 +1,110 @@
+package app.webpanel;
+
+import android.app.Activity;
+import android.os.Bundle;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.TextView;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URI;
+import java.util.Collections;
+
+public final class WebPanelActivity extends Activity {
+    private WebView web;
+
+    private String read(String name) throws IOException {
+        try (InputStream input = getAssets().open(name)) {
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int n;
+            while ((n = input.read(buffer)) != -1) output.write(buffer, 0, n);
+            return output.toString("UTF-8");
+        }
+    }
+
+    // The origin comes exclusively from the compiled asset, never from an intent.
+    private static int port(URI uri) { return uri.getPort() == -1 ? 443 : uri.getPort(); }
+
+    private static boolean allowed(URI origin, String url) {
+        if (origin == null) return false;
+        try {
+            URI uri = URI.create(url);
+            return "https".equalsIgnoreCase(uri.getScheme()) && uri.getUserInfo() == null
+                    && origin.getHost().equalsIgnoreCase(uri.getHost()) && port(origin) == port(uri);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    private void problem(String text) {
+        TextView message = new TextView(this);
+        message.setText(text);
+        message.setGravity(android.view.Gravity.CENTER);
+        setContentView(message);
+    }
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        try {
+            URI start;
+            try { start = URI.create(read("address.txt")); }
+            catch (FileNotFoundException offline) { start = null; }
+            final URI origin = start;
+            final String local = "https://offline.invalid/";
+            web = new WebView(this);
+            setContentView(web);
+            WebSettings settings = web.getSettings();
+            settings.setAllowFileAccess(false);
+            settings.setAllowContentAccess(false);
+            settings.setAllowFileAccessFromFileURLs(false);
+            settings.setAllowUniversalAccessFromFileURLs(false);
+            settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+            settings.setJavaScriptCanOpenWindowsAutomatically(false);
+            settings.setSupportMultipleWindows(false);
+            settings.setGeolocationEnabled(false);
+            settings.setBlockNetworkLoads(origin == null);
+            settings.setJavaScriptEnabled(true);
+            web.setWebViewClient(new WebViewClient() {
+                @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                    return !allowed(origin, request.getUrl().toString());
+                }
+
+                @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                    if (allowed(origin, request.getUrl().toString())) return null;
+                    return new WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden",
+                            Collections.<String,String>emptyMap(), new ByteArrayInputStream(new byte[0]));
+                }
+
+                @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
+                    if (origin == null && (local.equals(url) || "about:blank".equals(url))) return;
+                    if (!allowed(origin, url)) {
+                        view.stopLoading();
+                        problem("已阻止访问其他来源的页面");
+                    }
+                }
+            });
+            if (origin == null) web.loadDataWithBaseURL(local, read("index.html"), "text/html", "UTF-8", null);
+            else web.loadUrl(origin.toASCIIString());
+        } catch (IOException | IllegalArgumentException error) {
+            problem("无法读取内置网页或地址");
+        }
+    }
+
+    @Override protected void onDestroy() {
+        if (web != null) {
+            if (web.getParent() instanceof android.view.ViewGroup) {
+                ((android.view.ViewGroup) web.getParent()).removeView(web);
+            }
+            web.destroy();
+        }
+        super.onDestroy();
+    }
+}

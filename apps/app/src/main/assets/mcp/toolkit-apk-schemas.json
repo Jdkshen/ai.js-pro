@@ -1368,6 +1368,23 @@
       "overwrite"
     ]
   },
+  "apk_compare_versions": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["beforeWorkspaceId", "afterWorkspaceId"],
+    "properties": {
+      "beforeWorkspaceId": { "type": "string", "description": "自有旧版 APK 的独立快照 ID" },
+      "afterWorkspaceId": { "type": "string", "description": "自有新版 APK 的独立快照 ID" },
+      "area": {
+        "type": "string",
+        "enum": ["all", "permissions", "signature", "entries", "resources", "methods"],
+        "default": "all",
+        "description": "按单个区域的 nextOffset 续读时指定该区域"
+      },
+      "offset": { "type": "integer", "minimum": 0, "default": 0 },
+      "limit": { "type": "integer", "minimum": 1, "maximum": 40, "default": 10 }
+    }
+  },
   "apk_verify": {
     "type": "object",
     "additionalProperties": false,

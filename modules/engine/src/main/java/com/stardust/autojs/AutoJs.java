@@ -52,6 +52,16 @@ public abstract class AutoJs {
     private final UiHandler mUiHandler;
     private final AppUtils mAppUtils;
     private final ActivityInfoProvider mActivityInfoProvider;
+    // The delegate runs in the accessibility service process. Do not share Activities
+    // or initialize another AutoJs instance to report the latest observed class.
+    private static volatile java.lang.ref.WeakReference<ActivityInfoProvider> installedInfo =
+            new java.lang.ref.WeakReference<>(null);
+
+    public static String latestObservedActivity() {
+        ActivityInfoProvider info = installedInfo.get();
+        String name = info == null ? null : info.getLatestActivity();
+        return name == null || name.isEmpty() ? null : name;
+    }
     private final ScriptEngineService mScriptEngineService;
     private final GlobalConsole mGlobalConsole;
 
@@ -183,6 +193,7 @@ public abstract class AutoJs {
 
     private void addAccessibilityServiceDelegates() {
         AccessibilityService.Companion.addDelegate(100, mActivityInfoProvider);
+        installedInfo = new java.lang.ref.WeakReference<>(mActivityInfoProvider);
         AccessibilityService.Companion.addDelegate(200, mNotificationObserver);
         AccessibilityService.Companion.addDelegate(300, mAccessibilityActionRecorder);
     }

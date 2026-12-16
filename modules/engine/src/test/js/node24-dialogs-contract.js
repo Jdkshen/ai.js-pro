@@ -363,6 +363,41 @@ try {
         'multi_choice cancel values follow the cancel event');
     assertDeepEqual(negativeEvents[3], ['dismiss'], 'negative emits dismiss last');
 
+    // Implicit app defaults must be distinguishable from app-only requests in a hosted slot.
+    const manual = await dialogs.showDialog({ title: 'manual', autoDismiss: false,
+        positive: 'count', negative: 'end' });
+    request = lastDialogRequest();
+    assertEqual(request.windowType, undefined, 'automatic dialog mode leaves room for a hosted overlay');
+    const manualEvents = [];
+    manual.on('positive', () => manualEvents.push('positive'))
+        .on('negative', d => { manualEvents.push('negative'); d.dismiss(); })
+        .on('action', name => manualEvents.push('action:' + name))
+        .on('dismiss', () => manualEvents.push('dismiss'));
+    for (const type of ['positive', 'positive', 'negative']) {
+        state.facadeEvents.push({ token: request.token, type, payload: { keepOpen: true } });
+    }
+    await waitFor(() => manualEvents.length >= 6, 1000);
+    assertDeepEqual(manualEvents, ['positive', 'action:positive', 'positive', 'action:positive',
+        'negative', 'action:negative'], 'manual actions do not synthesize dismiss or cancel');
+    assert(state.controls.some(c => c.token === request.token && c.op === 'dismiss'),
+        'manual negative can still dismiss its own dialog');
+    state.facadeEvents.push({token: request.token, type: 'dismiss', payload: {}});
+    await waitFor(() => manualEvents.length === 7, 1000);
+    assertEqual(manualEvents[6], 'dismiss', 'manual close delivered once');
+    assertEqual(manual.isShowing(), false, 'manual handle closed after actual dismiss');
+
+    for (const [field, kind] of [['singleChoice','single_choice'], ['multiChoice','multi_choice']]) {
+        const choice = await dialogs.showDialog({title: field, items: ['one', 'two'],
+            [field]: true, type: 'app'});
+        request = lastDialogRequest();
+        assertEqual(request.windowType, 'app', 'explicit app is preserved');
+        assertEqual(request.dialogType, kind, 'choice shorthand is mapped');
+        state.facadeEvents.push({token: request.token, type:'dismiss', payload:{}});
+        await waitFor(() => !choice.isShowing(), 1000);
+    }
+    await assertRejects(dialogs.showDialog({items: ['x'], singleChoice:true, multiChoice:true}),
+        /cannot both/, 'ambiguous choice shorthand');
+
     // ---- input builder ----
     const inputDialog = await dialogs.showDialog({ title: 'input', inputPrefill: 'x' });
     request = lastDialogRequest();

@@ -3,9 +3,10 @@ package com.stardust.autojs.runtime.api;
 import android.content.Context;
 import android.util.Log;
 
-import com.stardust.autojs.core.image.ImageWrapper;
+import com.stardust.autojs.components.OnDemandAssets;
 
 import java.io.File;
+import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -74,21 +75,42 @@ public final class Yolo implements AutoCloseable {
         return register(new OpenCvYoloDetector(this, mContext, prepareAssetModel(modelAsset), inputWidth, inputHeight, threads));
     }
 
+    /** Only these two historic example URIs may fall back to an online component. */
+    public static boolean isSampleModelAsset(String name) {
+        return "sample/QuickJS 引擎/YOLO目标检测/DNN/models/yolo26_160.onnx".equals(name)
+                || "sample/QuickJS 新引擎/YOLO目标检测/DNN/models/yolo26_160.onnx".equals(name);
+    }
+
     private String prepareAssetModel(String modelAsset) {
         if (modelAsset == null || modelAsset.trim().isEmpty()) {
             throw new IllegalArgumentException("YOLO ONNX 模型资源路径为空");
         }
         try {
+            return prepareModel(modelAsset);
+        } catch (IOException error) {
+            throw new IllegalStateException("准备 YOLO ONNX 模型失败：" + error.getMessage(), error);
+        }
+    }
+
+    private String prepareModel(String modelAsset) throws IOException {
+        // An APK may still provide its own copy. Only a missing asset triggers provisioning,
+        // never a cache write failure, invalid ONNX file or user-supplied filesystem path.
+        InputStream asset;
+        try {
+            asset = mContext.getAssets().open(modelAsset);
+        } catch (FileNotFoundException missing) {
+            if (!isSampleModelAsset(modelAsset)) throw missing;
+            return OnDemandAssets.require(mContext, "yolo-sample").getAbsolutePath();
+        }
+        try (InputStream input = asset) {
             File modelDirectory = new File(mContext.getCacheDir(), "aijspro-yolo-models");
             if (!modelDirectory.isDirectory() && !modelDirectory.mkdirs()) {
                 throw new IOException("无法创建 YOLO 模型缓存目录");
             }
             File model = new File(modelDirectory,
                     Integer.toHexString(modelAsset.hashCode()) + "-" + new File(modelAsset).getName());
-            copyAsset(modelAsset, model);
+            copyAsset(input, model);
             return model.getAbsolutePath();
-        } catch (IOException error) {
-            throw new IllegalStateException("准备 YOLO ONNX 模型失败：" + error.getMessage(), error);
         }
     }
 
@@ -121,9 +143,8 @@ public final class Yolo implements AutoCloseable {
         return file;
     }
 
-    private void copyAsset(String assetPath, File target) throws IOException {
-        try (InputStream input = mContext.getAssets().open(assetPath);
-             FileOutputStream output = new FileOutputStream(target)) {
+    private static void copyAsset(InputStream input, File target) throws IOException {
+        try (FileOutputStream output = new FileOutputStream(target)) {
             byte[] buffer = new byte[128 * 1024];
             int count;
             while ((count = input.read(buffer)) != -1) {

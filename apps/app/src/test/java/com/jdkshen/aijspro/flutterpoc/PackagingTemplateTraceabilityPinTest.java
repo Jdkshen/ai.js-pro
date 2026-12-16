@@ -21,9 +21,10 @@ public class PackagingTemplateTraceabilityPinTest {
     @Test
     public void templateHashAndBytesAreRecorded() throws Exception {
         String source = read("src/flutterpoc/java/com/jdkshen/aijspro/flutterpoc/PocPackaging.java");
-        assertTrue("必须对实际选中的模板文件算 SHA-256", source.contains("templateSha256 = sha256(measuredTemplate)"));
-        assertTrue("必须把模板字节数与 SHA-256 记进作业", source.contains("job.templateMetrics(templateBytes, templateSha256)"));
-        assertTrue("文件组件形态走 measuredTemplate 回退（cachedTemplateFile 不落盘）", source.contains("measuredTemplate = templateFile"));
+        assertTrue("指纹必须来自本次选中的模板", source.contains("ApkBuilderPluginHelper.openTemplateSelection(context)"));
+        assertTrue("记录选中模板的大小和 SHA-256", source.contains("job.templateMetrics(selection.info.sizeBytes, selection.info.sha256)"));
+        assertTrue("打包流须来自同一次选择", source.contains("new ApkBuilder(selection.input,"));
+        assertTrue("模板状态须来自同一次选择", source.contains("templateStatus = selection.status;"));
         assertTrue("选择/回退原因必须来自 TemplateStatus.detail", source.contains("job.templateDetail(templateStatus.detail)"));
     }
 

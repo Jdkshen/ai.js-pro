@@ -3,12 +3,15 @@ package org.autojs.source.engine.android;
 
 import android.content.*;
 import android.os.*;
+import com.stardust.autojs.engine.node24.NodeHostedCommands;
+import com.stardust.autojs.engine.node24.NodeHostedSurface;
 import java.io.IOException;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONObject;
 
 /** Same-UID Binder/Messenger client; execute only on a worker thread. */
-public final class Node24Client implements AutoCloseable {
+public final class Node24Client implements AutoCloseable, NodeHostedCommands.Channel {
     /**
      * task-168：evaluate 阻塞等待 RESULT 期间，逐行接收 :node24 捕获的 stdout/stderr。
      * index 是该行在最终 {@code logs} 数组中的下标；实现方应只显示一次。
@@ -17,6 +20,7 @@ public final class Node24Client implements AutoCloseable {
     private final Context context;
     private final Class<?> serviceClass;
     private final ConcurrentHashMap<String,Pending> active=new ConcurrentHashMap<>();
+    private final AtomicReference<HostedReply> outstanding=new AtomicReference<>();
     // forceStop may arrive before evaluate registers its Pending or binds the service.
     private final ConcurrentHashMap<String,Boolean> cancelledIds=new ConcurrentHashMap<>();
     private final CountDownLatch connected=new CountDownLatch(1);
@@ -25,8 +29,9 @@ public final class Node24Client implements AutoCloseable {
     private static final class Pending {
         final CountDownLatch done=new CountDownLatch(1);volatile JSONObject result;
         boolean sent;volatile boolean cancelled;
+        final String ticket;
         final LiveLogState logs;
-        Pending(LogListener listener){logs=new LiveLogState(listener);}
+        Pending(LogListener listener,String ticket){logs=new LiveLogState(listener);this.ticket=ticket;}
     }
     /**
      * 单次 job 的实时日志窗口：按 seq 去重/保序，RESULT 之前先 close。
@@ -59,6 +64,22 @@ public final class Node24Client implements AutoCloseable {
     }
     private final Messenger replies=new Messenger(new Handler(Looper.getMainLooper()) {
         @Override public void handleMessage(Message message) {
+            if(message.what==Node24Service.HOST_READY || message.what==Node24Service.HOST_REPLY) {
+                if(message.sendingUid!=android.os.Process.myUid())return;
+                Bundle data=message.getData();
+                String id=data.getString("id","");
+                String ticket=data.getString(NodeHostedCommands.TICKET,"");
+                Pending pending=active.get(id);
+                if(pending==null || pending.cancelled || !ticket.equals(pending.ticket))return;
+                if(message.what==Node24Service.HOST_READY) {
+                    NodeHostedCommands.ready(ticket,id,Node24Client.this);
+                } else {
+                    HostedReply waiting=outstanding.get();
+                    if(waiting!=null && waiting.id.equals(id) && waiting.nonce.equals(data.getString("nonce")))
+                        waiting.complete(data.getString("payload"));
+                }
+                return;
+            }
             if(message.what==Node24Service.LOG) {
                 try {
                     Bundle data=message.getData();
@@ -96,6 +117,7 @@ public final class Node24Client implements AutoCloseable {
     }
     private void fail(String reason){
         failure=reason;connected.countDown();
+        abortHosted(null);
         for(Pending pending:active.values()){pending.logs.close();pending.done.countDown();}
     }
     private synchronized void bind() throws IOException {
@@ -116,7 +138,7 @@ public final class Node24Client implements AutoCloseable {
      */
     public JSONObject evaluate(JSONObject request,LogListener listener) throws Exception {
         if(Looper.myLooper()==Looper.getMainLooper())throw new IllegalStateException("Evaluate Node on a worker thread");
-        String id=request.getString("id");Pending pending=new Pending(listener);
+        String id=request.getString("id");Pending pending=new Pending(listener,request.optString(NodeHostedCommands.TICKET,null));
         if(active.putIfAbsent(id,pending)!=null)throw new IOException("Duplicate Node execution id");
         java.io.File sourceFile=null;
         try {
@@ -172,6 +194,7 @@ public final class Node24Client implements AutoCloseable {
             // 超时/中断/断连路径也要关窗口：返回前完成正在执行的回调，之后到达的 LOG 不再显示。
             pending.logs.close();
             active.remove(id,pending);cancelledIds.remove(id);
+            if(pending.ticket!=null)abortHosted(id);
         }
     }
     private boolean isCancelled(String id,Pending pending) {
@@ -188,10 +211,66 @@ public final class Node24Client implements AutoCloseable {
         if(pending==null)return true;
         synchronized(pending) {
             pending.cancelled=true;
+            if(pending.ticket!=null)abortHosted(id);
             if(!pending.sent)return true;
             Messenger target=remote;if(target==null)return true;
             try {Message message=Message.obtain(null,Node24Service.CANCEL);Bundle data=new Bundle();data.putString("id",id);message.setData(data);target.send(message);return true;}
             catch(RemoteException error){fail(error.toString());return false;}
+        }
+    }
+    // A slot runs one job. Each command has an independent nonce to ignore late replies.
+    private static final class HostedReply {
+        final String id, nonce=java.util.UUID.randomUUID().toString();
+        final CountDownLatch done=new CountDownLatch(1);
+        volatile String result;
+        HostedReply(String id){this.id=id;}
+        synchronized void complete(String value){
+            if(done.getCount()==0)return;
+            result=value;
+            done.countDown();
+        }
+    }
+    private void abortHosted(String id){
+        HostedReply waiting=outstanding.get();
+        if(waiting!=null && (id==null || waiting.id.equals(id)))
+            waiting.complete(NodeHostedCommands.error("VIEWHOST_NODE_ENDED","Node 托管通道已关闭",true));
+    }
+    @Override public String hostedCommand(String id,String ticket,String json,long timeoutMs) throws Exception {
+        long deadline=SystemClock.elapsedRealtime()+timeoutMs;
+        Pending pending=active.get(id);
+        if(pending==null || !ticket.equals(pending.ticket))return NodeHostedCommands.ended();
+        HostedReply waiting=new HostedReply(id);
+        if(!outstanding.compareAndSet(null,waiting))
+            return NodeHostedCommands.error("VIEWHOST_BUSY","已有 Node 托管命令执行中",false);
+        try {
+            Message message=Message.obtain(null,Node24Service.HOST_COMMAND);
+            Bundle data=new Bundle();
+            data.putString("id",id);
+            data.putString(NodeHostedCommands.TICKET,ticket);
+            data.putString("nonce",waiting.nonce);
+            data.putString("payload",json);
+            data.putLong("deadline",deadline);
+            if (Build.VERSION.SDK_INT >= 30 && "host".equals(new JSONObject(json).optString("action"))) {
+                // Never accept a token from script JSON. The receiving SurfaceView
+                // belongs to this ticket in :script and is already attached.
+                try {
+                    NodeHostedSurface.fillRequest(ticket, data);
+                } catch (IllegalStateException closedTab) {
+                    return NodeHostedCommands.error("VIEWHOST_SURFACE_MISSING","托管窗口尚未就绪",false);
+                }
+            }
+            message.setData(data);
+            message.replyTo=replies;
+            synchronized(pending) {
+                if(!isAlive() || !pending.sent || pending.cancelled || pending.done.getCount()==0
+                        || active.get(id)!=pending)return NodeHostedCommands.ended();
+                remote.send(message);
+            }
+            if(!waiting.done.await(Math.max(0,deadline-SystemClock.elapsedRealtime()),TimeUnit.MILLISECONDS))
+                return NodeHostedCommands.timeout(true);
+            return waiting.result;
+        } finally {
+            outstanding.compareAndSet(waiting,null);
         }
     }
     /**

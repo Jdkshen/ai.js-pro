@@ -35,10 +35,20 @@ context.URLSearchParams = URLSearchParams; context.location = {search: '?theme=l
 context.document = {documentElement: element}; context.matchMedia = () => ({matches: false, addEventListener() {}});
 vm.runInContext(fs.readFileSync(path.join(root, 'api-reference-theme.js'), 'utf8'), context);
 const lum = hex => {const c = hex.slice(1).match(/../g).map(x => parseInt(x, 16) / 255).map(x => x <= .04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4); return c[0] * .2126 + c[1] * .7152 + c[2] * .0722;};
-for (const theme of ['light', 'dark']) for (const accent of ['#ffffff', '#000000', '#009688', '#ffff00', '#6a1b9a']) {
-    context.AIJS_DOCS_SET_APPEARANCE({theme, accent});
-    assert.equal(element.dataset.theme, theme); const a = lum(style['--accent']), b = lum(theme === 'dark' ? '#242a2d' : '#f0f4f4');
-    assert.ok((Math.max(a, b) + .05) / (Math.min(a, b) + .05) >= 4.5, theme + accent); checks++;
+const css = fs.readFileSync(path.join(root, 'api-reference.css'), 'utf8');
+const palette = {};
+for (const theme of ['light', 'dark']) {
+    const declarations = css.match(new RegExp('color-scheme:' + theme + ';([^}]+)'))[1];
+    const roles = palette[theme] = Object.fromEntries(declarations.split(';').map(pair => pair.split(':')));
+    for (const accent of [roles['--accent'], '#ffffff', '#000000', '#009688', '#ffff00', '#6a1b9a']) {
+        context.AIJS_DOCS_SET_APPEARANCE({theme, accent});
+        assert.equal(element.dataset.theme, theme);
+        if (accent === roles['--accent']) assert.equal(style['--accent'], accent);
+        for (const bg of ['--bg', '--surface', '--code', '--tint']) {
+            const a = lum(style['--accent']), b = lum(roles[bg]);
+            assert.ok((Math.max(a, b) + .05) / (Math.min(a, b) + .05) >= 4.5, theme + accent + bg); checks++;
+        }
+    }
 }
 context.AIJS_DOCS_NATIVE = true; context.URL = URL;
 context.location.href = 'file:///android_asset/docs/api-reference.html?theme=dark';
@@ -55,10 +65,9 @@ assert.equal(context.history.state.query, 'files.read'); checks++;
 assert.equal(historyWrites, 1); checks++;
 context.AIJS_DOCS_SET_APPEARANCE({theme: 'light', accent: '#009688'});
 assert.equal(historyWrites, 1); checks++;
-const css = fs.readFileSync(path.join(root, 'api-reference.css'), 'utf8');
 for (const [theme, colors] of [['light', css.match(/:root\{--syntax-comment:([^}]+)\}/)[1]], ['dark', css.match(/:root\[data-theme=dark\]\{--syntax-comment:([^}]+)\}/)[1]]]) {
     for (const color of colors.match(/#[0-9a-f]{6}/g)) {
-        const a = lum(color), b = lum(theme === 'dark' ? '#171c1e' : '#f0f4f4');
+        const a = lum(color), b = lum(palette[theme]['--code']);
         assert.ok((Math.max(a, b) + .05) / (Math.min(a, b) + .05) >= 4.5, 'token contrast ' + theme + color); checks++;
     }
 }

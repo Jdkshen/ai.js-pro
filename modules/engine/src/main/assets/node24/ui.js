@@ -3094,7 +3094,7 @@
             else if (layoutOrView && layoutOrView.__layoutName) { name = layoutOrView.__layoutName; }
             return uiWrapHandle(uiRequestView('setContentView', {name: name}));
         }
-        function uiInflate(layoutName, parent, attachToParent) {
+        function uiInflate(layoutName, parent, attachToParent, explicitContext) {
             if (typeof layoutName === 'string' && layoutName.trim().charAt(0) === '<') {
                 if (typeof globalThis.__ajsEnableJavaCallbacks !== 'function') {
                     throw new Error('XML 字符串 inflate 需要原生 Node Java 桥');
@@ -3102,7 +3102,9 @@
                 globalThis.__ajsEnableJavaCallbacks();
                 hostCall({op: 'ping'}); // seed application Context for offscreen inflation
                 const expanded = prepareWidgetXml(layoutName);
-                const view = javaSession().inflateXml(expanded.xml, parent || null, !!attachToParent);
+                const view = explicitContext
+                    ? javaSession().inflateXml(explicitContext, expanded.xml, parent || null, !!attachToParent)
+                    : javaSession().inflateXml(expanded.xml, parent || null, !!attachToParent);
                 attachCustomWidgets(expanded.records, mainViews, view);
                 return view;
             }
@@ -3292,16 +3294,53 @@
         globalThis.__ajsBindJavaView = realViewBinding;
         globalThis.__ajsJavaViewMember = realViewMember;
 
-        const ui = {
-            afterFirstFrame: afterFirstFrame,
-            imageLoader: {loadImageInto: function (view, address) {
-                if (!realUiMode) return Promise.reject(new Error('imageLoader 需要原生 Java UI'));
-                if (!realImageLoader) {
-                    realImageLoader = javaSession().getImageLoader();
-                    globalThis.$autojs.java.setThreadMode(realImageLoader, 'io');
+        function getImageLoader() {
+            if (!realUiMode || uiClosed) throw new Error('imageLoader 需要运行中的原生 Java UI');
+            if (!realImageLoader) realImageLoader = javaSession().getImageLoader();
+            return realImageLoader;
+        }
+
+        async function imageRequest(method, view, address) {
+            const loader = getImageLoader();
+            const args = [];
+            if (method.startsWith('load')) {
+                if (view == null || address == null || !String(address).trim()) {
+                    throw new TypeError('imageLoader 需要 View 和图片地址');
                 }
-                return realImageLoader.loadImageInto(view, String(address));
-            }},
+                let source = String(address);
+                if (!/^(?:[a-z][a-z0-9+.-]*:|\/)/i.test(source)) {
+                    const path = require('node:path');
+                    const base = globalThis.__ajsScriptFile ? path.dirname(globalThis.__ajsScriptFile) : projectDir;
+                    source = path.resolve(base || process.cwd(), source);
+                }
+                args.push(view, source);
+            }
+            // Dispatch individual loads, not the entire loader. cancel(view) must
+            // remain callable while all IO workers are waiting for a response.
+            return loader[method].invoke(loader, args, 'io');
+        }
+
+        const ui = {
+            MATCH_PARENT: -1,
+            WRAP_CONTENT: -2,
+            defaultThemeContext() {
+                hostCall({op: 'ping'});
+                return javaSession().defaultThemeContext();
+            },
+            inflateXml(ctx, xml, parent, attachToParent) {
+                if (typeof ctx === 'string') return uiInflate(ctx, xml, parent);
+                return uiInflate(xml, parent, attachToParent, ctx);
+            },
+            afterFirstFrame: afterFirstFrame,
+            imageLoader: {
+                loadImageDrawable(view, address) { return imageRequest('loadImageDrawable', view, address); },
+                loadImageBitmap(view, address) { return imageRequest('loadImageBitmap', view, address); },
+                loadImageInto(view, address) { return imageRequest('loadImageInto', view, address); },
+                loadImageIntoBackground(view, address) { return imageRequest('loadImageIntoBackground', view, address); },
+                cancel(view) { return getImageLoader().cancel(view); },
+                clearMemoryCache() { return imageRequest('clearMemoryCache'); },
+                clearDiskCache() { return imageRequest('clearDiskCache'); }
+            },
             Activity: Activity,
             Widget: Widget,
             run: uiRun,

@@ -88,6 +88,14 @@ public final class RemoteAutomationBridge {
 
         boolean notifications();
 
+        default boolean performGlobalAction(int actionId) {
+            throw new UnsupportedOperationException("Global actions are unavailable on this backend");
+        }
+
+        default String currentActivity() {
+            throw new UnsupportedOperationException("Activity observations are unavailable on this backend");
+        }
+
         /** 保存 PNG 到 targetPath；成功返回实际路径，失败返回空串。 */
         String screenshot(String targetPath);
 

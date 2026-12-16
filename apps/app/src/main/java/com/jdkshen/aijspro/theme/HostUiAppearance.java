@@ -4,10 +4,12 @@ import android.graphics.drawable.ColorDrawable;
 import android.view.View;
 import android.view.Window;
 
+import com.aijs.editor.theme.WorkspaceColors;
+
 /** Surfaces shared by the launcher, Flutter window and bundled documentation. */
 public final class HostUiAppearance {
-    public static final int DARK_SURFACE = 0xFF1C2022;
-    public static final int LIGHT_SURFACE = 0xFFF7F7F8;
+    public static final int DARK_SURFACE = WorkspaceColors.DARK_CANVAS;
+    public static final int LIGHT_SURFACE = WorkspaceColors.LIGHT_CANVAS;
 
     public static int surface(boolean dark) { return dark ? DARK_SURFACE : LIGHT_SURFACE; }
 

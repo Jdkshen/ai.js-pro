@@ -138,11 +138,13 @@ class LocalBridge {
         // task-154：组件安装要解压+逐文件 sha256，带 template.apk 的 apkbuilder 组件 78MB 可能超 20s。
         method == 'componentsFileInstall' ||
         method == 'componentsFileDeactivate';
-    final reply = await channel
-        .send(jsonEncode({'method': method, 'args': arguments ?? {}}))
-        .timeout(
-          slow ? const Duration(minutes: 5) : const Duration(seconds: 20),
-        );
+    final pending = channel.send(jsonEncode({'method': method, 'args': arguments ?? {}}));
+    // System pickers and guest transfers can stay open for minutes. A timeout here
+    // would leave a write in progress while allowing the user to submit it twice.
+    final vm = method == 'androidGuestVmControl' || method == 'androidVmosControl';
+    final reply = method == 'androidVmDocument'
+        ? await pending
+        : await pending.timeout(slow || vm ? const Duration(minutes: 5) : const Duration(seconds: 20));
     if (reply == null) throw StateError('Android 功能接口尚未连接');
     return jsonDecode(reply) as Map<String, dynamic>;
   }

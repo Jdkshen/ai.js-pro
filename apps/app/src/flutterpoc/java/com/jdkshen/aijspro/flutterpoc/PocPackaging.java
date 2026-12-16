@@ -18,10 +18,11 @@ import com.jdkshen.aijspro.autojs.build.sign.SigningKey;
 import com.jdkshen.aijspro.autojs.build.sign.SigningOptions;
 import com.jdkshen.aijspro.build.ApkBuilderPluginHelper;
 import com.jdkshen.aijspro.external.fileprovider.AppFileProvider;
+import com.jdkshen.aijspro.mcp.ApkInstallTracker;
 import com.stardust.autojs.project.ProjectConfig;
 import com.stardust.autojs.script.JavaScriptFileSource;
 import com.stardust.autojs.script.JavaScriptSource;
-import com.stardust.util.IntentUtil;
+import com.stardust.pio.PFiles;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -102,7 +103,12 @@ final class PocPackaging {
                 return save(activity, args);
             case "projectBuild":
                 return build(activity, args.getString("path"), args.optString("revision", ""),
-                        args.optBoolean("compileSource", false));
+                        args.optBoolean("compileSource", false), args.optString("releaseStage", "trial"),
+                        args.has("web") ? args.getJSONObject("web") : null);
+            case "projectBuildList":
+                return listArtifacts(activity, projectDir(activity, args.getString("path")));
+            case "projectBuildUpdate":
+                return updateArtifact(activity, projectDir(activity, args.getString("path")), args);
             case "projectBuildStatus":
                 return status(activity, args.getString("path"), args.optString("id", ""));
             case "projectSigningList":
@@ -115,6 +121,14 @@ final class PocPackaging {
                 return prepareSingleFile(activity, args.getString("path"));
             case "projectBuildInstall":
                 return installArtifact(activity, args.getString("id"));
+            case "projectBuildCancelInstall": {
+                Job job = readJob(activity, projectDir(activity, args.getString("path")), args.getString("id"));
+                String installationId = args.getString("installationId");
+                if (job == null || !matchesInstall(job, ApkInstallTracker.status(activity, installationId))) {
+                    throw new IOException("该安装请求不属于此构建");
+                }
+                return ApkInstallTracker.cancel(activity, installationId);
+            }
             case "projectBuildShare":
                 return shareArtifact(activity, args.getString("id"));
             case "nativePackagingRequest":
@@ -390,13 +404,20 @@ final class PocPackaging {
     // ------------------------------------------------------------ 打包任务
 
     private static Object build(Activity activity, String rawPath, String revision,
-                                boolean compileSource) throws Exception {
+                                boolean compileSource, String releaseStage, JSONObject web) throws Exception {
+        if (!"trial".equals(releaseStage) && !"final".equals(releaseStage)) {
+            throw new IOException("请选择试包或正式包");
+        }
         File directory = projectDir(activity, rawPath);
         File configFile = new File(directory, ProjectConfig.CONFIG_FILE_NAME);
-        NativeApkCompiler.Route nativeRoute = nativeRoute(directory, configFile);
+        NativeApkCompiler.Route nativeRoute = web == null ? nativeRoute(directory, configFile)
+                : NativeApkCompiler.Route.ANDROID_JAVA;
         JSONObject config = null;
         String currentRevision;
-        if (nativeRoute != null) {
+        if (web != null) {
+            currentRevision = "";
+            config = web;
+        } else if (nativeRoute != null) {
             currentRevision = nativeRevision(directory, nativeRoute);
         } else {
             if (!configFile.isFile()) throw new IOException("脚本项目缺少 project.json，请先打开项目配置");
@@ -409,7 +430,8 @@ final class PocPackaging {
         }
         String id = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
         Job job = new Job(id, directory.getPath());
-        job.projectKind = nativeRoute == null ? "script" : "android";
+        job.releaseStage = releaseStage;
+        job.projectKind = web != null ? "web" : nativeRoute == null ? "script" : "android";
         synchronized (ACTIVE) {
             if (!ACTIVE.compareAndSet(null, id)) {
                 throw new IOException("已有构建任务在运行，请等待完成");
@@ -431,41 +453,20 @@ final class PocPackaging {
         try {
             job.stage("starting");
             job.event("开始构建：" + directory.getName());
+            if ("web".equals(job.projectKind)) {
+                File project = new File(temporary, "web");
+                try (InputStream template = context.getAssets().open("web-panel/WebPanelActivity.java.txt")) {
+                    WebPanelProject.prepare(directory, project, template, config.getString("packageName"),
+                            config.getString("name"), config.getInt("versionCode"),
+                            config.optString("file", ""), config.optString("url", ""));
+                }
+                job.event("已生成独立网页工程，使用系统 WebView");
+                runNativeBuild(context, job, project, new File(temporary, "compile"), nativeRoute);
+                return;
+            }
             if (nativeRoute != null) {
                 runNativeBuild(context, job, directory, temporary, nativeRoute);
                 return;
-            }
-            ApkBuilderPluginHelper.TemplateStatus templateStatus =
-                    ApkBuilderPluginHelper.templateStatus(context);
-            File templateFile = ApkBuilderPluginHelper.cachedTemplateFile(context);
-            // 文件组件形态是「原地读模板」（不复制到缓存）：cachedTemplateFile 可能不存在，
-            // 这时按 TemplateStatus.source 的绝对路径量实际选中的模板，报告里才能给出 SHA-256/字节数。
-            File measuredTemplate = templateFile != null && templateFile.isFile() ? templateFile : null;
-            if (measuredTemplate == null) {
-                String sourceHint = templateStatus.source == null ? "" : templateStatus.source.trim();
-                if (!sourceHint.isEmpty() && sourceHint.startsWith("/")) {
-                    File sourceTemplate = new File(sourceHint);
-                    if (sourceTemplate.isFile()) measuredTemplate = sourceTemplate;
-                }
-            }
-            long templateBytes = measuredTemplate == null ? -1L : measuredTemplate.length();
-            // 报告可追溯性（模板选择）：把实际选中模板的字节数与 SHA-256 一起记进作业报告；
-            // 选择/回退原因来自 ApkBuilderPluginHelper.TemplateStatus.detail，不能只留日志。
-            String templateSha256 = "";
-            if (measuredTemplate != null) {
-                try { templateSha256 = sha256(measuredTemplate); } catch (Throwable ignored) { }
-            }
-            Log.i(TAG, "C-PKG: template available=" + templateStatus.available
-                    + " source=" + templateStatus.source
-                    + " detail=" + templateStatus.detail
-                    + " size=" + templateBytes);
-            // task-115：把来源记进作业状态（同一份真值，不另起一套）
-            job.templateSource(templateStatus.source);
-            job.templateDetail(templateStatus.detail);
-            job.templateMetrics(templateBytes, templateSha256);
-            if (!templateStatus.available) {
-                throw new IOException("打包模板未就绪：" + templateStatus.detail
-                        + "（请在组件页下载打包组件，或检查手动覆盖模板）");
             }
             ProjectConfig projectConfig = ProjectConfig.fromJson(config.toString());
             if (projectConfig == null) {
@@ -510,56 +511,64 @@ final class PocPackaging {
             File outputDir = outputDirectory();
             String appName = config.optString("name", directory.getName());
             String versionName = config.optString("versionName", "1.0.0");
-            File outApk = outputFile(outputDir, appName, versionName);
+            File outApk = outputFile(outputDir, appName, versionName, job.id);
             candidate = new File(outputDir, "." + job.id + ".apk");
             if (!temporary.isDirectory() && !temporary.mkdirs()) {
                 throw new IOException("无法创建临时目录");
             }
             job.event("输出：" + outApk.getPath());
-            Log.i(TAG, "C-PKG: output=" + outApk.getAbsolutePath()
-                    + " templateSize=" + templateBytes
-                    + " project=" + directory.getPath());
-            ApkBuilder builder = new ApkBuilder(
-                    ApkBuilderPluginHelper.openTemplateApk(context), candidate, temporary.getPath());
-            // task-106：resources.arsc 包名重写（与清单包名一致）。
-            builder.setArscPackageName(config.optString("packageName", ""));
-            Log.i(TAG, "C-PKG: arsc package=" + config.optString("packageName", ""));
-            builder.setProgressCallback(new ApkBuilder.ProgressCallback() {
-                @Override
-                public void onPrepare(ApkBuilder ignored) {
-                    job.stage("prepare");
-                    job.event("准备打包工作区");
-                }
+            job.event("检查打包模板，首次使用时自动下载");
+            ApkBuilder builder;
+            // Fingerprint and consume the very same selection. Do not let a stale cache
+            // describe a different template, or download a component for native projects.
+            try (ApkBuilderPluginHelper.TemplateSelection selection =
+                         ApkBuilderPluginHelper.openTemplateSelection(context)) {
+                ApkBuilderPluginHelper.TemplateStatus templateStatus = selection.status;
+                job.templateSource(templateStatus.source);
+                job.templateDetail(templateStatus.detail);
+                job.templateMetrics(selection.info.sizeBytes, selection.info.sha256);
+                job.event(templateStatus.detail);
+                Log.i(TAG, "C-PKG: output=" + outApk.getAbsolutePath()
+                        + " template=" + templateStatus.source + " templateSize=" + selection.info.sizeBytes
+                        + " project=" + directory.getPath());
+                builder = new ApkBuilder(selection.input, candidate, temporary.getPath());
+                // task-106：resources.arsc 包名重写（与清单包名一致）。
+                builder.setArscPackageName(config.optString("packageName", ""));
+                Log.i(TAG, "C-PKG: arsc package=" + config.optString("packageName", ""));
+                builder.setProgressCallback(new ApkBuilder.ProgressCallback() {
+                    @Override
+                    public void onPrepare(ApkBuilder ignored) {
+                        job.stage("prepare");
+                        job.event("准备打包工作区");
+                    }
 
-                @Override
-                public void onBuild(ApkBuilder ignored) {
-                    job.stage(compileSource ? "check" : "package");
-                    job.event(compileSource ? "检查项目与入口" : "生成 APK");
-                }
+                    @Override
+                    public void onBuild(ApkBuilder ignored) {
+                        job.stage(compileSource ? "check" : "package");
+                        job.event(compileSource ? "检查项目与入口" : "生成 APK");
+                    }
 
-                @Override
-                public void onCompile(ApkBuilder ignored, String engine) {
-                    boolean node = "nodejs".equals(engine);
-                    job.stage(node ? "check" : "compile");
-                    job.event((node ? "校验 " : "编译 ") + engine + " 项目入口");
-                }
+                    @Override
+                    public void onCompile(ApkBuilder ignored, String engine) {
+                        boolean node = "nodejs".equals(engine);
+                        job.stage(node ? "check" : "compile");
+                        job.event((node ? "校验 " : "编译 ") + engine + " 项目入口");
+                    }
 
-                @Override
-                public void onSign(ApkBuilder ignored) {
-                    job.stage("sign");
-                    job.event("签名 APK");
-                }
+                    @Override
+                    public void onSign(ApkBuilder ignored) {
+                        job.stage("sign");
+                        job.event("签名 APK");
+                    }
 
-                @Override
-                public void onClean(ApkBuilder ignored) {
-                    job.stage("clean");
-                    job.event("清理工作区");
-                }
-            });
-            builder.prepare();
-            // task-108：瘦身模板（无 lib/）从宿主 APK 补 lib/arm64-v8a；旧全量模板自动跳过。
-            int templateLibsAdded = ApkBuilder.ensureTemplateLibs(context, temporary);
-            Log.i(TAG, "C-PKG: template libs added=" + templateLibsAdded);
+                    @Override
+                    public void onClean(ApkBuilder ignored) {
+                        job.stage("clean");
+                        job.event("清理工作区");
+                    }
+                });
+                builder.prepare();
+            }
             builder.withConfig(appConfig).build();
             job.stage("zip");
             job.event("压缩 APK");
@@ -600,8 +609,8 @@ final class PocPackaging {
             Log.i(TAG, "C-PKG: progress stage=error");
             job.event("构建失败：" + BuildFailureLog.describe(error));
         } finally {
-            ACTIVE.compareAndSet(job.id, null);
             job.persist(context);
+            ACTIVE.compareAndSet(job.id, null);
             if (candidate != null && candidate.isFile()) candidate.delete();
             deleteTree(temporary);
         }
@@ -619,7 +628,7 @@ final class PocPackaging {
             android.content.pm.PackageInfo info = verifiedPackage(context, candidate, "");
             String version = info.versionName == null || info.versionName.isEmpty()
                     ? Integer.toString(info.versionCode) : info.versionName;
-            File output = outputFile(outputDir, info.packageName, version);
+            File output = outputFile(outputDir, info.packageName, version, job.id);
             commitArtifact(job, candidate, output, info, 0);
         } finally {
             if (candidate.isFile()) candidate.delete();
@@ -634,8 +643,8 @@ final class PocPackaging {
         return directory;
     }
 
-    private static File outputFile(File directory, String appName, String version) throws IOException {
-        File file = new File(directory, appName + "_v" + version + ".apk").getCanonicalFile();
+    private static File outputFile(File directory, String appName, String version, String id) throws IOException {
+        File file = new File(directory, appName + "_v" + version + "_" + id + ".apk").getCanonicalFile();
         if (!directory.equals(file.getParentFile())) {
             throw new IOException("应用名称或版本名称不能包含输出目录");
         }
@@ -665,6 +674,10 @@ final class PocPackaging {
                                        android.content.pm.PackageInfo info, int protection) throws Exception {
         String digest = sha256(candidate);
         JSONArray architectures = producedAbis(candidate);
+        if (output.exists()) throw new IOException("该构建的 APK 已存在，请重新构建");
+        job.versionName = info.versionName == null ? "" : info.versionName;
+        job.certificateSha256 = hexDigest(MessageDigest.getInstance("SHA-256")
+                .digest(info.signatures[0].toByteArray()));
         try {
             // Same-directory rename publishes the verified file and preserves the previous APK on failure.
             android.system.Os.rename(candidate.getPath(), output.getPath());
@@ -767,15 +780,94 @@ final class PocPackaging {
         return "node".equals(config.optString("type")) ? "node" : "rhino";
     }
 
-    private static String projectEngine(File directory, JSONObject config) {
+    /**
+     * Resolve a project entry engine from the ORIGINAL project root and the entry file path.
+     * {@code scripts[...].engine} is keyed by the project-relative path, so the staged copy or an
+     * absolute path must never be used for the lookup. Shared by IDE run and packaging prediction.
+     *
+     * <p>Returns the raw configured value (callers pass it to
+     * {@link JavaScriptSource#setPreferredEngine(String)}), or "" when there is no usable
+     * project-level preference. Incomplete metadata falls back to the same precedence as
+     * {@link ProjectConfig}: script override, project engine, then type=node.
+     */
+    static String preferredEngine(File directory, JSONObject config, File entryFile) {
+        return preferredEngine(config, relativeEntryPath(directory, entryFile));
+    }
+
+    /**
+     * 以配置入口的相对路径查 {@link ProjectConfig#getEngine(String)}（RunProject 使用配置 main
+     * 的写法，与 ApkBuilder / AssetsProjectLauncher / PocPackaging 打包预判保持同一个 key）。
+     */
+    static String preferredEngine(JSONObject config, String relativeEntry) {
+        if (config == null || relativeEntry == null) return "";
+        String relative = relativeEntry.trim().replace('\\', '/');
+        if (relative.isEmpty()) return "";
+        String engine = null;
+        try {
+            ProjectConfig project = ProjectConfig.fromJson(config.toString());
+            if (project != null) engine = project.getEngine(relative);
+        } catch (RuntimeException ignored) {
+            // Malformed/incomplete metadata: try the simplified precedence below.
+        }
+        if (engine == null || engine.trim().isEmpty()) {
+            engine = simplifiedPreferredEngine(config, relative);
+        }
+        return engine == null ? "" : engine.trim();
+    }
+
+    private static String relativeEntryPath(File directory, File entryFile) {
+        if (directory == null || entryFile == null) return null;
+        try {
+            String root = directory.getCanonicalPath();
+            String path = entryFile.getCanonicalPath();
+            String prefix = root.endsWith(File.separator) ? root : root + File.separator;
+            if (!path.startsWith(prefix)) return null;
+            return path.substring(prefix.length()).replace(File.separatorChar, '/');
+        } catch (IOException error) {
+            return null;
+        }
+    }
+
+    private static String simplifiedPreferredEngine(JSONObject config, String relative) {
+        JSONObject scripts = config.optJSONObject("scripts");
+        JSONObject script = scripts == null ? null : scripts.optJSONObject(relative);
+        String scriptEngine = script == null ? "" : script.optString("engine", "").trim();
+        if (!scriptEngine.isEmpty()) return scriptEngine;
+        String engine = config.optString("engine", "").trim();
+        if (!engine.isEmpty()) return engine;
+        String type = config.optString("type", "").trim();
+        return "node".equalsIgnoreCase(type) || "nodejs".equalsIgnoreCase(type) ? "node" : "";
+    }
+
+    /**
+     * 直接运行单文件（PocRuntime.runScript）时的项目首选引擎：只有既有的
+     * 「main.js + 同目录 project.json」才按项目入口处理；其它同目录散装脚本继续走自己的
+     * 首行指令 / .node.js 后缀 / 默认规则。project.json 解析失败不影响直接运行（返回 null）。
+     */
+    static String preferredEngineForScript(File file) {
+        if (file == null) return null;
+        File parent = file.getParentFile();
+        if (parent == null || !"main.js".equalsIgnoreCase(file.getName())
+                || !new File(parent, "project.json").isFile()) return null;
+        try {
+            JSONObject config = new JSONObject(PFiles.read(new File(parent, "project.json")));
+            String engine = preferredEngine(config, relativeEntryPath(parent, file));
+            return engine.isEmpty() ? null : engine;
+        } catch (Exception error) {
+            Log.w(TAG, "直接运行入口的 project.json 无法解析，按脚本自身规则选择引擎", error);
+            return null;
+        }
+    }
+
+    static String projectEngine(File directory, JSONObject config) {
         String main = config.optString("main", "main.js");
         try {
             File file = new File(directory, main).getCanonicalFile();
             if (!file.getPath().startsWith(directory.getPath() + File.separator)
                     || !file.isFile() || file.length() > 1024L * 1024L) return "";
-            ProjectConfig project = ProjectConfig.fromJson(config.toString());
             JavaScriptFileSource source = new JavaScriptFileSource(file);
-            source.setPreferredEngine(project == null ? projectEngine(config) : project.getEngine(main));
+            String preferred = preferredEngine(directory, config, file);
+            if (!preferred.isEmpty()) source.setPreferredEngine(preferred);
             switch (source.getEngineName()) {
                 case JavaScriptSource.ENGINE_NODE24:
                     return "nodejs";
@@ -809,13 +901,13 @@ final class PocPackaging {
         File directory = projectDir(activity, rawPath);
         if (!id.isEmpty()) {
             Job job = JOBS.get(id);
-            if (job != null) {
-                return job.json();
+            if (job != null && job.path.equals(directory.getPath())) {
+                return jobStatus(activity, job);
             }
             Job persisted = readJob(activity, directory, id);
             if (persisted != null) {
                 JOBS.put(id, persisted);
-                return persisted.json();
+                return jobStatus(activity, persisted);
             }
             throw new IOException("找不到打包任务：" + id);
         }
@@ -823,29 +915,101 @@ final class PocPackaging {
         if (active != null) {
             Job job = JOBS.get(active);
             if (job != null && job.path.equals(directory.getPath())) {
-                return job.json();
+                return jobStatus(activity, job);
             }
         }
         Job latest = latestJob(activity, directory);
         if (latest == null) return JSONObject.NULL;
         JOBS.put(latest.id, latest);
-        return latest.json();
+        return jobStatus(activity, latest);
+    }
+
+    private static boolean matchesInstall(Job job, JSONObject row) {
+        return job.apk != null && job.apk.getAbsolutePath().equals(row.optString("apkPath"))
+                && !job.sha256.isEmpty() && job.sha256.equals(row.optString("sha256"));
+    }
+
+    private static JSONObject withInstall(Job job, List<JSONObject> records) throws Exception {
+        JSONObject result = job.json();
+        for (JSONObject row : records) {
+            if (matchesInstall(job, row)) {
+                result.put("installation", row);
+                break;
+            }
+        }
+        return result;
+    }
+
+    private static JSONObject jobStatus(Activity activity, Job job) throws Exception {
+        if (job.apk == null || !"success".equals(job.status)) return job.json();
+        return withInstall(job, ApkInstallTracker.records(activity));
+    }
+
+    /** Keep history scoped to the same canonical project as projectBuild. Only
+     * return metadata: events and compiler reports can be large. */
+    private static JSONArray listArtifacts(Activity activity, File project) throws Exception {
+        File[] files = jobRecordDir(activity).listFiles();
+        if (files == null) throw new IOException("无法读取构建记录目录");
+        List<JSONObject> entries = new ArrayList<>();
+        List<JSONObject> installs = ApkInstallTracker.records(activity);
+        for (File file : files) {
+            if (!file.getName().endsWith(".json")) continue;
+            String id = file.getName().substring(0, file.getName().length() - 5);
+            Job job = readJob(activity, project, id);
+            if (job == null || !"success".equals(job.status) || job.apk == null || !job.apk.isFile()) continue;
+            JSONObject summary = withInstall(job, installs);
+            summary.remove("events");
+            summary.remove("scriptBuild");
+            summary.remove("warnings");
+            entries.add(summary);
+        }
+        entries.sort((a, b) -> Long.compare(b.optLong("startedAt"), a.optLong("startedAt")));
+        return new JSONArray(entries);
+    }
+
+    /** Archive only changes a private metadata record. No action in this API unlinks an APK. */
+    private static synchronized JSONObject updateArtifact(Activity activity, File project,
+                                                         JSONObject args) throws Exception {
+        Job job = readJob(activity, project, args.getString("id"));
+        if (job == null || !"success".equals(job.status) || job.apk == null || !job.apk.isFile()) {
+            throw new IOException("构建记录或 APK 已不存在");
+        }
+        if (!job.releaseStage.equals(args.getString("expectedStage"))
+                || job.archived != args.getBoolean("expectedArchived")
+                || !job.sha256.equals(args.getString("expectedSha256"))
+                || job.size != job.apk.length() || !job.sha256.equals(sha256(job.apk))) {
+            throw new IOException("记录或 APK 已变化，请刷新后重试");
+        }
+        switch (args.getString("action")) {
+            case "archive":
+                if (!"trial".equals(job.releaseStage)) throw new IOException("只能归档试包");
+                job.archived = true;
+                break;
+            case "restore":
+                job.archived = false;
+                break;
+            case "trial":
+            case "final":
+                if (job.archived) throw new IOException("请先恢复该试包");
+                job.releaseStage = args.getString("action");
+                break;
+            default:
+                throw new IOException("未知的 APK 记录操作");
+        }
+        job.writeRecord(activity);
+        JOBS.put(job.id, job);
+        return job.json();
     }
 
     private static Object installArtifact(Activity activity, String id) throws Exception {
         File apk = artifact(id);
-        Log.i(TAG, "C-PKG: install start apk=" + apk.getAbsolutePath() + " size=" + apk.length());
-        verifiedPackage(activity, apk, "");
-        try {
-            IntentUtil.installApkOrToast(activity, apk.getPath(), AppFileProvider.AUTHORITY);
-            Log.i(TAG, "C-PKG: install launched path=" + apk.getAbsolutePath());
-            return new JSONObject().put("installed", true).put("installerOpened", true)
-                    .put("path", apk.getAbsolutePath());
-        } catch (Throwable error) {
-            Log.e(TAG, "C-PKG: install failed apk=" + apk.getAbsolutePath(), error);
-            throw new IOException("无法启动安装器：" + error.getMessage()
-                    + "（可在文件管理器打开 APK 手动安装）", error);
-        }
+        Job job = JOBS.get(id);
+        android.content.pm.PackageInfo info = verifiedPackage(activity, apk, job.packageName);
+        long version = android.os.Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
+        JSONObject row = ApkInstallTracker.submit(activity, apk, info.packageName, version, info.versionName, job.sha256);
+        return row.put("installed", "installed".equals(row.optString("status")))
+                .put("installerOpened", !"failed".equals(row.optString("status")))
+                .put("path", apk.getAbsolutePath());
     }
 
     private static Object shareArtifact(Activity activity, String id) throws Exception {
@@ -1061,8 +1225,12 @@ final class PocPackaging {
                 digest.update(buffer, 0, read);
             }
         }
+        return hexDigest(digest.digest());
+    }
+
+    private static String hexDigest(byte[] bytes) {
         StringBuilder builder = new StringBuilder();
-        for (byte value : digest.digest()) {
+        for (byte value : bytes) {
             builder.append(String.format("%02x", value));
         }
         return builder.toString();
@@ -1135,11 +1303,12 @@ final class PocPackaging {
     }
 
     private static Job readJob(Activity activity, File project, String id) {
+        if (!id.matches("[a-f0-9]{12}")) return null;
         File file = new File(jobRecordDir(activity), id + ".json");
         if (!file.isFile()) return null;
         try {
             Job job = Job.from(new JSONObject(new String(readAll(file), StandardCharsets.UTF_8)));
-            return job != null && job.path.equals(project.getPath()) ? job : null;
+            return job != null && job.id.equals(id) && job.path.equals(project.getPath()) ? job : null;
         } catch (Exception error) {
             return null;
         }
@@ -1148,16 +1317,17 @@ final class PocPackaging {
     private static Job latestJob(Activity activity, File project) {
         File[] files = jobRecordDir(activity).listFiles();
         if (files == null) return null;
-        Arrays.sort(files, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        Job latest = null;
         for (File file : files) {
             if (!file.isFile() || !file.getName().endsWith(".json")) continue;
             try {
                 Job job = Job.from(new JSONObject(new String(readAll(file), StandardCharsets.UTF_8)));
-                if (job != null && job.path.equals(project.getPath())) return job;
+                if (job != null && !job.archived && job.path.equals(project.getPath())
+                        && (latest == null || latest.startedAt < job.startedAt)) latest = job;
             } catch (Exception ignored) {
             }
         }
-        return null;
+        return latest;
     }
 
     /** 后台打包任务：内存里保留进度，同时落一份 JSON 供进程重启后查看。 */
@@ -1176,6 +1346,10 @@ final class PocPackaging {
         volatile int versionCode;
         volatile int encryptLevel;
         volatile String packageName = "";
+        volatile String versionName = "";
+        volatile String certificateSha256 = "";
+        volatile String releaseStage = "trial";
+        volatile boolean archived;
         volatile String projectKind = "script";
         volatile JSONObject scriptBuild;
         volatile JSONArray abis = new JSONArray();
@@ -1196,6 +1370,11 @@ final class PocPackaging {
             job.versionCode = json.optInt("versionCode", 0);
             job.encryptLevel = json.optInt("encryptLevel", 0);
             job.packageName = json.optString("packageName", "");
+            job.versionName = json.optString("versionName", "");
+            job.certificateSha256 = json.optString("certificateSha256", "");
+            // Never treat an older unlabelled APK as a disposable trial.
+            job.releaseStage = json.optString("releaseStage", "legacy");
+            job.archived = json.optBoolean("archived", false);
             job.projectKind = json.optString("projectKind", "script");
             job.scriptBuild = json.optJSONObject("scriptBuild");
             job.apis(json.optJSONArray("abis"));
@@ -1272,6 +1451,9 @@ final class PocPackaging {
         String templateLabel() {
             String value = templateSource == null ? "" : templateSource.trim();
             if (value.isEmpty()) return "";
+            if (com.jdkshen.aijspro.build.ApkTemplateInspector.SOURCE_APK_TEMPLATE.equals(value)
+                    || value.contains("/files/components/apk-template/"))
+                return "打包模板组件（复用宿主运行库）";
             if ("component".equals(value) || (value.contains("/files/components/apkbuilder/")
                     && value.endsWith("/assets/template.apk")))
                 return "文件组件（打包运行模板）";
@@ -1336,6 +1518,10 @@ final class PocPackaging {
                     .put("id", id)
                     .put("status", status)
                     .put("projectPath", path)
+                    .put("versionName", versionName)
+                    .put("certificateSha256", certificateSha256)
+                    .put("releaseStage", releaseStage)
+                    .put("archived", archived)
                     .put("projectKind", projectKind)
                     .put("stage", stage)
                     .put("events", new JSONArray(events))
@@ -1363,13 +1549,16 @@ final class PocPackaging {
             return value;
         }
 
+        void writeRecord(android.content.Context context) throws Exception {
+            File dir = new File(context.getFilesDir(), "flutter-project-builds");
+            writeFile(new File(dir, id + ".json"), json().toString().getBytes(StandardCharsets.UTF_8));
+        }
+
         void persist(android.content.Context context) {
             try {
-                File dir = new File(context.getFilesDir(), "flutter-project-builds");
-                if (!dir.isDirectory() && !dir.mkdirs()) return;
-                writeFile(new File(dir, id + ".json"),
-                        json().toString().getBytes(StandardCharsets.UTF_8));
-            } catch (Throwable ignored) {
+                writeRecord(context);
+            } catch (Exception error) {
+                Log.w(TAG, "无法保存构建记录 " + id, error);
             }
         }
     }

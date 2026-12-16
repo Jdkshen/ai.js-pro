@@ -86,6 +86,31 @@ public class ApkTemplateInspectorTest {
         assertEquals(info.engineInitSha256, json.getString("engineInitSha256"));
     }
 
+    @Test public void onDemandSelectionUsesTheInspectedFileAndHasNoTwentyMibMinimum() throws Exception {
+        File template = zip("slim-template.apk", MARKER.getBytes(StandardCharsets.UTF_8), 0);
+        ApkTemplateInspector.Info info = ApkTemplateInspector.inspect(template, ApkTemplateInspector.SOURCE_APK_TEMPLATE);
+        try (ApkBuilderPluginHelper.TemplateSelection selected =
+                     new ApkBuilderPluginHelper.TemplateSelection(info, "打包模板组件")) {
+            assertTrue(selected.status.available);
+            assertEquals(template.getPath(), selected.status.source);
+            assertEquals("apk-template", selected.info.source);
+            assertEquals(template.length(), selected.info.sizeBytes);
+            assertEquals(sha256Of(template), selected.info.sha256);
+            assertEquals('P', selected.input.read());
+            assertEquals('K', selected.input.read());
+        }
+    }
+
+    @Test(expected = IOException.class) public void damagedTemplateCannotReachTheBuilder() throws Exception {
+        File invalid = tmp.newFile("bad.apk");
+        Files.write(invalid.toPath(), new byte[]{'P', 'K', 0});
+        ApkTemplateInspector.Info info = ApkTemplateInspector.inspect(invalid, ApkTemplateInspector.SOURCE_APK_TEMPLATE);
+        try (ApkBuilderPluginHelper.TemplateSelection ignored =
+                     new ApkBuilderPluginHelper.TemplateSelection(info, "打包模板组件")) {
+            throw new AssertionError("损坏模板不能用于构建");
+        }
+    }
+
     @Test public void missingMarkerIsReportedAsStale() throws Exception {
         byte[] initJs = "global.NOTHING_TO_SEE = 1;\n".getBytes(StandardCharsets.UTF_8);
         File template = zip("template-stale.apk", initJs, 0);

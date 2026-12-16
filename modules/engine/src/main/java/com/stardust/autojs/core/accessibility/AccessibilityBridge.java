@@ -44,7 +44,7 @@ public abstract class AccessibilityBridge {
     private int mMode = MODE_NORMAL;
     private int mFlags = 0;
     private final AccessibilityConfig mConfig;
-    private WindowFilter mWindowFilter;
+    private volatile WindowFilter mWindowFilter;
     private final UiHandler mUiHandler;
     private final Context mContext;
 
@@ -71,9 +71,10 @@ public abstract class AccessibilityBridge {
         if (service == null)
             return Collections.emptyList();
         ArrayList<AccessibilityNodeInfo> roots = new ArrayList<>();
-        if (mWindowFilter != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        WindowFilter filter = mWindowFilter;
+        if (filter != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             for (AccessibilityWindowInfo window : service.getWindows()) {
-                if (mWindowFilter.filter(window)) {
+                if (filter.filter(window)) {
                     AccessibilityNodeInfo root = window.getRoot();
                     if (root != null) {
                         roots.add(root);
@@ -93,9 +94,10 @@ public abstract class AccessibilityBridge {
         AccessibilityService service = getService();
         if (service == null)
             return null;
-        if (mWindowFilter != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+        WindowFilter filter = mWindowFilter;
+        if (filter != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             for (AccessibilityWindowInfo window : service.getWindows()) {
-                if (mWindowFilter.filter(window)) {
+                if (filter.filter(window)) {
                     return window.getRoot();
                 }
             }

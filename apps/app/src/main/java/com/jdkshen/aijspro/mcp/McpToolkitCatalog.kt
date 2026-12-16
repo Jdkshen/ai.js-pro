@@ -108,7 +108,8 @@ internal object McpToolkitCatalog {
         // 范围提案 §3：现场加解密（hash/HMAC/AES-GCM/RSA 签验；密钥只显式给）。
         "crypto_",
         // 交接单 ⑥⑦：checkpoint → 回编 → 对齐/签名 → 验签 的编排链。
-        "chain_resume"
+        "chain_resume",
+        "apk_compare_versions"
     )
     /**
      * MT 兼容别名（`mt_<tool>`）的**显式名单**（W4 task-21）。

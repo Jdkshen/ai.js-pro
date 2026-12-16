@@ -25,6 +25,28 @@ public class JavaScriptSourceEngineTest {
     }
 
     @Test
+    public void nodeFileSuffixIsADefaultAndDirectiveStillWins() {
+        JavaScriptFileSource plain = new JavaScriptFileSource(new java.io.File("demo.node.js")) {
+            @Override public String getScript() { return "1+1"; }
+        };
+        assertEquals(JavaScriptSource.ENGINE_NODE24, plain.getEngineName());
+        JavaScriptFileSource directive = new JavaScriptFileSource(new java.io.File("demo.node.js")) {
+            @Override public String getScript() { return "// @engine quickjs\n1+1"; }
+        };
+        assertEquals(JavaScriptSource.ENGINE_QUICKJS, directive.getEngineName());
+        directive.setPreferredEngine("rhino");
+        assertEquals(JavaScriptSource.ENGINE_QUICKJS, directive.getEngineName());
+    }
+
+    @Test
+    public void commentsThatOnlyMentionAnEngineDoNotSelectIt() {
+        StringScriptSource notes = new StringScriptSource("// quickjs notes\n1+1");
+        assertEquals(JavaScriptSource.ENGINE_RHINO, notes.getEngineName());
+        StringScriptSource proNode = new StringScriptSource("\"node\";\n1+1");
+        assertEquals(JavaScriptSource.ENGINE_NODE24, proNode.getEngineName());
+    }
+
+    @Test
     public void firstNonEmptyLineCanSelectQuickJs() {
         StringScriptSource source = new StringScriptSource(
                 "\n  // @engine quickjs  \nconsole.log(__engine__.name);"

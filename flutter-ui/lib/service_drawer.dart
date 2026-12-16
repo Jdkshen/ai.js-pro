@@ -480,13 +480,22 @@ class _ServiceDrawerState extends State<ServiceDrawer>
     }
   }
 
-  Widget heading(String value) => Padding(
-      padding: const EdgeInsets.fromLTRB(16, 13, 16, 4),
-      child: Semantics(
+  Widget heading(String value, ColorScheme colors) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 5),
+      child: Row(children: [
+        Semantics(
           header: true,
           child: Text(value,
-              style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                  color: Theme.of(context).colorScheme.onSurfaceVariant))));
+              style: theme.textTheme.labelLarge?.copyWith(
+                  fontSize: 15, color: colors.primary, fontWeight: FontWeight.w600)),
+        ),
+        const SizedBox(width: 12),
+        Expanded(child: Divider(height: 1, color: colors.outlineVariant)),
+      ]),
+    );
+  }
 
   Widget link(IconData icon, String title, VoidCallback action, {Key? key}) =>
       ListTile(
@@ -502,7 +511,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
           style: const TextStyle(fontSize: 17)),
       onTap: action);
 
-  Widget groupTile(
+  Widget groupTile(ColorScheme colors,
           {required IconData icon,
           required String title,
           required bool expanded,
@@ -512,7 +521,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
           dense: true,
           minVerticalPadding: 5,
           minTileHeight: 48,
-          leading: Icon(icon, size: 22),
+          leading: Icon(icon, size: 22, color: expanded ? colors.primary : null),
           title: Text(title,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
@@ -522,11 +531,16 @@ class _ServiceDrawerState extends State<ServiceDrawer>
               : Text(subtitle,
                   maxLines: 2, // task-152：副标题最多两行，超出省略
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 14)),
-          trailing: Icon(expanded ? Icons.expand_less : Icons.expand_more),
+                  style: drawerTheme.listTileTheme.subtitleTextStyle),
+          trailing: AnimatedRotation(
+              turns: expanded ? .5 : 0,
+              duration: const Duration(milliseconds: 170),
+              curve: Curves.easeOutCubic,
+              child: Icon(Icons.expand_more,
+                  size: 20, color: expanded ? colors.primary : null)),
           onTap: onTap);
 
-  Widget service(String label, String key, String method, IconData icon,
+  Widget service(ColorScheme colors, String label, String key, String method, IconData icon,
       {bool toggle = false}) {
     final known = device?[key] is bool;
     // Permission entries open system settings; MCP state does not authorize or
@@ -547,6 +561,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
     final status = permissionErrors.containsKey(action)
         ? '$grantStatus · 操作失败'
         : grantStatus;
+    final failed = deviceError != null || permissionErrors.containsKey(action);
     return ListTile(
         dense: true,
         minVerticalPadding: 5,
@@ -559,7 +574,12 @@ class _ServiceDrawerState extends State<ServiceDrawer>
         subtitle: Text(status,
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 14)),
+            style: drawerTheme.listTileTheme.subtitleTextStyle?.copyWith(
+                color: failed
+                    ? colors.error
+                    : checked && (!toggle || granted)
+                        ? colors.primary
+                        : colors.onSurfaceVariant)),
         trailing: known
             ? Semantics(
                 label: '$label开关',
@@ -598,8 +618,30 @@ class _ServiceDrawerState extends State<ServiceDrawer>
     return '服务器$server · 电脑$client';
   }
 
+  // Only the compact subtitle typography is local. The drawer inherits the
+  // same control colors as the pages it opens, including disabled states.
+  late ThemeData drawerTheme;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final host = Theme.of(context);
+    drawerTheme = host.copyWith(
+      listTileTheme: host.listTileTheme.copyWith(
+        textColor: host.colorScheme.onSurface,
+        subtitleTextStyle: TextStyle(
+            fontFamily: 'sans-serif', color: host.colorScheme.onSurfaceVariant,
+            fontSize: 13, height: 1.35, letterSpacing: 0),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final colors = drawerTheme.colorScheme;
+    final dark = colors.brightness == Brightness.dark;
+    Color tinted(double opacity) =>
+        Color.alphaBlend(colors.primary.withValues(alpha: opacity), colors.surface);
     final running = mcpRunning;
     final stale = mcpStale;
     final liveRunning = mcpLiveRunning;
@@ -609,29 +651,42 @@ class _ServiceDrawerState extends State<ServiceDrawer>
     final stateError = state?['error']?.toString().trim() ?? '';
     final mcpError =
         operationError ?? error ?? (stateError.isEmpty ? null : stateError);
-    return Drawer(
-        width: 304,
+    return Theme(
+      data: drawerTheme,
+      child: Drawer(
+        width: (MediaQuery.sizeOf(context).width * .89).clamp(0.0, 304.0).toDouble(),
+        backgroundColor: colors.surface,
+        shape: RoundedRectangleBorder(
+            side: BorderSide(color: colors.outlineVariant),
+            borderRadius: const BorderRadiusDirectional.only(
+                bottomEnd: Radius.circular(GlassStyle.panelRadius))),
         clipBehavior: Clip.antiAlias,
         child: SafeArea(
             // task-152：底部留白（原来最后一项「设置」被抽屉下边缘切掉 ✗）
             child: ListView(
                 padding: const EdgeInsets.only(bottom: 28), children: [
           Container(
-              padding: const EdgeInsets.all(16),
-              decoration: const BoxDecoration(
+              key: const ValueKey('drawer-header'),
+              margin: const EdgeInsets.fromLTRB(12, 12, 12, 2),
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(GlassStyle.panelRadius),
+                  border: Border.all(color: tinted(.12)),
                   gradient: LinearGradient(
                       begin: Alignment.topLeft,
                       end: Alignment.bottomRight,
-                      // task-154：白字要 ≥4.5:1 ⇒ 渐变整体加深（#2e6f6a 上白字 ≈6:1，见 contrast_test）
-                      colors: [Color(0xff2e6f6a), Color(0xff12514c)])),
+                      colors: [tinted(.10), tinted(.03)])),
               child: Row(children: [
                 Container(
                     width: 44,
                     height: 44,
                     decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: .14),
+                        gradient: WorkspacePalette(dark).actionGradient,
+                        boxShadow: const [
+                          BoxShadow(color: Color(0x22211a59), blurRadius: 5, offset: Offset(0, 2)),
+                        ],
                         borderRadius: BorderRadius.circular(12)),
-                    child: const Icon(Icons.code, color: Colors.white, size: 24)),
+                    child: Icon(Icons.code_rounded, color: colors.onPrimary, size: 24)),
                 const SizedBox(width: 12),
                 Expanded(
                     child: Column(
@@ -639,30 +694,32 @@ class _ServiceDrawerState extends State<ServiceDrawer>
                         children: [
                       Semantics(
                           header: true,
-                          child: const Text(_appDisplayName,
+                          child: Text(_appDisplayName,
                               style: TextStyle(
-                                  color: Colors.white,
+                                  color: colors.onSurface,
                                   fontSize: 21,
                                   fontWeight: FontWeight.w600))),
-                      SizedBox(height: 2),
+                      const SizedBox(height: 2),
                       Text('脚本工作区',
-                          style: TextStyle(color: Colors.white, fontSize: 13)),
+                          style: TextStyle(color: colors.onSurfaceVariant, fontSize: 13)),
                     ])),
               ])),
-          heading('服务'),
-          service('无障碍服务', 'accessibilityEnabled', 'accessibilitySettings',
+          heading('服务', colors),
+          service(colors, '无障碍服务', 'accessibilityEnabled', 'accessibilitySettings',
               Icons.accessibility_new_rounded),
-          service('悬浮窗', 'floatingWindowShowing', 'overlaySettings',
+          service(colors, '悬浮窗', 'floatingWindowShowing', 'overlaySettings',
               Icons.picture_in_picture_alt_outlined,
               toggle: true),
-          groupTile(
+          groupTile(colors,
               icon: Icons.more_horiz,
               title: '更多...',
               expanded: moreExpanded,
               onTap: () => setState(() => moreExpanded = !moreExpanded)),
           if (moreExpanded)
-            service('存储权限', 'storageGranted', 'storagePermission',
-                Icons.folder_outlined),
+            Material(
+                color: tinted(.048),
+                child: service(colors, '存储权限', 'storageGranted', 'storagePermission',
+                    Icons.folder_outlined)),
           if (deviceError != null)
             Padding(
                 padding: const EdgeInsets.fromLTRB(16, 4, 8, 4),
@@ -676,7 +733,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
                               color: Theme.of(context).colorScheme.error))),
                   TextButton(onPressed: refreshDevice, child: const Text('重试'))
                 ])),
-          heading('开发'),
+          heading('开发', colors),
           ListTile(
               dense: true,
               minVerticalPadding: 5,
@@ -702,7 +759,12 @@ class _ServiceDrawerState extends State<ServiceDrawer>
                                       : '已停止 · 端口 $port',
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 14)),
+                  style: drawerTheme.listTileTheme.subtitleTextStyle?.copyWith(
+                      color: mcpError != null || stale
+                          ? colors.error
+                          : running && !pending
+                              ? colors.primary
+                              : colors.onSurfaceVariant)),
               trailing: known
                   ? Semantics(
                       label: '侧栏 MCP 服务开关',
@@ -737,7 +799,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
                             },
                       child: const Text('刷新 MCP'))
                 ])),
-          groupTile(
+          groupTile(colors,
               icon: Icons.bug_report_outlined,
               title: '开发者调试',
               subtitle: _debugGroupSubtitle,
@@ -750,70 +812,71 @@ class _ServiceDrawerState extends State<ServiceDrawer>
                   showDevPluginTips();
                 }
               }),
-          if (debugExpanded) ...[
-            SwitchListTile(
-                key: const ValueKey('drawer-remote-debug'),
-                dense: true,
-                secondary: debugServerPending
-                    ? const SizedBox(
-                        width: 22,
-                        height: 22,
-                        child: CircularProgressIndicator(strokeWidth: 2))
-                    : const Icon(Icons.cable_outlined, size: 22),
-                title: const Text('允许远程调试', style: TextStyle(fontSize: 17)),
-                subtitle: Text(
-                    '手机服务器 $computerLegacyPort · 电脑扩展 $computerDefaultClientPort',
-                    style: const TextStyle(fontSize: 13)),
-                value: remoteDebug,
-                onChanged: debugServerPending ? null : setRemoteDebug),
-            if (debugServerKnown)
-              Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-                  child: Text(
-                      '协议类型 ${debugProtocol ?? '未上报'} · 发现方式 '
-                      '${debugDiscovery.isEmpty ? '未上报' : debugDiscovery.join(' / ')}',
-                      style: TextStyle(
-                          fontSize: 11,
-                          color: Theme.of(context)
-                              .colorScheme
-                              .onSurface
-                              .withValues(alpha: .55)))),
-            ListTile(
-                dense: true,
-                minVerticalPadding: 5,
-                enabled: remoteDebug,
-                leading: const Icon(Icons.desktop_windows_outlined, size: 22),
-                title: const Text('主动连接电脑', style: TextStyle(fontSize: 17)),
-                subtitle: Text(
-                    remoteDebug
-                        ? '手机回连电脑 · $computerDefaultClientPort'
-                            '${debugClientKnown ? ' · ${computerClientStateLabel(debugClientState ?? ComputerClientState.unknown)}' : ''}'
-                        : '需先开启“允许远程调试”（电脑扩展默认 $computerDefaultClientPort）',
-                    style: const TextStyle(fontSize: 14)),
-                onTap: remoteDebug
-                    ? () {
-                        Navigator.pop(context);
-                        showDialog<void>(
-                            context: context,
-                            builder: (_) => ComputerPluginSheet(
-                                activeConnectOnly: true,
-                                // 电脑端插件未安装/未就绪时，对话框里“打开组件页”
-                                // 直接切到底部的本机组件页（同样的安装/管理入口）。
-                                openPluginPage: () => widget.onTab(3)));
-                      }
-                    : null),
-            SwitchListTile(
-                dense: true,
-                secondary: const Icon(Icons.lightbulb_outline, size: 22),
-                title: const Text('前台时保持屏幕常亮', style: TextStyle(fontSize: 17)),
-                value: keepScreenOn,
-                onChanged: setKeepScreenOn),
-            link(Icons.menu_book_outlined, '连接教程',
-                () => page(const GuidePage())),
-          ],
+          if (debugExpanded)
+            Material(
+              color: tinted(.048),
+              child: Column(children: [
+                SwitchListTile(
+                    key: const ValueKey('drawer-remote-debug'),
+                    dense: true,
+                    secondary: debugServerPending
+                        ? const SizedBox(
+                            width: 22,
+                            height: 22,
+                            child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.cable_outlined, size: 22),
+                    title: const Text('允许远程调试', style: TextStyle(fontSize: 17)),
+                    subtitle: Text(
+                        '手机服务器 $computerLegacyPort · 电脑扩展 $computerDefaultClientPort',
+                        style: drawerTheme.listTileTheme.subtitleTextStyle),
+                    value: remoteDebug,
+                    onChanged: debugServerPending ? null : setRemoteDebug),
+                if (debugServerKnown)
+                  Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+                      child: Text(
+                          '协议类型 ${debugProtocol ?? '未上报'} · 发现方式 '
+                          '${debugDiscovery.isEmpty ? '未上报' : debugDiscovery.join(' / ')}',
+                          style: TextStyle(
+                              fontSize: 12,
+                              color: colors.onSurfaceVariant))),
+                ListTile(
+                    dense: true,
+                    minVerticalPadding: 5,
+                    enabled: remoteDebug,
+                    leading: const Icon(Icons.desktop_windows_outlined, size: 22),
+                    title: const Text('主动连接电脑', style: TextStyle(fontSize: 17)),
+                    subtitle: Text(
+                        remoteDebug
+                            ? '手机回连电脑 · $computerDefaultClientPort'
+                                '${debugClientKnown ? ' · ${computerClientStateLabel(debugClientState ?? ComputerClientState.unknown)}' : ''}'
+                            : '需先开启“允许远程调试”（电脑扩展默认 $computerDefaultClientPort）',
+                        style: drawerTheme.listTileTheme.subtitleTextStyle),
+                    onTap: remoteDebug
+                        ? () {
+                            Navigator.pop(context);
+                            showDialog<void>(
+                                context: context,
+                                builder: (_) => ComputerPluginSheet(
+                                    activeConnectOnly: true,
+                                    // 电脑端插件未安装/未就绪时，对话框里“打开组件页”
+                                    // 直接切到底部的本机组件页（同样的安装/管理入口）。
+                                    openPluginPage: () => widget.onTab(3)));
+                          }
+                        : null),
+                SwitchListTile(
+                    dense: true,
+                    secondary: const Icon(Icons.lightbulb_outline, size: 22),
+                    title: const Text('前台时保持屏幕常亮', style: TextStyle(fontSize: 17)),
+                    value: keepScreenOn,
+                    onChanged: setKeepScreenOn),
+                link(Icons.menu_book_outlined, '连接教程',
+                    () => page(const GuidePage())),
+              ]),
+            ),
           link(Icons.terminal, '终端', terminal),
           link(Icons.construction_outlined, '文件与 APK 工具', () => page(const ToolkitPage())),
-          heading('其他'),
+          heading('其他', colors),
           SwitchListTile(
               dense: true,
               secondary: const Icon(Icons.dark_mode_outlined, size: 22),
@@ -839,6 +902,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
                   root: widget.root, onTheme: widget.onTheme))),
           link(Icons.logout_outlined, '退出', exitApplication),
           const SizedBox(height: 20),
-        ])));
+        ]))),
+    );
   }
 }

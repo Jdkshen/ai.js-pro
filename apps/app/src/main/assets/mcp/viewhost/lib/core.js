@@ -148,7 +148,9 @@ function postToWin(fn) {
     if (_winClosed) return;
     try { if (!win || !win.bar) return; } catch (eW) { return; }
     try {
+        var originating = !_exiting && typeof vhInFlight !== "undefined" ? vhInFlight : null;
         win.bar.post(function () {                  // 回主线程执行
+            if (originating && !vhRequestLive(originating)) return;
             try { fn(); } catch (e) { if (typeof vhLastUiError !== "undefined") vhLastUiError = String(e); logAlways("ui op fail: " + e); }   // ★ 一次视图异常不许打死整个服务
         });
     } catch (e) { logAlways("post fail: " + e); }
@@ -273,6 +275,18 @@ function getRecordActivity(rec) {
 }
 function scanActivities() {
     var found = [];
+    // Explicitly launched script UIs have their own registry. They may have
+    // content before Android has attached their decor, or may never resume.
+    var background = [];
+    if (typeof VH_CONFIG !== "undefined") {
+        background = Packages.com.stardust.autojs.execution.ViewHostScriptExecuteActivity.snapshot();
+        for (var bi = 0; bi < background.length; bi++) {
+            var bg = background[bi];
+            if (!bg || bg.isDestroyed() || bg.isFinishing()) continue;
+            var parent = bg.findViewById(android.R.id.content);
+            if (parent) found.push({ a: bg, cv: parent, background: true });
+        }
+    }
     try {
         var m = getActivityRecords();
         var it = m.values().iterator();
@@ -283,6 +297,7 @@ function scanActivities() {
             try { a = getRecordActivity(rec); } catch (e) { continue; }
             if (!a || a.isDestroyed()) continue;
             var activityClass = String(a.getClass().getName());
+            if (typeof VH_CONFIG !== "undefined" && activityClass === "com.stardust.autojs.execution.ViewHostScriptExecuteActivity") continue;
             if (activityClass.indexOf("ScriptExecuteActivity") < 0 && activityClass.indexOf("ScriptExecutionActivity") < 0) continue;
             var cv = null;
             try { cv = a.findViewById(android.R.id.content); } catch (e) { }

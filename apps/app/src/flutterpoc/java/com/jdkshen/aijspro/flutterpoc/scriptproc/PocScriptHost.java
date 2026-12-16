@@ -17,11 +17,11 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import com.stardust.autojs.script.JavaScriptFileSource;
+import com.stardust.autojs.script.JavaScriptSource;
+
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -44,9 +44,10 @@ import java.util.Map;
  * {@code android:process=":script"}）：
  * <ul>
  *   <li>客户端 -> 服务：{@code what=1 RUN}，data {@code path}/{@code workDir}/{@code token}
- *       （均为 String），{@link Message#replyTo} 指向本类的客户端 Messenger；
+ *       （均为 String）及可选 {@code preferredEngine}（项目首选引擎），
+ *       {@link Message#replyTo} 指向本类的客户端 Messenger；
  *       {@code what=2 STOP}，data 只有 {@code token}。</li>
- *   <li>服务 -> 客户端：{@code what=100 STARTED}（data {@code token}/{@code name}）、
+ *   <li>服务 -> 客户端：{@code what=100 STARTED}（data {@code token}/{@code name}/可选 {@code engine}）、
  *       {@code what=101 FINISHED}（data {@code token}）、
  *       {@code what=102 ERROR}（data {@code token}/{@code message}）；
  *       {@code what=103 CONSOLE}（data {@code token}/{@code line}（整批拼接文本，多行用
@@ -112,6 +113,9 @@ public final class PocScriptHost {
     /** 任务列表里 :script 任务的 token 前缀；去掉后就是协议里的 token。 */
     public static final String TOKEN_PREFIX = "script:";
 
+    /** RUN data 里的可选首选引擎（原项目根 + 相对入口路径解析，未设置表示按脚本自身规则）。 */
+    private static final String KEY_PREFERRED_ENGINE = "preferredEngine";
+
     /** 服务端对「用户主动停止」回的 ERROR message，不当成脚本错误提示。 */
     private static final String STOP_MESSAGE = "脚本已停止";
 
@@ -174,6 +178,8 @@ public final class PocScriptHost {
     private static boolean binding;
     /** 连接代数：避免连接超时回调误伤后一次连接尝试。 */
     private static int connectAttempt;
+    /** 当前连接尝试的 ServiceConnection（每次 ensureConnected 新建，回调自带 attempt 世代）。 */
+    private static Connection connection;
     private static int nextToken;
     private static int consecutiveDeaths;
 
@@ -198,7 +204,6 @@ public final class PocScriptHost {
             this.name = name;
             this.path = path;
             this.workDir = workDir;
-            this.engine = engineOf(path);
         }
     }
 
@@ -235,6 +240,15 @@ public final class PocScriptHost {
      *                     调用方（{@code PocRuntime}）据此回退旧执行路径
      */
     public static String run(Context context, File scriptFile, File workDir) throws IOException {
+        return run(context, scriptFile, workDir, null);
+    }
+
+    /**
+     * 在 :script 宿主进程里运行一个脚本文件，并把项目首选引擎交给服务端。
+     *
+     * @param preferredEngine 原项目根 + 相对入口路径解析出的首选引擎；null 表示按脚本自身规则
+     */
+    public static String run(Context context, File scriptFile, File workDir, String preferredEngine) throws IOException {
         if (scriptFile == null) {
             throw new IOException("脚本文件不存在");
         }
@@ -249,13 +263,18 @@ public final class PocScriptHost {
         synchronized (LOCK) {
             token = String.valueOf(++nextToken);
             // 先入列表再发消息：桥方法立即返回，任务页随后就能看到「脚本进程」这一条。
-            TASKS.put(token, new Task(token, displayName(scriptFile), path, workDirPath));
+            Task task = new Task(token, displayName(scriptFile), path, workDirPath);
+            task.engine = previewEngineLabel(scriptFile, preferredEngine);
+            TASKS.put(token, task);
         }
         Message message = Message.obtain(null, WHAT_RUN);
         Bundle data = new Bundle();
         data.putString("path", path);
         data.putString("workDir", workDirPath);
         data.putString("token", token);
+        if (preferredEngine != null && !preferredEngine.trim().isEmpty()) {
+            data.putString(KEY_PREFERRED_ENGINE, preferredEngine);
+        }
         message.setData(data);
         message.replyTo = CLIENT;
         if (dispatch(message)) {
@@ -284,9 +303,7 @@ public final class PocScriptHost {
         synchronized (LOCK) {
             ACTORS.put(token,execution);
             Task task=new Task(token,source.getName(),source.toString(),config.getWorkingDirectory());
-            String kind=source.getEngineName();
-            task.engine=com.stardust.autojs.script.JavaScriptSource.ENGINE_NODE24.equals(kind) ? "Node"
-                    : com.stardust.autojs.script.JavaScriptSource.ENGINE_QUICKJS.equals(kind) ? "QuickJS" : "Rhino";
+            task.engine=engineLabel(source.getEngineName());
             TASKS.put(token,task);
         }
         Message message=Message.obtain(null,WHAT_RUN); Bundle data=new Bundle();
@@ -314,6 +331,7 @@ public final class PocScriptHost {
         RemoteScriptExecution actor;
         boolean cancelledPending;
         Messenger target;
+        int attempt = 0;
         synchronized (LOCK) {
             Task task = TASKS.get(id);
             actor = ACTORS.get(id);
@@ -328,6 +346,7 @@ public final class PocScriptHost {
                 task.state = "stopping";
             }
             target = service;
+            attempt = connectAttempt;
             if (!cancelledPending && target == null && (binding || bound)) {
                 PENDING.add(message);
                 return true;
@@ -338,13 +357,14 @@ public final class PocScriptHost {
             return true;
         }
         if (target == null) return false;
-        send(target, message);
+        send(target, message, attempt);
         return true;
     }
 
     /** 停止 :script 进程里所有脚本（「停止全部」/悬浮控制条 ⏹ 用）。 */
     public static void stopAll() {
         Messenger target;
+        int attempt = 0;
         Message stop = Message.obtain(null, WHAT_STOP_ALL);
         synchronized (LOCK) {
             for (Task task:TASKS.values()) task.state="stopping";
@@ -359,10 +379,11 @@ public final class PocScriptHost {
                 iterator.remove();
             }
             target = service;
+            attempt = connectAttempt;
             if (target == null && (binding || bound)) PENDING.add(stop);
         }
         for (RemoteScriptExecution actor:ACTORS.values()) actor.markStopRequested();
-        if (target != null) send(target, stop);
+        if (target != null) send(target, stop, attempt);
     }
 
     /**
@@ -411,7 +432,8 @@ public final class PocScriptHost {
      * 当前 :script 进程里运行中的任务，供 {@code PocRuntime.tasks()} 合并进任务列表。
      *
      * <p>字段与主进程引擎任务保持一致：{@code kind=script}、{@code detail="脚本进程"}；
-     * {@code engine} 按脚本首行引擎指令推断（Rhino/QuickJS/Node），与引擎执行列表的展示对齐。
+     * {@code engine} 优先用 STARTED 回执里的实际引擎，未收到回执时用与运行入口一致的预测值
+     * （Node/QuickJS/Rhino；未知为空 = 待确认）。
      */
     public static JSONArray runningTasks() {
         JSONArray result = new JSONArray();
@@ -446,7 +468,8 @@ public final class PocScriptHost {
             String token = data == null ? null : data.getString("token");
             switch (msg.what) {
                 case WHAT_STARTED:
-                    onStarted(token, data == null ? null : data.getString("name"),data);
+                    onStarted(token, data == null ? null : data.getString("name"),
+                            data == null ? null : data.getString("engine"), data);
                     break;
                 case WHAT_FINISHED:
                     onFinished(token,data);
@@ -472,25 +495,32 @@ public final class PocScriptHost {
 
     private static final Messenger CLIENT = new Messenger(REPLY_HANDLER);
 
-    private static void onStarted(String token, String name, Bundle data) {
+    private static void onStarted(String token, String name, String engine, Bundle data) {
         if (token == null) {
             return;
         }
+        RemoteScriptExecution actor;
         synchronized (LOCK) {
             Task task = TASKS.get(token);
             if (task == null) {
-                // 列表被清过（例如刚发生一次进程退出重连），补一条，保证任务页能看到。
-                TASKS.put(token, new Task(token, name == null ? "" : name, "", ""));
-            } else if (name != null && !name.isEmpty()) {
+                // 未知 token 的迟到回执（例如 onRemoteLost 已清空任务后的旧 STARTED）：
+                // 绝不能补建任务，否则它会成为永不结束的幽灵任务（无 FINISHED/ERROR，stopAll 也清不掉）。
+                Log.w(TAG, "忽略未知 token 的 STARTED 回执：" + token);
+                return;
+            }
+            if (name != null && !name.isEmpty()) {
                 // 服务给的 name 是去扩展名的脚本名，和主进程引擎任务列表的展示保持一致。
                 task.name = name;
             }
-            Task current=TASKS.get(token);
-            if (current!=null && !"stopping".equals(current.state)) current.state="running";
-            // 服务能正常回消息，说明这一轮连接是好的：恢复自动重连预算。
+            // STARTED 回执携带实际引擎（execution.getSource().getEngineName()）；只在同一把锁内
+            // 更新已登记任务，迟到/未知 token 已在上面忽略，stopping 状态不因迟到回执回退。
+            String receivedEngine = engineLabel(engine);
+            if (!receivedEngine.isEmpty()) task.engine = receivedEngine;
+            if (!"stopping".equals(task.state)) task.state="running";
+            // 服务能正常回消息，说明这一轮连接是好的：只对命中存活任务时恢复自动重连预算。
             consecutiveDeaths = 0;
+            actor = ACTORS.get(token);
         }
-        RemoteScriptExecution actor=ACTORS.get(token);
         if (actor!=null && data!=null) actor.started(new Bundle(data));
     }
 
@@ -499,19 +529,22 @@ public final class PocScriptHost {
             return;
         }
         synchronized (LOCK) {
-            TASKS.remove(token);
-            consecutiveDeaths = 0;
+            if (TASKS.remove(token) != null) {
+                // 只有命中存活任务时才清零：迟到的旧 FINISHED 不能重置自动重连预算。
+                consecutiveDeaths = 0;
+            }
         }
         RemoteScriptExecution actor=ACTORS.remove(token);
         if (actor!=null) actor.finished(data==null ? null : new Bundle(data));
     }
 
     private static void onError(String token, String message,Bundle data) {
-        Task failed = null;
         if (token != null) {
             synchronized (LOCK) {
-                failed = TASKS.remove(token);
-                consecutiveDeaths = 0;
+                if (TASKS.remove(token) != null) {
+                    // 只有命中存活任务时才清零：迟到的旧 ERROR 不能重置自动重连预算。
+                    consecutiveDeaths = 0;
+                }
             }
         }
         RemoteScriptExecution actor=token==null ? null : ACTORS.remove(token);
@@ -615,55 +648,76 @@ public final class PocScriptHost {
      */
     // ---- 服务绑定 / 连接生命周期 -----------------------------------------
 
-    private static final ServiceConnection CONNECTION = new ServiceConnection() {
+    /**
+     * 一次连接尝试的回调载体：ServiceConnection 与 DeathRecipient 都绑定到同一个 attempt 世代。
+     *
+     * <p>超时解绑、掉线重连后，旧连接迟到的 onServiceConnected / onServiceDisconnected /
+     * binderDied 只会命中旧 attempt，不会改写新连接的状态（{@link #connectAttempt} 已变化或
+     * 已不在 binding 状态时直接忽略）。
+     */
+    private static final class Connection implements ServiceConnection, IBinder.DeathRecipient {
+        final int attempt;
+
+        Connection(int attempt) {
+            this.attempt = attempt;
+        }
+
         @Override
         public void onServiceConnected(ComponentName name, IBinder binder) {
-            Messenger connected = null;
-            List<Message> flush = new ArrayList<>();
-            synchronized (LOCK) {
-                binding = false;
-                bound = true;
-                remoteBinder = binder;
-                if (binder != null) {
-                    connected = new Messenger(binder);
-                    service = connected;
-                    try {
-                        binder.linkToDeath(DEATH, 0);
-                    } catch (Throwable error) {
-                        // 绑定的一瞬间对端就没了：按掉线兜底，onServiceDisconnected 也会来一次。
-                        Log.w(TAG, "监听脚本进程退出失败", error);
-                    }
-                    flush.addAll(PENDING);
-                    PENDING.clear();
-                }
-            }
-            if (connected == null) {
-                Log.w(TAG, "脚本进程服务连接成功但 binder 为空");
-                MAIN.post(PocScriptHost::onRemoteLost);
-                return;
-            }
-            Log.i(TAG, "已连接脚本宿主进程，补发 " + flush.size() + " 条待处理消息");
-            for (Message message : flush) {
-                send(connected, message);
-            }
+            handleConnected(this, binder);
         }
 
         @Override
         public void onServiceDisconnected(ComponentName name) {
             // 服务进程崩溃/被系统杀掉。这里只做状态回收，统一在主线程处理。
             Log.w(TAG, "脚本宿主进程连接断开");
-            MAIN.post(PocScriptHost::onRemoteLost);
+            MAIN.post(() -> onRemoteLost(attempt));
         }
-    };
 
-    private static final IBinder.DeathRecipient DEATH = new IBinder.DeathRecipient() {
         @Override
         public void binderDied() {
             // binder 死亡回调在 binder 线程：投到主线程统一处理（Toast、unbind 都更安全）。
             Log.w(TAG, "脚本宿主进程 binder 已死亡");
-            MAIN.post(PocScriptHost::onRemoteLost);
+            MAIN.post(() -> onRemoteLost(attempt));
         }
-    };
+    }
+
+    private static void handleConnected(Connection conn, IBinder binder) {
+        final int attempt = conn.attempt;
+        Messenger connected = null;
+        List<Message> flush = new ArrayList<>();
+        synchronized (LOCK) {
+            if (attempt != connectAttempt || !binding) {
+                // 超时解绑后迟到、或旧连接迟到的回调：状态已经不属于这次连接，直接忽略。
+                Log.w(TAG, "忽略过期的脚本宿主连接回调：attempt=" + attempt + "，当前=" + connectAttempt);
+                return;
+            }
+            binding = false;
+            bound = true;
+            remoteBinder = binder;
+            if (binder != null) {
+                connected = new Messenger(binder);
+                service = connected;
+                try {
+                    binder.linkToDeath(conn, 0);
+                } catch (Throwable error) {
+                    // 绑定的一瞬间对端就没了：按掉线兜底，onServiceDisconnected 也会来一次。
+                    Log.w(TAG, "监听脚本进程退出失败", error);
+                }
+                flush.addAll(PENDING);
+                PENDING.clear();
+            }
+        }
+        if (connected == null) {
+            Log.w(TAG, "脚本进程服务连接成功但 binder 为空");
+            MAIN.post(() -> onRemoteLost(attempt));
+            return;
+        }
+        Log.i(TAG, "已连接脚本宿主进程，补发 " + flush.size() + " 条待处理消息");
+        for (Message message : flush) {
+            send(connected, message, attempt);
+        }
+    }
 
     private static void attach(Context context) {
         if (context == null) {
@@ -686,6 +740,7 @@ public final class PocScriptHost {
      */
     private static boolean ensureConnected() {
         Context context;
+        final Connection conn;
         int attempt;
         synchronized (LOCK) {
             if (service != null || binding || bound) {
@@ -697,6 +752,8 @@ public final class PocScriptHost {
             }
             binding = true;
             attempt = ++connectAttempt;
+            conn = new Connection(attempt);
+            connection = conn;
             context = appContext;
         }
         Intent intent = new Intent();
@@ -709,7 +766,7 @@ public final class PocScriptHost {
         }
         boolean isBound;
         try {
-            isBound = context.bindService(intent, CONNECTION, Context.BIND_AUTO_CREATE);
+            isBound = context.bindService(intent, conn, Context.BIND_AUTO_CREATE);
         } catch (Throwable error) {
             Log.w(TAG, "绑定脚本宿主进程失败", error);
             isBound = false;
@@ -720,6 +777,7 @@ public final class PocScriptHost {
             } else {
                 binding = false;
                 if (connectAttempt == attempt) {
+                    connection = null;
                     // 连不上：把排队/已登记的任务清掉，别让任务页永远显示在运行。
                     TASKS.clear();
                     failActorsLocked("脚本执行进程已断开或未能启动");
@@ -731,12 +789,13 @@ public final class PocScriptHost {
             Log.w(TAG, "无法连接脚本宿主进程（服务未注册或不允许绑定）：" + SERVICE_CLASS);
             return false;
         }
-        scheduleConnectTimeout(attempt);
+        scheduleConnectTimeout(conn);
         return true;
     }
 
     /** bindService 返回 true 但迟迟没有 onServiceConnected：按连接失败回收，等下次 run 重试。 */
-    private static void scheduleConnectTimeout(final int attempt) {
+    private static void scheduleConnectTimeout(final Connection conn) {
+        final int attempt = conn.attempt;
         MAIN.postDelayed(new Runnable() {
             @Override
             public void run() {
@@ -747,8 +806,9 @@ public final class PocScriptHost {
                     timedOut = binding && service == null && connectAttempt == attempt;
                     if (timedOut) {
                         binding = false;
+                        connection = null;
                         TASKS.clear();
-                    failActorsLocked("脚本执行进程已断开或未能启动");
+                        failActorsLocked("脚本执行进程已断开或未能启动");
                         PENDING.clear();
                         needUnbind = bound;
                         bound = false;
@@ -760,7 +820,7 @@ public final class PocScriptHost {
                 }
                 if (needUnbind && context != null) {
                     try {
-                        context.unbindService(CONNECTION);
+                        context.unbindService(conn);
                     } catch (Throwable error) {
                         Log.w(TAG, "解除脚本宿主进程绑定失败", error);
                     }
@@ -783,13 +843,19 @@ public final class PocScriptHost {
         ACTORS.clear();
     }
 
-    private static void onRemoteLost() {
+    private static void onRemoteLost(int attempt) {
         IBinder binder;
         Context context;
+        Connection conn;
         boolean needUnbind;
         boolean notifyUser;
         int deaths;
         synchronized (LOCK) {
+            if (attempt != connectAttempt) {
+                // 旧连接的死亡回调/发送失败迟到了：这一代已经过去，不能动新连接的状态。
+                Log.w(TAG, "忽略过期连接的断开回调：attempt=" + attempt + "，当前=" + connectAttempt);
+                return;
+            }
             if (service == null && !binding && !bound) {
                 // binderDied 与 onServiceDisconnected 可能都回调：先到的处理，后到的直接返回。
                 return;
@@ -801,26 +867,28 @@ public final class PocScriptHost {
             // 连接建立失败（binder 为空）这种还没跑过脚本的情况不打扰用户。
             notifyUser = service != null || !TASKS.isEmpty();
             TASKS.clear();
-                    failActorsLocked("脚本执行进程已断开或未能启动");
+            failActorsLocked("脚本执行进程已断开或未能启动");
             PENDING.clear();
             service = null;
             binding = false;
             needUnbind = bound;
             bound = false;
+            conn = connection;
+            connection = null;
             connectAttempt++;
             consecutiveDeaths++;
             deaths = consecutiveDeaths;
         }
-        if (binder != null) {
+        if (binder != null && conn != null) {
             try {
-                binder.unlinkToDeath(DEATH, 0);
+                binder.unlinkToDeath(conn, 0);
             } catch (Throwable ignored) {
                 // binder 已经死了，解绑监听必然失败：忽略。
             }
         }
-        if (needUnbind && context != null) {
+        if (needUnbind && context != null && conn != null) {
             try {
-                context.unbindService(CONNECTION);
+                context.unbindService(conn);
             } catch (Throwable error) {
                 Log.w(TAG, "解除脚本宿主进程绑定失败", error);
             }
@@ -846,6 +914,7 @@ public final class PocScriptHost {
      */
     private static boolean dispatch(Message message) {
         Messenger target;
+        int attempt = 0;
         boolean needConnect = false;
         synchronized (LOCK) {
             target = service;
@@ -853,21 +922,24 @@ public final class PocScriptHost {
                 PENDING.add(message);
                 // 重连计时中（binding/bound）就等回调补发，别重复 bind。
                 needConnect = !binding && !bound;
+            } else {
+                attempt = connectAttempt;
             }
         }
         if (target != null) {
-            send(target, message);
+            send(target, message, attempt);
             return true;
         }
         return !needConnect || ensureConnected();
     }
 
-    private static void send(Messenger target, Message message) {
+    private static void send(Messenger target, Message message, int attempt) {
         try {
             target.send(message);
         } catch (RemoteException error) {
             Log.w(TAG, "发送消息到脚本进程失败", error);
-            MAIN.post(PocScriptHost::onRemoteLost);
+            // 只按发送时这一代连接的 attempt 处理；旧连接迟到的发送失败不影响新连接。
+            MAIN.post(() -> onRemoteLost(attempt));
         }
     }
 
@@ -910,29 +982,43 @@ public final class PocScriptHost {
     }
 
     /**
-     * 按脚本首行引擎标记推断任务页要显示的引擎名，与 {@code PocRuntime.engineOf} 的规则一致：
-     * 读文件头 4KB，命中 quickjs 指令 → QuickJS，命中 node 指令 → Node，其余按 Rhino。
+     * 运行时引擎名 → 任务页既有引擎标识（Node / QuickJS / Rhino）。
      *
-     * <p>只影响任务页头像/搜索，不影响真实执行（引擎选择在服务进程里由引擎自己决定）。
+     * <p>接受 {@code JavaScriptSource.ENGINE_*} 常量、配置别名（node/nodejs/node24/quickjs/rhino）
+     * 与旧显示值；空/未知返回 ""（待确认），调用方不得因此让任务列表异常。
      */
-    private static String engineOf(String path) {
-        if (path == null || !path.toLowerCase(Locale.ROOT).endsWith(".js")) {
+    public static String engineLabel(String engineName) {
+        if (engineName == null) return "";
+        String value = engineName.trim();
+        if (value.isEmpty()) return "";
+        if (JavaScriptSource.ENGINE_QUICKJS.equals(value)) return "QuickJS";
+        if (JavaScriptSource.ENGINE_NODE24.equals(value)) return "Node";
+        if (JavaScriptSource.ENGINE_RHINO.equals(value)) return "Rhino";
+        String lower = value.toLowerCase(Locale.ROOT);
+        if (lower.contains("quickjs")) return "QuickJS";
+        if (lower.contains("node")) return "Node";
+        if (lower.contains("rhino")) return "Rhino";
+        return "";
+    }
+
+    /**
+     * 还没有 STARTED 回执时预测引擎标识：按脚本首行指令、.node.js 后缀、项目首选引擎走与执行
+     * 相同的 {@link JavaScriptSource#getEngineName()} 规则（不再读头部 4KB 关键词）。
+     *
+     * @param preferredEngine 原项目根 + 相对入口路径解析出的首选引擎，可为 null
+     * @return Node / QuickJS / Rhino；未知或读失败返回 ""（待确认），不影响任务列表
+     */
+    public static String previewEngineLabel(File scriptFile, String preferredEngine) {
+        if (scriptFile == null) return "";
+        try {
+            JavaScriptFileSource source = new JavaScriptFileSource(scriptFile);
+            if (preferredEngine != null && !preferredEngine.trim().isEmpty()) {
+                source.setPreferredEngine(preferredEngine);
+            }
+            return engineLabel(source.getEngineName());
+        } catch (Throwable error) {
+            Log.w(TAG, "预测脚本引擎失败：" + scriptFile.getName(), error);
             return "";
         }
-        try (InputStream in = new FileInputStream(path)) {
-            byte[] buffer = new byte[4096];
-            int read = in.read(buffer);
-            String head = read <= 0 ? "" : new String(buffer, 0, read, StandardCharsets.UTF_8)
-                    .toLowerCase(Locale.ROOT);
-            if (head.contains("quickjs")) {
-                return "QuickJS";
-            }
-            if (head.contains("nodejs") || head.contains("// @engine node")) {
-                return "Node";
-            }
-        } catch (Throwable ignored) {
-            // 读不出（文件不存在/权限）就按 Rhino 显示，不影响任务列表。
-        }
-        return "Rhino";
     }
 }

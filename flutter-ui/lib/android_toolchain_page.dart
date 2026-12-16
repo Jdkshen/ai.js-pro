@@ -81,6 +81,16 @@ class _AndroidToolchainPageState extends State<AndroidToolchainPage> {
     if (mounted) await readStatus();
   }
 
+  Color _statusColor(Object? ready) {
+    final colors = Theme.of(context).colorScheme;
+    final dark = colors.brightness == Brightness.dark;
+    return switch (ready) {
+      true => AppTheme.successFor(dark),
+      false => AppTheme.warningFor(dark),
+      _ => colors.onSurfaceVariant,
+    };
+  }
+
   Widget componentStatus(String id, String name, IconData icon) {
     final component = group('components')[id];
     final info = component is Map ? component : const {};
@@ -128,7 +138,7 @@ class _AndroidToolchainPageState extends State<AndroidToolchainPage> {
       dense: true,
       leading: Icon(icon),
       title: Text(name),
-      subtitle: Text(label),
+      subtitle: Text(label, style: TextStyle(color: _statusColor(ready))),
       trailing: const Icon(Icons.chevron_right_rounded),
       onTap: () => openComponents({id}, name),
     );
@@ -278,7 +288,10 @@ class _AndroidToolchainPageState extends State<AndroidToolchainPage> {
         ListTile(
           leading: const Icon(Icons.integration_instructions_outlined),
           title: const Text('APK 资源组件'),
-          subtitle: Text(javaStatus()),
+          subtitle: Text(
+            javaStatus(),
+            style: TextStyle(color: _statusColor(group('java')['ready'])),
+          ),
           trailing: const Icon(Icons.chevron_right_rounded),
           onTap: () => openComponents(const {'apk-resources'}, 'APK 资源组件'),
         ),
@@ -322,6 +335,27 @@ class _AndroidToolchainPageState extends State<AndroidToolchainPage> {
           title: const Text('打开终端'),
           trailing: const Icon(Icons.chevron_right_rounded),
           onTap: openTerminal,
+        ),
+        ListTile(
+          key: const ValueKey('android-guest-vm-entry'),
+          leading: const Icon(Icons.phonelink_setup_outlined),
+          title: const Text('Android 虚拟机'),
+          trailing: const Icon(Icons.chevron_right_rounded),
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute<void>(builder: (_) => const AndroidGuestVmPage()),
+          ),
+        ),
+        ListTile(
+          key: const ValueKey('android-vmos-entry'),
+          leading: const Icon(Icons.phonelink_outlined),
+          title: const Text('VMOS+'),
+          subtitle: const Text('Android 15'),
+          trailing: const Icon(Icons.chevron_right_rounded),
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute<void>(
+              builder: (_) => const AndroidGuestVmPage.vmos(),
+            ),
+          ),
         ),
       ]),
       sectionTitle('本机设置'),

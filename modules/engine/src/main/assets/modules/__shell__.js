@@ -80,15 +80,47 @@ module.exports = function(__runtime__, scope){
 
     scope.Input = scope.Text;
 
-    return function(cmd, root){
-       if (root && typeof root === 'object') {
-           if (root.shizuku === true) {
-               if (root.root === true) throw new Error('root和shizuku不能同时启用');
-               return scope.shizuku.shell(cmd, root);
-           }
-           root = root.root === true;
-       }
-       root = root ? 1 : 0;
-       return __runtime__.shell(cmd, root);
-   };
+    var defaults = {};
+    function parse(opts) {
+        if (typeof opts === 'boolean' || typeof opts === 'number') return {root: !!opts};
+        if (opts == null) return {};
+        if (typeof opts !== 'object' || Array.isArray(opts)) throw new TypeError('shell 需要布尔值或选项对象');
+        var config = {};
+        Object.keys(opts).forEach(function (key) {
+            if ((key === 'root' || key === 'adb' || key === 'shizuku') && typeof opts[key] !== 'boolean')
+                throw new TypeError('shell.' + key + ' 需要布尔值');
+            config[key] = opts[key];
+        });
+        if (config.root && (config.adb || config.shizuku)) throw new Error('root 和 adb 不能同时启用');
+        return config;
+    }
+    function shell(cmd, opts) {
+        var options = opts == null ? defaults : parse(opts);
+        if (options.shizuku || options.adb) {
+            if (!scope.shizuku) throw new Error('ADB 后端不可用');
+            return scope.shizuku.shell(cmd, options);
+        }
+        return __runtime__.shell(cmd, options.root ? 1 : 0);
+    }
+    shell.setDefaultOptions = function (options) { defaults = parse(options); };
+    shell.isRootAvailable = function () {
+        if (android.os.Process.myUid() === 0) return true;
+        var path = String(java.lang.System.getenv('PATH') || '');
+        return path.split(':').some(function (dir) {
+            if (!dir) return false;
+            var file = new java.io.File(dir, 'su');
+            return file.isFile() && file.canExecute();
+        });
+    };
+    shell.checkAccess = function (permission) {
+        if (permission !== 'adb' && permission !== 'root') throw new TypeError('仅支持 root 或 adb');
+        try {
+            if (permission === 'root' && !shell.isRootAvailable()) return false;
+            if (permission === 'adb' && !(scope.shizuku && scope.shizuku.isAvailable() && scope.shizuku.hasPermission())) return false;
+            var result = shell('id -u', permission === 'root' ? {root:true} : {adb:true});
+            var uid = String(result.result == null ? result.stdout : result.result).trim();
+            return result.code === 0 && (uid === '0' || permission === 'adb' && uid === '2000');
+        } catch (e) { return false; }
+    };
+    return shell;
 }

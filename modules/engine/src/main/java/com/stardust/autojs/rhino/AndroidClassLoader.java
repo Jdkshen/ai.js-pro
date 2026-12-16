@@ -25,6 +25,10 @@ import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.security.NoSuchAlgorithmException;
+import java.security.MessageDigest;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -43,7 +47,8 @@ public class AndroidClassLoader extends ClassLoader implements GeneratedClassLoa
 
     private static final String LOG_TAG = "AndroidClassLoader";
     private final ClassLoader parent;
-    private final List<ClassLoader> mDexClassLoaders = new ArrayList<>();
+    private final List<ClassLoader> mDexClassLoaders = new CopyOnWriteArrayList<>();
+    private final Map<String, DexClassLoader> scriptDexByContent = new HashMap<>();
     private final File mCacheDir;
 
     /**
@@ -133,6 +138,10 @@ public class AndroidClassLoader extends ClassLoader implements GeneratedClassLoa
     }
 
     public void loadJar(File jar) throws IOException {
+        loadScriptJar(jar);
+    }
+
+    public synchronized DexClassLoader loadScriptJar(File jar) throws IOException {
         Log.d(LOG_TAG, "loadJar: jar = " + jar);
         if (!mCacheDir.exists() && !mCacheDir.mkdirs()) {
             Log.w(LOG_TAG, "class cache dir missing and cannot create: " + mCacheDir);
@@ -142,8 +151,7 @@ public class AndroidClassLoader extends ClassLoader implements GeneratedClassLoa
         }
         File dexFile = new File(mCacheDir, generateDexFileName(jar));
         if (dexFile.exists()) {
-            loadDex(dexFile);
-            return;
+            return loadScriptDex(dexFile);
         }
         File classFile = null;
         try {
@@ -159,7 +167,7 @@ public class AndroidClassLoader extends ClassLoader implements GeneratedClassLoa
                     zipFile.addStream(jarFile.getInputStream(header), parameters);
                 }
             }
-            dexJar(classFile, dexFile);
+            return dexJar(classFile, dexFile);
         } catch (ZipException e) {
             throw new IOException(e);
         } finally {
@@ -176,6 +184,48 @@ public class AndroidClassLoader extends ClassLoader implements GeneratedClassLoa
         // API 21~25 只能走 dx（jar 输出），保持旧版无后缀的缓存名，避免行为变化。
         String suffix = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ? ".dex" : "";
         return MD5.md5(message) + suffix;
+    }
+
+    /**
+     * Keep importClass and the XML inflater on the same definition even if the same library
+     * is staged under a new project path. Generated callback classes use loadDex directly.
+     * Load a private, read-only snapshot, never chmod a user's project file.
+     */
+    public DexClassLoader loadScriptDex(File file) throws IOException {
+        if (!file.isFile()) throw new FileNotFoundException(file.getPath());
+        if (!mCacheDir.isDirectory() && !mCacheDir.mkdirs() && !mCacheDir.isDirectory())
+            throw new IOException("Cannot create dex cache: " + mCacheDir);
+        MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new AssertionError(impossible);
+        }
+        File snapshot = File.createTempFile("script-", file.getName().endsWith(".dex") ? ".dex" : ".jar", mCacheDir);
+        boolean keep = false;
+        try {
+            try (FileInputStream in = new FileInputStream(file);
+                 FileOutputStream out = new FileOutputStream(snapshot)) {
+                if (!snapshot.setReadOnly()) throw new IOException("Cannot protect dex snapshot");
+                byte[] buffer = new byte[32768];
+                int n;
+                while ((n = in.read(buffer)) != -1) {
+                    digest.update(buffer, 0, n);
+                    out.write(buffer, 0, n);
+                }
+            }
+            String key = java.util.Arrays.toString(digest.digest());
+            synchronized (scriptDexByContent) {
+                DexClassLoader cached = scriptDexByContent.get(key);
+                if (cached != null) return cached;
+                DexClassLoader loaded = loadDex(snapshot);
+                scriptDexByContent.put(key, loaded);
+                keep = true;
+                return loaded;
+            }
+        } finally {
+            if (!keep) deleteQuietly(snapshot);
+        }
     }
 
     public DexClassLoader loadDex(File file) throws FileNotFoundException {
@@ -227,7 +277,7 @@ public class AndroidClassLoader extends ClassLoader implements GeneratedClassLoa
             if (preferDx) {
                 try {
                     dexWithDx(classFile, dexFile);
-                    return loadDex(dexFile);
+                    return isTmpDex ? loadDex(dexFile) : loadScriptDex(dexFile);
                 } catch (Exception | LinkageError failure) {
                     Log.w(LOG_TAG, "Generated class dx failed, retry with D8: " + classFile, failure);
                     deleteQuietly(dexFile);
@@ -239,7 +289,7 @@ public class AndroidClassLoader extends ClassLoader implements GeneratedClassLoa
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 try {
                     dexWithD8(classFile, dexFile);
-                    return loadDex(dexFile);
+                    return isTmpDex ? loadDex(dexFile) : loadScriptDex(dexFile);
                 } catch (Exception | LinkageError t) {
                     // 只把正常的 dex/类加载失败当作可回退错误；OOM、StackOverflow 等
                     // Error 继续向上抛，避免在内存不足时再跑一遍 dx。
@@ -256,7 +306,7 @@ public class AndroidClassLoader extends ClassLoader implements GeneratedClassLoa
             // 保留旧 jar 的兼容路径；major 52+ 仍需要 D8（API 26+）。
             try {
                 dexWithDx(classFile, dexFile);
-                return loadDex(dexFile);
+                return isTmpDex ? loadDex(dexFile) : loadScriptDex(dexFile);
             } catch (Exception | LinkageError dxError) {
                 deleteQuietly(dexFile);
                 IOException exception = new IOException(

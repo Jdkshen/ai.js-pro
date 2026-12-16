@@ -138,11 +138,17 @@ public final class ScriptBroadcastReceivers {
     public static String register(Context context, String[] actions, String[] categories, String[] schemes,
                                   String permission, boolean exported, Object onIntent, Object onError,
                                   Scriptable scope) {
+        return handleJson(registerNative(context, actions, categories, schemes, permission, exported,
+                new JsListener(onIntent, onError, scope)));
+    }
+
+    /** Non-Rhino engines must dispatch callbacks on their own JS thread. */
+    public static BroadcastReceiverRegistry.Handle registerNative(Context context, String[] actions,
+            String[] categories, String[] schemes, String permission, boolean exported,
+            BroadcastReceiverRegistry.Listener listener) {
         if (context == null) throw new IllegalArgumentException("registerBroadcastReceiver: 需要 Android Context");
         BroadcastFilter filter = BroadcastFilter.of(actions, categories, schemes, permission, exported);
-        BroadcastReceiverRegistry.Handle handle = REGISTRY.register(filter, exported, Build.VERSION.SDK_INT,
-                new JsListener(onIntent, onError, scope), hostFor(context));
-        return handleJson(handle);
+        return REGISTRY.register(filter, exported, Build.VERSION.SDK_INT, listener, hostFor(context));
     }
 
     public static boolean unregister(Object idOrHandle) {
@@ -182,13 +188,13 @@ public final class ScriptBroadcastReceivers {
         return builder.toString();
     }
 
-    private static String handleJson(BroadcastReceiverRegistry.Handle handle) {
+    public static String handleJson(BroadcastReceiverRegistry.Handle handle) {
         StringBuilder builder = new StringBuilder();
         builder.append("{\"id\":\"").append(handle.id).append("\"");
         builder.append(",\"actions\":").append(jsonArray(handle.filter.actions));
         builder.append(",\"categories\":").append(jsonArray(handle.filter.categories));
         builder.append(",\"schemes\":").append(jsonArray(handle.filter.schemes));
-        builder.append(",\"permission\":").append(handle.filter.permission == null ? "null" : "\"" + handle.filter.permission + "\"");
+        builder.append(",\"permission\":").append(handle.filter.permission == null ? "null" : org.json.JSONObject.quote(handle.filter.permission));
         builder.append(",\"exported\":").append(handle.exported);
         builder.append(",\"registeredAt\":").append(handle.registeredAt);
         builder.append(",\"exportFlag\":").append(handle.filter.receiverFlags(Build.VERSION.SDK_INT));
@@ -200,7 +206,7 @@ public final class ScriptBroadcastReceivers {
         StringBuilder builder = new StringBuilder("[");
         for (int index = 0; index < values.size(); index++) {
             if (index > 0) builder.append(',');
-            builder.append('"').append(values.get(index)).append('"');
+            builder.append(org.json.JSONObject.quote(values.get(index)));
         }
         return builder.append(']').toString();
     }

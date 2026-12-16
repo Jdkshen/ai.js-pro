@@ -23,7 +23,8 @@ function activityForeground(a) {
         var it = m.values().iterator();
         while (it.hasNext()) {
             var rec = it.next();
-            if (getRecordActivity(rec) !== a) continue;
+            var candidate = getRecordActivity(rec);
+            if (candidate !== a && (!candidate || !candidate.equals(a))) continue;
             var paused = true, stopped = true;
             try { var pf = rec.getClass().getDeclaredField("paused"); pf.setAccessible(true); paused = !!pf.get(rec); } catch (e) { }
             try { var sf = rec.getClass().getDeclaredField("stopped"); sf.setAccessible(true); stopped = !!sf.get(rec); } catch (e) { }
@@ -161,7 +162,7 @@ function switchFitMode(m) {
     if (m === "stretch" && !(setH > 0)) {
         var curH = 0;
         try { curH = win.hostArea.getHeight(); } catch (eH0) { }
-        if (!(curH > 0)) { try { curH = win.root.getHeight(); } catch (eH1) { } }
+        // The root also contains the toolbar, and might still be a minimized dot.
         if (!(curH > 0)) {   // 还没布局：按内容等比折算一个
             var it0 = currentItem();
             curH = (it0 && it0.vw > 0 && it0.vh > 0 && setW > 0) ? Math.round(it0.vh * (setW / it0.vw)) : 0;
@@ -239,22 +240,26 @@ function cmdResize(o, r) {
     if (isFinite(sc) && sc > 0) { W = px(REFW * sc); H = (isFinite(h) && h > 0) ? px(h) : hugH(W); }   /* scale 只定宽，高跟随内容 */
     else if (isFinite(w) && w > 0) { W = px(w); H = (isFinite(h) && h > 0) ? px(h) : hugH(W); }
     else if (isFinite(h) && h > 0) { H = px(h); W = Math.round(H * device.width / device.height); }
-    /* 缩放下限 0.45：跟图标/拖动的下限同一档（见 ui.js 的 MIN_SCALE）。
-     * 不给这个闸门的话 resize 能把窗口缩到 100px，图标被夹在 0.45 就不再等比了。 */
+    /* 宽度受工具栏最小尺寸约束。仅自动高度按钳制后的宽度重算。 */
     var minW = minWinW();
-    if (W > 0 && W < minW) { W = minW; if (H > 0 && cw && ch) H = Math.round(W * ch / cw); }
+    if (W > 0 && W < minW) { W = minW; if (!(isFinite(h) && h > 0)) H = hugH(W); }
     if (!W && !H) { r.err = "resize 需要 scale 或 w/h（1080 基准 px，例：{\"op\":\"resize\",\"scale\":0.5}）"; return; }
     postToWin(function () {
         try {
+            if (o.guardTarget && (vhTargetGone(o.guardTarget) || !o.guardTarget.hosted || currentItem() !== o.guardTarget)) {
+                vhLastUiError = "Resize target changed before apply";
+                return;
+            }
             cancelDragPreview();
             pinSize(isFinite(h) && h > 0);
             /* 只给宽时保留 auto 高度语义；无需等旧区域完成 layout 再补三轮。 */
             setW = W;
             setH = fitMode === "scale" && !(isFinite(h) && h > 0) ? 0 : H;
+            if (o.openPanel && currentItem()) expandHostedPanel();
             applySize(0, 0);
             fitHosted(currentItem());
             logVerbose("resize → " + setW + "×" + setH);
-        } catch (e) { logAlways("resize fail: " + e); }
+        } catch (e) { vhLastUiError = String(e); logAlways("resize fail: " + e); }
     });
     var it0 = currentItem();
     var expZoom = (it0 && it0.vw) ? Math.round(Math.min(W / it0.vw, H / it0.vh) * 1000) / 1000 : null;   // 立刻能给的等比比例
@@ -345,14 +350,24 @@ function snapBgColor(it, v) {
      * （不调 C() 是刻意的，跨文件声明不可靠，踩过好几次） */
     return 0xffffffff | 0;
 }
-function cmdSnap(o, r) {
-    var it = (o && o.name) ? findItem(o.name) : currentItem();
+function cmdSnap(o, r, target) {
+    if (!target) {
+        // The legacy command table is entered on the controller thread too.
+        var current = (o && o.name) ? findItem(o.name) : currentItem();
+        if (!current) { r.err = "没找到托管界面"; return; }
+        vhUi(function () { cmdSnap(o, r, current); });
+        if (!r.err) r.data = vhSaveSnapshot(r.data, o, Date.now() + 30000, true);
+        return;
+    }
+    var it = target || ((o && o.name) ? findItem(o.name) : currentItem());
     if (!it) { r.err = "没找到界面" + ((o && o.name) ? ": " + o.name : "（当前没有托管项）"); return; }
     if (!it.hosted || !it.v) { r.err = "「" + it.name + "」没在托管，截不了：先 host / launch"; return; }
     var v = (o && o.whole) ? win.root : ((o && o.full) ? snapContentRoot(it.v) : it.v);   /* whole=整窗；full=拍全滚动内容；默认只画托管视图 */
     var w = v.getWidth(), h = v.getHeight();
     if (w <= 0 || h <= 0) { r.err = "视图还没布局: " + w + "x" + h; return; }
+    if (w * h > 8000000) { r.err = "截图超过 800 万像素"; return; }
     var bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888);
+    try {
     var cvs = new android.graphics.Canvas(bmp);
     cvs.clipRect(0, 0, w, h);
     /* ★ 先铺底：否则 full 模式钻到内容视图后卡片外是透明像素。
@@ -380,24 +395,42 @@ function cmdSnap(o, r) {
         var h0 = Math.min(h - y0, (isNaN(chh) || chh <= 0) ? (h - y0) : chh);
         if (w0 > 0 && h0 > 0) {
             var cut = android.graphics.Bitmap.createBitmap(bmp, x0, y0, w0, h0);
-            bmp.recycle();
+            if (!bmp.equals(cut)) bmp.recycle();
             bmp = cut; w = w0; h = h0;
         }
     }
-    /* 默认固定文件名，每次覆盖同一份 —— 按时间戳命名的话 out/ 会堆一堆历史图没人清 */
-    var path = (o && o.path) ? String(o.path) : (snapOutDir() + "hosted.png");
-    /* 相对路径 = 没指定保存路径（只给了文件名）→ 落到默认落盘目录，别跟进程 cwd 走 */
-    if (path.charAt(0) !== "/") path = snapOutDir() + path.replace(/^\.\//, "");
-    var fos = new java.io.FileOutputStream(path);
-    bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, fos);
-    fos.flush(); fos.close();
-    var px = [];
-    var pts = [[4, 4], [Math.round(w / 2), Math.round(h / 2)], [w - 5, h - 5]];
-    for (var i = 0; i < pts.length; i++) {
-        try { px.push("#" + java.lang.Integer.toHexString(bmp.getPixel(pts[i][0], pts[i][1]))); } catch (e1) { }
-    }
-    bmp.recycle();
-    r.data = { item: it.name, path: path, w: w, h: h, bytes: new java.io.File(path).length(), px: px.join(" "), whole: !!(o && o.whole), full: !!(o && o.full) };
+    r.data = { item: it.name, frame: bmp, w: w, h: h, whole: !!(o && o.whole), full: !!(o && o.full) };
+    bmp = null; // The controller now owns this immutable snapshot.
+    } finally { if (bmp) bmp.recycle(); }
+}
+
+// An input event is not a layout revision. No queue drain or JS Runnable after posting:
+// scripts can replace their content or close themselves from inside an onClick listener.
+function vhTapReceipt(data) {
+    if (data.code) vhError(data.code, data.message);
+    if (data.queued !== true) vhError("TAP_NOT_QUEUED", "ViewHost could not post the tap");
+    return { accepted: true, queued: true, applied: false, unknownOutcome: false, result: data };
+}
+
+function vhAsyncTap(request, p) {
+    var data = vhUi(function () {
+        var it = vhTarget(p, true), surface = vhInteractionItem(it);
+        vhRequireInteraction(it);
+        if (p.text !== undefined) {
+            if (typeof p.text !== "string" || !p.text) vhError("INVALID_ARGUMENT", "text must be nonempty");
+        } else {
+            vhStrictNumber(p, "x", 0, surface.vw - 1);
+            vhStrictNumber(p, "y", 0, surface.vh - 1);
+        }
+        var tap = Packages.com.stardust.autojs.engine.node24.ViewHostTap;
+        var receipt = JSON.parse(String(tap.postLocal(surface.v, it.a || null, surface.decor || null,
+            JSON.stringify(p), VH_CONFIG.sessionId, VH_ENGINE, VH_CONFIG.generation, request.deadline)));
+        receipt.targetId = vhOwnTargetId(it);
+        receipt.dialog = surface !== it;
+        return receipt;
+    });
+    if (data.queued) fastScan(3000);
+    return vhTapReceipt(data);
 }
 
 function cmdTap(o, r) {
@@ -790,7 +823,7 @@ function stateData() {
             fitPasses: resizePerf.fitPasses, geometryUpdates: resizePerf.geometryUpdates,
             attaches: resizePerf.attaches, detaches: resizePerf.detaches,
             maxFrameMs: resizePerf.maxFrameMs, totalFrameMs: resizePerf.totalFrameMs },
-        winW: setW, winH: setH, fastScanning: (Date.now() < fastScanUntil),
+        winW: setW, winH: setH, window: localWindowState(), fastScanning: (Date.now() < fastScanUntil),
         hostAreaH_: (function () { try { return win.hostArea.getHeight(); } catch (e) { return -1; } })(),   /* 托管区实际高（setH=0 时由内容撑） */
         barTitleW_: (function () { try { return win.bTitle.getWidth(); } catch (e) { return -1; } })(),     /* 顶栏标题实际可用宽：太小说明按钮挤了 */
         barBtnW_: (function () { try { return win.bZoomOut.getWidth(); } catch (e) { return -1; } })(),      /* 一个按钮的宽（应为 px(22)） */
@@ -849,7 +882,8 @@ function fold() {
     /* ⚠ 碰视图一律回 UI 线程：这个函数被两条路调用 —— 顶栏标题点击（ui.js 里已经是 postToWin(fold)）
        和 bar 指令（脚本线程）。整批 post 一次，两条路都安全（重复 post 只是多排一趟，无副作用）。 */
     postToWin(function () {
-        try { win.panel.setVisibility(collapsed ? 8 : 0); } catch (e) { logAlways("折叠面板失败: " + e); }
+        if (collapsed && typeof vhReleaseEditor === "function") vhReleaseEditor();
+        try { win.panel.setVisibility((collapsed || barMode === "dot" || !panelShouldShow()) ? 8 : 0); } catch (e) { logAlways("折叠面板失败: " + e); }
         positionResizer();            // 折起来只剩顶栏，手柄会压在 ✕ 上 → 收起来
         updateTitle();
     });

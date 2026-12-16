@@ -294,6 +294,25 @@ private val locatorHint = "locator 取自列表/搜索的返回（前缀 zip_ent
         return copy
     }
     fun call(name: String, args: JsonObject): JsonObject {
+        if (name == "apk_compare_versions") {
+            val before = ToolkitIo.id(args.tString("beforeWorkspaceId"))
+            val after = ToolkitIo.id(args.tString("afterWorkspaceId"))
+            require(before != after) { "请选择两个独立的 APK 快照" }
+            // Acquire in a fixed order, including the catalog lock used by workspace GC.
+            val locks = listOf("catalog", minOf(before, after), maxOf(before, after)).map {
+                workspaceLocks.getOrPut(it) { java.util.concurrent.locks.ReentrantLock() }
+            }
+            var held = 0
+            try {
+                locks.forEach { it.lockInterruptibly(); held++ }
+                for (id in listOf(before, after)) {
+                    require(workspace(id).tString("artifactType", "apk") == "apk") { "请选择独立 APK，分包应先选取成员" }
+                }
+                return ToolkitIo.ok(ToolkitApkVersions.compare(snapshot(before), snapshot(after), args))
+            } finally {
+                while (held > 0) locks[--held].unlock()
+            }
+        }
         val key=args.tString("workspaceId","").ifEmpty { if(name=="apk_continue") pages[args.tString("nextCursor","")]?.workspace?:"catalog" else "catalog" }
         val lock=workspaceLocks.getOrPut(key){java.util.concurrent.locks.ReentrantLock()}
         lock.lockInterruptibly()
@@ -449,6 +468,7 @@ private val locatorHint = "locator 取自列表/搜索的返回（前缀 zip_ent
         }
     }
     private fun description(name: String): String = when(name) {
+        "apk_compare_versions" -> "自有 APK 发布验收。用两次 apk_workspace_open 得到的独立快照比较声明权限、验签与证书、ZIP 条目、资源值及 DEX 方法。只读原快照，不读取编辑会话。扫描不完整时仅比较双方已读取的值，按 area 与 nextOffset 续读。"
         "apk_verify" -> "只读检查真实APK：密码学验签、普通Stored4B/原生库ZIP16KB、ELF LOAD段及Manifest。返回独立检查证据，不保证安装/业务行为。"
         "chain_resume" -> "编排：checkpoint → 回编 → 对齐+签名 → 验签一条链。给了 checkpoint 就先按 apk_session_rollback 语义恢复（必须带 expectedRevision；检查点不存在或 revision 过期 → CHAIN_RESTORE_FAILED，链未开始且**不产出任何产物**），否则用当前 revision（返回 restoredFrom{source=current|checkpoint}）。固定顺序 build → align+sign → verify，**任一步失败立即停**：ok=false、stoppedAt、failure{where,phase,code,message}，后续步骤 status=skipped，绝不把整链标成功。finalArtifact{path,bytes,sha256} 的 sha256 是磁盘实测；**verified 只来自 ToolkitApkVerifier 的逐方案结论（不是「签过名」的同义词）**，runtimeVerified 只有真跑完验签才 true。steps=all|build|sign|verify（sign 隐含 build，verify 隐含 build+sign）；裁剪时 notes 写明跳过了什么、因此不能声称什么（未签名不能声称可安装/未被篡改；未验签时 verified=false 只代表没跑验签）。对齐/签名沿用 apk_build 内部实现（signWithApksig，失败回退 keystore 旧路径），验签沿用 apk_verify 同一实现；本工具不重编资源、不安装、不覆盖源包。"
         "vm_survey" -> "静态 dispatch 壳调查（逆向建议 §11.2 第一刀）：对 APK/DEX 逐方法给**可解释分数**找 switch/dispatch 候选（features/contributions 逐项列出，配 scoreBuckets 分数分布）、按 opcode 直方图**聚类**（可给 approxPercent 做近似聚类）、列大常量负载候选、把 dispatch 数组摊平成 index->元素，并支持用 opcodeRules 做**线性**反汇编（coveragePercent + 停点）与**只到基本块起点 + 覆盖计数**的 CFG。**不做反编译、不承诺任意 VMP 一键还原；0 候选是合法结果**（没有 switch/大常量表、被 R8 内联或壳加密都会为 0，返回里写清扫了多少 dex/类/方法）。输入 workspaceId（可配 editSessionId）或工具目录内的 path。"

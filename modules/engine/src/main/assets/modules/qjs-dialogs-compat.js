@@ -48,16 +48,33 @@
         return result;
     }
     function build(props) {
+        // Java View proxies cannot be serialized as normal JS objects. Send
+        // the owning bridge's handle, preserving XML string support as well.
+        if (props && props.customView != null && typeof props.customView !== 'string') {
+            var handle = Number(props.customView.__javaHandle);
+            if (!Number.isSafeInteger(handle) || handle <= 0)
+                throw new TypeError('customView 需要 XML 或未挂载的 View');
+            props = Object.assign({}, props, {customView: {__javaHandle: handle}});
+        }
         var info = JSON.parse(__aiNativeDialogBuild(JSON.stringify(props || {})));
         if (info.error !== undefined) throw new Error(String(info.error));
-        var dialog = emitter(), timer = null;
+        var dialog = emitter(), timer = null, polling = false, closed = false;
         dialog.id = Number(info.id);
         function poll() {
-            (nativeCall(dialog.id, 'poll') || []).forEach(function (item) {
-                if (item.event === 'dismiss' && timer !== null) { clearInterval(timer); timer = null; }
-                var args = (item.args || []).map(function (arg) { return arg && arg.__dialog ? dialog : arg; });
-                dialog.emit.apply(dialog, [item.event].concat(args));
-            });
+            // A positive listener may itself dismiss the dialog. Do not let
+            // that recursively drain dismiss before the already queued actions.
+            if (closed || polling) return;
+            polling = true;
+            try {
+                (nativeCall(dialog.id, 'poll') || []).forEach(function (item) {
+                    if (closed) return;
+                    if (item.event === 'dismiss' && timer !== null) { clearInterval(timer); timer = null; }
+                    var args = (item.args || []).map(function (arg) { return arg && arg.__dialog ? dialog : arg; });
+                    dialog.emit.apply(dialog, [item.event].concat(args));
+                    if (!closed && (item.event === 'custom_view_click' || item.event === 'custom_view_text'))
+                        dialog.emit.apply(dialog, ['custom_view_event'].concat(args));
+                });
+            } finally { polling = false; }
         }
         dialog.__poll = poll;
         dialog.show = function () {
@@ -69,8 +86,10 @@
         dialog.cancel = function () { nativeCall(dialog.id, 'cancel'); poll(); return dialog; };
         dialog.isShowing = function () { return !!nativeCall(dialog.id, 'isShowing'); };
         dialog.close = function () {
+            if (closed) return dialog;
             if (timer !== null) { clearInterval(timer); timer = null; }
             nativeCall(dialog.id, 'close');
+            closed = true;
             return dialog;
         };
         ['setTitle', 'setContent', 'setActionButton', 'setProgress', 'incrementProgress', 'setMaxProgress'].forEach(function (method) {
@@ -97,6 +116,12 @@
             else props.itemsSelectedIndex = selected;
         }
         var dialog = build(props);
+        // A shortcut does not return a reusable handle. Release the native
+        // dialog and polling timer before handing control back to user code.
+        function show() {
+            try { dialog.show(); }
+            catch (error) { try { dialog.close(); } catch (_) {} throw error; }
+        }
         dialog.once('input', function (value) {
             try { finish(kind === 'input' ? (0, eval)(value) : value); }
             catch (error) { failure = error; settled = true; }
@@ -114,23 +139,30 @@
             function notify() {
                 if (!settled || notified) return;
                 notified = true;
+                dialog.close();
                 if (failure) throw failure;
                 callback(result);
             }
             names.forEach(function (name) { dialog.on(name, notify); });
-            dialog.show();
+            show();
             return undefined;
         }
         if (__aiNativeIsMainThread()) {
             return new Promise(function (resolve, reject) {
                 var notified = false;
-                function notify() { if (settled && !notified) { notified = true; if (failure) reject(failure); else resolve(result); } }
+                function notify() {
+                    if (!settled || notified) return;
+                    notified = true;
+                    try { dialog.close(); } catch (error) { reject(error); return; }
+                    if (failure) reject(failure); else resolve(result);
+                }
                 names.forEach(function (name) { dialog.on(name, notify); });
-                dialog.show();
+                show();
             });
         }
-        dialog.show();
-        while (!settled) { dialog.__poll(); if (!settled) sleep(40); }
+        show();
+        try { while (!settled) { dialog.__poll(); if (!settled) sleep(40); } }
+        finally { dialog.close(); }
         if (failure) throw failure;
         return result;
     }

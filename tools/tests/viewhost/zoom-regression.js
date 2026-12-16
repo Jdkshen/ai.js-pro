@@ -244,6 +244,71 @@ test("CANCEL flushes safely and another drag still works", function () {
     h.touch(0); h.touch(2, 40, 0); h.touch(1, 40, 0); h.drain();
     assert.strictEqual(h.c.setW, committed + 40); approx(a.v.sx, h.c.setW / 1080);
 });
+function foldedHarness() {
+    const h = harness(), c = h.c, w = h.win;
+    h.item("demo", 1080, 2160);
+    c.applyStack(); h.drain();
+    c.collapsed = true; c.barMode = "dot"; w.panel.setVisibility(8);
+    w.root.height = 72;
+    w.root.isShown = w.hostArea.isShown = () => true;
+    w.root.getAlpha = () => 1;
+    w.hostArea.getGlobalVisibleRect = () => true;
+    c.android.graphics.Rect = function () {
+        this.left = 0; this.top = 80; this.right = 1080; this.bottom = 2160;
+        this.isEmpty = () => false;
+    };
+    c.java.lang.Integer = { TYPE: 1 };
+    c.java.lang.reflect = {Array:{newInstance:()=>[0,0]}};
+    w.root.getWindowVisibleDisplayFrame = () => {};
+    w.root.getLocationOnScreen = pos => {pos[0] = w.getX();pos[1] = w.getY()+80;};
+    c.applyBar = () => w.panel.setVisibility(c.barMode==="full" && !c.collapsed ? 0 : 8);
+    return h;
+}
+test("collapsed content cannot report the stale measured height of a GONE View", function () {
+    const h = foldedHarness(), c = h.c;
+    assert(h.win.hostArea.getHeight()>0);
+    const info=c.localWindowState();
+    assert.equal(info.contentHeightPx,0);assert(!info.contentVisible);
+    assert.equal(info.mode,"dot");assert(info.autoHeight);
+    assert(c.collapsed);assert.equal(c.barMode,"dot");
+});
+test("one dot tap restores the full panel even after a separate fold", function () {
+    const h = foldedHarness(), c = h.c;
+    c.toggleBar();h.drain();
+    assert.equal(c.barMode,"full");assert(!c.collapsed);
+    assert.equal(h.win.panel.getVisibility(),0);
+    assert(c.localWindowState().contentVisible);
+    assert(!c.expandHostedPanel());
+});
+test("an explicit height survives width clamping during MCP expansion", function () {
+    const h = foldedHarness(), c = h.c, r = {};
+    c.cmdResize({w:330,h:620,openPanel:true},r);h.drain();
+    assert.equal(c.setW,486);assert.equal(c.setH,620);
+    assert.equal(r.data.calcH,620);assert(!c.collapsed);assert.equal(c.barMode,"full");
+    assert.equal(c.localWindowState().contentHeightPx,620);
+});
+test("narrow auto height is computed from clamped width, passive layout keeps the dot", function () {
+    const h=foldedHarness(), c=h.c, r={};
+    c.fitHosted(c.currentItem());h.drain();
+    assert(c.collapsed);assert.equal(c.barMode,"dot");
+    c.cmdResize({w:330,h:0,openPanel:true},r);h.drain();
+    assert.equal(c.setH,0);assert.equal(r.data.calcH,972);
+    assert(c.localWindowState().autoHeight);assert(c.localWindowState().contentVisible);
+});
+test("stretch with an unmeasured panel does not use the 72 pixel dot height", function () {
+    const h = foldedHarness(), c = h.c;
+    h.win.hostArea.height=0;
+    c.expandHostedPanel();c.switchFitMode("stretch");h.drain();
+    assert.equal(c.setH,1296);
+});
+test("a minimized edge window moves back inside the display but a new drag wins", function () {
+    const h=foldedHarness(),w=h.win;
+    let x=1000, y=2050;
+    w.getX=()=>x;w.getY=()=>y;w.setPosition=(left,top)=>{x=left;y=top;};
+    h.c.toggleBar();h.drain();
+    assert.equal(x,1080-w.root.width);assert.equal(y,2160-80-w.root.height);
+    h.c.toggleBar();h.c.toggleBar();x=938;h.drain();assert.equal(x,938);
+});
 test("old drag frame cannot overwrite later RPC resize", function () {
     var h = harness(), a = h.item("page", 1080, 1800);
     h.c.applyStack(); h.drain(); h.c.applyDragGeom(800, 1300);
@@ -362,6 +427,44 @@ test("zoom at limit is a no-op", function () {
     h.c.fitHosted = function () { calls++; }; h.c.nudgeZoom(1.15);
     assert.strictEqual(calls, 0, "upper limit queued another fit");
     h.c.zoomV = 0.05; h.c.nudgeZoom(1 / 1.15); assert.strictEqual(calls, 0, "lower limit queued another fit");
+});
+
+test("diagonal grip paths do not jump when the leading axis changes", function () {
+    var h = harness();
+    h.item("page", 1080, 2160);
+    h.c.applyStack(); h.drain(); h.c.bindResizer();
+    h.touch(0,0,0); h.touch(2,150,149); h.frame();
+    var before=h.win.root.lp.width;
+    h.touch(2,150,151); h.frame();
+    assert(Math.abs(h.win.root.lp.width-before)<=2);
+    h.touch(1,150,151); h.drain();
+});
+test("zoom animation rebases repeated taps and yields to a new resize", function () {
+    var h=harness(), item=h.item("page",1080,1800), c=h.c, samples=[], commits=0;
+    c.applyStack(); h.drain();
+    c.VH_CONFIG={};
+    c.applyDragGeomNow=function(w,ht,z){samples.push(z);};
+    c.fitHosted=function(){commits++;};
+    var max=c.zoomMax;
+    c.nudgeZoom(1/1.15);h.frame();h.frame();
+    assert(samples.length===2 && samples[0]<max && samples[1]<samples[0]);
+    c.nudgeZoom(1/1.15);h.drain();
+    assert.strictEqual(commits,1);
+    assert(samples.every(function(z,i){return !i||z<=samples[i-1];}));
+    c.nudgeZoom(1.15);h.frame();
+    var before=samples.length;
+    c.cancelDragPreview();h.drain();
+    assert.strictEqual(samples.length,before);
+    assert.strictEqual(c._zoomActive,false);
+    assert.strictEqual(commits,1);
+});
+test("zooming back to fit releases the manual ceiling",function(){
+    var h=harness(), item=h.item("page",1080,1800);
+    h.c.applyStack();h.drain();h.c.nudgeZoom(1/1.15);h.drain();
+    h.c.nudgeZoom(1.15);h.drain();
+    assert.strictEqual(h.c.zoomV,0);
+    h.c.setW=810;h.c.fitHosted(item);h.drain();
+    approx(item.v.sx,810/1080);
 });
 
 if (require.main === module) {

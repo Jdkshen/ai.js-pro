@@ -120,7 +120,9 @@ public class RunnableScriptExecution extends ScriptExecution.AbstractScriptExecu
     }
 
     protected void onException(ScriptEngine engine, Throwable e) {
-        Log.w(TAG, "onException: engine = " + engine, e);
+        if (!ScriptInterruptedException.causedByInterrupted(e)) {
+            Log.w(TAG, "onException: engine = " + engine, e);
+        }
         getListener().onException(this, e);
     }
 

@@ -1,0 +1,723 @@
+{
+  "ts": "Tue Dec 15 2026 00:34:47 GMT+0800 (GMT+08:00)",
+  "1_ensure": {
+    "ok": true,
+    "ms": 729,
+    "instances": 1
+  },
+  "2_state0": {
+    "hosted": 0,
+    "live": 0,
+    "transparent": false,
+    "folded": false,
+    "current": null,
+    "currentTargetId": null,
+    "busy": null,
+    "items": []
+  },
+  "3_launch": {
+    "ms": 1439,
+    "res": {
+      "ui": "ScriptExecuteActivity",
+      "targetId": "act-2",
+      "hosted": true,
+      "mounted": true,
+      "reused": false
+    }
+  },
+  "4_state1": {
+    "hosted": 1,
+    "live": 0,
+    "transparent": false,
+    "folded": false,
+    "current": "ScriptExecuteActivity",
+    "currentTargetId": "act-2",
+    "busy": null,
+    "items": [
+      {
+        "name": "ScriptExecuteActivity",
+        "kind": "act",
+        "targetId": "act-2",
+        "hostState": "hosted",
+        "live": false,
+        "hosted": true,
+        "translucent": false,
+        "hidden": false,
+        "vw": 1080,
+        "vh": 2160,
+        "file": "/ui_app.js",
+        "hostError": null
+      }
+    ]
+  },
+  "5_query0": {
+    "count": 21,
+    "texts": [
+      "ViewHost DP 测试页",
+      "状态: 未点击",
+      "点我开始",
+      "切换标题",
+      "打开弹窗",
+      "滚到底部",
+      "列表项 0",
+      "列表项 1",
+      "列表项 2",
+      "列表项 3",
+      "列表项 4",
+      "列表项 5",
+      "列表项 6",
+      "列表项 7",
+      "列表项 8",
+      "列表项 9",
+      "列表项 10",
+      "列表项 11",
+      "列表项 12",
+      "列表项 13"
+    ],
+    "rows": {
+      "0": {
+        "y": 341,
+        "vis": true,
+        "h": 115
+      },
+      "1": {
+        "y": 410,
+        "vis": true,
+        "h": 115
+      },
+      "2": {
+        "y": 479,
+        "vis": true,
+        "h": 115
+      },
+      "3": {
+        "y": 548,
+        "vis": true,
+        "h": 115
+      },
+      "4": {
+        "y": 617,
+        "vis": true,
+        "h": 115
+      },
+      "5": {
+        "y": 686,
+        "vis": true,
+        "h": 115
+      },
+      "6": {
+        "y": 755,
+        "vis": true,
+        "h": 115
+      },
+      "7": {
+        "y": 824,
+        "vis": true,
+        "h": 115
+      },
+      "8": {
+        "y": 893,
+        "vis": true,
+        "h": 115
+      },
+      "9": {
+        "y": 962,
+        "vis": true,
+        "h": 115
+      },
+      "10": {
+        "y": 1031,
+        "vis": true,
+        "h": 115
+      },
+      "11": {
+        "y": 1100,
+        "vis": true,
+        "h": 115
+      },
+      "12": {
+        "y": 1169,
+        "vis": true,
+        "h": 115
+      },
+      "13": {
+        "y": 1238,
+        "vis": true,
+        "h": 115
+      }
+    }
+  },
+  "6_tap_btn": {
+    "hit": "点我开始",
+    "x": 273.8000007867813,
+    "y": 161.4000037908554,
+    "cls": "JsButton",
+    "item": "ScriptExecuteActivity",
+    "file": "/storage/emulated/0/脚本/viewhost-dp-test/ui_app.js",
+    "offscreen": false,
+    "allowOffscreen": false,
+    "dispatched": true,
+    "consumed": true
+  },
+  "7_readback_click": true,
+  "8_tap_btn3": {
+    "hit": "切换标题",
+    "x": 578.0000128746033,
+    "y": 161.4000037908554,
+    "cls": "JsButton",
+    "item": "ScriptExecuteActivity",
+    "file": "/storage/emulated/0/脚本/viewhost-dp-test/ui_app.js",
+    "offscreen": false,
+    "allowOffscreen": false,
+    "dispatched": true,
+    "consumed": true
+  },
+  "9_readback_title": true,
+  "10_setText": {
+    "value": "你好DP-123",
+    "after": "你好DP-123",
+    "item": "ScriptExecuteActivity",
+    "file": "/storage/emulated/0/脚本/viewhost-dp-test/ui_app.js",
+    "targetId": "act-2",
+    "target": 0,
+    "by": "唯一输入框",
+    "count": 1,
+    "boxes": [
+      {
+        "i": 0,
+        "hint": "输入内容",
+        "text": "",
+        "label": "点我开始"
+      }
+    ],
+    "boxesTruncated": false
+  },
+  "11_readback_input": true,
+  "12_swipe": {
+    "res": {
+      "ok": 1,
+      "item": "ScriptExecuteActivity",
+      "file": "/storage/emulated/0/脚本/viewhost-dp-test/ui_app.js",
+      "dispatched": true,
+      "consumed": true,
+      "frames": 14,
+      "durationMs": 347
+    },
+    "row8Before": {
+      "y": 896,
+      "vis": true,
+      "h": 115
+    },
+    "row8After": {
+      "y": 849,
+      "vis": true,
+      "h": 115
+    },
+    "row13Before": {
+      "y": 1241,
+      "vis": true,
+      "h": 115
+    },
+    "row13After": {
+      "y": 1194,
+      "vis": true,
+      "h": 115
+    }
+  },
+  "13_tap_scroll_bottom": {
+    "hit": "滚到底部",
+    "x": 578.0000128746033,
+    "y": 318.0000100135803,
+    "cls": "JsButton",
+    "item": "ScriptExecuteActivity",
+    "file": "/storage/emulated/0/脚本/viewhost-dp-test/ui_app.js",
+    "offscreen": false,
+    "allowOffscreen": false,
+    "dispatched": true,
+    "consumed": true
+  },
+  "14_scroll_bottom": {
+    "row13Before": {
+      "y": 1194,
+      "vis": true,
+      "h": 115
+    },
+    "row13After": {
+      "y": 1194,
+      "vis": true,
+      "h": 115
+    },
+    "row0After": {
+      "y": 297,
+      "vis": true,
+      "h": 115
+    }
+  },
+  "15_snap_jpeg": {
+    "item": "ScriptExecuteActivity",
+    "path": "/storage/emulated/0/脚本/viewhost-dp-test/shot_page.jpg",
+    "w": 1080,
+    "h": 2160,
+    "bytes": 100165,
+    "format": "jpeg",
+    "px": "#fff2f2f2 #ffffffff #ffffffff #ffffffff #ffffffff",
+    "tempPublished": true,
+    "budgetMb": 96,
+    "maxPixels": 24000000
+  },
+  "16_snap_png": {
+    "item": "ScriptExecuteActivity",
+    "path": "/storage/emulated/0/脚本/viewhost-dp-test/shot_page.png",
+    "w": 1080,
+    "h": 2160,
+    "bytes": 129208,
+    "format": "png",
+    "px": "#fff2f2f2 #ffffffff #ffffffff #ffffffff #ffffffff",
+    "tempPublished": true,
+    "budgetMb": 96,
+    "maxPixels": 24000000
+  },
+  "17_mcp_snap": {
+    "mime": "image/jpeg",
+    "imageLen": 52748,
+    "text": "✅ snap 1080x2160 jpeg（98KB, 原图 1080x2160 → 回图 540x1080）\n原图未落盘（要留原图传 keep:true 或 path）"
+  },
+  "18_tap_open_dialog": {
+    "hit": "打开弹窗",
+    "x": 273.8000007867813,
+    "y": 318.0000100135803,
+    "cls": "JsButton",
+    "item": "ScriptExecuteActivity",
+    "file": "/storage/emulated/0/脚本/viewhost-dp-test/ui_app.js",
+    "offscreen": false,
+    "allowOffscreen": false,
+    "dispatched": true,
+    "consumed": true
+  },
+  "19_state_dialog": {
+    "hosted": 2,
+    "live": 0,
+    "transparent": false,
+    "folded": false,
+    "current": "W·DecorView",
+    "currentTargetId": "win-4",
+    "busy": null,
+    "items": [
+      {
+        "name": "ScriptExecuteActivity",
+        "kind": "act",
+        "targetId": "act-2",
+        "hostState": "hosted",
+        "live": false,
+        "hosted": true,
+        "translucent": false,
+        "hidden": false,
+        "vw": 1080,
+        "vh": 2160,
+        "file": "/ui_app.js",
+        "hostError": null
+      },
+      {
+        "name": "W·DecorView",
+        "kind": "win",
+        "targetId": "win-4",
+        "hostState": "hosted",
+        "live": false,
+        "hosted": true,
+        "translucent": false,
+        "hidden": true,
+        "vw": 926,
+        "vh": 457,
+        "file": null,
+        "hostError": null
+      }
+    ]
+  },
+  "20_query_dialog": {
+    "count": 8,
+    "texts": [
+      "测试弹窗",
+      "弹窗内容",
+      "取消",
+      "确定"
+    ]
+  },
+  "21_snap_dialog": {
+    "item": "W·DecorView",
+    "path": "/storage/emulated/0/AjMcp/hosted_r-32316-762777-814904054-1837016573_1797266096019_166023.jpg",
+    "w": 926,
+    "h": 457,
+    "bytes": 16397,
+    "format": "jpeg",
+    "px": "#ffffffff #ffffffff #ffffffff #ffffffff #ffffffff",
+    "tempPublished": true,
+    "budgetMb": 96,
+    "maxPixels": 24000000
+  },
+  "22_modal_guard_tap": {
+    "__err": "没找到文本: 点我开始（找过: W·DecorView）；当前顶层为弹窗，默认不穿透弹窗操作背景页（确需操作背景页请显式传 targetId/file）"
+  },
+  "23_tap_positive": {
+    "hit": "确定",
+    "x": 516.0000165700912,
+    "y": 247.80000722408295,
+    "cls": "MDButton",
+    "item": "W·DecorView",
+    "file": null,
+    "offscreen": false,
+    "allowOffscreen": false,
+    "dispatched": true,
+    "consumed": true
+  },
+  "24_state_after_dialog": {
+    "hosted": 1,
+    "live": 0,
+    "transparent": false,
+    "folded": false,
+    "current": "ScriptExecuteActivity",
+    "currentTargetId": "act-2",
+    "busy": null,
+    "items": [
+      {
+        "name": "ScriptExecuteActivity",
+        "kind": "act",
+        "targetId": "act-2",
+        "hostState": "hosted",
+        "live": false,
+        "hosted": true,
+        "translucent": false,
+        "hidden": false,
+        "vw": 1080,
+        "vh": 2160,
+        "file": "/ui_app.js",
+        "hostError": null
+      }
+    ]
+  },
+  "25_readback_dialog_ok": {
+    "texts": [
+      "ViewHost DP 已切换",
+      "状态: 弹窗确定",
+      "点我开始",
+      "切换标题",
+      "你好DP-123",
+      "打开弹窗",
+      "滚到底部",
+      "列表项 0",
+      "列表项 1",
+      "列表项 2",
+      "列表项 3",
+      "列表项 4",
+      "列表项 5",
+      "列表项 6",
+      "列表项 7",
+      "列表项 8",
+      "列表项 9",
+      "列表项 10",
+      "列表项 11",
+      "列表项 12",
+      "列表项 13"
+    ],
+    "hasPositive": true
+  },
+  "26_banwake_translucent": {
+    "hideHost": true,
+    "transMode": true
+  },
+  "27_state_translucent": {
+    "hosted": 1,
+    "live": 0,
+    "transparent": true,
+    "folded": false,
+    "current": "ScriptExecuteActivity",
+    "currentTargetId": "act-2",
+    "busy": null,
+    "items": [
+      {
+        "name": "ScriptExecuteActivity",
+        "kind": "act",
+        "targetId": "act-2",
+        "hostState": "hosted",
+        "live": false,
+        "hosted": true,
+        "translucent": false,
+        "hidden": false,
+        "vw": 1080,
+        "vh": 2160,
+        "file": "/ui_app.js",
+        "hostError": null
+      }
+    ]
+  },
+  "28_tap_open_dialog2": {
+    "hit": "打开弹窗",
+    "x": 273.8000007867813,
+    "y": 318.0000100135803,
+    "cls": "JsButton",
+    "item": "ScriptExecuteActivity",
+    "file": "/storage/emulated/0/脚本/viewhost-dp-test/ui_app.js",
+    "offscreen": false,
+    "allowOffscreen": false,
+    "dispatched": true,
+    "consumed": true
+  },
+  "29_state_live": {
+    "hosted": 1,
+    "live": 1,
+    "transparent": true,
+    "folded": true,
+    "current": "ScriptExecuteActivity",
+    "currentTargetId": "act-2",
+    "busy": null,
+    "items": [
+      {
+        "name": "ScriptExecuteActivity",
+        "kind": "act",
+        "targetId": "act-2",
+        "hostState": "hosted",
+        "live": false,
+        "hosted": true,
+        "translucent": false,
+        "hidden": false,
+        "vw": 1080,
+        "vh": 2160,
+        "file": "/ui_app.js",
+        "hostError": null
+      },
+      {
+        "name": "W·DecorView",
+        "kind": "win",
+        "targetId": "win-5",
+        "hostState": "live",
+        "live": true,
+        "hosted": true,
+        "translucent": false,
+        "hidden": false,
+        "vw": 0,
+        "vh": 0,
+        "file": null,
+        "hostError": null
+      }
+    ]
+  },
+  "30_query_live": {
+    "texts": [
+      "测试弹窗",
+      "弹窗内容",
+      "取消",
+      "确定"
+    ],
+    "count": 8
+  },
+  "31_modal_guard_live": {
+    "__err": "没找到文本: 点我开始（找过: W·DecorView）；当前顶层为弹窗，默认不穿透弹窗操作背景页（确需操作背景页请显式传 targetId/file）"
+  },
+  "32_tap_negative": {
+    "hit": "取消",
+    "x": 596,
+    "y": 369,
+    "cls": "MDButton",
+    "item": "W·DecorView",
+    "file": null,
+    "offscreen": false,
+    "allowOffscreen": false,
+    "dispatched": true,
+    "consumed": true
+  },
+  "33_state_after_live": {
+    "hosted": 1,
+    "live": 0,
+    "transparent": true,
+    "folded": false,
+    "current": "ScriptExecuteActivity",
+    "currentTargetId": "act-2",
+    "busy": null,
+    "items": [
+      {
+        "name": "ScriptExecuteActivity",
+        "kind": "act",
+        "targetId": "act-2",
+        "hostState": "hosted",
+        "live": false,
+        "hosted": true,
+        "translucent": false,
+        "hidden": false,
+        "vw": 1080,
+        "vh": 2160,
+        "file": "/ui_app.js",
+        "hostError": null
+      }
+    ]
+  },
+  "34_readback_live_cancel": {
+    "texts": [
+      "ViewHost DP 已切换",
+      "状态: 弹窗取消",
+      "点我开始",
+      "切换标题",
+      "你好DP-123",
+      "打开弹窗",
+      "滚到底部",
+      "列表项 0",
+      "列表项 1",
+      "列表项 2",
+      "列表项 3",
+      "列表项 4",
+      "列表项 5",
+      "列表项 6",
+      "列表项 7",
+      "列表项 8",
+      "列表项 9",
+      "列表项 10",
+      "列表项 11",
+      "列表项 12",
+      "列表项 13"
+    ],
+    "hasNegative": true
+  },
+  "35_banwake_opaque": {
+    "hideHost": true,
+    "transMode": false
+  },
+  "36_state_opaque": {
+    "hosted": 1,
+    "live": 0,
+    "transparent": false,
+    "folded": false,
+    "current": "ScriptExecuteActivity",
+    "currentTargetId": "act-2",
+    "busy": null,
+    "items": [
+      {
+        "name": "ScriptExecuteActivity",
+        "kind": "act",
+        "targetId": "act-2",
+        "hostState": "hosted",
+        "live": false,
+        "hosted": true,
+        "translucent": false,
+        "hidden": false,
+        "vw": 1080,
+        "vh": 2160,
+        "file": "/ui_app.js",
+        "hostError": null
+      }
+    ]
+  },
+  "37_unhost": {
+    "unhosted": 1,
+    "name": "ScriptExecuteActivity",
+    "file": "/storage/emulated/0/脚本/viewhost-dp-test/ui_app.js",
+    "targetId": "act-2"
+  },
+  "38_state_unhost": {
+    "hosted": 0,
+    "live": 0,
+    "transparent": false,
+    "folded": false,
+    "current": null,
+    "currentTargetId": null,
+    "busy": null,
+    "items": [
+      {
+        "name": "ScriptExecuteActivity",
+        "kind": "act",
+        "targetId": "act-2",
+        "hostState": "idle",
+        "live": false,
+        "hosted": false,
+        "translucent": false,
+        "hidden": false,
+        "vw": 1080,
+        "vh": 2160,
+        "file": "/ui_app.js",
+        "hostError": null
+      }
+    ]
+  },
+  "39_query_unhosted": {
+    "err": "当前没有已托管的界面"
+  },
+  "40_host_again": {
+    "hosted": "ScriptExecuteActivity",
+    "targetId": "act-2",
+    "reused": false,
+    "mounted": true,
+    "drawn": true
+  },
+  "41_state_host_again": {
+    "hosted": 1,
+    "live": 0,
+    "transparent": false,
+    "folded": false,
+    "current": "ScriptExecuteActivity",
+    "currentTargetId": "act-2",
+    "busy": null,
+    "items": [
+      {
+        "name": "ScriptExecuteActivity",
+        "kind": "act",
+        "targetId": "act-2",
+        "hostState": "hosted",
+        "live": false,
+        "hosted": true,
+        "translucent": false,
+        "hidden": false,
+        "vw": 1080,
+        "vh": 2160,
+        "file": "/ui_app.js",
+        "hostError": null
+      }
+    ]
+  },
+  "42_finish": {
+    "finishing": "ScriptExecuteActivity",
+    "targetId": "act-2",
+    "ok": true
+  },
+  "43_state_finish": {
+    "hosted": 0,
+    "live": 0,
+    "transparent": false,
+    "folded": false,
+    "current": null,
+    "currentTargetId": null,
+    "busy": null,
+    "items": []
+  },
+  "44_exit1": {
+    "bye": 1,
+    "accepted": true,
+    "completed": false,
+    "note": "已收到退出请求，收尾完成前不算结束（completed:false）"
+  },
+  "45_after_exit1": {
+    "instances": 0,
+    "lease": ""
+  },
+  "46_restart_ensure": {
+    "ok": true,
+    "ms": 749,
+    "instances": 1
+  },
+  "47_state_restart": {
+    "hosted": 0,
+    "live": 0,
+    "transparent": false,
+    "folded": false,
+    "current": null,
+    "currentTargetId": null,
+    "busy": null,
+    "items": []
+  },
+  "48_exit2": {
+    "bye": 1,
+    "accepted": true,
+    "completed": false,
+    "note": "已收到退出请求，收尾完成前不算结束（completed:false）"
+  },
+  "49_final": {
+    "instances": 0,
+    "lease": ""
+  }
+}

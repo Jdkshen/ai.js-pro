@@ -72,7 +72,11 @@ class McpCloseOverlaysSafetyTest {
     @Test fun explicitExecutionIdKeepsTheExistingTargetedStopAndOwnerFallback() {
         val body = block(app.readText(), "private fun closeOverlays(args: JsonObject)").body
         val targeted = block(body, "if (executionId.isNotEmpty())").body
-        assertTrue(targeted.contains("runs[executionId] ?: throw ToolError"))
+        assertTrue(targeted.contains("val record = execution(executionId)"))
+        val lookup = block(app.readText(), "private fun execution(id: String)").body
+        assertTrue(lookup.contains("runs[id]?.let { return it }"))
+        assertTrue(lookup.contains("executionIdentity.missingCode(id)"))
+        assertTrue(lookup.contains("throw ToolkitException(code, message, \"executionId\")"))
         val active = block(targeted, "if (record.status in ACTIVE_STATES)").body
         assertTrue(active.contains("stopScript(JsonObject().apply { addProperty(\"executionId\", executionId) })"))
         assertTrue(targeted.contains("OverlayRegistry.closeByOwner(engineId, \"mcp_close_overlays\")"))
@@ -80,6 +84,14 @@ class McpCloseOverlaysSafetyTest {
         assertFalse(targeted.contains("OverlayRegistry.closeAll("))
         assertFalse(targeted.contains("HostScripts"))
         assertFalse(targeted.contains("stopAllScripts("))
+    }
+
+    @Test fun stopScriptReportsAcceptedStopWithoutReplacingStatus() {
+        val body = block(app.readText(), "private fun stopScript(args: JsonObject)").body
+        assertTrue(body.contains("addProperty(\"stopRequested\", true)"))
+        assertTrue(body.contains("addProperty(\"alreadyStopping\", !requested)"))
+        assertTrue(body.contains("runJson(record)"))
+        assertTrue(body.contains("addProperty(\"overlayClosed\", overlayClosed)"))
     }
 
     @Test fun registryCloseChainContainsViewRemovalAndNoTaskOrCrossProcessStop() {

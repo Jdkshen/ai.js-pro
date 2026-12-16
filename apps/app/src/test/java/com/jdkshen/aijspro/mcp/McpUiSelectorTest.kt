@@ -55,6 +55,15 @@ class McpUiSelectorTest {
         )
     }
 
+    @Test fun waitCursorSkipsEarlierMatchesEvenBeyondThePageLimit() {
+        for (index in listOf(0, 1, 20, 200, 255)) {
+            val cursor = UiMatchCursor(index)
+            repeat(index) { assertFalse(cursor.acceptFromIndex()) }
+            assertTrue(cursor.acceptFromIndex())
+            assertTrue(cursor.acceptFromIndex())
+        }
+    }
+
     @Test fun textMatchesExactly() {
         assertTrue(selector { addProperty("text", "设置") }.matches(node(text = "设置")))
         assertFalse(selector { addProperty("text", "设置") }.matches(node(text = "设置页")))

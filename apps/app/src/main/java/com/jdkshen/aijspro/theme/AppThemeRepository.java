@@ -10,6 +10,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.preference.PreferenceManager;
 
+import com.aijs.editor.theme.WorkspaceColors;
 import com.stardust.theme.ThemeColor;
 import com.stardust.theme.ThemeColorManager;
 
@@ -37,7 +38,6 @@ public final class AppThemeRepository {
     private static final String KEY_NIGHT_MODE = "key_night_mode";
     private static final String KEY_ACCENT_COLOR = "app_theme_accent_color";
     private static final String KEY_THEME_MODE = "app_theme_mode"; // 0=follow, 1=light, 2=dark
-    private static final int DEFAULT_ACCENT = 0xFF009688; // teal
 
     private volatile AppThemePalette mCurrentPalette;
     private int mPlatformNightMode = Integer.MIN_VALUE;
@@ -153,8 +153,13 @@ public final class AppThemeRepository {
 
     /** Get the current accent color. */
     public int getAccentColor() {
+        return resolveAccent(resolveDark());
+    }
+
+    private int resolveAccent(boolean dark) {
+        int fallback = WorkspaceColors.get(dark).accent;
         if (mPrefs.contains(KEY_ACCENT_COLOR)) {
-            return mPrefs.getInt(KEY_ACCENT_COLOR, DEFAULT_ACCENT);
+            return mPrefs.getInt(KEY_ACCENT_COLOR, fallback);
         }
         // Fall back to legacy ThemeColorManager accent
         try {
@@ -164,7 +169,7 @@ public final class AppThemeRepository {
             }
         } catch (Throwable ignored) {
         }
-        return DEFAULT_ACCENT;
+        return fallback;
     }
 
     public boolean isDark() {
@@ -193,7 +198,12 @@ public final class AppThemeRepository {
     // ---- Internal ----
 
     private AppThemePalette buildPalette() {
-        int accent = getAccentColor();
+        boolean dark = resolveDark();
+        int accent = resolveAccent(dark);
+        return dark ? AppThemePalette.dark(accent) : AppThemePalette.light(accent);
+    }
+
+    private boolean resolveDark() {
         int mode = getThemeMode();
         boolean dark;
         switch (mode) {
@@ -201,7 +211,7 @@ public final class AppThemeRepository {
             case 2: dark = true; break;
             default: dark = isSystemDark(); break;
         }
-        return dark ? AppThemePalette.dark(accent) : AppThemePalette.light(accent);
+        return dark;
     }
 
     private boolean isSystemDark() {

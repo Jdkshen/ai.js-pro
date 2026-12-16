@@ -1,6 +1,10 @@
 """Package an OpenCV 5 Android arm64 build with matching Java bindings.
 
-Configure/build OpenCV with BUILD_LIST=core,imgproc,dnn,imgcodecs,features,java
+First run git apply /absolute/path/to/tools/opencv5-mjpeg.patch in the
+OpenCV 5 source tree. This keeps grayscale and BGR MJPG round trips correct
+on arm64. Check the rebuilt runtime with opencv-video-contract.js.
+Configure/build OpenCV with
+BUILD_LIST=core,imgproc,dnn,imgcodecs,features,java,photo,video,videoio,objdetect,stereo,calib
 and ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON first. This preserves the base
 AAR's resources and other ABIs; features support is added for arm64 only.
 """
@@ -34,7 +38,8 @@ def main():
     if not (generated / 'java/org/opencv/features/SIFT.java').is_file():
         raise RuntimeError('features Java bindings missing: build opencv_java first')
     libraries = {}
-    for name in ('java5', 'core', 'imgproc', 'imgcodecs', 'dnn', 'flann', 'geometry', 'features'):
+    for name in ('java5', 'core', 'imgproc', 'imgcodecs', 'dnn', 'flann', 'geometry', 'features',
+                 'photo', 'video', 'videoio', 'objdetect', 'stereo', 'calib'):
         filename = 'libopencv_' + name + '.so'
         candidates = [build / root / 'arm64-v8a' / filename for root in ('jni', 'lib')]
         libraries['jni/arm64-v8a/' + filename] = next((p for p in candidates if p.is_file()), None)

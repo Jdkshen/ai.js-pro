@@ -179,14 +179,14 @@ class _PermissionGuideDialogState extends State<_PermissionGuideDialog>
     required String hint,
     required bool ready,
   }) {
-    final onSurface = Theme.of(context).colorScheme.onSurface;
+    final colors = Theme.of(context).colorScheme;
     final busyRow = busy.contains(kind);
     return Padding(
         padding: const EdgeInsets.only(top: 14),
         child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Icon(icon,
               size: 22,
-              color: ready ? Theme.of(context).colorScheme.primary : onSurface),
+              color: ready ? colors.primary : colors.onSurfaceVariant),
           const SizedBox(width: 12),
           Expanded(
               child: Column(
@@ -198,14 +198,15 @@ class _PermissionGuideDialogState extends State<_PermissionGuideDialog>
                 const SizedBox(height: 2),
                 Text(hint,
                     style: TextStyle(
-                        fontSize: 12, color: onSurface.withValues(alpha: .65))),
+                        fontSize: 12, color: colors.onSurfaceVariant)),
               ])),
           const SizedBox(width: 8),
           if (ready)
             Padding(
                 padding: const EdgeInsets.only(top: 2),
                 child: Icon(Icons.check_circle,
-                    size: 20, color: Theme.of(context).colorScheme.primary))
+                    size: 20,
+                    color: AppTheme.successFor(colors.brightness == Brightness.dark)))
           else
             TextButton(
                 onPressed: busyRow ? null : () => open(kind),
@@ -251,7 +252,7 @@ class _PermissionGuideDialogState extends State<_PermissionGuideDialog>
                       '这些权限分别用于读写脚本目录、显示悬浮控制条、执行自动点击与控件读取。'
                       '本引导只自动提示一次，之后可在「设置 → 设备连接」里随时调整。',
                       style: TextStyle(
-                          fontSize: 12, color: onSurface.withValues(alpha: .65))),
+                          fontSize: 12, color: theme.colorScheme.onSurfaceVariant)),
                   _row(
                       kind: 'storage',
                       icon: Icons.folder_outlined,

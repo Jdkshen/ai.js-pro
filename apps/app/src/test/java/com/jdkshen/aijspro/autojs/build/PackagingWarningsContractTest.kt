@@ -20,16 +20,22 @@ class PackagingWarningsContractTest {
 
     @Test fun warningsAreCollectedBeforeStatusTurnsSuccess() {
         val poc = read("src/flutterpoc/java/com/jdkshen/aijspro/flutterpoc/PocPackaging.java")
-        val warningsAt = poc.indexOf("job.warnings(warningList)")
-        val successAt = poc.indexOf("job.success(outApk, sha256")
+        val worker = poc.substringAfter("private static void runBuild(").substringBefore("private static void runNativeBuild(")
+        val warningsAt = worker.indexOf("job.warnings(warningList)")
+        val publishAt = worker.indexOf("publishArtifact(context, job, candidate, outApk,")
         assertTrue("必须能找到 warnings 收集点", warningsAt > 0)
-        assertTrue("必须能找到 job.success", successAt > 0)
         assertTrue(
             "task-111：必须先收 warnings 再置 success（否则轮询会读到 success+空 warnings 的窗口）",
-            warningsAt < successAt
+            warningsAt < publishAt
         )
+        val publisher = poc.substringAfter("private static void publishArtifact(").substringBefore("private static void commitArtifact(")
+        assertTrue(publisher.contains("commitArtifact(job, candidate, output, verifiedPackage("))
+        val commit = poc.substringAfter("private static void commitArtifact(").substringBefore("private static ")
+        val renameAt = commit.indexOf("android.system.Os.rename(")
+        assertTrue("发布成功后才能标记任务成功", renameAt >= 0 && commit.indexOf("job.success(output, digest,") > renameAt)
+        assertEquals("构建成功只能由 commitArtifact 发布", 1, Regex("""(?m)^\s*job\.success\(""").findAll(poc).count())
         // 双保险：报告里没有该键时要回退到实时列表
-        assertTrue("必须有 getPackagingWarnings() 回退", poc.contains("builder.getPackagingWarnings()"))
+        assertTrue("必须有 getPackagingWarnings() 回退", worker.substring(0, warningsAt).contains("builder.getPackagingWarnings()"))
     }
 
     @Test fun reportResyncsLiveWarningsOnEveryRead() {

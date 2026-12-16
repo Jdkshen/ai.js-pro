@@ -8,6 +8,8 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.os.*;
 import android.system.Os;
+import com.stardust.autojs.engine.node24.NodeHostedCommands;
+import com.stardust.autojs.engine.node24.NodeHostedWindow;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.*;
@@ -34,6 +36,7 @@ public class Node24Service extends Service {
         return value;
     }
     public static final int EXECUTE=1,RESULT=2,CANCEL=3,EVENT=4,LOG=5;
+    static final int HOST_READY=6,HOST_COMMAND=7,HOST_REPLY=8;
     // task-167：主进程 -> :node24 的任务状态广播/控制通道（主进程任务页要能看到 uiScript keep-alive 任务）。
     public static final String ACTION_NODE24_STATE="com.jdkshen.aijspro.NODE24_STATE";
     public static final String ACTION_NODE24_CONTROL="com.jdkshen.aijspro.NODE24_CONTROL";
@@ -62,6 +65,10 @@ public class Node24Service extends Service {
     private static final int FORCE_STOP_REQUESTS=4;
     private final AtomicReference<Job> active=new AtomicReference<>();
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
+    // The Node worker is occupied for the whole lifetime of a UI. Never block it or
+    // the main Messenger handler on a command which needs the Android UI thread.
+    private final ThreadPoolExecutor hostedWorker=new ThreadPoolExecutor(0,1,20,TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(1),r -> new Thread(r,"node24-hosted-command"));
     // task-174：单 job 槽忙时不再立刻 BUSY，而是有界排队（≤8s）；超时才回明确中文提示。
     private static final long PENDING_TIMEOUT_MS=8000L;
     private static final int MAX_PENDING_JOBS=4;
@@ -74,6 +81,10 @@ public class Node24Service extends Service {
     private final Messenger messenger=new Messenger(new Handler(Looper.getMainLooper()) {
         @Override public void handleMessage(Message message) {
             if (message.sendingUid!=android.os.Process.myUid()) return;
+            if (message.what==HOST_COMMAND) {
+                dispatchHosted(message);
+                return;
+            }
             if (message.what==CANCEL) {
                 Job job=active.get();
                 if (job!=null && job.id.equals(message.getData().getString("id"))) job.cancel();
@@ -245,11 +256,47 @@ public class Node24Service extends Service {
         }
     }
 
+    private void dispatchHosted(Message message) {
+        Job job=active.get();
+        Bundle data=message.getData();
+        String nonce=data.getString("nonce");
+        if(job==null || message.replyTo==null || !job.reply.equals(message.replyTo)
+                || !job.id.equals(data.getString("id")) || job.ticket==null
+                || !job.ticket.equals(data.getString(NodeHostedCommands.TICKET))
+                || !NodeHostedCommands.valid(nonce))return;
+        String json=data.getString("payload");
+        long deadline=data.getLong("deadline");
+        if(json==null || json.isEmpty() || json.length()>NodeHostedCommands.MAX_CHARS) {
+            job.hostedReply(nonce,NodeHostedCommands.error("VIEWHOST_REQUEST_SIZE","Node 托管请求为空或过大",false));
+            return;
+        }
+        try {
+            hostedWorker.execute(() -> {
+                long left=deadline-SystemClock.elapsedRealtime();
+                String result;
+                if(active.get()!=job || !job.hosted || job.cancelled || job.executeReturned)
+                    result=NodeHostedCommands.ended();
+                else if(left<=0 || left>NodeHostedCommands.MAX_TIMEOUT_MS)
+                    result=NodeHostedCommands.timeout(false);
+                else try {
+                    result=NodeHostedWindow.command(job.ticket,json,left,data);
+                    if(result==null || result.isEmpty() || result.length()>NodeHostedCommands.MAX_CHARS)
+                        result=NodeHostedCommands.error("VIEWHOST_RESPONSE_SIZE","Node 托管响应为空或过大",true);
+                } catch(Exception e) {
+                    result=NodeHostedCommands.error("VIEWHOST_COMMAND_FAILED","Node 托管命令执行失败",true);
+                }
+                job.hostedReply(nonce,result);
+            });
+        } catch(RejectedExecutionException busy) {
+            job.hostedReply(nonce,NodeHostedCommands.error("VIEWHOST_BUSY","Node 托管命令繁忙",false));
+        }
+    }
+
     @Override public IBinder onBind(Intent intent) { return messenger.getBinder(); }
     @Override public void onDestroy() {
         try { if(controlReceiver!=null) unregisterReceiver(controlReceiver); } catch(Throwable ignored) { }
         controlReceiver=null;
-        Job job=active.get();if(job!=null)job.cancel();worker.shutdown();super.onDestroy();
+        Job job=active.get();if(job!=null)job.cancel();hostedWorker.shutdownNow();worker.shutdown();super.onDestroy();
     }
     /** 任务状态广播：started/finished/cancelled + id/filename/uiScript/startedAt，供主进程任务页登记。 */
     private void broadcastState(String state,Job job) {
@@ -267,6 +314,8 @@ public class Node24Service extends Service {
     }
     private final class Job implements Runnable {
         final String id,source,filename;final long timeout;final long holdMillis;final boolean uiScript;final Messenger reply;
+        final String ticket;
+        volatile boolean hosted;
         final int ownerEngineId;
         final long startedAt=System.currentTimeMillis();
         final com.stardust.autojs.engine.ScriptExecutionLifecycle lifecycle =
@@ -294,9 +343,24 @@ public class Node24Service extends Service {
             filename=request.getString("filename");timeout=request.getLong("timeoutMillis");
             holdMillis=Math.max(0L,Math.min(600_000L,request.optLong("holdMillis",0L)));
             uiScript=request.optBoolean("uiScript",false);
+            ticket=request.optString(NodeHostedCommands.TICKET,null);
             if(!id.matches("[A-Za-z0-9_-]{1,64}") || source.length()>Node24SourceTransport.MAX_BYTES || !filename.startsWith("/")
                 || filename.length()>1024 || filename.indexOf(0)>=0 || timeout<1 || timeout>3600000)
                 throw new IOException("Invalid Node request (timeout 1..3600000 ms)");
+        }
+        private void hostedReply(String nonce,String result) {
+            try {
+                Message message=Message.obtain(null,nonce==null?HOST_READY:HOST_REPLY);
+                Bundle data=new Bundle();
+                data.putString("id",id);
+                data.putString(NodeHostedCommands.TICKET,ticket);
+                data.putString("nonce",nonce);
+                data.putString("payload",result);
+                message.setData(data);
+                reply.send(message);
+            } catch(RemoteException disconnected) {
+                if(nonce==null)cancel();
+            }
         }
         void cancel() {
             final boolean first;
@@ -608,6 +672,14 @@ public class Node24Service extends Service {
                     UiLifecycleWatcher watcher=null;
                     try {
                         stage="execute";
+                        if(ticket!=null) {
+                            if(!uiScript || !NodeHostedCommands.valid(ticket)
+                                    || !actualProcessName().matches(".*:node24_[123]") || cancelled)
+                                throw new IllegalStateException("Node 托管需在指定 UI 进程池槽执行");
+                            NodeHostedWindow.begin(ticket);
+                            hosted=true;
+                            hostedReply(null,null);
+                        }
                         engine=current;host=bridge;if(cancelled){bridge.beginCallbackShutdown();current.cancel();}
                         watcher=new UiLifecycleWatcher(id,bridge,this::cancel);
                         Node24Engine.Result value;
@@ -679,6 +751,10 @@ public class Node24Service extends Service {
                             .put("legacyAutoJsApiAvailable",false).put("scopePolicy","isolated_per_evaluation");
                         // Deliver only after retirement: a result releases the client pool lease.
                     } finally {
+                        if(hosted) {
+                            hosted=false;
+                            NodeHostedWindow.end(ticket);
+                        }
                         // 先停轮询线程，再启动异步清理；最多等 600ms 保证 BACK 后 ≤1s 可重跑，
                         // 清理未完成的部分在后台继续（bridge 是旧任务实例，不影响新任务）。
                         if(watcher!=null) watcher.stop();

@@ -1,6 +1,7 @@
 package com.jdkshen.aijspro.mcp
 
 import com.google.gson.JsonElement
+import com.google.gson.JsonObject
 import com.stardust.app.GlobalAppContext
 import com.jdkshen.aijspro.Pref
 
@@ -112,10 +113,41 @@ internal object McpCapturePreset {
         return if (normalized == "jpeg") "jpg" else normalized
     }
 
+    /** Legacy callers can request both an inline image and a differently encoded file. */
+    fun fileFormat(target: java.io.File?, saveFormat: String?, format: String?): String? {
+        val requested = resolveSaveFormat(saveFormat, target != null)
+        if (target == null) {
+            if (requested == "raw") throw McpToolArgException("saveFormat=raw 需要 savePath")
+            return null
+        }
+        if (requested != "auto") return requested
+        if (saveFormat.isNullOrBlank() && format != null) {
+            return if (format.equals("jpeg", ignoreCase = true)) "jpg" else format.lowercase()
+        }
+        return if (target.extension.lowercase() in setOf("jpg", "jpeg")) "jpg" else "png"
+    }
+
     /** 区域（屏幕坐标，right/bottom 为边界）：先裁剪再缩放，坐标换算与整屏一致。 */
     data class Region(val left: Int, val top: Int, val right: Int, val bottom: Int) {
         val width: Int get() = right - left
         val height: Int get() = bottom - top
+
+        fun clippedTo(screenWidth: Int, screenHeight: Int): Region {
+            val clipped = Region(maxOf(left, 0), maxOf(top, 0), minOf(right, screenWidth), minOf(bottom, screenHeight))
+            if (clipped.left >= clipped.right || clipped.top >= clipped.bottom) {
+                throw McpToolArgException("region 与截图范围没有交集，截图尺寸为 ${screenWidth}×${screenHeight}")
+            }
+            return clipped
+        }
+
+        fun addGeometry(result: JsonObject, outputWidth: Int, outputHeight: Int, requested: Region?) {
+            val scaleX = outputWidth.toDouble() / width
+            result.addProperty("scale", scaleX)
+            result.addProperty("scaleX", scaleX)
+            result.addProperty("scaleY", outputHeight.toDouble() / height)
+            result.addProperty("regionClamped", requested != null && requested != this)
+            if (requested != null) result.addProperty("region", "[${left},${top}][${right},${bottom}]")
+        }
     }
 
     /**
@@ -152,6 +184,8 @@ internal object McpCapturePreset {
                     val y = obj.get("y").asIntStrict("region.y")
                     val width = obj.get("width").asIntStrict("region.width")
                     val height = obj.get("height").asIntStrict("region.height")
+                    require(width in 1..8192 && height in 1..8192) { "region 的宽高必须在 1..8192" }
+                    require(x <= Int.MAX_VALUE - width && y <= Int.MAX_VALUE - height) { "region 坐标溢出" }
                     intArrayOf(x, y, x + width, y + height)
                 }
             }
@@ -161,12 +195,13 @@ internal object McpCapturePreset {
         require(region.right > region.left && region.bottom > region.top) {
             "region 的 right/bottom 必须大于 left/top，收到 ${region.left},${region.top},${region.right},${region.bottom}"
         }
-        require(region.width <= 8192 && region.height <= 8192) { "region 不能超过 8192×8192" }
+        require(region.width in 1..8192 && region.height in 1..8192) { "region 不能超过 8192×8192" }
         return region
     }
 
     private fun JsonElement?.asIntStrict(name: String): Int {
         require(this != null && isJsonPrimitive && asJsonPrimitive.isNumber) { "$name 必须是整数" }
-        return asInt
+        return runCatching { asBigDecimal.intValueExact() }.getOrNull()
+            ?: throw IllegalArgumentException("$name 必须是 32 位整数")
     }
 }

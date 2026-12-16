@@ -18,6 +18,80 @@ function environment(existing) {
   setReplies:v=>{replies=v;},setPermission:v=>{permission=v;},advance:ms=>{now+=ms;}};
 }
 const cases=[];function test(name,run){cases.push([name,run]);}
+test('cold controller can take 4s but reusing it cannot inherit the startup budget',()=>{
+ const h=environment(),exec=h.context.engines.execScriptFile;
+ h.context.engines.execScriptFile=(...args)=>{h.advance(4000);exec(...args);};
+ const r=h.control({action:'start',timeoutMs:20000});
+ assert(r.ok && r.data.created);
+ assert.equal(r.data.startDeadlineMs-r.data.startedAt,6000);
+ h.setReplies(false);
+ const time=h.context.Date.now();
+ assert.equal(h.control({action:'start'}).error.code,'REQUEST_TIMEOUT');
+ assert(h.context.Date.now()-time<=3015);
+});
+test('a shorter joining start cannot retire the original starting controller',()=>{
+ const h=environment(),r=h.control({action:'start'}).data;
+ r.status='starting';
+ h.map.set(h.index,JSON.stringify(r));
+ assert.equal(h.control({action:'start',timeoutMs:200}).error.code,'START_TIMEOUT');
+ assert.equal(JSON.parse(h.map.get(h.index)).generation,r.generation);
+ assert(!h.map.has(r.namespace+'terminal'));
+});
+test('a stale ready heartbeat is reaped without sending another request',()=>{
+ const h=environment(), old=h.control({action:'start'}).data;
+ h.setReplies(false);h.advance(1091780);
+ const state=h.control({action:'state',sessionId:old.sessionId});
+ assert.equal(state.data.status,'inactive');assert.equal(state.data.restored,false);
+ assert.equal(state.data.reason,'HEARTBEAT_EXPIRED');assert.equal(h.map.has(h.index),false);
+ assert.equal(h.control({action:'state',sessionId:old.sessionId}).data.terminal.unknownOutcome,true);
+ assert.notEqual(h.control({action:'start'}).data.sessionId,old.sessionId);
+});
+test('a rejected revision can settle without claiming UI success, stalled revisions trigger fresh start',()=>{
+ const h=environment(),old=h.control({action:'start'}).data;
+ Object.assign(old,{appliedRevision:1,acceptedRevision:2,failedRevision:2});
+ h.map.set(h.index,JSON.stringify(old));
+ assert.equal(h.control({action:'start'}).data.created,false);
+ old.acceptedRevision++;h.map.set(h.index,JSON.stringify(old));
+ const r=h.control({action:'start',sessionId:old.sessionId});
+ assert.equal(r.data.recoveredFrom,'REVISION_STALLED');
+ assert.notEqual(r.data.sessionId,old.sessionId);assert.equal(h.launches.length,2);
+});
+test('reset bypasses a stalled request, refuses other owners and never tears down the next incarnation',()=>{
+ const h=environment(),old=h.control({action:'start',ownerId:'one'}).data;
+ h.map.set(old.namespace+'running',JSON.stringify({requestId:'stuck',deadline:9000}));
+ assert.equal(h.control({action:'reset',sessionId:'wrong'}).error.code,'SESSION_MISMATCH');
+ assert.equal(h.control({action:'reset',sessionId:old.sessionId,ownerOnly:true,ownerId:'two'}).error.code,'OWNER_MISMATCH');
+ const result=h.control({action:'reset',sessionId:old.sessionId,requestId:'r1'});
+ assert.equal(result.requestId,'r1');assert.equal(result.data.status,'inactive');
+ assert.equal(result.data.unknownOutcome,true);assert.equal(h.requests.length,0);
+ const replacement=h.control({action:'start'}).data;
+ assert.equal(h.context.revoke(old,'LATE'),false);
+ assert.equal(JSON.parse(h.map.get(h.index)).sessionId,replacement.sessionId);
+});
+test('ordinary calls keep their public request id, timeout within 3s and retire their target',()=>{
+ const h=environment(),sessionId=h.control({action:'start'}).data.sessionId;
+ h.control({action:'targets',requestId:'caller',sessionId});
+ assert.equal(h.requests[0].requestId,'caller');
+ h.setReplies(false);
+ const start=h.context.Date.now();
+ const r=h.control({action:'query',sessionId,requestId:'caller2',timeoutMs:30000});
+ assert(h.context.Date.now()-start<=3015);assert.equal(r.requestId,'caller2');
+ assert(r.unknownOutcome && r.reset);assert.equal(h.control({action:'state'}).data.status,'inactive');
+});
+test('late start or forget of a previous generation cannot acquire the replacement',()=>{
+ const h=environment(),old=h.control({action:'start'}).data;
+ const next=Object.assign({},old,{generation:'replacement'});
+ h.map.set(h.index,JSON.stringify(next));
+ assert.equal(h.context.revoke(old,'LATE'),false);
+ assert.equal(h.context.waitReady(old,100).error.code,'SESSION_LOST');
+ assert.equal(JSON.parse(h.map.get(h.index)).generation,'replacement');
+});
+test('expired startup reservation can be replaced without an earlier service response',()=>{
+ const h=environment(),old=h.control({action:'start'}).data;
+ Object.assign(old,{status:'starting',startDeadlineMs:999});h.map.set(h.index,JSON.stringify(old));
+ const result=h.control({action:'start'});
+ assert.equal(result.data.recoveredFrom,'START_TIMEOUT');assert.notEqual(result.data.sessionId,old.sessionId);
+});
 test('state never creates a service',()=>{let h=environment();assert.equal(h.control({action:'state'}).data.active,false);assert.equal(h.launches.length,0);});
 test('start launches only versioned owned service and reports actual ready',()=>{let h=environment();let r=h.control({action:'start',assetVersion:'abc'});assert.equal(r.ok,true);assert.equal(r.data.engineId,71);assert.equal(h.launches.length,1);assert.equal(h.launches[0].file,'/private/mcp/viewhost/lib/viewhost.js');assert.equal(r.data.assetVersion,'abc');});
 test('permission is reported without starting or requesting it',()=>{let h=environment();h.setPermission(false);let r=h.control({action:'start'});assert.equal(r.error.code,'OVERLAY_PERMISSION_REQUIRED');assert.equal(h.launches.length,0);assert.equal(h.map.size,0);});

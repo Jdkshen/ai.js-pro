@@ -255,7 +255,9 @@ android {
     }
     androidResources {
         // 同上：mlkit 的 42 个模型目录不再随主程序分发（aapt 按**文件/目录名**匹配）。
-        ignoreAssetsPattern = '!mlkit-google-ocr-models'
+        // The sources remain available for the component builder and parity checks.
+        // Exclude only these specific file names, including incremental asset merges.
+        ignoreAssetsPattern = '!mlkit-google-ocr-models:!template.apk:!yolo26_160.onnx'
     }
 
     configurations.all {
@@ -308,6 +310,10 @@ android {
     }
     sourceSets {
         if (flutterPocEnabled) {
+            main {
+                java.srcDir rootProject.file('plugins/android-lite-runtime/src')
+                assets.srcDir rootProject.file('plugins/android-lite-runtime/embedded/assets')
+            }
             testDebug {
                 java.srcDir 'src/flutterpocTest/java'
             }
@@ -333,6 +339,55 @@ android {
             }
         }
     }
+}
+
+// The APK contains the component manifest and checksums, never the downloadable VM executables.
+if (flutterPocEnabled) {
+    def lock = rootProject.file('plugins/android-lite-runtime/embedded/assets/licenses/android-lite/embedded.json')
+    def verifyLite = tasks.register('verifyEmbeddedAndroidLite') {
+        inputs.file(lock)
+        doLast {
+            def meta = new groovy.json.JsonSlurper().parse(lock)
+            if (meta.version != 5 || !(meta.size in 1..31457280) || !(meta.sha256 ==~ /[a-f0-9]{64}/) ||
+                    meta.files.size() != 15 || !meta.files.keySet().containsAll(
+                        ['libvine_helper.so', 'libc++_litevm.so', 'liblite_gpu.so']) ||
+                    !meta.files.every { name, hash -> name ==~ /lib[a-z0-9_+]+\.so/ && hash ==~ /[a-f0-9]{64}/ }) {
+                throw new GradleException('Invalid runtime component lock. Run prepare-embedded.py')
+            }
+        }
+    }
+    // Compile an independent Android 13 guest entry point. Never add this class
+    // to the host source set or load the host APK into the guest.
+    def regionSrc = rootProject.fileTree('plugins/android-lite-runtime/guest') { include 'Guest*Settings.java' }
+    def regionSdk = new File(android.sdkDirectory, "platforms/${android.compileSdkVersion}/android.jar")
+    def regionTools = new File(android.sdkDirectory, "build-tools/${android.buildToolsVersion}/lib/d8.jar")
+    def regionClasses = layout.buildDirectory.dir('intermediates/androidLiteRegion/classes')
+    def regionAssets = layout.buildDirectory.dir('generated/androidLiteRegion/assets')
+    def compileRegion = tasks.register('compileAndroidLiteRegion', JavaCompile) {
+        source regionSrc
+        destinationDirectory.set(regionClasses)
+        classpath = files(regionSdk)
+        sourceCompatibility = '1.8'
+        targetCompatibility = '1.8'
+        options.encoding = 'UTF-8'
+        options.compilerArgs.add('-proc:none')
+    }
+    def dexRegion = tasks.register('dexAndroidLiteRegion', JavaExec) {
+        dependsOn compileRegion
+        inputs.dir(regionClasses)
+        inputs.file(regionSdk)
+        outputs.dir(regionAssets)
+        classpath = files(regionTools)
+        mainClass.set('com.android.tools.r8.D8')
+        def dest = regionAssets.get().dir('android-lite/region').asFile
+        args '--release', '--min-api', '33', '--lib', regionSdk, '--output', dest
+        doFirst {
+            dest.mkdirs()
+            args fileTree(regionClasses).matching { include '**/*.class' }.files.sort { it.path }
+        }
+    }
+    android.sourceSets.main.assets.srcDir(project.files(regionAssets).builtBy(dexRegion))
+    tasks.named('preBuild').configure { dependsOn verifyLite, dexRegion }
 }
 
 // 打包运行时模板仍由「APK 打包插件」（plugins/apkbuilder-plugin）维护/分发；宿主
@@ -679,7 +734,7 @@ dependencies {
     implementation 'io.reactivex.rxjava2:rxandroid:2.0.1'
     // Retrofit
     implementation 'com.squareup.retrofit2:retrofit:2.3.0'
-    implementation 'com.squareup.retrofit2:converter-gson:2.3.0'
+    implementation 'org.jsoup:jsoup:1.18.3'
     implementation 'com.squareup.retrofit2:converter-gson:2.3.0'
     implementation 'com.jakewharton.retrofit:retrofit2-rxjava2-adapter:1.0.0'
     implementation 'com.jakewharton.retrofit:retrofit2-kotlin-coroutines-adapter:0.9.2'

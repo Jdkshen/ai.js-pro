@@ -22,8 +22,12 @@ class BridgeCaseListPinTest {
         return Regex("case \"([^\"]+)\"\\s*:").findAll(file.readText()).map { it.groupValues[1] }.toSet()
     }
 
-    /** 只在 PocIntegration（MCP 有、Flutter 路由没登记）—— 目前冻结为这 5 个。 */
-    private val integrationOnly = setOf("build", "buildProject", "import", "resetAll", "view")
+    // Includes nested action labels used by the integration dispatcher.
+    private val integrationOnly = setOf(
+        "build", "buildProject", "import", "resetAll", "view",
+        // The image picker is dispatched by PocIntegration.isAsync before the switch.
+        "importAndroidGuestImage",
+    )
 
     /**
      * 只在 PocBridge（Flutter 有、MCP 反射没登记）—— **冻结基线**。
@@ -43,6 +47,10 @@ class BridgeCaseListPinTest {
      *   · 对表完成后：把「确认要开放」的移出基线（⇒ 两边登记），「确认不开放」的加注释标注 keep-out。
      */
     private val bridgeOnlyFrozen = setOf(
+        // Local toolchain settings. MCP uses the dedicated component APIs.
+        "androidToolchainStatus", "androidToolchainConfigure",
+        // Local VM controls. MCP uses the android_vm tool.
+        "androidGuestVmControl", "androidVmosControl",
         // Local manual pairing UI; MCP has a separate privilege_control route that refuses codes.
         "privilegeControl", "wirelessDebugSettings",
         "privilegePairingControl", "privilegeNotificationSettings",
@@ -58,7 +66,11 @@ class BridgeCaseListPinTest {
         "shizukuState", "stopAllScripts", "stopTasks", "storagePermission", "tasks",
         "theme", "timedTask", "toolkitCall", "trashList", "workspaceContext",
         // File preview is a local Flutter interaction tied to the current screen.
-        "previewImage", "previewMarkdown",
+        "previewImage", "previewMarkdown", "previewFilePage",
+        // These are local review and personal skill editing screens, not MCP reflection routes.
+        "mcpWorkspaceReview", "mcpSkillLibrary",
+        // Local PocPackaging handles build records and cancellation of a pending phone install.
+        "projectBuildList", "projectBuildUpdate", "projectBuildCancelInstall",
         // File-form components have explicit file_component_* MCP schemas/backend operations.
         // Flutter keeps these UI-shaped bridge routes; do not expose a second reflection-only API.
         "componentsFileList", "componentsFileInstall", "componentsFileDeactivate", "componentsAutoStatus"
@@ -75,7 +87,7 @@ class BridgeCaseListPinTest {
         assertTrue("出现新的「只在 PocBridge」方法（MCP 反射会 UnsupportedOperationException）：" + newOnes,
             newOnes.isEmpty())
         assertTrue("基线里的方法已经两边都有 ⇒ 请从基线里删掉：" + (bridgeOnlyFrozen - onlyBridge),
-            (bridgeOnlyFrozen - onlyBridge).isEmpty() || true)
+            (bridgeOnlyFrozen - onlyBridge).isEmpty())
     }
 
     @Test fun bothDefaultsLogBeforeThrowing() {

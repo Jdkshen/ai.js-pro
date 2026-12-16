@@ -4,6 +4,7 @@ import android.content.Intent;
 import android.os.*;
 import android.util.Log;
 import com.jdkshen.aijspro.theme.AppThemePalette;
+import com.jdkshen.aijspro.ui.floating.FloatingUiStyle;
 import com.jdkshen.aijspro.theme.AppThemeRepository;
 import com.stardust.enhancedfloaty.FloatyService;
 import com.stardust.view.accessibility.LayoutInspector;
@@ -99,7 +100,8 @@ public final class InspectorHostService extends FloatyService {
     }
 
     private void applyTheme(Bundle extras) {
-        AppThemeRepository.get(this).applyRemotePalette(extras.getBoolean("themeDark"), extras.getInt("themeAccent", 0xff009688));
+        boolean dark = extras.getBoolean("themeDark");
+        AppThemeRepository.get(this).applyRemotePalette(dark, extras.getInt("themeAccent", FloatingUiStyle.workspacePrimary(dark)));
     }
     private void updateTheme(Bundle extras) {
         AppThemePalette current = AppThemeRepository.get(this).getPalette();

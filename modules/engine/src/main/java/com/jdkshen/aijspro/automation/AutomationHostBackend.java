@@ -732,6 +732,18 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
 
         // ---- 全局动作 -----------------------------------------------------
 
+        @Override
+        public boolean performGlobalAction(int actionId) {
+            if (actionId <= 0) throw new IllegalArgumentException("Invalid global action");
+            return globalAction(actionId);
+        }
+
+        @Override
+        public String currentActivity() {
+            if (!isTrustedCaller() || accessibilityService() == null) return null;
+            return com.stardust.autojs.AutoJs.latestObservedActivity();
+        }
+
         private boolean globalAction(final int action) {
             if (!isTrustedCaller()) return false;
             return onMain(TIMEOUT_MS, false, deadline -> {

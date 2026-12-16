@@ -38,6 +38,11 @@ export const SUPPORTED_SCHEMA = 1;
 export const LOAD_COMPONENT = "component";
 export const LOAD_HOST = "host";
 export const LOAD_NONE = "none";
+// ComponentManifest reserves the resource field and these IDs for data-only packages.
+const RESOURCE_PATHS = new Map([
+    ["apk-template", "assets/template.apk"],
+    ["yolo-sample", "models/yolo26_160.onnx"]
+]);
 
 /**
  * 目录名/库名的字符集规则（ComponentManifest.SAFE_NAME，:210-211）。
@@ -271,7 +276,7 @@ function findSignatureEnd(buffer, signature) {
  * 读的时候顺手校验长度与 CRC32：校验不过一律点名条目（与 ComponentArchive 的失败口径同风格）。
  * @returns {{entries: {name: string, data: Buffer, method: number, size: number, compressedSize: number, crc: number}[], commentLength: number}}
  */
-export function readZip(buffer) {
+export function readZip(buffer, { checkLocalNames = false } = {}) {
     if (!Buffer.isBuffer(buffer)) throw new ComponentFormatError("ZIP_NOT_BUFFER", "", "readZip 需要 Buffer");
     const eocd = findSignatureEnd(buffer, 0x06054b50);
     if (eocd < 0) throw new ComponentFormatError("ZIP_BAD_EOCD", "", "不是有效 zip（找不到 EOCD 签名）");
@@ -303,6 +308,11 @@ export function readZip(buffer) {
         }
         const localNameLen = buffer.readUInt16LE(localOffset + 26);
         const localExtraLen = buffer.readUInt16LE(localOffset + 28);
+        // The Android streaming reader sees the local header rather than the directory.
+        if (checkLocalNames && (buffer.readUInt32LE(localOffset) !== 0x04034b50
+                || buffer.toString("utf8", localOffset + 30, localOffset + 30 + localNameLen) !== name)) {
+            throw new ComponentFormatError("ZIP_BAD_LOCAL", name, "本地头条目名与中央目录不一致：" + name);
+        }
         const dataStart = localOffset + 30 + localNameLen + localExtraLen;
         if (dataStart + compressedSize > buffer.length) {
             throw new ComponentFormatError("ZIP_TRUNCATED", name, "条目数据越界（包被截断？）：" + name);
@@ -416,8 +426,8 @@ function requireLibraryNames(nativeObject, safeName) {
 /**
  * 清单规则校验（ComponentManifest.parse 的离线镜像）。
  * 注意：多出来的字段一律忽略（design §2.2 下半段的扩展字段：displayName/versionCode/minAppVersion/
- * requiresRestart/assetsScriptDir/modelsDir/files/notes）—— 与 Java 侧 opt* 的宽容行为一致，不报错。
- * @returns {{id: string, version: string, dex: string, entryClass: string, method: string, ping: string, nativePing: string, nativeLoad: string, nativeAbi: string, libraries: string[]}}
+ * requiresRestart/assetsScriptDir/modelsDir/files/notes）。纯资源组件必须声明唯一资源及其摘要。
+ * @returns {{id: string, version: string, resource?: string, dex: string, entryClass: string, method: string, ping: string, nativePing: string, nativeLoad: string, nativeAbi: string, libraries: string[]}}
  */
 export function validateManifest(manifest, options = {}) {
     // 字符集规则：默认用当前 v1 口径（DEFAULT_SAFE_NAME），CLI 会把盘上 ComponentManifest 的真值传进来
@@ -436,6 +446,22 @@ export function validateManifest(manifest, options = {}) {
     }
     const id = requireDirName(manifest, "id", safeName);
     const version = requireDirName(manifest, "version", safeName);
+    const resource = RESOURCE_PATHS.get(id);
+    if (resource || Object.hasOwn(manifest, "resource")) {
+        if (!resource || manifest.resource !== resource || Object.hasOwn(manifest, "entry")
+                || Object.hasOwn(manifest, "native")) {
+            throw new ComponentFormatError("MANIFEST_BAD_RESOURCE", "resource",
+                "资源组件 ID 与路径不匹配，或声明了代码入口");
+        }
+        const files = manifest.files;
+        if (!files || typeof files !== "object" || Array.isArray(files) || Object.keys(files).length !== 1
+                || typeof files[resource] !== "string" || !/^[0-9a-f]{64}$/i.test(files[resource])) {
+            throw new ComponentFormatError("MANIFEST_BAD_RESOURCE", "files",
+                "资源组件 files 必须且只能声明 " + resource + " 的 SHA-256");
+        }
+        return { id, version, resource, dex: "", entryClass: "", method: "", ping: "", nativePing: "",
+            nativeLoad: LOAD_NONE, nativeAbi: "", libraries: [] };
+    }
     const entry = manifest.entry;
     if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
         throw new ComponentFormatError("MANIFEST_MISSING_ENTRY", "entry", "缺少 entry 段（至少要 entry.class）");

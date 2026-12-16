@@ -1,0 +1,43 @@
+--- a/modules/videoio/src/cap_mjpeg_encoder.cpp
++++ b/modules/videoio/src/cap_mjpeg_encoder.cpp
+@@ -41,4 +41,5 @@
+ 
+ #include "precomp.hpp"
++#include "opencv2/imgcodecs.hpp"
+ #include "opencv2/videoio/container_avi.private.hpp"
+ 
+@@ -490,4 +491,16 @@
+             CV_Error(cv::Error::StsBadArg, "Invalid combination of specified video colorspace and the input image colorspace");
+ 
++        // On arm64 the legacy DCT encoder clips chroma and multiplies
++        // grayscale luminance deltas by four. Use imgcodecs for Mat input.
++        // Encode before opening the chunk so a failure cannot corrupt its index.
++        std::vector<uchar> jpeg;
++        if (colorspace == COLORSPACE_GRAY || colorspace == COLORSPACE_BGR)
++        {
++            if (!imencode(".jpg", img, jpeg, {IMWRITE_JPEG_QUALITY, cvRound(quality)}) ||
++                jpeg.empty() || jpeg.size() > (size_t)INT_MAX - 3)
++                return false;
++            while (jpeg.size() % 4) jpeg.push_back(0);
++        }
++
+         if( !rawstream ) {
+             int avi_index = container.getAVIIndex(0, dc);
+@@ -495,5 +508,8 @@
+         }
+ 
+-        writeFrameData(img.data, (int)img.step, colorspace, input_channels);
++        if (!jpeg.empty())
++            container.putStreamBytes(jpeg.data(), (int)jpeg.size());
++        else
++            writeFrameData(img.data, (int)img.step, colorspace, input_channels);
+ 
+         if( !rawstream )
+@@ -532,6 +548,5 @@
+         if( propId == VIDEOWRITER_PROP_NSTRIPES)
+         {
+-            nstripes = value;
+-            return true;
++            return false; // imgcodecs does not use stripe settings
+         }
+ 

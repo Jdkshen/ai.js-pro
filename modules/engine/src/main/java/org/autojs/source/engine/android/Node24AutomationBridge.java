@@ -127,6 +127,22 @@ public final class Node24AutomationBridge implements AutoCloseable {
                     return ok(requireReady().recents());
                 case "notifications":
                     return ok(requireReady().notifications());
+                case "performGlobalAction": {
+                    Object raw = request.opt("actionId");
+                    if (!(raw instanceof Number) || ((Number) raw).intValue() <= 0
+                            || ((Number) raw).doubleValue() != ((Number) raw).intValue()) {
+                        throw new IllegalArgumentException("actionId 必须是正整数");
+                    }
+                    int id = ((Number) raw).intValue();
+                    int api = android.os.Build.VERSION.SDK_INT;
+                    if ((id == 7 && api < 24) || ((id == 8 || id == 9) && api < 28)
+                            || (id >= 10 && id <= 15 && api < 31)) {
+                        throw new UnsupportedOperationException("当前 Android 版本不支持全局动作 " + id);
+                    }
+                    return ok(requireReady().performGlobalAction(id));
+                }
+                case "currentActivity":
+                    return ok(requireReady().currentActivity());
                 case "takeScreenshot":
                     return ok(takeScreenshot(request.optInt("maxWidth", 0),
                             request.optInt("maxHeight", 0)));
@@ -144,12 +160,16 @@ public final class Node24AutomationBridge implements AutoCloseable {
                 default:
                     return error("automation 不支持的操作：" + action
                             + "（支持 status/openSettings/click/longClick/press/swipe/gesture/"
-                            + "back/home/recents/notifications/takeScreenshot/matchTextPatternBatch/"
+                            + "back/home/recents/notifications/performGlobalAction/currentActivity/takeScreenshot/matchTextPatternBatch/"
                             + "findNodes/getNodeInfo/getLatestNodeDump/clickNode/longClickNode/"
                             + "setTextNode/nodeAction）");
             }
+        } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException expected) {
+            // Bad arguments and an unavailable service are normal caller-visible outcomes.
+            // Do not log the full request (it can include text entered by a script).
+            return error(describe(expected));
         } catch (Throwable failure) {
-            Log.w(TAG, "automation action failed: " + request, failure);
+            Log.w(TAG, "automation action failed", failure);
             return error(describe(failure));
         }
     }

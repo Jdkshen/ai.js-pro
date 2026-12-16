@@ -127,7 +127,7 @@ runtime.init();
         }
         // Auto.js Pro 的 `$` 前缀模块名（$files / $images / $threads / $crypto ...）：
         // 给已有模块统一挂一份别名，Pro 示例可以不改一行直接跑。
-        var aliasNames = ['app', 'automator', 'console', 'dialogs', 'ui', 'images', 'threads', 'events',
+        var aliasNames = ['app', 'auto', 'automator', 'console', 'dialogs', 'ui', 'images', 'threads', 'events',
             'engines', 'http', 'storages', 'floaty', 'sensors', 'media', 'plugins', 'yolo', 'continuation',
             'shell', 'selector', 'web', 'io', 'timers', 'util', 'device', 'sqlite', 'crypto', 'zips',
             'files', 'RootAutomator', 'colors', 'ocr'];
@@ -162,28 +162,12 @@ runtime.init();
                     var real = new WMM();
                     var wrapper = {};
                     var methods = ['addDisposableTask', 'addDailyTask', 'addWeeklyTask', 'addBroadcastIntentTask',
-                        'getTimedTask', 'removeTimedTask', 'getIntentTask', 'removeIntentTask',
-                        'queryTimedTasks', 'queryIntentTasks', 'getAllTasks', 'getAllIntentTasks', 'getTaskCount'];
-                    var addMethods = { addDisposableTask: 1, addDailyTask: 1, addWeeklyTask: 1, addBroadcastIntentTask: 1 };
+                        'addActivityIntentTask', 'addIntentTask', 'getTimedTask', 'removeTimedTask',
+                        'getIntentTask', 'removeIntentTask', 'queryTimedTasks', 'queryIntentTasks',
+                        'getAllTasks', 'getAllIntentTasks', 'getTaskCount'];
                     methods.forEach(function (name) {
-                        wrapper[name] = function () {
-                            var result = real[name].apply(real, arguments);
-                            if (addMethods[name] && result && result.getId && result.getId() <= 0) {
-                                var wantPath = result.getScriptPath ? String(result.getScriptPath()) : '';
-                                var deadline = Date.now() + 2000;
-                                while (result.getId() <= 0 && Date.now() < deadline) {
-                                    java.lang.Thread.sleep(50);
-                                    var all = real.getAllTasks();
-                                    for (var i = 0; i < all.size(); i++) {
-                                        var candidate = all.get(i);
-                                        if (candidate.getId() > 0 && (!wantPath || String(candidate.getScriptPath()) === wantPath)) {
-                                            result.setId(candidate.getId());
-                                        }
-                                    }
-                                }
-                            }
-                            return result;
-                        };
+                        if (typeof real[name] !== 'function') return;
+                        wrapper[name] = function () { return real[name].apply(real, arguments); };
                     });
                     scope.work_manager = wrapper;
                     scope.$work_manager = wrapper;
@@ -193,7 +177,7 @@ runtime.init();
             }
             if (!scope.settings) {
                 try {
-                    var settingsModule = new com.jdkshen.aijspro.autojs.api.SettingsModule();
+                    var settingsModule = com.stardust.autojs.core.pref.ScriptSettings.getHost();
                     scope.settings = settingsModule;
                     scope.$settings = settingsModule;
                 } catch (e2) { }
@@ -228,6 +212,9 @@ runtime.init();
     require('common-device.js');
     require('common-color.js');
     require('common-lang.js');
+    require('pro-base64.js');
+    require('opencv-api.js')(global);
+    require('pro-rhino.js');
 
     //重定向require以便支持相对路径和npm模块
     Module = require("jvm-npm.js");

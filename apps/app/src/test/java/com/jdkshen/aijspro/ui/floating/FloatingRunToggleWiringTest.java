@@ -59,4 +59,30 @@ public class FloatingRunToggleWiringTest {
         assertTrue(bar.contains("actionRow.setVisibility(optional)"));
         assertTrue(bar.contains("width = arrow.width + arrow.leftMargin + arrow.rightMargin"));
     }
+
+    @Test public void switchingAndClosingTargetOnlyTheExecutionStartedByThisBar() throws Exception {
+        String bar = source("src/flutterpoc/java/com/jdkshen/aijspro/flutterpoc/PocFloatingBar.java");
+        assertTrue(bar.contains("ownedToken = PocRuntime.runScript("));
+        int start = bar.indexOf("private static void stopCurrentScript()");
+        int end = bar.indexOf("private static void stopAll()", start);
+        assertTrue(start >= 0 && end > start);
+        String cleanup = bar.substring(start, end);
+        assertTrue(cleanup.contains("String token = ownedToken;"));
+        assertTrue(cleanup.contains("ownedToken = null;"));
+        assertTrue(cleanup.contains("PocRuntime.stopRunningTaskForNotification(token)"));
+        assertTrue(cleanup.contains("stopExecution(current)"));
+        assertFalse(cleanup.contains("scriptFile.getPath()"));
+        assertFalse(cleanup.contains("stopAllScripts("));
+        assertTrue(bar.contains("MAIN.postDelayed(STATUS_TICK, runState.nextRefreshDelay(now))"));
+    }
+
+    @Test public void editorUsesOnlyVerifiedBundledSampleAssetsForReset() throws Exception {
+        String bar = source("src/flutterpoc/java/com/jdkshen/aijspro/flutterpoc/PocFloatingBar.java");
+        assertTrue(bar.contains("PocIntegration.bundledSampleAssetPath(appContext, samples, scriptFile)"));
+        assertTrue(bar.contains("ProCodeEditorActivity.sampleIntent(appContext, scriptFile, asset)"));
+        assertTrue(bar.contains("ProCodeEditorActivity.intent(appContext, scriptFile)"));
+        String resolver = source("src/flutterpoc/java/com/jdkshen/aijspro/flutterpoc/PocIntegration.java");
+        assertTrue(resolver.contains("if (!disk.getPath().startsWith(samples.getPath() + File.separator)) return null;"));
+        assertTrue(resolver.contains("return assetExists(context, assetPath) ? assetPath : null;"));
+    }
 }

@@ -85,7 +85,8 @@ public final class ComponentCatalogSources {
         }
         List<Candidate> candidates=new ArrayList<>();
         Set<String> received=new LinkedHashSet<>();
-        boolean anyCatalog=false, anyId=false, anyAbi=false;
+        int catalogsRead=0;
+        boolean anyId=false, anyAbi=false;
         long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(budgetMs);
         try {
             for(int i=0;i<urls.size();i++) {
@@ -95,7 +96,7 @@ public final class ComponentCatalogSources {
                 if(future==null) break;
                 Loaded loaded=future.get();received.add(loaded.url);
                 if(loaded.catalog==null) { warnings.add("组件目录源不可用："+loaded.url+"："+loaded.error);continue; }
-                anyCatalog=true;
+                catalogsRead++;
                 ComponentDownloader.Catalog.Entry best=null;
                 for(ComponentDownloader.Catalog.Entry entry:loaded.catalog.components) {
                     if(!entry.id.equals(id)) continue;
@@ -120,9 +121,13 @@ public final class ComponentCatalogSources {
             int version=compare(right.entry,left.entry);
             return version!=0?version:Integer.compare(left.priority,right.priority);
         });
-        String error=!candidates.isEmpty()?"":!anyCatalog?ComponentDownloader.CODE_CATALOG_FETCH_FAILED
-                :!anyId?ComponentDownloader.CODE_CATALOG_MISSING_COMPONENT:!anyAbi?ComponentDownloader.CODE_CATALOG_ABI_UNAVAILABLE
-                :ComponentDownloader.CODE_MIN_APP_VERSION;
+        String error="";
+        if(candidates.isEmpty()) {
+            // A failed or timed-out source may be the only one publishing this component.
+            if(!anyId) error=catalogsRead==urls.size()?ComponentDownloader.CODE_CATALOG_MISSING_COMPONENT
+                    :ComponentDownloader.CODE_CATALOG_FETCH_FAILED;
+            else error=anyAbi?ComponentDownloader.CODE_MIN_APP_VERSION:ComponentDownloader.CODE_CATALOG_ABI_UNAVAILABLE;
+        }
         return new Search(candidates,warnings,error);
     }
 

@@ -608,6 +608,8 @@ public final class ComponentAutoProvisioner {
         Set<String> ids = new LinkedHashSet<String>();
         ids.add("ocr");
         ids.add("apkbuilder");
+        ids.add("apk-template");
+        ids.add("yolo-sample");
         ids.add("xiangqi");
         ids.add("privilege-adb");
         ids.addAll(SESSIONS.keySet());

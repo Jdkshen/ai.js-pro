@@ -1,5 +1,7 @@
 # 三引擎选型与引擎建议 API（engines.suggestEngine / engines.capabilities）
 
+[三引擎常用接口兼容说明](./三引擎常用接口兼容说明.md) 收录 dev-1761 的图片、广播、定时任务及 OpenCV 使用方式。
+
 > 建立：2026-11-15（W1 task-138，P1-3）。依据 `.artifacts/三引擎找色性能-建议.md`（三引擎「多点找色」实测报告，下称「报告」）。
 > 原则：**只写代码里能证实的**；证不了的写 `unknown`，并给出证据级别（live 实物探测 / code 源码调用点）。
 > 相关：`docs/guides/ARCHITECTURE.md`（三引擎架构）、`docs/reports/2026-11-15_P1-3引擎建议与optimizeLevel口径（W1）.md`（本轮改动与验证）。

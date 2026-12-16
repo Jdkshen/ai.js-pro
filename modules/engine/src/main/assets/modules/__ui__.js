@@ -18,7 +18,41 @@ module.exports = function (runtime, global) {
         }
     }
 
-    /** Pro 工程未带资源表时，仍允许 ui.R 使用宿主内置 Auto.js 图标。 */
+    function installHostStyles(R) {
+        // Project entries (including dotted XML names) always win. Look up
+        // Material/AppCompat styles only when read, without scanning R$style.
+        var styles = R.style || {};
+        var names = Object.keys(styles);
+        for (var i = 0; i < names.length; i++) {
+            var key = names[i];
+            var alias = key.replace(/\./g, "_");
+            if (alias !== key && styles[alias] === undefined) styles[alias] = styles[key];
+        }
+        var lookup = new Packages.com.stardust.autojs.rhino.ProxyObject();
+        lookup.__proxy__ = {
+            get: function (key) {
+                key = String(key);
+                if (Object.prototype.hasOwnProperty.call(Object.prototype, key)) return Object.prototype[key];
+                if (!/^[a-zA-Z_][a-zA-Z0-9_.]*$/.test(key)) return undefined;
+                var resources = context.getResources(), pkg = context.getPackageName();
+                var id = resources.getIdentifier(key, "style", pkg);
+                if (!id && key.indexOf("_") >= 0)
+                    id = resources.getIdentifier(key.replace(/_/g, "."), "style", pkg);
+                // Standalone copies of older projects can lose their custom hint style.
+                // Preserve exact project/host entries and keep unrelated misses undefined.
+                if (!id && (key === "hintAppearence" || key === "hintAppearance"))
+                    id = resources.getIdentifier("TextAppearance.Design.Hint", "style", pkg);
+                if (!id) return undefined;
+                lookup[key] = id;
+                return id;
+            }
+        };
+        var merged = Object.create(lookup);
+        Object.keys(styles).forEach(function (key) { merged[key] = styles[key]; });
+        R.style = merged;
+    }
+
+    /** 无项目资源表时也提供宿主内置图标和主题。 */
     function buildHostUiR() {
         var R = { drawable: {}, string: {}, layout: {}, id: {} };
         try {
@@ -30,6 +64,7 @@ module.exports = function (runtime, global) {
             }
         } catch (e) {}
         R.string.openDrawerContentDesc = 0;
+        installHostStyles(R);
         return R;
     }
 
@@ -223,6 +258,7 @@ module.exports = function (runtime, global) {
         }
         if (!R.string) R.string = {};
         if (R.string.openDrawerContentDesc === undefined) R.string.openDrawerContentDesc = 0;
+        installHostStyles(R);
         return R;
     }
 
@@ -271,6 +307,9 @@ module.exports = function (runtime, global) {
         var theme = Overriding.of(global, real.theme);
         theme.__overrides__ = {
             applyStyle: function (id, force) {
+                if (id === undefined || id === null) {
+                    throw new TypeError("activity.theme.applyStyle 缺少样式 ID，请检查 ui.R.style 的名称和项目资源");
+                }
                 var style = res.styleById(id);
                 if (style === null) {
                     return real.theme.applyStyle(id, force);

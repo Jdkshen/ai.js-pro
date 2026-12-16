@@ -37,7 +37,7 @@ def source_files(project):
     for path in sorted(project.rglob("*")):
         relative = path.relative_to(project)
         # Android's default asset packaging ignores dot paths and editor backups.
-        if (not path.is_file() or set(relative.parts) & IGNORED_PARTS or
+        if (relative.parts[0] == "reports" or not path.is_file() or set(relative.parts) & IGNORED_PARTS or
                 any(part.startswith(".") for part in relative.parts) or
                 path.name.endswith(("~", ".scc")) or path.name.lower() in {"thumbs.db", "picasa.ini"}):
             continue

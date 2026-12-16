@@ -59,7 +59,8 @@ class McpToolSchemaTest {
     }
 
     @Test fun runScriptPublishesMcpWaitBoundsSeparateFromNodeScriptLifetime() {
-        val timeout = McpToolSchema.runSchema().getAsJsonObject("properties").getAsJsonObject("timeoutSeconds")
+        val properties = McpToolSchema.runSchema().getAsJsonObject("properties")
+        val timeout = properties.getAsJsonObject("timeoutSeconds")
         assertEquals(1, timeout.get("minimum").asInt)
         assertEquals(600, timeout.get("maximum").asInt)
         assertEquals(60, timeout.get("default").asInt)
@@ -67,6 +68,9 @@ class McpToolSchemaTest {
         assertTrue(description.contains("MCP 等待上限"))
         assertTrue(description.contains("1 小时"))
         assertTrue(description.contains("不是脚本生命周期"))
+        // MCP 只运行 .js；path/file 的 schema 必须明说，避免 .mjs/.auto/.xml 静默进入错误路径。
+        assertTrue(properties.getAsJsonObject("path").get("description").asString.contains(".js"))
+        assertTrue(properties.getAsJsonObject("file").get("description").asString.contains(".js"))
     }
 
     @Test

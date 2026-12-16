@@ -1,0 +1,14 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.jdkshen.aijspro.lite" android:versionCode="3" android:versionName="1.2-test">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="33" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <queries><package android:name="com.jdkshen.aijspro" /></queries>
+    <application android:allowBackup="false" android:label="AI.js Pro · 轻量 Android"
+        android:extractNativeLibs="true" android:usesCleartextTraffic="false">
+        <provider android:name=".LiteProvider" android:authorities="com.jdkshen.aijspro.lite.vm"
+            android:exported="true" />
+        <service android:name=".GuestService" android:exported="false" />
+    </application>
+</manifest>

@@ -91,6 +91,19 @@ public class PocProjectEntryTest {
         }
     }
 
+    @Test public void nestedEntryUsesItsProjectRelativePathForEngineLookup() throws Exception {
+        File entry = file("src/main.js");
+        JSONObject config = new JSONObject().put("name", "EngineProbe")
+                .put("packageName", "com.example.aijs.engineprobe")
+                .put("versionName", "1.0.0").put("versionCode", 1)
+                .put("main", "src/main.js").put("engine", "quickjs")
+                .put("scripts", new JSONObject().put("src/main.js",
+                        new JSONObject().put("engine", "rhino")));
+        File resolved = PocProjectEntry.resolve(temp.getRoot(), config);
+        assertEquals(entry, resolved);
+        assertEquals("rhino", PocPackaging.preferredEngine(temp.getRoot(), config, resolved));
+    }
+
     @Test public void everyBundledProjectHasARunnableIdeEntry() throws Exception {
         File samples = new File("src/main/assets/sample");
         assertTrue(samples.isDirectory());

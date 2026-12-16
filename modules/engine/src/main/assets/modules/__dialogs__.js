@@ -129,10 +129,16 @@ module.exports = function(__runtime__, scope){
         var builder = Object.create(__runtime__.dialogs.newBuilder(type));
         builder.thread = threads.currentThread();
         for(var name in properties){
-            if(!properties.hasOwnProperty(name)){
+            if(!properties.hasOwnProperty(name) || name === "canceledOnTouchOutside"){
                 continue;
             }
             applyDialogProperty(builder, name, properties[name]);
+        }
+        // MaterialDialog.cancelable also sets the outside flag. Apply the
+        // more specific option last, without unlocking a non-cancelable dialog.
+        if(properties.hasOwnProperty("canceledOnTouchOutside")){
+            applyDialogProperty(builder, "canceledOnTouchOutside",
+                properties.cancelable !== false && properties.canceledOnTouchOutside);
         }
         applyOtherDialogProperties(builder, properties);
         return ui.run(()=> builder.buildDialog());
@@ -166,13 +172,23 @@ module.exports = function(__runtime__, scope){
         if(properties.inputHint != undefined || properties.inputPrefill != undefined){
             builder.input(wrapNonNullString(properties.inputHint), wrapNonNullString(properties.inputPrefill),
                 function(dialog, input){
-                    input = input.toString();
-                    builder.dialog.emit("input_change", builder.dialog, input);
+                    // Prefill can run before buildDialog() has returned the script wrapper.
+                    var built = builder.getDialog();
+                    if(built != null) built.emit("input_change", built, input.toString());
                 })
                    .alwaysCallInputCallback();
         }
         if(properties.items != undefined){
             var itemsSelectMode = properties.itemsSelectMode;
+            // Keep explicit itemsSelectMode authoritative, including "select".
+            var shorthand = itemsSelectMode == null;
+            if(shorthand){
+                if(properties.singleChoice === true && properties.multiChoice === true){
+                    throw new Error("singleChoice and multiChoice cannot both be true");
+                }
+                if(properties.singleChoice === true) itemsSelectMode = 'single';
+                if(properties.multiChoice === true) itemsSelectMode = 'multi';
+            }
             if(itemsSelectMode == undefined || itemsSelectMode == 'select'){
                 builder.itemsCallback(function(dialog, view, position, text){
                     builder.dialog.emit("item_select", position, text.toString(), builder.dialog);
@@ -180,9 +196,13 @@ module.exports = function(__runtime__, scope){
             }else if((itemsSelectMode == 'single' || itemsSelectMode == 'singleChoice')){
                 builder.itemsCallbackSingleChoice(properties.itemsSelectedIndex == undefined ? -1 : properties.itemsSelectedIndex,
                     function(dialog, view, which, text){
-                        builder.dialog.emit("single_choice", which, text.toString(), builder.dialog);
+                        builder.dialog.emit("single_choice", which, text == null ? "" : text.toString(), builder.dialog);
                         return true;
                     });
+                // Without OK, MaterialDialog only delivers a radio tap when it auto-dismisses.
+                if(shorthand && properties.positive == null && properties.autoDismiss === false){
+                    builder.alwaysCallSingleChoiceCallback();
+                }
             }else if((itemsSelectMode == 'multi' || itemsSelectMode == 'multiChoice')){
                 builder.itemsCallbackMultiChoice(properties.itemsSelectedIndex == undefined ? null : properties.itemsSelectedIndex,
                     function(dialog, indices, texts){
@@ -190,6 +210,8 @@ module.exports = function(__runtime__, scope){
                             toJsArray(texts, (l, i)=> l[i].toString()), builder.dialog);
                         return true;
                     });
+                // With OK let MaterialDialog submit the final list exactly once.
+                if(shorthand && properties.positive == null) builder.alwaysCallMultiChoiceCallback();
             }else{
                 throw new Error("unknown itemsSelectMode " + itemsSelectMode);
             }

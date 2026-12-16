@@ -122,114 +122,55 @@ public final class AppThemePalette {
 
     // ---- Factory methods ----
 
-    /** Dark theme with the given accent color. */
     public static AppThemePalette dark(int accent) {
-        Builder b = new Builder();
-        WorkspaceColors workspace = WorkspaceColors.get(true);
-        b.isDark = true;
-        b.windowBackground = 0xFF090C12;
-        b.surfacePrimary = workspace.drawer;
-        b.surfaceSecondary = 0xFF2A2C2E;
-        b.surfaceElevated = workspace.popup;
-        b.toolbarBackground = 0xFF121416;
-        b.rowBackground = 0xFF26282A;
-        b.rowPressed = 0xFF3A3C3E;
-        b.popupBackground = 0xFF1F2123;
-        b.scrim = workspace.scrim;
-        b.divider = 0x1AFFFFFF;
-        b.textPrimary = workspace.primary;
-        b.textSecondary = workspace.secondary;
-        b.textDisabled = 0xFF616467;
-        b.iconPrimary = workspace.icons;
-        b.accent = accent;
-        b.accentPressed = darken(accent, 0.15f);
-        b.accentMuted = setAlpha(accent, 0x30);
-        b.danger = 0xFFEF7676;
-        b.statusBar = workspace.status;
-        b.navigationBar = workspace.navigation;
-        b.fabBackground = accent;
-        b.fabForeground = 0xFFFFFFFF;
-        b.editorBackground = workspace.background;
-        b.editorToolbar = workspace.toolbar;
-        b.editorTabActive = workspace.selectedTool;
-        b.editorTabInactive = workspace.tabs;
-        b.editorSelection = 0x3326A69A;
-        b.terminalBackground = 0xFF000000;
-        b.terminalForeground = 0xFFFFFFFF;
-        return new AppThemePalette(b);
+        return create(true, accent);
     }
 
-    /** Light theme with the given accent color. */
     public static AppThemePalette light(int accent) {
+        return create(false, accent);
+    }
+
+    private static AppThemePalette create(boolean dark, int accent) {
         Builder b = new Builder();
-        WorkspaceColors workspace = WorkspaceColors.get(false);
-        b.isDark = false;
-        b.windowBackground = 0xFFF5F5F5;
+        WorkspaceColors workspace = WorkspaceColors.get(dark);
+        b.isDark = dark;
+        b.windowBackground = workspace.canvas;
         b.surfacePrimary = workspace.drawer;
-        b.surfaceSecondary = 0xFFF0F0F0;
+        b.surfaceSecondary = workspace.field;
         b.surfaceElevated = workspace.popup;
-        b.toolbarBackground = 0xFFFFFFFF;
-        b.rowBackground = 0xFFFFFFFF;
-        b.rowPressed = 0xFFE8E8E8;
-        b.popupBackground = 0xFFFFFFFF;
+        b.toolbarBackground = workspace.toolbar;
+        b.rowBackground = workspace.drawer;
+        b.rowPressed = workspace.selectedTool;
+        b.popupBackground = workspace.popup;
         b.scrim = workspace.scrim;
-        b.divider = 0x1A000000;
+        b.divider = workspace.divider;
         b.textPrimary = workspace.primary;
         b.textSecondary = workspace.secondary;
-        b.textDisabled = 0xFFBDBDBD;
+        b.textDisabled = dark ? 0xFF78798A : 0xFFA4A6B1;
         b.iconPrimary = workspace.icons;
         b.accent = accent;
-        b.accentPressed = darken(accent, 0.10f);
-        b.accentMuted = setAlpha(accent, 0x1A);
-        b.danger = 0xFFD32F2F;
+        b.accentPressed = darken(accent, dark ? 0.15f : 0.10f);
+        b.accentMuted = setAlpha(accent, dark ? 0x30 : 0x1A);
+        b.danger = workspace.error;
         b.statusBar = workspace.status;
         b.navigationBar = workspace.navigation;
         b.fabBackground = accent;
-        b.fabForeground = 0xFFFFFFFF;
+        b.fabForeground = accent == workspace.accent ? workspace.onAccent
+                : androidx.core.graphics.ColorUtils.calculateLuminance(accent) > 0.179 ? Color.BLACK : Color.WHITE;
         b.editorBackground = workspace.background;
         b.editorToolbar = workspace.toolbar;
         b.editorTabActive = workspace.selectedTool;
         b.editorTabInactive = workspace.tabs;
-        b.editorSelection = 0x3303A9F4;
-        b.terminalBackground = 0xFFF7F7F7;
-        b.terminalForeground = 0xFF212121;
+        // Keep native editor selection in sync with the Ace dark canvas (editor.css).
+        b.editorSelection = dark ? 0xFF205397 : setAlpha(accent, 0x33);
+        b.terminalBackground = workspace.canvas;
+        b.terminalForeground = workspace.primary;
         return new AppThemePalette(b);
     }
 
     /** Create a new palette with a different accent color, keeping everything else. */
     public AppThemePalette withAccent(int newAccent) {
-        Builder b = new Builder();
-        b.isDark = this.isDark;
-        b.windowBackground = this.windowBackground;
-        b.surfacePrimary = this.surfacePrimary;
-        b.surfaceSecondary = this.surfaceSecondary;
-        b.surfaceElevated = this.surfaceElevated;
-        b.toolbarBackground = this.toolbarBackground;
-        b.rowBackground = this.rowBackground;
-        b.rowPressed = this.rowPressed;
-        b.popupBackground = this.popupBackground;
-        b.scrim = this.scrim;
-        b.divider = this.divider;
-        b.textPrimary = this.textPrimary;
-        b.textSecondary = this.textSecondary;
-        b.textDisabled = this.textDisabled;
-        b.iconPrimary = this.iconPrimary;
-        b.accent = newAccent;
-        b.accentPressed = darken(newAccent, 0.15f);
-        b.accentMuted = setAlpha(newAccent, this.isDark ? 0x30 : 0x1A);
-        b.danger = this.danger;
-        b.statusBar = this.isDark ? 0xFF090C12 : 0xFFE0E0E0;
-        b.navigationBar = this.isDark ? 0xFF090C12 : 0xFFF5F5F5;
-        b.fabBackground = newAccent;
-        b.fabForeground = this.fabForeground;
-        b.editorBackground = this.editorBackground;
-        b.editorToolbar = this.editorToolbar;
-        b.editorTabActive = this.editorTabActive;
-        b.editorTabInactive = this.editorTabInactive;
-        b.editorSelection = setAlpha(newAccent, 0x33);
-        b.terminalBackground = this.terminalBackground;
-        b.terminalForeground = this.terminalForeground;
-        return new AppThemePalette(b);
+        return newAccent == accent ? this : create(isDark, newAccent);
     }
 
     // ---- Utility ----

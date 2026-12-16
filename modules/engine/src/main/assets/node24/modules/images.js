@@ -264,6 +264,12 @@
 
       // ---- images.read / write（同步；相对路径按脚本所在目录解析，与 Pro 一致）----
       read: function (path) { return image.readImageSync(path); },
+      fromBase64: function (str) { return image.decodeImageSync(str, 'base64'); },
+      fromBytes: function (data) { return image.decodeImageFromBufferSync(data); },
+      toBase64: function (img, format, quality) { return image.encodeImageSync(img, 'base64', format, quality); },
+      toBytes: function (img, format, quality) { return image.encodeImageToBufferSync(img, format, quality); },
+      findImage: function () { return image.findImageSync.apply(null, arguments); },
+      findImageInRegion: function () { return image.findImageInRegionSync.apply(null, arguments); },
       readImage: function (path) { return image.readImageSync(path); },
       write: function (img, path, format, quality) {
         return image.writeImageSync(img, path, format, quality);

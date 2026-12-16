@@ -54,6 +54,8 @@ final class QuickJsNativeBridge {
 
     static native void requestInterrupt(long handle);
 
+    static native void notifyHostTask(long handle);
+
     static native void destroy(long handle);
 
     static native String version();

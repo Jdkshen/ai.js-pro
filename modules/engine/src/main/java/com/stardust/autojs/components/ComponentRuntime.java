@@ -160,6 +160,10 @@ public final class ComponentRuntime {
     }
 
     private static ClassLoader classLoaderLocked(Context host, ComponentDescriptor descriptor, String key) {
+        if (!descriptor.manifest().resource.isEmpty()) {
+            throw new ComponentException("RESOURCE_ONLY", descriptor.id(), descriptor.versionDir().getAbsolutePath(),
+                    "纯资源组件没有可执行入口");
+        }
         ComponentUseLease.retainForProcess(rootOf(descriptor));
         requireRestartOnlyIfForeignVersionsMapped(descriptor);
 

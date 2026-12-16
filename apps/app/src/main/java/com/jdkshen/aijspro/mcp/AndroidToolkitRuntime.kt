@@ -265,7 +265,7 @@ internal class AndroidToolkitRuntime(private val context:Context, private val ro
         return try { when(name) {
             "file_component_list"->{
                 val ids=com.stardust.autojs.components.ComponentAutoProvisioner.knownIds(context).filter { id ->
-                    Build.VERSION.SDK_INT<26 || id in setOf("ocr","apkbuilder","xiangqi") || !ToolkitFileComponentRemover.isRemovalShell(componentRoot,id)
+                    Build.VERSION.SDK_INT<26 || id in setOf("ocr","apkbuilder","xiangqi","apk-template","yolo-sample") || !ToolkitFileComponentRemover.isRemovalShell(componentRoot,id)
                 }
                 val items=ids.map { id ->
                     val active=com.stardust.autojs.components.ComponentRegistry.activeOrNull(context,id)

@@ -550,7 +550,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
       BuildContext context, String title, String hint, String address) {
     final muted = TextStyle(
         fontSize: 12,
-        color: Theme.of(context).colorScheme.onSurface.withValues(alpha: .6));
+        color: Theme.of(context).colorScheme.onSurfaceVariant);
     final available = address.isNotEmpty && !address.startsWith('<');
     return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Expanded(
@@ -592,7 +592,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
     final localConfig = configFor(localUrl);
     final muted = TextStyle(
         fontSize: 12,
-        color: Theme.of(context).colorScheme.onSurface.withValues(alpha: .6));
+        color: Theme.of(context).colorScheme.onSurfaceVariant);
     return GlassSurface(
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Row(children: [
@@ -653,8 +653,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
           width: double.infinity,
           padding: const EdgeInsets.all(10),
           decoration: BoxDecoration(
-              color:
-                  Theme.of(context).colorScheme.surfaceContainerHighest.withValues(alpha: .4),
+              color: Theme.of(context).colorScheme.surfaceContainerLow,
               borderRadius: BorderRadius.circular(8)),
           child: SelectableText(config,
               style: const TextStyle(
@@ -678,6 +677,8 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     final running = mcpRunning;
     final switchOn = mcpSwitchOn;
     final stale = mcpStale;
@@ -685,6 +686,9 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
     // 心跳过期但进程仍在时，地址通常仍可用；UI 保留地址但明确标注未确认。
     final endpointsAvailable = running || (stale && mcpLiveRunning);
     final heartbeat = mcpHeartbeatText;
+    final deviceId = state['deviceId']?.toString().trim() ?? '';
+    final deviceLabel = [state['deviceModel'], state['deviceShortCode']]
+        .whereType<String>().map((s) => s.trim()).where((s) => s.isNotEmpty).join(' · ');
     final lanUrl = mcpProfile.address(_mcpLanUrlOf(state, port));
     final hostLocalUrl = _usableMcpUrl(state['localUrl']);
     final localUrl = mcpProfile.address(
@@ -706,7 +710,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                   children: [
                 Row(children: [
                   Icon(Icons.hub_outlined,
-                      color: Theme.of(context).colorScheme.primary),
+                      color: colors.primary),
                   const SizedBox(width: 10),
                   const Expanded(
                       child: Text('MCP 服务',
@@ -736,18 +740,43 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                   else
                     const Text('未知', style: TextStyle(fontSize: 12))
                 ]),
+                if (deviceLabel.isNotEmpty || deviceId.isNotEmpty)
+                  Tooltip(
+                    message: deviceId.isEmpty ? '本机设备' : '复制完整设备 ID',
+                    child: InkWell(
+                      key: const ValueKey('mcp-copy-device-id'),
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: deviceId.isEmpty ? null : () => _copyText(deviceId, '设备 ID'),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 48),
+                        child: Row(children: [
+                          Icon(Icons.phone_android_outlined, size: 18, color: colors.primary),
+                          const SizedBox(width: 8),
+                          Expanded(child: Text(deviceLabel.isEmpty ? '本机设备' : deviceLabel,
+                            style: theme.textTheme.titleSmall)),
+                          if (deviceId.isNotEmpty)
+                            Icon(Icons.copy_outlined, size: 18, color: colors.primary),
+                        ]),
+                      ),
+                    ),
+                  ),
                 Semantics(
                     liveRegion: true,
                     child: Text(mcpStatusText,
-                        style: Theme.of(context).textTheme.bodyMedium)),
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                            color: error != null || stale || stateError.isNotEmpty
+                                ? colors.error
+                                : running && !busy
+                                    ? colors.primary
+                                    : colors.onSurfaceVariant))),
                 if (state['running'] is bool) ...[
                   const SizedBox(height: 2),
                   Text(
                       running || stale
                           ? '$mcpPortText${heartbeat == null ? '' : ' · $heartbeat'}'
                           : '默认端口 $_mcpDefaultPort，占用时顺延至 $_mcpMaxPort',
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: Theme.of(context).colorScheme.onSurfaceVariant)),
+                      style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.onSurfaceVariant)),
                 ],
                 Padding(
                     padding: const EdgeInsets.only(top: 8, bottom: 10),
@@ -756,20 +785,14 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                         children: [
                           Icon(Icons.shield_outlined,
                               size: 16,
-                              color: Theme.of(context)
-                                  .colorScheme
-                                  .onSurface
-                                  .withValues(alpha: .6)),
+                              color: colors.onSurfaceVariant),
                           const SizedBox(width: 6),
                           Expanded(
                               child: Text('无需访问令牌。电脑使用局域网地址，USB 连接可使用本机地址。',
                                   style: TextStyle(
                                       fontSize: 12,
                                       height: 1.4,
-                                      color: Theme.of(context)
-                                          .colorScheme
-                                          .onSurface
-                                          .withValues(alpha: .6))))
+                                      color: colors.onSurfaceVariant)))
                         ])),
                 Wrap(
                     spacing: 8,
@@ -788,7 +811,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                             : '加载全部工具，兼容只读取文本结果的客户端。',
                         style: TextStyle(
                             fontSize: 12,
-                            color: Theme.of(context).colorScheme.onSurfaceVariant))),
+                            color: colors.onSurfaceVariant))),
                 // 心跳过期但进程仍在时保留地址，同时由上方状态明确标注未确认。
                 if (endpointsAvailable && error == null) ...[
                   if (lanUrl.isNotEmpty)
@@ -801,10 +824,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                         child: Text('未检测到可用局域网地址（请确认手机已连接 WiFi/热点）；可先用下方本机地址',
                             style: TextStyle(
                                 fontSize: 12,
-                                color: Theme.of(context)
-                                    .colorScheme
-                                    .onSurface
-                                    .withValues(alpha: .6)))),
+                                color: colors.onSurfaceVariant))),
                   const SizedBox(height: 10),
                   _address(
                       context,
@@ -816,20 +836,20 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                       error != null || stale
                           ? '地址状态未确认，请刷新'
                           : '开启服务后显示连接地址',
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: Theme.of(context).colorScheme.onSurfaceVariant)),
+                      style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.onSurfaceVariant)),
                 if (error != null)
                   Padding(
                       padding: const EdgeInsets.only(top: 6),
                       child: Text('状态读取失败：$error',
                           style: TextStyle(
-                              color: Theme.of(context).colorScheme.error))),
+                              color: colors.error))),
                 if (operationError != null)
                   Padding(
                       padding: const EdgeInsets.only(top: 6),
                       child: Text('操作失败：$operationError',
                           style: TextStyle(
-                              color: Theme.of(context).colorScheme.error))),
+                              color: colors.error))),
                 if (stateError.isNotEmpty &&
                     stateError != error &&
                     stateError != operationError)
@@ -837,7 +857,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                       padding: const EdgeInsets.only(top: 6),
                       child: Text('服务错误：$stateError',
                           style: TextStyle(
-                              color: Theme.of(context).colorScheme.error))),
+                              color: colors.error))),
               ])),
           const SizedBox(height: 6),
           GlassSurface(
@@ -858,7 +878,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                                   ComputerClientState.connected
                           ? Icons.desktop_windows
                           : Icons.desktop_windows_outlined,
-                      color: Theme.of(context).colorScheme.primary),
+                      color: colors.primary),
                   title: const Text('电脑连接', style: TextStyle(fontSize: 16)),
                   subtitle: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -876,9 +896,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
                                       fontSize: 13,
-                                      color: Theme.of(context)
-                                          .colorScheme
-                                          .onSurfaceVariant))),
+                                      color: colors.onSurfaceVariant))),
                       ]),
                   trailing: computerLoading
                       ? const SizedBox(
@@ -916,7 +934,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                 if (deviceError != null)
                   Text(deviceError!,
                       style: TextStyle(
-                          color: Theme.of(context).colorScheme.error)),
+                          color: colors.error)),
                 Align(
                     alignment: Alignment.centerLeft,
                     child: TextButton(
@@ -941,8 +959,8 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                           fontFamily: 'monospace',
                           fontFamilyFallback: monoFontFallback,
                           color: repairRepeats
-                              ? Theme.of(context).colorScheme.primary
-                              : Theme.of(context).colorScheme.onSurface)),
+                              ? colors.primary
+                              : colors.onSurface)),
               ])),
           const SizedBox(height: 6),
           // 接入指引放在权限之后：先看系统授权状态，再看怎么接客户端。

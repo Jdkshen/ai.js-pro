@@ -7,6 +7,7 @@ import org.mozilla.javascript.commonjs.module.ModuleScriptProvider;
 import org.mozilla.javascript.commonjs.module.Require;
 
 import java.io.File;
+import java.net.URI;
 
 /**
  * 1) 把模块 ID 里的空格编码成 %20（Rhino 解析前）；
@@ -43,9 +44,28 @@ public final class PathAwareRequire extends Require {
             return super.call(cx, scope, thisObj, args);
         }
         String moduleId = Context.toString(args[0]);
-        // 作用域已经是 ModuleScope 时 Rhino 自己能解析相对 ID，别抢它的活。
-        boolean needsRewrite = !(thisObj instanceof ModuleScope);
-        String rewritten = needsRewrite ? rewriteRelativeId(baseDir, moduleId) : moduleId;
+        String rewritten = moduleId;
+        if (moduleId.startsWith("./") || moduleId.startsWith("../")) {
+            String base = baseDir;
+            if (thisObj instanceof ModuleScope) {
+                ModuleScope caller = (ModuleScope) thisObj;
+                URI uri = caller.getUri();
+                if (base != null && uri != null && !uri.isOpaque() && "file".equals(uri.getScheme())
+                        && uri.getAuthority() == null && uri.getQuery() == null && uri.getFragment() == null) {
+                    // CommonJS modules receive Rhino's own require, bypassing jvm-npm.js.
+                    // Use the caller's directory, and retain the provider's sandbox.
+                    String actual = ProjectModulePath.resolve(base, new File(uri).getParent(), moduleId, true);
+                    URI sandbox = caller.getBase();
+                    if (actual != null && (sandbox == null ||
+                            !sandbox.relativize(new File(actual).toURI()).isAbsolute())) {
+                        rewritten = actual;
+                    }
+                }
+            } else {
+                String actual = ProjectModulePath.resolve(base, base, moduleId, true);
+                rewritten = actual == null ? rewriteRelativeId(base, moduleId) : actual;
+            }
+        }
         String encoded = encodeModuleId(rewritten);
         if (rewritten.equals(moduleId) && encoded.equals(moduleId)) {
             // 参数确实没变 → 直接交给父类（保持旧行为）。

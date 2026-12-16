@@ -28,7 +28,7 @@ internal object McpToolDefinitions {
             addProperty("aliasCount", advertised.count { McpToolCatalog.canonicalName(it) != it })
             addProperty("acceptedAliasCount", McpToolCatalog.acceptedAliases.size)
             addProperty("historyStatus", "partial")
-            addProperty("historyNote", "仅新文件组件工具有已确认的 sinceBuild；其它条目为 null，未知不代表本次新增。")
+            addProperty("historyNote", "仅记录已核实的 sinceBuild，null 表示未知。")
         }
     }
 
@@ -46,7 +46,15 @@ internal object McpToolDefinitions {
     }
 
     /** Only reliable introduction evidence is recorded; no synthetic history for the old catalog. */
-    private fun sinceBuild(name: String): Int? = if (name in ToolkitFileComponents.names) 1616 else null
+    private fun sinceBuild(name: String): Int? = when (name) {
+        "execution_archive", "execution_artifacts", "execution_artifact_read",
+        "workspace_edit_file", "workspace_write_files", "skills_list", "skill_read",
+        "apk_install_status", "apk_install_list", "apk_install_cancel", "apk_install_clear",
+        "apk_compare_versions" -> 1769
+        "ui_studio" -> 1740
+        in ToolkitFileComponents.names -> 1616
+        else -> null
+    }
 
     /**
      * Replaces the old tools/list filter, retaining its groups/tier defaults and ordering.

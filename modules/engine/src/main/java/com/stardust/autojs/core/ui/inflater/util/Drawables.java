@@ -14,6 +14,8 @@ import android.util.Base64;
 import android.view.View;
 import android.widget.ImageView;
 
+import androidx.annotation.Keep;
+
 import com.stardust.autojs.core.ui.inflater.ImageLoader;
 import com.stardust.autojs.core.ui.inflater.ProjectResources;
 
@@ -29,8 +31,25 @@ import java.util.regex.Pattern;
 public class Drawables {
 
     private static final Pattern DATA_PATTERN = Pattern.compile("data:(\\w+/\\w+);base64,(.+)");
-    private static ImageLoader sDefaultImageLoader = new DefaultImageLoader();
-    private ImageLoader mImageLoader = sDefaultImageLoader;    private com.stardust.autojs.core.ui.inflater.ProjectResources mProjectResources;
+    private static volatile ImageLoader sDefaultImageLoader = new DefaultImageLoader();
+    private ImageLoader mImageLoader = sDefaultImageLoader;
+    private ProjectResources mProjectResources;
+
+    /** Pro scripts call the original Kotlin-style Drawables.Companion from gallery callbacks. */
+    @Keep public static final ImageLoaderAccess Companion = new ImageLoaderAccess();
+
+    @Keep
+    public static final class ImageLoaderAccess {
+        private ImageLoaderAccess() {}
+
+        public ImageLoader getDefaultImageLoader() {
+            return Drawables.getDefaultImageLoader();
+        }
+
+        public void setDefaultImageLoader(ImageLoader loader) {
+            Drawables.setDefaultImageLoader(loader);
+        }
+    }
 
     /**
      * 工程模式（{@code project.json} 的 {@code androidResources}）的资源表；普通脚本为 {@code null}。
@@ -53,6 +72,7 @@ public class Drawables {
     }
 
     public Drawable parse(Context context, String value) {
+        if (LinearGradientSpec.matches(value)) return LinearGradientSpec.parse(value).drawable(0);
         Resources resources = context.getResources();
         if (value.startsWith("@color/") || value.startsWith("@android:color/") || value.startsWith("#")) {
             return new ColorDrawable(Colors.parse(context, value));
@@ -125,7 +145,17 @@ public class Drawables {
         return new BitmapDrawable(BitmapFactory.decodeFile(path));
     }
 
+    public interface WorkingDirectory { String get(); }
+    private WorkingDirectory workingDirectory;
+    public void setWorkingDirectory(WorkingDirectory directory) { workingDirectory = directory; }
+
     public Drawable parse(View view, String name) {
+        if (name != null && name.startsWith(StudioImageSpec.PREFIX)) {
+            String cwd = null;
+            if (workingDirectory != null) try { cwd = workingDirectory.get(); }
+            catch (RuntimeException stopped) { /* Disposed runtimes have no working directory. */ }
+            return StudioImageDrawable.parse(view, name, mProjectResources, cwd);
+        }
         return parse(view.getContext(), name);
     }
 

@@ -403,6 +403,16 @@ function canonicalOcrError(message) {
       }
     }
 
+    class OCRResult {
+      constructor(javaObject, bounds, text, confidence, rotation, rotationConfidence) {
+        Object.assign(this, { javaObject, bounds, text, confidence, rotation, rotationConfidence });
+      }
+      click() {
+        if (!this.bounds) return Promise.resolve(false);
+        return require('accessibility').click(this.bounds.centerX, this.bounds.centerY);
+      }
+    }
+
     function normalizeResult(item) {
       if (!item || typeof item !== 'object') {
         throw ocrError('OCR 宿主返回了非法结果项：' + String(item));
@@ -423,13 +433,9 @@ function canonicalOcrError(message) {
       var confidence = Number(item.confidence);
       var rotation = Number(item.rotation);
       var rotationConfidence = Number(item.rotationConfidence);
-      return {
-        text: item.text == null ? '' : String(item.text),
-        confidence: Number.isFinite(confidence) ? confidence : 0,
-        rotation: Number.isFinite(rotation) ? rotation : 0,
-        rotationConfidence: Number.isFinite(rotationConfidence) ? rotationConfidence : 0,
-        bounds: bounds
-      };
+      return new OCRResult(null, bounds, item.text == null ? '' : String(item.text),
+        Number.isFinite(confidence) ? confidence : 0, Number.isFinite(rotation) ? rotation : 0,
+        Number.isFinite(rotationConfidence) ? rotationConfidence : 0);
     }
 
     function detectSession(state, image, options) {
@@ -483,6 +489,7 @@ function canonicalOcrError(message) {
     }
 
     return {
+      OCRResult: OCRResult,
       createOCR: createOCR,
       create: createOCR,
       liveCount: liveCount

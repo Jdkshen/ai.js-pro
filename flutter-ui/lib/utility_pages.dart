@@ -69,19 +69,8 @@ const _levelShort = <String, String>{
   'FATAL': 'A',
 };
 
-/// 日志页调色板：固定浅色值在换主题后会和背景同色/对比不足（dev-964 反馈"看不到内容"），
-/// 因此所有日志色都走本调色板，由 [LogPalette.of] 按 Theme.brightness 二选一：
-///
-/// * **深色主题**：深底亮字。
-///   （V #9E9E9E / D #E6E6E6 / I #64DD17 / W #FFD54F / E #FF5252 / A #FF7043），
-///   在 #14181D 背景上对比度 5.6~14.3，符合 WCAG AA；
-/// * **浅色主题**：浅底深字。
-///   （V #616161 / D #212121 / I #2E7D32 / W #BF360C / E #C62828 / A #B71C1C），
-///   在 #F5F7F9 背景上对比度 4.8~15；
-///   —— Pro 的浅色常量（如 INFO #64DD17、WARN #2962FF）在浅底对比不足，故浅色采用本 App
-///   原生日志页已验证的加深值，等级语义/行格式仍与 Pro 一致。
-///
-/// 时间戳、RAW/文件头、提示文字、搜索高亮、下拉刷新/选择色也全部来自调色板，不再用固定值。
+/// 日志面板与工作区共用背景、文本和操作色。等级色优先使用宿主
+/// ConsoleLogStyle，与编辑器和悬浮日志一致，旧宿主使用相同的默认值。
 class LogPalette {
   final bool dark;
   final Color background;
@@ -156,53 +145,34 @@ class LogPalette {
           : logPaletteLight;
 }
 
-/// 深色主题（Pro FileConsoleView 深色观感；背景是显式半透明深色，保证不再依赖外部主题）。
-const logPaletteDark = LogPalette(
-  dark: true,
-  background: Color(0xE614181D),
-  bodyText: Color(0xFFE6E6E6),
-  trace: Color(0xFF9E9E9E),
-  debug: Color(0xFFE6E6E6),
-  info: Color(0xFF64DD17),
-  warn: Color(0xFFFFD54F),
-  error: Color(0xFFFF5252),
-  fatal: Color(0xFFFF7043),
-  rawText: Color(0xFF9E9E9E),
-  timestamp: Color(0xFF9E9E9E),
-  secondaryText: Color(0xFFB0BEC5),
-  errorText: Color(0xFFFF8A80),
-  divider: Color(0x33FFFFFF),
-  searchHighlightBackground: Color(0xFFFFD54F),
-  searchHighlightForeground: Color(0xFF212121),
-  refreshIndicator: Color(0xFF80CBC4),
-  refreshBackground: Color(0xFF1E252B),
-  selectionColor: Color(0x6680CBC4),
-  cursorColor: Color(0xFF80CBC4),
-);
+final logPaletteDark = _logPalette(const WorkspacePalette(true));
+final logPaletteLight = _logPalette(const WorkspacePalette(false));
 
-/// 浅色主题（Pro FileConsoleView 浅色观感，等级色用可读的加深值）。
-const logPaletteLight = LogPalette(
-  dark: false,
-  background: Color(0xE6F5F7F9),
-  bodyText: Color(0xFF212121),
-  trace: Color(0xFF616161),
-  debug: Color(0xFF212121),
-  info: Color(0xFF2E7D32),
-  warn: Color(0xFFBF360C),
-  error: Color(0xFFC62828),
-  fatal: Color(0xFFB71C1C),
-  rawText: Color(0xFF616161),
-  timestamp: Color(0xFF616161),
-  secondaryText: Color(0xFF5F6B76),
-  errorText: Color(0xFFB3261E),
-  divider: Color(0x1F000000),
-  searchHighlightBackground: Color(0xFFFFE082),
-  searchHighlightForeground: Color(0xFF212121),
-  refreshIndicator: Color(0xFF00796B),
-  refreshBackground: Color(0xFFFFFFFF),
-  selectionColor: Color(0x4400796B),
-  cursorColor: Color(0xFF00796B),
-);
+LogPalette _logPalette(WorkspacePalette colors) {
+  final dark = colors.dark;
+  return LogPalette(
+    dark: dark,
+    background: colors.sheet,
+    bodyText: colors.ink,
+    trace: dark ? const Color(0xff9e9e9e) : const Color(0xff616161),
+    debug: dark ? const Color(0xffe6e6e6) : const Color(0xff212121),
+    info: dark ? const Color(0xff64dd17) : const Color(0xff2e7d32),
+    warn: dark ? const Color(0xffffd54f) : const Color(0xffbf360c),
+    error: dark ? const Color(0xffff5252) : const Color(0xffc62828),
+    fatal: dark ? const Color(0xffff7043) : const Color(0xffb71c1c),
+    rawText: colors.muted,
+    timestamp: colors.date,
+    secondaryText: colors.muted,
+    errorText: colors.error,
+    divider: colors.hairline,
+    searchHighlightBackground: dark ? const Color(0xffffd54f) : const Color(0xffffe082),
+    searchHighlightForeground: const WorkspacePalette(false).ink,
+    refreshIndicator: colors.accent,
+    refreshBackground: colors.panel,
+    selectionColor: colors.accent.withValues(alpha: dark ? .30 : .19),
+    cursorColor: colors.accent,
+  );
+}
 
 /// Pro ConsoleActions.logLevels / FileConsoleViewKt.toAndroidLogString：
 /// 共 6 档（TRACE/DEBUG/INFO/WARN/ERROR/FATAL），UI 文案

@@ -1,5 +1,60 @@
 part of 'main.dart';
 
+class _WorkspaceCreateButton extends StatelessWidget {
+  const _WorkspaceCreateButton({
+    required this.palette,
+    required this.expanded,
+    required this.onPressed,
+  });
+
+  final WorkspacePalette palette;
+  final bool expanded;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final busy = onPressed == null;
+    final foreground = busy ? palette.muted : palette.onAccent;
+    return Tooltip(
+      message: expanded ? '收起新建菜单' : '新建菜单',
+      child: Material(
+        color: busy ? palette.panel : palette.accent,
+        shadowColor: palette.accent.withValues(alpha: .45),
+        elevation: 5,
+        borderRadius: BorderRadius.circular(17),
+        clipBehavior: Clip.antiAlias,
+        child: Ink(
+          decoration: BoxDecoration(
+            gradient: busy ? null : palette.actionGradient,
+          ),
+          child: InkWell(
+            onTap: onPressed,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 101, minHeight: 48),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(busy ? Icons.hourglass_top_rounded
+                        : expanded ? Icons.close_rounded : Icons.add_rounded,
+                        color: foreground, size: 22),
+                    const SizedBox(width: 8),
+                    Text(busy ? '处理中' : expanded ? '收起' : '新建',
+                        style: TextStyle(fontWeight: FontWeight.w600,
+                            fontSize: 15, color: foreground)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _WorkspaceCreateMenu extends StatelessWidget {
   const _WorkspaceCreateMenu({required this.onSelected});
 
@@ -8,11 +63,12 @@ class _WorkspaceCreateMenu extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final palette = WorkspacePalette(theme.brightness == Brightness.dark);
     final width = (MediaQuery.sizeOf(context).width - 32).clamp(0, 184);
     return SizedBox(
       width: width.toDouble(),
       child: Material(
-        color: theme.dialogTheme.backgroundColor ?? theme.colorScheme.surface,
+        color: palette.panel,
         shape: GlassStyle.shape(theme.brightness == Brightness.dark),
         elevation: 4,
         clipBehavior: Clip.antiAlias,
@@ -39,7 +95,7 @@ class _WorkspaceCreateMenu extends StatelessWidget {
                           Icon(
                             icon,
                             size: 21,
-                            color: theme.colorScheme.primary,
+                            color: palette.accent,
                           ),
                           const SizedBox(width: 12),
                           Expanded(child: Text(title)),

@@ -12,13 +12,13 @@ on:
 permissions:
   contents: read
 
+env:
+  # 两个 job 都构建 compat/lite/inrt，统一 daemon 堆和 worker 数量。
+  GRADLE_OPTS: '-Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8" -Dorg.gradle.workers.max=2'
+
 jobs:
   verify:
     runs-on: ubuntu-latest
-    env:
-      # GitHub runner 上 compat/lite/inrt 叠加构建会超过默认 2g daemon 堆（曾报
-      # OutOfMemoryError: Java heap space）；放宽堆并降低并发 worker 数。
-      GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8 -Dorg.gradle.workers.max=2"
 
     steps:
       - name: Check out source and LFS assets
@@ -41,6 +41,30 @@ jobs:
       - name: Install build-time Python deps
         run: python3 -m pip install -r requirements-build.txt
 
+      - name: Build the pinned Flutter UI and check release tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/flutter"
+          runtime=flutter-payload-base/runtime.json
+          git clone --depth 1 --branch "$(jq -r .frameworkVersion "$runtime")" https://github.com/flutter/flutter.git "$sdk"
+          test "$(git -C "$sdk" rev-parse HEAD)" = "$(jq -r .frameworkRevision "$runtime")"
+          "$sdk/bin/flutter" config --no-analytics
+          "$sdk/bin/flutter" precache --android
+          pwsh -NoProfile -File tools/flutter-poc/build-aot.ps1 -FlutterSdk "$sdk"
+          git diff --exit-code -- flutter-ui/pubspec.lock
+          (cd flutter-ui && "$sdk/bin/flutter" test --concurrency=2)
+          node --test tools/test-publish-app-release.mjs tools/test-resource-table-parity.mjs
+
+      - name: Retain the verified Flutter payload for this release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-arm64-${{ github.sha }}
+          path: output/flutter-poc/payload/
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Test and build Miuix compat/lite APKs
         run: |
           chmod +x ./gradlew
@@ -52,6 +76,7 @@ jobs:
             :app:assembleMiuixCompatDebug \
             :app:assembleMiuixLiteDebug \
             :apkbuilder-plugin:assembleDebug \
+            -PflutterPoc=true -PflutterPocAbi=arm64-v8a \
             --no-daemon --stacktrace 2>&1 | tee "$RUNNER_TEMP/gradle-verify.log"
 
       - name: Emit Gradle failure context
@@ -94,6 +119,20 @@ jobs:
           java-version: '17'
           cache: gradle
 
+      - name: Restore Flutter from the same verification job
+        uses: actions/download-artifact@v4
+        with:
+          name: flutter-arm64-${{ github.sha }}
+          path: output/flutter-poc/payload
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install build-time Python deps
+        run: python3 -m pip install -r requirements-build.txt
+
       - name: Verify tag matches Android version
         shell: bash
         run: |
@@ -127,6 +166,7 @@ jobs:
             :app:assembleMiuixCompatRelease \
             :app:assembleMiuixLiteRelease \
             :apkbuilder-plugin:assembleRelease \
+            -PflutterPoc=true -PflutterPocAbi=arm64-v8a -PdevPluginUsbDiscovery=false \
             --no-daemon
 
       - name: Collect the packaging plugin APK
@@ -143,6 +183,8 @@ jobs:
           apk_args=()
           for apk in apps/app/build/outputs/apk/miuixCompat/release/*.apk \
                      apps/app/build/outputs/apk/miuixLite/release/*.apk; do
+            unzip -p "$apk" lib/arm64-v8a/libapp.so | cmp - output/flutter-poc/payload/jniLibs/arm64-v8a/libapp.so
+            unzip -p "$apk" assets/flutter_assets/AssetManifest.bin | cmp - output/flutter-poc/payload/assets/flutter_assets/AssetManifest.bin
             apk_args+=(--apk "$apk")
           done
           node tools/publish-app-release.mjs --prepare-only \

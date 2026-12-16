@@ -1,0 +1,34 @@
+{
+  "ensure1": {
+    "ok": true,
+    "ms": 611,
+    "instances": 1
+  },
+  "state0": {
+    "hosted": 0,
+    "items": 0
+  },
+  "exit": {
+    "bye": 1,
+    "accepted": true,
+    "completed": false
+  },
+  "immediateEnsure": {
+    "ok": true,
+    "ms": 814,
+    "instances": 1
+  },
+  "state1": {
+    "hosted": 0,
+    "items": 0
+  },
+  "instancesMid": 1,
+  "exit2": {
+    "bye": 1,
+    "accepted": true
+  },
+  "final": {
+    "instances": 0,
+    "lease": ""
+  }
+}

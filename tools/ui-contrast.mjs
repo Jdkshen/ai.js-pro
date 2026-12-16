@@ -42,7 +42,7 @@ for (const [label, fg, bg] of pairs) {
 // ─────────────────────────────────────────────────────────────
 
 // --audit：扫描 flutter-ui/lib/** 里**硬编码**颜色字面量，算它相对
-//   「浅色主题表面 #FFFFFF」与「深色主题表面 #1C2022」的对比度。
+//   「浅色主题表面 #FFFFFF」与「深色主题表面 #191B24」的对比度。
 //
 // 口径与边界（重要，别把它当全部）：
 //  · 只查**字面量**（Color(0xRRGGBB) / Colors.xxx）；scheme.* 派生色**算不了**（需运行时配色）。
@@ -54,7 +54,7 @@ for (const [label, fg, bg] of pairs) {
 //         （如 utility_pages.dart 的 console 调色板）—— 由更高层整体切换，单看某个色值两边都不达标；
 //      2) **三元表达式的 else 分支**：`dark ? const { A } : const { B }` 里 B 所在行的开括号
 //         是 `: const {`，行内没有主题词 ⇒ 会被报出；
-//      3) **彩色背景上的文字色**：如抽屉头部青绿渐变上的白字、task_page 头像上的字
+//      3) **彩色背景上的文字色**：如抽屉头部渐变上的白字、task_page 头像上的字
 //         —— 它的比较对象是那块彩色底，不是主题表面；
 //      4) 渐变端点、装饰性描边等不承载信息的色值。
 //  · 已知**假阴性**（少报）：位于主题分支内、但外层表达式写法特殊的色值可能被跳过。
@@ -94,7 +94,7 @@ async function runAudit() {
   const pathmod = await import('node:path');
   const dirIdx = args.indexOf('--dir');
   const root = dirIdx >= 0 ? args[dirIdx + 1] : 'flutter-ui/lib';
-  const LIGHT = 'ffffff', DARK = '1c2022';
+  const LIGHT = 'ffffff', DARK = '191b24';
   const walk = (d) => fsmod.readdirSync(d, { withFileTypes: true }).flatMap((e) => {
     const p = pathmod.join(d, e.name);
     return e.isDirectory() ? walk(p) : (e.name.endsWith('.dart') ? [p] : []);

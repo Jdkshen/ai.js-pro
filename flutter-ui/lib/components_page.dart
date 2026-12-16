@@ -1159,6 +1159,13 @@ class _ComponentsPageState extends State<ComponentsPage> {
         : item.raw['error']?.toString() ?? (item.builtin && !item.installed ? item.reason : ''));
     final state = item.builtin ? item.installed ? '内置' : '内置不可用'
         : removing ? '删除中' : updating ? '处理中' : item.installed ? '已安装' : '未安装';
+    final stateColor = item.builtin && !item.installed
+        ? colors.error
+        : updating || removing
+        ? colors.primary
+        : item.installed
+        ? AppTheme.successFor(colors.brightness == Brightness.dark)
+        : colors.onSurfaceVariant;
     final updateAvailable = item.installed && item.updateAvailable;
     final button = unknown ? '重读进度' : updating ? '处理中'
         : updateAvailable ? '更新' : item.installed ? '检查更新' : '下载';
@@ -1168,10 +1175,10 @@ class _ComponentsPageState extends State<ComponentsPage> {
     });
     return _ComponentCard(key: ValueKey('components-toolkit-card-' + item.id),
       icon: Icon(item.builtin ? Icons.code : Icons.build_outlined, size: 22,
-          color: item.installed ? colors.primary : colors.outline),
+          color: colors.onPrimaryContainer),
       title: item.name, identity: item.id, state: state,
       stateKey: ValueKey('components-toolkit-state-' + item.id),
-      stateColor: item.installed ? colors.primary : colors.outline,
+      stateColor: stateColor,
       children: [
         if (item.description.isNotEmpty) Text(item.description, maxLines: 2, overflow: TextOverflow.ellipsis,
             style: Theme.of(context).textTheme.bodySmall),
@@ -1333,7 +1340,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
     final colors = Theme.of(context).colorScheme;
     final installed = !item.trimmed && item.removable;
     final stateColor = !item.removable
-        ? colors.outline
+        ? colors.onSurfaceVariant
         : item.trimmed
         ? colors.tertiary
         : colors.primary;
@@ -1346,7 +1353,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
           children: [
             Row(
               children: [
-                Icon(_iconOf(item.id), size: 22, color: stateColor),
+                Icon(_iconOf(item.id), size: 22, color: colors.primary),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
@@ -1369,8 +1376,8 @@ class _ComponentsPageState extends State<ComponentsPage> {
                   ),
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: stateColor),
-                    color: stateColor.withValues(alpha: .10),
+                    border: Border.all(color: stateColor.withValues(alpha: .24)),
+                    color: stateColor.withValues(alpha: .07),
                   ),
                   child: Text(
                     componentStateLabel(item),
@@ -1520,7 +1527,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 11,
-                    color: colors.onSurface.withValues(alpha: .60),
+                    color: colors.onSurfaceVariant,
                   ),
                 ),
               ),
@@ -1535,7 +1542,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 11,
-                    color: colors.onSurface.withValues(alpha: .60),
+                    color: colors.onSurfaceVariant,
                   ),
                 ),
               ),
@@ -1645,13 +1652,15 @@ class _ComponentsPageState extends State<ComponentsPage> {
   Widget _fileComponentCard(BuildContext context, FileComponentEntry item) {
     final colors = Theme.of(context).colorScheme;
     final auto = autoSnapshot?.itemOf(item.id);
-    final stateColor = item.installed ? colors.primary : colors.outline;
+    final stateColor = item.installed
+        ? AppTheme.successFor(colors.brightness == Brightness.dark)
+        : colors.onSurfaceVariant;
     final meta = fileComponentSummaryMeta(item);
     final hint = fileComponentSummaryHint(item, auto);
     final percent = auto == null ? null : provisionPercentOf(auto);
     return _ComponentCard(
       key: ValueKey('components-file-card-' + item.id),
-      icon: Icon(_fileIconOf(item.id), size: 22, color: stateColor),
+      icon: Icon(_fileIconOf(item.id), size: 22, color: colors.onPrimaryContainer),
       title: widget.unified ? unifiedComponentName(item) : item.displayName,
       titleKey: ValueKey('components-file-name-' + item.id),
       identity: '',
@@ -1768,7 +1777,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
               key: ValueKey('components-file-dir-' + item.id),
               style: TextStyle(
                 fontSize: 11,
-                color: colors.onSurface.withValues(alpha: .60),
+                color: colors.onSurfaceVariant,
               ),
             ),
             const SizedBox(height: 2),
@@ -1901,7 +1910,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
                       : '宿主判定该错误重试无意义（按上面提示处理）',
                   style: TextStyle(
                     fontSize: 11,
-                    color: colors.onSurface.withValues(alpha: .55),
+                    color: colors.onSurfaceVariant,
                   ),
                 ),
               ),
@@ -1997,7 +2006,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
                     '成功后自动刷新上面的列表',
                     style: TextStyle(
                       fontSize: 11,
-                      color: colors.onSurface.withValues(alpha: .55),
+                      color: colors.onSurfaceVariant,
                     ),
                   ),
                 ),
@@ -2047,6 +2056,10 @@ class _ComponentsPageState extends State<ComponentsPage> {
       case 'apkbuild':
       case 'apk-build':
         return Icons.inventory_2_outlined;
+      case 'apk-template':
+        return Icons.android_outlined;
+      case 'yolo-sample':
+        return Icons.center_focus_strong_outlined;
       case 'xiangqi':
         return Icons.sports_esports_outlined;
       default:
@@ -2109,7 +2122,7 @@ class _ComponentCard extends StatelessWidget {
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(10),
-                    color: stateColor.withValues(alpha: .09),
+                    color: theme.colorScheme.primaryContainer,
                   ),
                   child: icon,
                 ),
@@ -2144,8 +2157,8 @@ class _ComponentCard extends StatelessWidget {
                     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                     decoration: BoxDecoration(
                       borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: stateColor.withValues(alpha: .48)),
-                      color: stateColor.withValues(alpha: .10),
+                      border: Border.all(color: stateColor.withValues(alpha: .24)),
+                      color: stateColor.withValues(alpha: .07),
                     ),
                     child: Text(
                       state,

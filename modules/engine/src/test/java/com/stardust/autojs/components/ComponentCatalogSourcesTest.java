@@ -57,6 +57,34 @@ public class ComponentCatalogSourcesTest {
         assertTrue(result.warnings.toString().contains("超时"));
     }
 
+    @Test public void aTimedOutCatalogCannotProveTheComponentIsMissing() throws Exception {
+        ComponentDownloader.Catalog ordinary=catalog(entry("1.0.7",8,1,"arm64-v8a",sha('a')));
+        CountDownLatch blocked=new CountDownLatch(1);
+        ComponentCatalogSources.Search result=ComponentCatalogSources.query("http://slow/catalog.json","http://default/catalog.json",
+                "androidvm","arm64-v8a",1777,(url,connect,read) -> {
+                    if(url.contains("slow")) try { blocked.await(); } catch(InterruptedException expected) { throw new RuntimeException(expected); }
+                    return ordinary;
+                },200);
+        assertEquals(ComponentDownloader.CODE_CATALOG_FETCH_FAILED,result.error);
+        assertTrue(ComponentDownloader.isTransient(result.error));
+        assertEquals(1,result.warnings.size());
+        assertTrue(result.warnings.get(0).contains("超时"));
+    }
+
+    @Test public void completedCatalogsDistinguishMissingIdFromIncompatibleReleases() throws Exception {
+        ComponentDownloader.Catalog catalog=catalog(entry("1.0.7",8,1700,"arm64-v8a",sha('a')));
+        ComponentCatalogSources.Fetcher fetcher=(url,connect,read) -> catalog;
+        String custom="http://custom/catalog.json",ordinary="http://default/catalog.json";
+        ComponentCatalogSources.Search missing=ComponentCatalogSources.query(custom,ordinary,"androidvm","arm64-v8a",1777,fetcher);
+        assertEquals(ComponentDownloader.CODE_CATALOG_MISSING_COMPONENT,missing.error);
+        assertFalse(ComponentDownloader.isTransient(missing.error));
+        assertEquals(missing.error,ComponentCatalogSources.query(ordinary,ordinary,"androidvm","arm64-v8a",1777,fetcher).error);
+        assertEquals(ComponentDownloader.CODE_CATALOG_ABI_UNAVAILABLE,
+                ComponentCatalogSources.query(custom,ordinary,"ocr","x86",1777,fetcher).error);
+        assertEquals(ComponentDownloader.CODE_MIN_APP_VERSION,
+                ComponentCatalogSources.query(custom,ordinary,"ocr","arm64-v8a",1620,fetcher).error);
+    }
+
     @Test public void sourceSpecificRelativeUrlsAndDigestsNeverGetCombined() throws Exception {
         ComponentDownloader.Catalog custom=catalog(entry("1.0.7",8,1,"arm64-v8a",sha('a')));
         ComponentDownloader.Catalog ordinary=catalog(entry("1.0.7",8,1,"arm64-v8a",sha('b')));

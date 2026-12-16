@@ -136,10 +136,9 @@ public class ScriptEngineService {
         public void onException(ScriptExecution execution, Throwable e) {
             // task-191 P1：先打结束行，再打错误堆栈（Pro 顺序），用户停止也走这里但不会打 error。
             onFinish(execution);
-            // task-134：裸 printStackTrace 在 release 里只进 stdout ⇒ 改 Log.w，保留异常链（不改控制流）。
-            android.util.Log.w("ScriptEngineService", "public void onException(ScriptExecution  failed", e);
             String message = null;
             if (!causedByInterrupted(e)) {
+                android.util.Log.w("ScriptEngineService", "Script execution failed", e);
                 message = e.getMessage();
                 if (execution.getEngine() instanceof JavaScriptEngine) {
                     ((JavaScriptEngine) execution.getEngine()).getRuntime()
@@ -149,7 +148,7 @@ public class ScriptEngineService {
             if (execution.getEngine() instanceof JavaScriptEngine) {
                 JavaScriptEngine engine = (JavaScriptEngine) execution.getEngine();
                 Throwable uncaughtException = engine.getUncaughtException();
-                if (uncaughtException != null) {
+                if (uncaughtException != null && uncaughtException != e && !causedByInterrupted(uncaughtException)) {
                     engine.getRuntime().console.error(uncaughtException);
                     message = uncaughtException.getMessage();
                 }
@@ -435,7 +434,8 @@ public class ScriptEngineService {
             ((MainThreadUiExecution) execution).forceStop();
             return true;
         }
-        return ScriptExecuteActivity.stopDebugExecution(execution);
+        return ScriptExecuteActivity.stopDebugExecution(execution)
+                || ScriptExecuteActivity.stopPendingExecution(execution);
     }
 
     private static boolean isAsyncEngine(JavaScriptSource source) {
@@ -481,7 +481,7 @@ public class ScriptEngineService {
             if (execution instanceof MainThreadUiExecution) {
                 ((MainThreadUiExecution) execution).forceStop();
                 count++;
-            } else if (execution.getEngine() == null && ScriptExecuteActivity.stopDebugExecution(execution)) {
+            } else if (ScriptExecuteActivity.stopPendingExecution(execution)) {
                 count++;
             }
         }

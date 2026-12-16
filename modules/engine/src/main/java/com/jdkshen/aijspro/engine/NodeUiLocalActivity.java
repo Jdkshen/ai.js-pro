@@ -11,15 +11,27 @@ import android.view.View;
 import androidx.appcompat.app.AppCompatActivity;
 import com.stardust.autojs.core.ui.inflater.ProjectResourceBundle;
 import com.stardust.autojs.engine.node24.NodeUiHost;
+import com.stardust.autojs.engine.node24.NodeHostedWindow;
 import com.stardust.autojs.engine.node24.NodeUiLocalSession;
+import com.stardust.autojs.engine.node24.StudioLiveRoot;
+import com.stardust.autojs.execution.ViewHostActivityOwner;
+import com.stardust.autojs.execution.HostedSpinnerDialog;
 import org.autojs.source.engine.android.Node24GeneratedClasses;
 
 /** Activity components reuse the three Node service processes, with no additional runtime. */
-public class NodeUiLocalActivity extends AppCompatActivity {
+public class NodeUiLocalActivity extends AppCompatActivity implements HostedSpinnerDialog.Host {
+    @Override public boolean showHostedSpinner(android.widget.Spinner spinner) {
+        return NodeHostedWindow.showSpinner(this, spinner);
+    }
+
     private Resources projectResources;
     private Resources.Theme projectThemeValues;
     private ClassLoader runtimeClasses;
     private String token;
+    // One active resource table per Node process. Posted destruction of an old
+    // child must not clear a replacement's <include> resources. Main thread only.
+    private static Object resourceOwner;
+    private final Object resourceKey = new Object();
     public static final class Slot1 extends NodeUiLocalActivity {}
     public static final class Slot2 extends NodeUiLocalActivity {}
     public static final class Slot3 extends NodeUiLocalActivity {}
@@ -48,6 +60,7 @@ public class NodeUiLocalActivity extends AppCompatActivity {
         ProjectResourceBundle bundle = hostOnly ? null : ProjectResourceBundle.load(
                 scriptContext == null ? getApplicationContext() : scriptContext, new java.io.File(directory));
         // B→C 联动：inline inflater 也要能展开 <include>，把本会话工程资源表注入 NodeUiHost。
+        resourceOwner = resourceKey;
         NodeUiHost.setSessionResources(bundle == null ? null : bundle.getResources());
         if (bundle != null && bundle.isCompiled()) projectResources = bundle.getCompiled().getResources();
         runtimeClasses = Node24GeneratedClasses.loader(getIntent().getStringExtra("javaClassOwner"), super.getClassLoader());
@@ -93,6 +106,24 @@ public class NodeUiLocalActivity extends AppCompatActivity {
             android.util.Log.e("NodeUiLocalActivity", "inflate failed", failure);
             NodeUiLocalSession.failed(token, failure);
             finish();
+        }
+    }
+    @Override public boolean isFinishing() {
+        return super.isFinishing() || ViewHostActivityOwner.isClosing(this);
+    }
+    @Override public <T extends View> T findViewById(int id) {
+        T result = super.findViewById(id);
+        if (result != null) return result;
+        View hosted = NodeHostedWindow.hostedRoot(this);
+        return hosted == null ? null : hosted.findViewById(id);
+    }
+    @Override public void setContentView(View root) {
+        super.setContentView(root);
+        NodeHostedWindow.contentChanged(this, root);
+        // The first content is registered only after the launch token is accepted.
+        // Direct activity.setContentView() from Java callbacks bypasses the JS session setter.
+        if (NodeUiLocalSession.getActivity() == this) {
+            StudioLiveRoot.activity(this, root, "node", getIntent().getStringExtra("projectDir"));
         }
     }
     /** 返回键：脚本覆盖 onBackPressed 时只派发事件，由脚本决定关闭；否则直接关闭。 */
@@ -141,7 +172,10 @@ public class NodeUiLocalActivity extends AppCompatActivity {
         return NodeUiLocalSession.optionsItemSelected(item) || super.onOptionsItemSelected(item);
     }
     @Override protected void onDestroy() {
-        NodeUiHost.setSessionResources(null);
+        if (resourceOwner == resourceKey) {
+            resourceOwner = null;
+            NodeUiHost.setSessionResources(null);
+        }
         NodeUiLocalSession.destroyed(this);
         super.onDestroy();
     }

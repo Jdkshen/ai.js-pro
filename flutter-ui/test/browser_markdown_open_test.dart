@@ -107,19 +107,33 @@ void main() {
   }
 
   testWidgets(
-    'script Markdown row previews and menu retains edit and external open',
+    'project Markdown eye opens preview and keeps file and menu actions',
     (tester) async {
-      const root = '/scripts/文档';
+      const root = '/scripts/我的项目';
       const name = '交接记录.MD';
       const path = '$root/$name';
       try {
         final opens = await showFile(tester, root: root, name: name);
         await tester.tap(find.text(name));
         await tester.pumpAndSettle();
+        final eye = find.byTooltip('预览 Markdown：$name');
+        expect(
+          find.descendant(
+            of: eye,
+            matching: find.byIcon(Icons.visibility_outlined),
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(eye);
+        await tester.pumpAndSettle();
         await chooseAction(tester, name, '预览 Markdown');
         await chooseAction(tester, name, '编辑文件');
         await chooseAction(tester, name, '其他应用打开');
         expect(opens, [
+          {
+            'method': 'previewMarkdown',
+            'args': {'path': path},
+          },
           {
             'method': 'previewMarkdown',
             'args': {'path': path},
@@ -157,7 +171,7 @@ void main() {
         name: name,
         sample: true,
       );
-      await tester.tap(find.text(name));
+      await tester.tap(find.byTooltip('预览 Markdown：$name'));
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('查看源码：$name'));
       await tester.pumpAndSettle();

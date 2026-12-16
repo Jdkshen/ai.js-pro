@@ -10,6 +10,7 @@
 // 用法：
 //   node tools/check-component-consistency.mjs
 //   node tools/check-component-consistency.mjs --json
+//   node tools/check-component-consistency.mjs --write-tool-index   校验工具包后更新局域网汇总目录
 //   node tools/check-component-consistency.mjs --device cccc62c7
 // 退出码：0 = 一致；1 = 发现不一致。
 import fs from 'node:fs';
@@ -33,7 +34,12 @@ const notes = [];
 
 function sha256(file) {
   const h = crypto.createHash('sha256');
-  h.update(fs.readFileSync(file));
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buffer = Buffer.allocUnsafe(1024 * 1024);
+    let count;
+    while ((count = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) h.update(buffer.subarray(0, count));
+  } finally { fs.closeSync(fd); }
   return h.digest('hex');
 }
 function readZipComponentJson(zipPath) {
@@ -84,6 +90,51 @@ if (!fs.existsSync(CATALOG)) {
     }
     if (!row.ok) problems.push({ layer: 'catalog-vs-disk', id: row.id, version: row.version, detail: row.issues.join('；') });
     report.rows.push(row);
+  }
+  // 工具链是独立的下载协议。v1 是客户端发现入口，具体版本和文件名以清单为准。
+  const tools = [];
+  const required = new Set(['android-jdk', 'android-sdk', 'android-gradle', 'apk-resources', 'cpp',
+      'jadx', 'apktool', 'frida', 'frida-gadget', 'radare2', 'r2ghidra', 'unicorn', 'yara']);
+  const digestCache = new Map();
+  for (const dir of [COMP_DIR, path.join(UPDATES, 'toolchains')]) {
+    if (!fs.existsSync(dir)) continue;
+    for (const file of fs.readdirSync(dir).filter(f => /-arm64-v1\.json$/.test(f)).sort()) {
+      const id = file.replace(/-arm64-v1\.json$/, '');
+      try {
+        const m = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8').replace(/^\uFEFF/, ''));
+        if (m.id !== id || !m.version || m.abi !== 'arm64-v8a') throw Error('工具名称、版本或 ABI 不匹配');
+        function verify(name, info) {
+          if (!/^[\w.-]+\.zip$/.test(name)) throw Error('无效工具包文件名 ' + name);
+          const target = path.join(dir, name);
+          if (dir === COMP_DIR) listed.add(name);
+          if (fs.statSync(target).size !== info.size) throw Error(name + ' 大小不符');
+          if (!digestCache.has(target)) digestCache.set(target, sha256(target));
+          if (digestCache.get(target) !== info.sha256) throw Error(name + ' SHA-256 不符');
+        }
+        const name = String(m.url).replace(/^\.\//, '');
+        verify(name, m);
+        if (m.correspondingSource) verify(m.correspondingSource.name, m.correspondingSource);
+        const base = dir === COMP_DIR ? './' : '../toolchains/';
+        tools.push({id, version:m.version, size:m.size, sha256:m.sha256, abi:m.abi, minSdk:m.minSdk,
+          manifestUrl:base + file, url:base + name});
+        required.delete(id);
+      } catch (e) { problems.push({layer:'tool-manifest', id, detail:e.message}); }
+    }
+  }
+  const index = path.join(COMP_DIR, 'toolkit-components.json');
+  const writeIndex = args.includes('--write-tool-index');
+  if (tools.length || writeIndex || fs.existsSync(index)) {
+    for (const id of required) problems.push({layer:'tool-manifest',id,detail:'缺少有效工具清单'});
+    report.tools = tools;
+    const payload = {schemaVersion: 1, components:tools};
+    if (writeIndex && !problems.length) {
+      const tmp = index + '.' + crypto.randomUUID() + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', {flag:'wx'});
+      fs.renameSync(tmp, index);
+    }
+    if (fs.existsSync(index) && JSON.stringify(JSON.parse(fs.readFileSync(index, 'utf8'))) !== JSON.stringify(payload)) {
+      problems.push({layer:'tool-index', detail:'汇总清单已过期，核对后执行 --write-tool-index'});
+    }
   }
   // 孤儿 zip
   if (fs.existsSync(COMP_DIR)) {
@@ -138,11 +189,14 @@ if (DEVICE) {
   catch (e) { report.device = { error: String(e).slice(0, 200) }; problems.push({ layer: 'device', detail: '设备检查失败：' + report.device.error }); }
 }
 
+// --json 与文本模式同源：problems 是 failures 唯一数据源（此前只在文本分支打印，JSON 调用方读不到）。
+report.problems = problems;
 if (JSON_OUT) console.log(JSON.stringify(report, null, 2));
 else {
   console.log('=== 组件状态一致性 ===');
   console.log('目录：' + (report.catalog ? report.catalog.count + ' 条（generatedAt ' + report.catalog.generatedAt + '）' : '缺失'));
   for (const r of report.rows) console.log('  ' + (r.ok ? '✓' : '✗') + ' ' + r.id + '@' + r.version + '/vc' + r.versionCode + '  ' + r.file + (r.ok ? '' : '  → ' + r.issues.join('；')));
+  if (report.tools) console.log('  工具清单与下载包校验通过 ' + report.tools.length + ' 项');
   if (report.orphans.length) console.log('  孤儿 zip（不在册，历史版本）：' + report.orphans.join(', '));
   if (report.device) {
     if (report.device.error) console.log('设备：' + report.device.error);

@@ -19,21 +19,40 @@ final data = await LocalBridge.call('方法名', {'参数': 值});   // 返回�
 ```
 
 - 应答 `ok != true` 时 **Dart 抛 `StateError(error)`**（把原生错误文本当异常消息）；`reply == null` 抛 `StateError('Android 功能接口尚未连接')`。证据：`bridge.dart:53-57`。
-- 超时：**默认 20s**；`import*` / `shizukuEnableAccessibility` / `toolkitCall` / `sampleDownload` / `share` / `shareFile` 为 **5 分钟**。证据：`bridge.dart:39-52`。
+- 默认超时为 20 秒。`import*`、`shizukuEnableAccessibility`、`toolkitCall`、`share`、`shareFile`、`componentsFileInstall`、`componentsFileDeactivate` 以及两个 Android 客体控制方法使用 5 分钟。系统选择器的等待规则以 `flutter-ui/lib/bridge.dart` 的 `LocalBridge` 实现为准，`androidVmDocument` 不设 Flutter 超时。
 - 原生侧未知方法 → `UnsupportedOperationException('POC 尚未实现集成桥方法：<method>')`，经 `PocBridge` 转成 `{ok:false,error:…}`。
 - `args` 缺省为空对象；参数一律**按名取值**（`getString/getBoolean/getInt/…`），不传就是各自默认（多数是 `null`/`false`/`0`）。
 
-## 三、方法总表（105 个）
+### Android 客体与异步文件选择
+
+`androidGuestVmControl` 使用内置的控制接口和按需下载的运行组件 ZIP。宿主通过 `com.jdkshen.aijspro.lite.internal` 访问非导出的内容提供者，验证包名、UID 与主应用一致。客体共享宿主内核与应用权限，请仅使用可信镜像和应用。旧独立组件的数据留在原处，不自动迁移。`legacyCount` 仅统计宿主保留的旧数据盘。
+
+`runtimeIncluded=false` 表示应用不再携带原生库。`runtimeAvailable=true` 表示本机能使用内置控制接口，`runtimeInstalled=true` 表示所需运行库已通过校验。`runtimeVersion` 与 `runtimeLatestVersion` 为宿主支持的运行组件版本 5，系统不兼容或提供者缺失时 `runtimeVersion=0` 并返回 `state=NO_RUNTIME`。未下载运行组件也能导入系统镜像、创建及切换实例，启动须同时满足 `runtimeInstalled=true`、`imageInstalled=true` 和 `instanceId` 非空。
+
+1. 确认手机为 Android 10 或更高版本的 64 位 ARM 系统。在实例停机时执行 `install_runtime`，从已配置的局域网源下载 `android-lite/AIjsPro-AndroidLite-5.zip`，不接收自定义 URL，不启动 APK 安装器。宿主依据随包清单 `licenses/android-lite/embedded.json` 校验 ZIP 大小和 SHA-256，再通过只读文件描述符交给提供者逐库校验。已安装时返回 `alreadyInstalled=true` 与 `downloadStarted=false`。缺系统镜像时调用 `download_rom` 或 `importAndroidGuestImage` 选择匹配的 Android 13 ARM64 `.vrom` 包。
+2. 下载和导入异步执行。`IMPORTING` 时读 `archiveNote/archiveDone/archiveTotal`。下载类型 `archiveKind` 为 `runtime` 或 `rom`，结束后核对相应的 `runtimeInstalled` 或 `imageInstalled` 及 `lastError`。首次导入系统镜像会创建实例。后续 `create` 复用镜像并创建独立的应用和数据目录。`select/rename/remove` 传 `id`，`create/rename` 还需传 `name`（1 至 40 个字符）。管理实例前先停机，只能删除非当前实例。
+3. `start` 可传 `instanceId`、`memoryMiB`（2048、3072、4096，默认 4096）和 `resolution`（默认 `720x1280`，另支持 `800x600`、`1024x768`、`1280x720`、`phone`）。`phone` 在启动时读取手机主屏实际像素，`phoneResolution` 可预查。系统调度 CPU，旧参数 `virtualCpus` 会被拒绝。
+4. `screen/tap/swipe/key/stop/pause/resume/float` 可同时传 `instanceId` 和 `sessionId`，防止把操作发给切换后的会话。`pause/resume` 必须传 `instanceId`，暂停只保留当前进程的内存。每次暂停或继续后重新读取会话标识。`screenAvailable` 只能证明已可读取画面，`bootCompleted` 与 `bootFinished` 表示系统启动完成，还需核对桌面能否交互。
+
+5. 当 `status.preview=true` 时，内置预览可调用 `screen` 并传 `preview=true`、当前 `instanceId/sessionId` 与 64 位整数 `sinceSeq`。首次请求或丢弃缓存时传 -1，后续传这一会话中已成功显示的 `frameSeq`。返回 `unchanged=true` 且序号相同时沿用当前画面，无 PNG。变更时返回 `unchanged=false`、`frameSeq` 和原尺寸 Base64 `png`。切换实例、恢复投屏和读帧失败后须重置序号。`frameSeq` 必须是非负整数。VMOS+ 和未指定预览的调用维持原字符串。MCP 截图保持原图。
+6. `start.graphics` 支持 `auto`、`software`、`gfxstream`。默认 `auto`，GPU 探测通过后优先硬件渲染。查看 `status.guestGraphics` 核对实际渲染方式，`gpu.fallbackReason` 与 GPU 检测详情在运行参数中查看。`networkReady` 和 `storageReady` 缺失时表示未确认。
+
+`androidVmDocument` 经系统文件选择器完成安装或互传。传 后端 `backend`（`internal` 或 `vmos`）及操作 `action`（`install`、`push` 或 `pull`）。安装选择单个可信 APK，传入选择手机文件，保存到手机时另传客体 `name` 并选择目标位置。取消选取返回空值。确认 `installed` 或 `bytes` 后再提示用户。安装成功不代表已验证启动。两个控制方法超时为 5 分钟，系统选择器等待用户操作。
+
+- `internal` 要求 `RUNNING` 且 `bootCompleted=true`。打开选择器前保留当前 `instanceId/sessionId`，提交时必传，切换或重启后拒绝。使用只读文件描述符，单文件上限 512 MiB，目录固定为 `/sdcard/Download/AIjsPro`，不传 `directory`。同名文件不覆盖。用 `androidGuestVmControl` 的 `files` 动作加两个标识分页读取，`offset` 默认 0，`limit` 默认 80，最大 200。返回 `entries`、`total` 和 `nextOffset`。
+- `vmos` 只连接手机上已启用调试并经用户授权的 VMOS+ 实例，传输使用相对客体 Download 的 `directory`。
+
+## 三、方法总表
 
 args / 返回列由脚本从源码抽取（`tools/flutter-bridge-contract.mjs` 同源可复跑）；`—` 表示该方法的参数或返回未在抽取窗口内出现（多为无参或返回的是非 JSON 对象），**以「实现位置」列的行号为准**。
 
-### 桥内联（bootstrap / 目录 / 主题 / 编辑器等）（28）
+### 桥内联（bootstrap / 目录 / 主题 / 编辑器等）（35）
 
 | 方法 | args | 返回 `data`（键） | 实现位置 |
 |---|---|---|---|
 | `bootstrap` | — | `scripts`, `samples`, `storagePermission`, `dark`, `themeMode`, `frontend`, `runtime` | `PocBridge.java` |
 | `appearance` | — | `themeMode` 为已保存的模式，`dark` 为当前生效的深色状态 | `PocBridge.java` |
-| `scriptsRoot` | `path` | `path`, `saved` | `PocBridge.java:207` |
+| `scriptsRoot` | 无参读取，`path` 保存，可传 `expectedRoot` 防止覆盖其他更改。单独传 `browse` 浏览目录（空字符串从内部存储开始），可选 `showHidden` 和显式新建的 `newFolder` 名称 | `path`, `saved`。浏览时不改脚本目录，额外返回 `base`, `storage`, `writable`, `folders`, `truncated` | `PocBridge.java` → `ScriptDirectory` |
 | `list` | `owner`, `path`, `query`, `showHidden`, `regex`, `recursive`, `directory`, `name` | `name`, `path`, `relativePath`, `directory`, `project`, `size`, `modified` | `PocBridge.java:209` |
 | `theme` | `themeMode` 接受数字 `0`（跟随系统）、`1`（浅色）、`2`（深色）。省略时兼容 `dark` 布尔值。 | 保存成功返回 `true`。非法 `themeMode` 返回桥错误。 | `PocBridge.java` → `AppThemeRepository` |
 | `localCatalog` | — | — | `PocBridge.java:214` |
@@ -51,8 +70,13 @@ args / 返回列由脚本从源码抽取（`tools/flutter-bridge-contract.mjs` �
 | `deviceState` | — | `accessibilityEnabled`, `accessibilityUserEnabled`, `accessibilityNeedsAttention`, `floatingWindowShowing`, `floatingUserEnabled`, `overlayGranted`, `shizukuAvailable`, `shizukuAuthorized`, `storageGranted` | `PocBridge.java:329` |
 | `sampleLibrary` | — | — | `PocBridge.java:333` |
 | `toolkitCall` | `arguments`, `name`, `ok` | — | `PocBridge.java:337` |
-| `androidToolchainStatus` | — | `root`, `configuration`, `java`, `gradle`, `apkResources`, `verified`。`ready` 表示找到候选工具，`missing` 列出缺项。 | `PocBridge.java` → `NativeApkCompiler.toolchainStatus` |
+| `mcpWorkspaceReview` | `action` 取 `list`、`diff`、`apply`、`cancel`、`discard` 或 `rollback`。除列表外传 `workspaceId`，修改和续页传审阅时的 `expectedStagedRevision`，续页附 `cursor`。 | 列表返回 `items[]`，修改返回工作区状态。差异返回 `workspaceId`、`stagedRevision`、`files[]`、`truncated` 和可选的 `nextCursor`。 | `PocBridge.java` → `McpWorkspaceReview.call` |
+| `mcpSkillLibrary` | `action` 取 `list`、`read`、`save` 或 `delete`。读取传 `name` 和 `source`（`builtin` 或 `personal`）。新建传 `name` 和 `text`，更新或删除个人技能须传 `expectedSha256`。 | 列表返回 `items[]`（名称、来源、说明、适用引擎和摘要）。读取返回 `name`、`text`、`sha256`，写入成功返回 `ok:true`。 | `PocBridge.java` → `McpSkillLibrary.call` |
+| `androidToolchainStatus` | — | `root`, `configuration`, `java`, `gradle`, `apkResources`, `verified`, `components`。`components` 按 `android-jdk`、`android-sdk`、`android-gradle` 返回安装版本、目录、有效工具位置及就绪状态。`ready` 表示找到候选工具，`missing` 列出缺项。 | `PocBridge.java` → `NativeApkCompiler.toolchainStatus` |
 | `androidToolchainConfigure` | `jdkHome`, `sdkHome`, `gradleHome`, `gradleUserHome`（可选补丁，空值恢复自动查找） | 保存本机共用目录并返回 `androidToolchainStatus` 同一结构。 | `PocBridge.java` → `NativeApkCompiler.configureToolchain` |
+| `androidGuestVmControl` | `action` 支持 `status/install_runtime/download_rom/create/select/rename/remove/start/stop/pause/resume/screen/tap/swipe/key/files/float/diagnose/guest_apps/guest_phone/phone_settings/phone_share`。`guest_apps` 与 `guest_phone` 仅作用于当前客体，须带实例和会话 ID。`phone_settings` 通过 `op=bluetooth/network/data` 打开手机设置页。`phone_share` 由系统选择器确认接收方，不代表传输成功。实例和启动参数见上文。点按用截图像素 `x/y`，滑动另传 `endX/endY`，按键用 `key`，小窗用布尔 `show`。 | `status` 含 `state/active/runtimeIncluded/runtimeAvailable/runtimeInstalled/runtimeVersion/runtimeLatestVersion/runtimeUpdateAvailable/preview/imageInstalled/legacyCount/instances/instanceId/sessionId/bootMessage/screenAvailable/displayWidth/displayHeight/bootCompleted/guestGraphics/gpu/networkReady/storageReady/canPause/lastError/floating/overlayAllowed`。默认截图返回 Base64 PNG，增量预览返回上述帧对象。诊断返回当前 `instanceId` 和只读启动日志 `log`。 | `PocBridge.java` → `AndroidGuestVm`、`GuestFloatWindow` |
+| `androidVmDocument` | `backend` 取 `internal` 或 `vmos`。`action` 取 `install`、`push` 或 `pull`。内置客体须传 `instanceId/sessionId`，目录固定为 `Download/AIjsPro`。VMOS+ 可传相对 Download 的 `directory`。取回文件须传 `name`。 | 系统选择器取消时返回空值。安装核对 `installed`，内置客体另返回 `packageName`、`launchVerified=false`。传输核对 `bytes`。 | `PocIntegration.startAsync` → `GuestDocument` → `LiteGuestFiles` 或 `GuestTransfer` |
+| `androidVmosControl` | `action` 为 `status/connect/disconnect/screen/tap/swipe/key/files/float/diagnose/cast_settings/display_settings`。连接指定本机 VMOS+ Android 15 客体的 `port`（1–65535），点按用 `x/y`，按键用 `key`。 | 状态含 `state/active/screenAvailable/port/model/release`，截图为 Base64 PNG。滑动另传 `endX/endY`，按键含 `enter`。需要客体调试授权。`diagnose` 只读检测客体 Shell UID 和 su 可见性，`cast_settings/display_settings` 请求打开客体投屏或显示设置。`files` 加相对 `directory` 列出 Download 子目录，`float` 加布尔 `show` 开关小窗，`status` 可读 `floating/overlayAllowed`。 | `PocBridge.java` → `VmosGuestVm`、`GuestFloatWindow` |
 | `accessibilitySettings` | — | — | `PocBridge.java:379` |
 | `overlaySettings` | — | — | `PocBridge.java:382` |
 | `storagePermission` | — | — | `PocBridge.java:393` |
@@ -75,7 +99,7 @@ args / 返回列由脚本从源码抽取（`tools/flutter-bridge-contract.mjs` �
 | `timedTask` | `path` | — | `PocRuntime.java:188` |
 | `logs` | — | `content`, `truncated`, `length`, `start`, `end`, `name`, `path`, `modified` | `PocRuntime.java:186` |
 
-### 文件、工作区与回收站（16）
+### 文件、工作区与回收站（18）
 
 | 方法 | args | 返回 `data`（键） | 实现位置 |
 |---|---|---|---|
@@ -95,14 +119,15 @@ args / 返回列由脚本从源码抽取（`tools/flutter-bridge-contract.mjs` �
 | `openWith` | — | — | `PocWorkspace.java:179` |
 | `previewImage` | `{path}` | `true`，打开内置图片预览 | `PocWorkspace` 校验脚本或示例目录内的本地文件，支持 PNG、JPG、JPEG、WebP、GIF、BMP |
 | `previewMarkdown` | `{path}` | `true`，打开 Markdown 预览 | `PocWorkspace` 校验脚本或示例目录内的 `.md`、`.markdown` 文件，预览页可用目录跳转章节并进入编程器 |
+| `previewFilePage` | `path`, `offset`, `hex`, `version?` | `size`, `version`, `bytes`（Base64） | `PocWorkspace` 后台只读窗口，文本包含边界字节，见[分页预览与网页打包](分页预览与网页打包.md) |
 | `aceOpenFile` | — | — | `PocWorkspace.java:181` |
 
-### MCP / 插件 / 示例 / 快捷方式（33）
+### MCP / 插件 / 示例 / 快捷方式（43）
 
 | 方法 | args | 返回 `data`（键） | 实现位置 |
 |---|---|---|---|
 | `run` | — | `path` | `PocIntegration.java:1038` |
-| `mcpState` | — | `toolCount`, `requestCount`, `lastRequestAt`, `recentEvents`, `engineDiagnostics`, `schemaVersion`, `unavailable`, `bindHost`, `running`, `enabled`, `liveRunning`, `state`, `stale`, `updatedAt` | `PocIntegration.java:91` |
+| `mcpState` | — | `deviceModel`, `deviceShortCode`, `deviceId`, `toolCount`, `requestCount`, `lastRequestAt`, `recentEvents`, `engineDiagnostics`, `schemaVersion`, `unavailable`, `bindHost`, `running`, `enabled`, `liveRunning`, `state`, `stale`, `updatedAt` | `PocIntegration.java` |
 | `mcpSet` | `enabled`, `lanEnabled`, `port` | — | `PocIntegration.java:93` |
 | `pluginStates` | — | `disabled` | `PocIntegration.java:95` |
 | `pluginSetEnabled` | `packageName`, `enabled` | `enabled` | `PocIntegration.java:97` |
@@ -123,13 +148,16 @@ args / 返回列由脚本从源码抽取（`tools/flutter-bridge-contract.mjs` �
 | `componentsTrim` | `path`, `id`（`ocr`/`opencv`/`nodejs`）, `enabled`, `revision`（可选 CAS） | 与 `componentsList` **同一形状**（写回后重新读出来的最新状态）+ `action`（`id`/`enabled`/`toggleKey`/`previousRevision`） | `PocIntegration.java:120`（处理 `ComponentsBridge.java`，task-145） |
 | `projectLoad` | — | — | `PocIntegration.java:115` |
 | `projectSave` | — | — | `PocIntegration.java:116` |
-| `projectBuild` | — | — | `PocIntegration.java:117` |
-| `projectBuildStatus` | — | — | `PocIntegration.java:118` |
+| `projectBuild` | `path`, `revision?`, `compileSource?`, `releaseStage?`, `web?` | 构建任务，含 `id`, `status` | 默认试包。网页模式使用独立 Android Java 工程 |
+| `projectBuildStatus` | `path`, `id?` | 当前项目构建任务 | 不传 ID 时读取运行中或最近未归档的任务 |
+| `projectBuildList` | `path` | 项目构建记录数组 | 仅列出仍有文件的成功构建，含归档记录 |
+| `projectBuildUpdate` | `path`, `id`, `action`, `expectedSha256`, `expectedStage`, `expectedArchived` | 更新后的项目构建任务 | `trial` / `final` / `archive` / `restore`，详见[分页预览与网页打包](分页预览与网页打包.md) |
 | `projectSigningList` | — | — | `PocIntegration.java:119` |
 | `projectSigningAliases` | — | — | `PocIntegration.java:120` |
 | `projectSigningCreate` | — | — | `PocIntegration.java:121` |
 | `prepareSingleFile` | — | — | `PocIntegration.java:122` |
-| `projectBuildInstall` | — | — | `PocIntegration.java:123` |
+| `projectBuildInstall` | `id` | `installationId`, `status`, `pending`, `hint?` | 复核构建的文件哈希后提交系统安装，回调状态以 `projectBuildStatus.installation` 为准 |
+| `projectBuildCancelInstall` | `path`, `id`, `installationId` | 安装状态记录 | 仅接受同项目、同构建路径和文件哈希的请求 |
 | `projectBuildShare` | — | — | `PocIntegration.java:124` |
 | `nativePackagingRequest` | — | — | `PocIntegration.java:125` |
 | `pendingAction` | — | — | `PocIntegration.java:104` |
@@ -163,7 +191,7 @@ args / 返回列由脚本从源码抽取（`tools/flutter-bridge-contract.mjs` �
 >
 > **MCP 反射路径未登记**：这三个方法只在 `PocBridge` 登记（读线程名单 + switch，两处都改了），**没有**进 `PocIntegration.execute` 的分发口 ⇒ MCP 侧调不到（Flutter 侧不受影响）。要让 MCP 也能装组件时，在 `PocIntegration` 加一行 `case` 即可。
 
-### 系统服务（Shizuku / 无障碍 / 悬浮菜单）（4）
+### 系统服务（Shizuku / 无障碍 / 悬浮菜单）（8）
 
 | 方法 | args | 返回 `data`（键） | 实现位置 |
 |---|---|---|---|
@@ -188,15 +216,7 @@ args / 返回列由脚本从源码抽取（`tools/flutter-bridge-contract.mjs` �
 | `editorSettings` | `textSize` | `textSize` | `PocAppInfo.java:70` |
 | `aboutInfo` | — | `versionName`, `versionCode`, `author`, `gitCommit`, `gitAuthor`, `gitDate`, `gitSubject`, `flutterUi` | `PocAppInfo.java:67` |
 
-> 合计 **105** 个桥方法（= `PocBridge.java` 的 `case` 数，task-153 后脚本实读）。**「111」的完整分解**（`node tools/flutter-bridge-contract.mjs` 实读）：
->
-> - **105** 个同步桥方法（本表，`PocBridge.java` 的 switch 逐个列举）；
-> - **+1** 个**异步分流**方法 `shizukuEnableAccessibility`——它不走 switch，而由 `PocServices.isAsync()` 提前分流；
-> - **+5** 个**内部动作标签**（`view`/`build`/`buildProject`/`import`/`resetAll`，来自 `PocIntegration.java` 的示例包动作 switch）——**不是桥方法**，Dart 不能直接调。
->
-> 105 + 1 + 5 = **111**（= 原生 `case` 总数）。核对脚本会打印 `nativeAll=111 reachable=106 非桥方法=5`。
->
-> **口径更正（task-153）**：本节历史上的 100 / 93 / 99 三个数字是 F4 时点的快照，之后方法数已多次变化（本表行数与子节标题里的小计数也不同步）。**一律以脚本实读为准**；本行由 task-153 按 `node tools/flutter-bridge-contract.mjs` 的输出改写。
+> 总表列出 `PocBridge.java` 登记的 123 个方法，其中包括由系统选择器异步处理的 `androidVmDocument`。另有两个方法只从异步入口分发，分别为 `importAndroidGuestImage` 和 `shizukuEnableAccessibility`。共 125 个可调用方法。其他 9 个内部动作标签不接受 Dart 直接调用。使用 `node tools/flutter-bridge-contract.mjs --strict` 检查当前契约。
 
 ## 四、原生→Dart 事件（`autojs.local.bridge` 上的推送）
 
@@ -216,10 +236,19 @@ args / 返回列由脚本从源码抽取（`tools/flutter-bridge-contract.mjs` �
 >
 > **覆盖范围更新（task-50，dev-1440）**：`taskChanged` 现在**同时覆盖 MCP 运行路径**（MCP `run_script` 不再绕过引擎全局监听）与 **TimedTask 增删改**；**事件名与字段未变**（`FlutterBridgeEventCodec` 常量不变），所以本表与核对脚本无需改判据。对照：dev-1439 时 MCP 路径**不触发** `taskChanged`（MCP 走自己的 runner），dev-1440 起已覆盖。
 
-## 五、`toolkitCall`：Flutter 可调用全部 MCP 工具
+### 手机端工作区与技能书
 
-- 形状：`LocalBridge.call('toolkitCall', {'name': '<MCP 工具名>', 'arguments': {…}})`；原生 `PocBridge` 转发到 MCP 工具桥并把工具结果放进 `data`。
-- 这是**正式契约**：MCP 侧新增工具时 **Flutter 侧无需改代码**即可调用（工具名与参数以 `tools/list`/`tool_schema` 为准）。
+两项操作通过本地桥访问，即使本机 MCP 服务未运行也能打开。设备页显示型号和短码，点按复制完整的安装标识 `deviceId`，用于核对 `expectedDeviceId`。
+
+- **审阅**。按工作区读取暂存差异。以文件路径合并跨页的行，`continued:true` 表示本行尚有下一段，`precise:false` 表示统计为估算。续页和提交必须绑定同一版本。若收到 `STAGED_REVISION_CONFLICT`，需重新读取列表和差异，不能仅替换版本号重试。
+- **写入和历史**。`apply` 写入已审阅的暂存版本。`cancel` 撤销待确认申请并保留改动，`discard` 放弃暂存。返回上一页不发送写请求。历史使用 `changedPaths` 展示文件，`hasBackup` 指示备份状态，`rollback` 在写入后文件未被再次修改时恢复原稿。标记为 `discarded` 的草稿不会列为已回退项目。
+- **技能书**。内置条目只读，需另存为个人技能再编辑。名称限 1–64 个汉字、字母、数字、下划线或短横线，正文最多 128 KiB UTF-8。个人技能的写入和删除使用读取正文得到的摘要，冲突时保留当前编辑内容供核对。
+
+## 五、`toolkitCall`：Flutter 可调用 McpToolkit 工具子集（不是全部 MCP 工具）
+
+- 形状：`LocalBridge.call('toolkitCall', {'name': '<McpToolkit 工具名>', 'arguments': {…}})`；原生 `PocBridge` 转发到 `McpToolkitBridge`（经 `:tools` 进程的 `McpToolkit.call`）并把工具结果放进 `data`。
+- 可调用范围**只限 `McpToolkitCatalog.names`**（toolkit 子集：工具/文件/ZIP/APK/DEX/ELF/逆向/文件组件等），参数以 `tools/list`/`tool_schema` 为准。**不是完整 MCP 工具面**：`run_script`、`stop_script`、`get_ui_layout`、`ui_studio` 等主进程 `McpTools` 工具不在此入口，调用会得到 `未知工具：<name>`（`McpToolkit.kt:117`）；它们请走 MCP HTTP，或对应的原生桥方法。
+- 这是 toolkit 工具集的**正式契约**：`McpToolkitCatalog.names` 内新增工具时 **Flutter 侧无需改代码**即可调用（工具名与参数以 `tools/list`/`tool_schema` 为准）。
 - 当前 Dart 侧已在用它的 **10 个 MCP 工具名**（`flutter-ui/lib/toolkit_page.dart:20-21`：页面本地 helper `call(name, args)` 固定走 `LocalBridge.call('toolkitCall', {'name': name, 'arguments': args})`）：`toolkit_status`、`apk_list`、`apk_list_available_apks`、`apk_workspace_open`、`apk_workspace_delete`、`apk_read_text`、`apk_session_create`、`apk_continue`、`file_list`、`zip_list`。
 - 超时按 `toolkitCall` = **5 分钟**（`bridge.dart:43`）；失败走 `{ok:false,error}` → Dart `StateError`。
 
@@ -227,7 +256,7 @@ args / 返回列由脚本从源码抽取（`tools/flutter-bridge-contract.mjs` �
 
 - 本文只描述**桥契约**（方法/参数/返回/事件/通道）。**不改**：Flutter 页面的布局与导航结构、`GlassFlutterActivity` 的启动方式、原生页面与 Flutter 页面的职责划分。
 - 桥是**进程内**调用（同一 App 进程的 Flutter engine ↔ Activity），不走网络、不跨进程；因此**没有鉴权层**，不要把它当公网接口。
-- `toolkitCall` 的**能力边界等于 MCP 工具面**：MCP 侧未实现/被拒的操作，这里同样失败（错误文本来自 MCP 工具结果）。
+- `toolkitCall` 的**能力边界是 McpToolkit 工具子集（`McpToolkitCatalog.names`）**，不等于整个 MCP 工具面：主进程 `McpTools` 的 `run_script`、`stop_script`、`get_ui_layout`、`ui_studio` 等不在其中；未收录的名称会以 `未知工具：<name>` 失败（经工具桥错误信封返回）。
 - 事件是**推送、可能丢**（进程被杀/engine 未挂载时不补发）；需要确定性请用对应的**拉取方法**（如 `tasks`/`pendingAction`/`mcpState`）。
 - 参数默认值以**源码**为准（`getXxx` 缺省），本文 args 列为抽取结果；改桥必须让核对脚本 PASS。
 - **引擎侧反射与函数原型语义不属于本桥契约**：`Method.invoke(target,argArray)` 的 varargs 展开、Java 函数包装的 `Function.prototype`（`apply`/`call`/`bind`）属 **Rhino/JS↔Java 语义层**，与 Flutter 桥无关；其回归测试见 `modules/engine/src/test/java/com/stardust/autojs/rhino/ScriptJavaSemanticsTest.java`（task-53 新增，文件已在仓库中）。桥契约只覆盖 `autojs.local.bridge` 上的方法/参数/返回与事件。
@@ -284,5 +313,5 @@ args / 返回列由脚本从源码抽取（`tools/flutter-bridge-contract.mjs` �
 node tools/flutter-bridge-contract.mjs
 ```
 
-输出形如 `native=105 dart=<N> toolkits=<M> doc=105 缺口=[…]`；**0 缺口才 PASS**（双向：文档 ⊇ 原生、原生 ⊇ 文档、Dart 调用名 ⊆ 原生、三通道名一致）。数字随方法增减变化，以实读为准（task-153 时点：`native=105 doc=105`）。
+本次核对得到 `native=123 dart=93 toolkits=10 doc=123 缺口=[]`。严格模式要求方法表与原生登记双向匹配、Dart 直接调用均可达、通道与事件已覆盖。新增桥方法后请重新执行核对。
 

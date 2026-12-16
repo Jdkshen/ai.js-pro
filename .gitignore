@@ -77,6 +77,8 @@ __pycache__/
 /*.log
 /build-*.txt
 /_apk_so_check.so
+# OCR is shipped by the component. A leftover copy in the host is not a build input.
+/modules/engine/src/main/jniLibs/arm64-v8a/libppocr.so
 /f_back
 /f_scrim
 

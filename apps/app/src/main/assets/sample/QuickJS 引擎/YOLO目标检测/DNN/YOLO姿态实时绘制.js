@@ -28,16 +28,16 @@ if (!yolo.isAvailable(backend)) {
     throw new Error(backend + ' 不可用：' + yolo.getUnavailableReason(backend));
 }
 
-// ---- 当前模型：由「模型管理.js」选择，没选过就用发布包内置模型 ----
+// ---- 当前模型：由「模型管理.js」选择，没选过就用示例组件模型 ----
 var MODEL_STORE = 'aijspro.yolo.models';
 var BUILTIN_MODEL = {
-    name: '内置 yolo26_160',
+    name: '示例 yolo26_160',
     model: 'asset://sample/QuickJS 引擎/YOLO目标检测/DNN/models/yolo26_160.onnx',
     labels: 'asset://sample/QuickJS 引擎/YOLO目标检测/DNN/models/labels.txt',
     inputSize: 160,
     inputWidth: 0,
     inputHeight: 0,
-    source: '内置资源'
+    source: '示例组件（首次加载自动下载，之后可离线使用）'
 };
 // 输入尺寸：方形用 inputSize；竖屏矩形（如 160x320）用 inputWidth/inputHeight，由「模型管理.js」设置
 function rectShapeOf(id) {
@@ -75,7 +75,7 @@ function resolveModel() {
     var dir = String(store.get('dir', files.join(files.getSdcardPath(), '脚本', '模型库')));
     var path = files.join(dir, id);
     if (!files.isFile(path)) {
-        console.log('[模型] 模型库里的 ' + id + ' 已不存在，回退内置模型');
+        console.log('[模型] 模型库里的 ' + id + ' 已不存在，回退示例模型');
         return BUILTIN_MODEL;
     }
     var labels = String(store.get('labels.' + id, files.join(dir, 'labels.txt')));

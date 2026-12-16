@@ -4,6 +4,9 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -24,6 +27,79 @@ import java.nio.file.Files
  * 用变量拼描述或把定义挪出 `McpTools.kt`，本测试会先以「schema 表达式无法静态解析」或覆盖断言失败报出来，而不是静默漏扫。
  */
 class McpToolSurfaceInvariantTest {
+
+    @Test
+    fun androidVmAdvertisesVmosAndKeepsConnectionSelectionInTheApp() {
+        val properties = McpToolSchema.androidVmSchema().getAsJsonObject("properties")
+        val backend = properties.getAsJsonObject("backend")
+
+        assertEquals(listOf("internal", "vmos"), backend.getAsJsonArray("enum").map { it.asString })
+        assertEquals("internal", backend.get("default").asString)
+        assertFalse(properties.has("port"))
+        assertFalse(properties.has("host"))
+    }
+
+    @Test
+    fun androidVmNoLongerOffersCpuEmulationOrSilentAdbFallback() {
+        val schema = McpToolSchema.androidVmSchema()
+        assertFalse(schema.getAsJsonObject("properties").has("virtualCpus"))
+        assertThrows(McpToolArgException::class.java) {
+            McpGuestControls.validate(ToolkitIo.json("virtualCpus" to 4), "start", "internal")
+        }
+        val rule = schema.getAsJsonArray("allOf").single {
+            it.asJsonObject.getAsJsonObject("if").getAsJsonObject("properties")?.getAsJsonObject("action")
+                ?.getAsJsonArray("enum")?.any { op -> op.asString == "shell" } == true
+        }.asJsonObject.getAsJsonObject("then")
+        assertEquals("backend", rule.getAsJsonArray("required").single().asString)
+        assertEquals("vmos", rule.getAsJsonObject("properties").getAsJsonObject("backend").get("const").asString)
+    }
+
+    @Test
+    fun androidVmSwipeRequiresFourGuestCoordinatesForBothBackends() {
+        val schema = McpToolSchema.androidVmSchema()
+        val properties = schema.getAsJsonObject("properties")
+        assertTrue(properties.getAsJsonObject("action").getAsJsonArray("enum").any { it.asString == "swipe" })
+        val rule = schema.getAsJsonArray("allOf").single {
+            it.asJsonObject.getAsJsonObject("if").getAsJsonObject("properties")?.getAsJsonObject("action")
+                ?.get("const")?.asString == "swipe"
+        }.asJsonObject.getAsJsonObject("then")
+        assertFalse(rule.has("properties"))
+        val fields = listOf("x", "y", "endX", "endY")
+        assertEquals(fields, rule.getAsJsonArray("required").map { it.asString })
+        for (field in fields) {
+            assertEquals("integer", properties.getAsJsonObject(field).get("type").asString)
+            assertEquals(0, properties.getAsJsonObject(field).get("minimum").asInt)
+        }
+    }
+
+    @Test
+    fun androidVmSwipeRejectsInvalidRequestsBeforeSendingAnyInput() {
+        val args = ToolkitIo.json("x" to 0, "y" to 420, "endX" to 120, "endY" to 0)
+        val events = mutableListOf<List<Int>>()
+        fun dispatch(data: JsonObject, backend: String = "internal") {
+            McpAndroidVm.sendSwipe(data, backend) { x, y, endX, endY -> events.add(listOf(x, y, endX, endY)) }
+        }
+        assertThrows(McpToolArgException::class.java) { dispatch(args, "unknown") }
+        for (field in listOf("x", "y", "endX", "endY")) {
+            assertThrows(McpToolArgException::class.java) { dispatch(args.deepCopy().apply { remove(field) }) }
+            assertThrows(McpToolArgException::class.java) { dispatch(args.deepCopy().apply { addProperty(field, -1) }) }
+            assertThrows(McpToolArgException::class.java) { dispatch(args.deepCopy().apply { addProperty(field, 1.5) }) }
+            assertThrows(McpToolArgException::class.java) { dispatch(args.deepCopy().apply { addProperty(field, "12") }) }
+        }
+        assertThrows(McpToolArgException::class.java) {
+            dispatch(args.deepCopy().apply { addProperty("endX", 0); addProperty("endY", 420) })
+        }
+        assertTrue(events.isEmpty())
+        dispatch(args)
+        dispatch(args, "vmos")
+        assertEquals(List(2) { listOf(0, 420, 120, 0) }, events)
+        assertThrows(McpToolArgException::class.java) {
+            McpAndroidVm.sendSwipe(args, "internal") { _, _, _, _ -> throw IllegalArgumentException("超出屏幕") }
+        }
+        assertThrows(IllegalStateException::class.java) {
+            McpAndroidVm.sendSwipe(args, "internal") { _, _, _, _ -> throw IllegalStateException("已关机") }
+        }
+    }
 
     // ------------------------------------------------------------------ 目录层
 

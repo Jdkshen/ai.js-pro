@@ -75,4 +75,23 @@ public class FloatingRunStateTest {
         assertFalse(state.beginStart(2499));
         assertTrue(state.beginStart(2500));
     }
+
+    @Test public void refreshRespectsDebounceEvenWhenAnUnrelatedTickRunsEarly() {
+        FloatingRunState state = new FloatingRunState();
+        assertTrue(state.beginStart(600));
+        state.launchReturned(true);
+        assertEquals(500L, state.nextRefreshDelay(600));
+        state.update(true, 1000);
+        assertEquals(100L, state.nextRefreshDelay(1000));
+        assertTrue(state.enabled(1100));
+        assertEquals(1000L, state.nextRefreshDelay(1100));
+        assertTrue(state.beginStop(1100));
+        assertEquals(500L, state.nextRefreshDelay(1100));
+        state.update(true, 1600);
+        assertEquals(1000L, state.nextRefreshDelay(1600));
+        state.update(true, 2600);
+        assertEquals(500L, state.nextRefreshDelay(2600));
+        state.update(true, 3100);
+        assertTrue(state.enabled(3100));
+    }
 }

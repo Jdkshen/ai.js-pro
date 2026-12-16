@@ -519,7 +519,6 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
 
     /** Repaint cached rows without reloading the directory or losing scroll position. */
     public void applyThemeColors() {
-        boolean dark = com.jdkshen.aijspro.theme.AppThemeRepository.get(getContext()).isDark();
         AppThemePalette palette = FloatingUiStyle.palette(getContext());
         if (mFloatingPresentation) {
             setBackgroundColor(android.graphics.Color.TRANSPARENT);
@@ -534,10 +533,10 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
             mExplorerAdapter.notifyItemRangeChanged(0, mExplorerAdapter.getItemCount());
             return;
         }
-        setBackgroundColor(dark ? 0xFF000000 : 0xFFF7F7F7);
-        mProjectToolbar.setCardBackgroundColor(dark ? 0xFF1C1B1F : 0xFFFFFFFF);
+        setBackgroundColor(palette.windowBackground);
+        mProjectToolbar.setCardBackgroundColor(palette.surfacePrimary);
         TextView projectName = mProjectToolbar.findViewById(R.id.project_name);
-        if (projectName != null) projectName.setTextColor(dark ? 0xFFE6E6E6 : 0xFF212121);
+        if (projectName != null) projectName.setTextColor(palette.textPrimary);
         applyRowTheme(mProjectToolbar, false);
         applyRowTheme(mPinnedCategoryHolder.itemView, true);
         for (int i = 0; i < mExplorerItemListView.getChildCount(); i++) {
@@ -547,14 +546,13 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
     }
 
     private void applyRowTheme(View row, boolean category) {
-        boolean dark = com.jdkshen.aijspro.theme.AppThemeRepository.get(getContext()).isDark();
         AppThemePalette palette = FloatingUiStyle.palette(getContext());
-        int primary = mFloatingPresentation ? palette.textPrimary : dark ? 0xFFE6E6E6 : 0xFF212121;
-        int secondary = mFloatingPresentation ? palette.textSecondary : dark ? 0xFFBDBDBD : 0xFF616161;
+        int primary = palette.textPrimary;
+        int secondary = palette.textSecondary;
         if (category && mFloatingPresentation) {
             row.setBackground(FloatingUiStyle.surface(getContext(), palette.surfaceSecondary, 12));
             row.setClipToOutline(true);
-        } else if (category) row.setBackgroundColor(dark ? 0xFF1C1B1F : 0xFFFFFFFF);
+        } else if (category) row.setBackgroundColor(palette.surfacePrimary);
         int[] textIds = {R.id.name, R.id.title, R.id.desc};
         for (int id : textIds) {
             TextView text = row.findViewById(id);

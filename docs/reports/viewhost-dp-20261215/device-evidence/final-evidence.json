@@ -1,0 +1,32 @@
+{
+  "files": {
+    "service": {
+      "size": 272763,
+      "sha": "346be90886169b5a"
+    },
+    "api": {
+      "size": 44242,
+      "sha": "34cbf69d3cb9a764"
+    }
+  },
+  "compile": {
+    "service.js": {
+      "compiled": true,
+      "chars": 230578,
+      "lines": 5393
+    },
+    "api.js": {
+      "compiled": true,
+      "chars": 38190,
+      "lines": 766
+    }
+  },
+  "dialogCopied": false,
+  "removedTemp": 0,
+  "clearedProps": 0,
+  "engines": [
+    "storage/emulated/0/脚本/vh-dp-final-ev2.js"
+  ],
+  "snap": 0,
+  "dir": ["e2e-result.json","compile-result.json","dlg_screen.jpg","probe_e2e.js",".probe_e2e.mcp-engine-5265108464848793568.js","md-reflect.json","service.js","README.md","e2e2-result.json","example.js","probe_restart.js","shot_page.png","shot_dialog_win2.jpg","probe_e2e2.js","shot_dialog.jpg","api.js","probe_smoke.js","restart-result.json","smoke-result.json","shot1.jpg","shot_page.jpg","ui_app.js"]
+}

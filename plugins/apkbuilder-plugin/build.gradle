@@ -68,14 +68,28 @@ android {
     }
 }
 
-def templateApk = file('src/main/assets/template.apk')
-def templateManifest = file('src/main/assets/template-manifest.json')
+// 使用本次 :inrt 产物，保留插件的静态资源和脚本，避免修改仓库中的组件发布副本。
+def templateDir = project(':inrt').layout.buildDirectory.dir('generated/apkPluginTemplate')
+def pluginAssets = layout.buildDirectory.dir('generated/apkPluginAssets')
+def stagePluginAssets = tasks.register('stagePluginAssets', Sync) {
+    dependsOn ':inrt:generateApkPluginTemplate'
+    from('src/main/assets') {
+        exclude 'template.apk', 'template-manifest.json'
+    }
+    from(templateDir) {
+        include 'template.apk', 'template-manifest.json'
+    }
+    into pluginAssets
+}
+android.sourceSets.main.assets.setSrcDirs([pluginAssets])
+def templateApk = pluginAssets.get().file('template.apk').asFile
+def templateManifest = pluginAssets.get().file('template-manifest.json').asFile
 
 // 模板是打包的实际运行时：缺了或截断了，装机后只会表现为「打包失败」，所以在这里拦。
 // 同时核对模板里的 Node 运行资产与版本指纹（template-manifest.json）：模板有插件 /
 // 手动覆盖 / 宿主自带多条来路，版本会漂移（仓库里就同时存在两份不同 Node 运行时的模板）。
 tasks.register('verifyTemplateApk') {
-    dependsOn ':inrt:buildApkPlugin'
+    dependsOn stagePluginAssets
     group = 'verification'
     description = 'Require the runtime template and its Node runtime fingerprint before packaging the apkbuilder plugin.'
     inputs.file(templateApk)
@@ -83,7 +97,7 @@ tasks.register('verifyTemplateApk') {
     doLast {
         if (!templateApk.isFile()) {
             throw new GradleException('Runtime template is missing. Run ' +
-                    './gradlew.bat :inrt:assembleRelease to regenerate ' + templateApk)
+                    './gradlew.bat :apkbuilder-plugin:stagePluginAssets to regenerate ' + templateApk)
         }
         if (templateApk.length() < 20L * 1024 * 1024) {
             throw new GradleException('Runtime template looks truncated: ' + templateApk +
@@ -102,8 +116,6 @@ tasks.matching { it.name == 'preBuild' }.configureEach {
     dependsOn tasks.named('verifyTemplateApk')
 }
 
-// :inrt 的 release 产物会直接写成插件的 assets/template.apk（见 apps/inrt/build.gradle），
-// 打包插件前先跑一遍 :inrt:buildApkPlugin，避免把旧模板打进插件。
 tasks.matching { it.name.startsWith('merge') && it.name.endsWith('Assets') }.configureEach {
-    dependsOn ':inrt:buildApkPlugin'
+    dependsOn tasks.named('verifyTemplateApk')
 }

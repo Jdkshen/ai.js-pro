@@ -19,6 +19,19 @@ import static org.junit.Assert.*;
 public class QuickJsJavaInteropTest {
     private final QuickJsJavaInterop interop = new QuickJsJavaInterop();
 
+    @Test public void mutableNumbersKeepTheirJavaIdentity() throws Exception {
+        java.util.concurrent.atomic.AtomicLong count = new java.util.concurrent.atomic.AtomicLong(1);
+        assertFalse(QuickJsJavaInterop.isScalar(count));
+        assertFalse(QuickJsJavaInterop.isScalar(new java.util.concurrent.atomic.AtomicInteger(3)));
+        assertFalse(QuickJsJavaInterop.isScalar(new java.math.BigInteger("9999999999999999999999")));
+        assertTrue(QuickJsJavaInterop.isScalar(123));
+        assertTrue(QuickJsJavaInterop.isScalar(123L));
+        assertTrue(QuickJsJavaInterop.isScalar(1.5));
+        assertEquals("m", interop.probe(interop.putForScript(count), "incrementAndGet"));
+        assertEquals(2L, call(count, "incrementAndGet"));
+        assertEquals(2L, count.get());
+    }
+
     private Object call(Object receiver, String name, Class<?>[] parameters, Object... args) throws Exception {
         Method target = receiver.getClass().getMethod(name, parameters);
         Method invoke = QuickJsJavaInterop.class.getDeclaredMethod("invoke", Method.class, Object.class, Object[].class);
@@ -34,6 +47,25 @@ public class QuickJsJavaInteropTest {
 
     private Object call(Object receiver, String name) throws Exception {
         return call(receiver, name, new Class<?>[0]);
+    }
+
+    public static class EditableText implements CharSequence {
+        public static EditableText valueOf(CharSequence value) { return new EditableText(); }
+        public int length() { return 0; }
+        public char charAt(int i) { throw new IndexOutOfBoundsException(); }
+        public CharSequence subSequence(int i, int j) { return ""; }
+    }
+
+    public static class ConvertibleText extends EditableText {
+        public int valueOf() { return 1; }
+    }
+
+    @Test public void editableFactoryCannotShadowJavascriptStringCoercion() {
+        long text = interop.putForScript(new EditableText());
+        assertEquals("", interop.probe(text, "valueOf"));
+        assertEquals("m", interop.probe(text, "toString"));
+        assertEquals("m", interop.probe(interop.resolveClass(EditableText.class.getName()), "valueOf"));
+        assertEquals("m", interop.probe(interop.putForScript(new ConvertibleText()), "valueOf"));
     }
 
     @Test public void hashSetIteratorSupportsReadAndRemove() throws Exception {

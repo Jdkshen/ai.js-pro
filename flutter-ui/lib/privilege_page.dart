@@ -256,7 +256,11 @@ class _PrivilegePageState extends State<PrivilegePage>
                       : state['stopping'] == true
                       ? '正在停止服务…'
                       : '内置 ADB 未启动',
-                  style: Theme.of(context).textTheme.titleMedium,
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    color: active
+                        ? AppTheme.successFor(colors.brightness == Brightness.dark)
+                        : colors.onSurface,
+                  ),
                 ),
                 const SizedBox(height: 8),
                 const Text('打开系统配对码窗口后，保持窗口可见，直接在通知栏输入配对码。'),

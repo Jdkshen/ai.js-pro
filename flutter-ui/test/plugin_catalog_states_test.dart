@@ -98,9 +98,16 @@ void main() {
     expect(source.contains('maxCrossAxisExtent: 190'), isTrue);
     expect(source.contains("manifestOf(item)?['iconPath']"), isTrue,
         reason: '必须消费清单的 iconPath');
-    expect(source.contains('Image.file(File(iconPath)'), isTrue);
-    expect(source.contains('errorBuilder: (_, __, ___) => fallback()'), isTrue,
-        reason: '图标拿不到要走占位');
+    for (final image in [
+      'Image.file(File(iconPath)',
+      'Image.memory(base64Decode(snapshot.data!)',
+    ]) {
+      final fallback = RegExp(RegExp.escape(image) +
+          r'[^;]*?errorBuilder:\s*\([^)]*\)\s*=>\s*fallback\(insetIcon:\s*true\)');
+      expect(source, matches(fallback),
+          reason: '$image 解码失败时必须使用浅深色面板中可见的占位图标');
+    }
+    expect(source.contains('insetIcon ? colors.primary : ink'), isTrue);
     expect(source.contains("ValueKey('plugin-card-error')"), isTrue);
     expect(source.contains('LinearProgressIndicator('), isTrue);
     // task-144：有进展就继续；两种失败文案区分；详情也有进度

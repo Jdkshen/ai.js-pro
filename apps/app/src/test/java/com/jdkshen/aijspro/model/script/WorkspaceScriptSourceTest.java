@@ -35,6 +35,16 @@ public class WorkspaceScriptSourceTest {
         assertTrue(code.startsWith("\"ui\";\nui.layout("));
         assertEquals(xml, new JSONArray("[" + code.substring(code.indexOf('(') + 1, code.lastIndexOf(')')) + "]").getString(0));
     }
+    @Test public void nodeEntryStillRoutesToJavaScriptFileSourceWithSuffixDefault() throws Exception {
+        File node = temporary.newFile("demo.node.js");
+        File mjs = temporary.newFile("entry.MJS");
+        Files.write(node.toPath(), "1+1".getBytes(StandardCharsets.UTF_8));
+        assertTrue(WorkspaceScriptSource.runnable(node));
+        assertTrue(WorkspaceScriptSource.create(node) instanceof JavaScriptFileSource);
+        assertEquals(JavaScriptSource.ENGINE_NODE24,
+                ((JavaScriptSource) WorkspaceScriptSource.create(node)).getEngineName());
+        assertTrue(WorkspaceScriptSource.create(mjs) instanceof JavaScriptFileSource);
+    }
     @Test public void hugeXmlIsRejectedBeforeExecution() throws Exception {
         File file = temporary.newFile("large.xml");
         Files.write(file.toPath(), new byte[1024 * 1024 + 1]);

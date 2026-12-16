@@ -47,6 +47,16 @@ class McpScreenshotOutputTest {
         assertFalse(metadata.has("output"))
     }
 
+    @Test fun returnedFormatDescribesTheActualPayloadAndRawStaysOnDisk() {
+        val file = McpScreenshotOutput.select(JsonPrimitive("file"), false, true, true, compact = true)
+        val dual = McpScreenshotOutput.select(null, true, true, true, compact = false)
+        assertEquals("png", file.responseFormat("jpg", true, "png"))
+        assertEquals("raw", file.responseFormat("jpg", false, "raw"))
+        assertEquals("jpg", dual.responseFormat("jpeg", true, "png"))
+        assertEquals("png", dual.responseFormat("jpg", false, "png"))
+        assertEquals("jpg", dual.responseFormat("jpg", false, "raw"))
+    }
+
     @Test fun invalidModesAndFileArgumentsAreRejectedBeforeCapture() {
         for (bad in listOf(JsonPrimitive(1), JsonPrimitive(""), JsonPrimitive("invalid"),
             JsonPrimitive("file"))) {

@@ -39,6 +39,9 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         GlobalAppContext.set(this)
+        com.stardust.autojs.core.pref.ScriptSettings.install(
+            com.jdkshen.aijspro.inrt.autojs.api.SettingsModule(), packaged = true
+        )
         AutoJs.initInstance(this)
         com.stardust.autojs.components.ComponentRegistry.gcOnStartupAsync(this)
         // task-160：初始化定时任务上下文；主进程恢复持久化任务，:script 进程供 work_manager 排任务。

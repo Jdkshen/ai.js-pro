@@ -2,12 +2,14 @@ part of 'main.dart';
 
 class FileBrowser extends StatefulWidget {
   final String root, title;
+  final ValueChanged<String>? onRootChanged;
   final bool readOnly, active;
   final int revision;
   const FileBrowser(
       {Key? key,
       required this.root,
       required this.title,
+      this.onRootChanged,
       this.readOnly = false,
       this.active = true,
       required this.revision})
@@ -19,6 +21,10 @@ class FileBrowser extends StatefulWidget {
 class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
   late String path;
   List<Map<String, dynamic>>? files;
+  // Only unfiltered listings describe the directory itself. A search can
+  // include manifests from descendants or omit the current manifest.
+  bool currentProject = false;
+  bool currentAndroidProject = false;
   String? error;
   String search = '';
   final searchInput = TextEditingController();
@@ -116,6 +122,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       search = '';
       searching = createExpanded = restoreOffset = loadingPaused = false;
       files = null;
+      currentProject = currentAndroidProject = false;
       request++;
       loading = false;
       selected.clear();
@@ -239,6 +246,16 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       if (!automatic || error != null || !sameDirectorySnapshot(next)) {
         setState(() {
           files = next;
+          if (!widget.readOnly && query.isEmpty) {
+            const androidFiles = {
+              'AndroidManifest.xml', 'build.gradle', 'build.gradle.kts',
+              'settings.gradle', 'settings.gradle.kts',
+            };
+            currentProject = next.any((file) =>
+                file['directory'] != true && file['name'] == 'project.json');
+            currentAndroidProject = next.any((file) =>
+                file['directory'] != true && androidFiles.contains(file['name']));
+          }
           error = null;
         });
       }
@@ -298,6 +315,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       search = '';
       searching = false;
       files = null;
+      currentProject = currentAndroidProject = false;
       error = null;
       createExpanded = false;
       restoreOffset = true;
@@ -346,6 +364,10 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       await openImage(file);
       return;
     }
+    if (editable(file) && ((file['size'] as num?) ?? 0) >= 1024 * 1024) {
+      await openFilePreview(file);
+      return;
+    }
     if (previewableMarkdown(file)) {
       await openMarkdown(file);
       return;
@@ -361,6 +383,16 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     // both the file name and its contents.
     await openNativeEditor(file);
     if (mounted) load();
+  }
+
+  Future<void> openFilePreview(Map<String, dynamic> file) async {
+    final edit = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(builder: (_) => FilePreviewPage(
+        path: file['path'] as String,
+        allowEdit: !widget.readOnly && editable(file),
+      )),
+    );
+    if (mounted && edit == true) await openNativeEditor(file);
   }
 
   Future<void> openImage(Map<String, dynamic> file) async {
@@ -387,30 +419,14 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
   /// contents. It is not a platform view, so it needs no bounds mirroring from Flutter.
   Future<void> openNativeEditor(Map<String, dynamic> file) async {
     final full = file['path'] as String;
-    // 原生 Ace 编辑器是宿主 Activity，不在 Flutter 路由栈里，连点文件/工具按钮会把
-    // Activity 叠多层。用 [NativeEditorGate] 保证同一时刻只拉起一个：回到 Flutter
-    // （生命周期 resumed）或桥调用失败时放行。
-    if (!NativeEditorGate.tryEnter()) return;
-    var launched = false;
     try {
-      // 示例文件走原生「示例」入口：编辑器带 sample_asset_path，工具栏会出现「重置」，
-      // 可以直接从内置 assets 恢复。
-      final reply = widget.readOnly
-          ? await LocalBridge.call(
-              'sampleAction', {'action': 'view', 'path': full})
-          : await LocalBridge.call(
-              'aceOpenFile', {'path': full, 'readOnly': widget.readOnly});
-      launched = true;
-      if (!mounted) return;
-      final exists = reply is Map ? reply['exists'] == true : true;
-      if (!exists) message(context, '文件不存在：$full');
+      final opened = await NativeEditorGate.open(full, sample: widget.readOnly);
+      if (mounted && !opened) {
+        message(context, '文件不存在：$full');
+        await load();
+      }
     } catch (e) {
-      NativeEditorGate.release();
       if (mounted) message(context, e.toString());
-    } finally {
-      // 没真正拉起编辑器（异常/未返回成功）时立即放行，避免门闩卡死；正常拉起后等
-      // Home.didChangeAppLifecycleState(resumed) 放行。
-      if (!launched) NativeEditorGate.release();
     }
   }
 
@@ -1130,6 +1146,12 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                         ),
                       ),
                     ),
+                    if (file['directory'] != true)
+                      ListTile(
+                        leading: const Icon(Icons.find_in_page_outlined),
+                        title: const Text('分页预览'),
+                        onTap: () => Navigator.pop(sheet, 'previewPage'),
+                      ),
                     if (previewableImage(file))
                       ListTile(
                         leading: const Icon(Icons.image_outlined),
@@ -1196,6 +1218,13 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                           file['project'] == true ? '项目配置与编译' : '编译此文件夹',
                         ),
                         onTap: () => Navigator.pop(sheet, 'project'),
+                      ),
+                    if (!widget.readOnly && (file['directory'] == true ||
+                        const {'html', 'htm'}.contains(fileExtension(file))))
+                      ListTile(
+                        leading: const Icon(Icons.web_outlined),
+                        title: const Text('网页打包与构建记录'),
+                        onTap: () => Navigator.pop(sheet, 'webBuild'),
                       ),
                     // R3-1：项目组 / 文件组 分隔
                     const Divider(height: 1, indent: 12, endIndent: 12),
@@ -1341,6 +1370,20 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       }
       return;
     }
+    if (action == 'webBuild') {
+      final directory = file['directory'] == true;
+      final target = file['path'] as String;
+      await Navigator.push(context, MaterialPageRoute<void>(builder: (_) => ApkExportsPage(
+        path: directory ? target : File(target).parent.path,
+        html: directory ? null : file['name'] as String,
+      )));
+      if (mounted) await load();
+      return;
+    }
+    if (action == 'previewPage') {
+      await openFilePreview(file);
+      return;
+    }
     if (action == 'previewImage') {
       await openImage(file);
       return;
@@ -1449,6 +1492,33 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> pickDirectory() async {
+    if (widget.readOnly || busy) return;
+    final root = widget.root;
+    final current = path;
+    final destination = await _DirectoryPicker.open(context,
+        initial: current, root: root, showHidden: options.showHidden);
+    if (!mounted || widget.readOnly || root != widget.root || current != path ||
+        destination == null) return;
+    if (_DirectoryPicker.within(destination, root)) {
+      if (destination == current) {
+        await load();
+      } else {
+        navigate(destination);
+      }
+      return;
+    }
+    final onRootChanged = widget.onRootChanged;
+    if (onRootChanged == null) {
+      message(context, '请在设置中更改脚本目录');
+      return;
+    }
+    await mutation(() async {
+      final updated = await _saveScriptRoot(destination, root);
+      if (mounted) onRootChanged(updated);
+    });
+  }
+
   Widget directoryLocation({bool compact = false}) {
     final root = widget.root;
     final current = path;
@@ -1473,6 +1543,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
         : null;
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
+    final palette = WorkspacePalette(theme.brightness == Brightness.dark);
 
     return Row(
       children: [
@@ -1487,12 +1558,14 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
         Expanded(
           child: PopupMenuButton<String>(
             key: const ValueKey('browser-location-menu'),
-            tooltip: '',
+            tooltip: '选择路径',
             borderRadius: BorderRadius.circular(12),
             clipBehavior: Clip.antiAlias,
             onSelected: (destination) {
               if (widget.root != root || path != current) return;
-              if (destination == current) {
+              if (destination == 'pick-directory') {
+                pickDirectory();
+              } else if (destination == current) {
                 copyBreadcrumb(current);
               } else {
                 navigate(destination);
@@ -1534,6 +1607,17 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                     ),
                   ),
                 if (parents.isNotEmpty) const PopupMenuDivider(),
+                if (!widget.readOnly)
+                  const PopupMenuItem<String>(
+                    value: 'pick-directory',
+                    child: Row(
+                      children: [
+                        Icon(Icons.drive_folder_upload_outlined, size: 19),
+                        SizedBox(width: 10),
+                        Flexible(child: Text('选择目录')),
+                      ],
+                    ),
+                  ),
                 PopupMenuItem<String>(
                   value: current,
                   child: const Row(
@@ -1556,9 +1640,9 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                     children: [
                       if (!compact || atRoot) ...[
                         Icon(
-                          Icons.folder_open_rounded,
+                          Icons.folder_open_outlined,
                           size: 20,
-                          color: colors.primary,
+                          color: palette.accent,
                         ),
                         const SizedBox(width: 8),
                       ],
@@ -1581,7 +1665,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                               maxLines: 2,
                               overflow: TextOverflow.ellipsis,
                               style: theme.textTheme.titleSmall?.copyWith(
-                                color: colors.onSurface,
+                                color: palette.ink,
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
@@ -1665,7 +1749,11 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       tooltip: '运行项目',
       width: actionWidth,
       height: actionHeight,
-      icon: const Icon(Icons.play_arrow_rounded, size: 23),
+      icon: Icon(
+        Icons.play_arrow_rounded,
+        size: 23,
+        color: running.contains(directory) ? Theme.of(context).disabledColor : colors.primary,
+      ),
       onPressed: running.contains(directory)
           ? null
           : () => run({'path': directory, 'project': true}),
@@ -1890,10 +1978,12 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                           onChanged: (value) =>
                               update(() => showHidden = value)),
                       if (selected.isEmpty)
-                        const Padding(
-                            padding: EdgeInsets.only(top: 4),
+                        Padding(
+                            padding: const EdgeInsets.only(top: 4),
                             child: Text('至少保留一个分类，否则页面不会显示任何文件',
-                                style: TextStyle(fontSize: 12, color: Colors.red)))
+                                style: TextStyle(
+                                    fontSize: 12,
+                                    color: Theme.of(dialog).colorScheme.error)))
                     ])),
                     actions: [
                       TextButton(
@@ -1932,14 +2022,11 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     return '示例资源';
   }
 
-  Widget fileRow(
-    Map<String, dynamic> file, {
-    required Color projectColor,
-    required BorderSide outline,
-  }) {
+  Widget fileRow(Map<String, dynamic> file, WorkspacePalette palette) {
     const actionWidth = 48.0;
+    const iconSize = 36.0;
+    const titleGap = 10.0;
     final theme = Theme.of(context);
-    final colors = theme.colorScheme;
     final directory = file['directory'] == true;
     final project = file['project'] == true;
     final pending = file['pendingSample'] == true;
@@ -1951,8 +2038,8 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     final progress = pending ? downloadFraction(file) : null;
     final runningHere = !canPreviewMarkdown && running.contains(full);
     const rowRadius = BorderRadius.all(Radius.circular(14));
-    final metadataStyle = theme.textTheme.bodySmall?.copyWith(
-      color: colors.onSurfaceVariant,
+    final metadataStyle = TextStyle(
+      color: palette.muted, fontSize: 12.5, height: 1.35, letterSpacing: 0,
     );
     final date = pending || widget.readOnly
         ? ''
@@ -1964,9 +2051,10 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     } else if (widget.readOnly) {
       subtitle = sampleDescription(file);
     } else {
+      final size = formatSize(file['size']);
       subtitle = directory
           ? (project ? '项目' : '文件夹')
-          : formatSize(file['size']);
+          : canPreviewMarkdown ? 'Markdown · $size' : size;
     }
 
     var relativeParent = '';
@@ -1981,17 +2069,10 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     return Semantics(
       selected: selecting ? chosen : null,
       child: Ink(
-        decoration: project || chosen
+        decoration: chosen
             ? BoxDecoration(
-                color: chosen
-                    ? colors.primary.withValues(alpha: .13)
-                    : projectColor,
-                // Keep the border from adding a layout inset.
-                border: project
-                    ? Border.fromBorderSide(outline.copyWith(
-                        strokeAlign: BorderSide.strokeAlignOutside,
-                      ))
-                    : null,
+                color: palette.active,
+                border: Border.all(color: palette.accent.withValues(alpha: .32)),
                 borderRadius: rowRadius,
               )
             : null,
@@ -2004,145 +2085,173 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
           child: ConstrainedBox(
             constraints: const BoxConstraints(minHeight: 62),
             child: Padding(
-              padding: const EdgeInsetsDirectional.fromSTEB(6, 7, 0, 7),
-              child: Row(
+              padding: const EdgeInsetsDirectional.fromSTEB(6, 8, 0, 8),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  WorkspaceFileIcon(file: file, size: 36),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          browserFileName(file),
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.titleSmall?.copyWith(
-                            color: colors.onSurface,
-                            fontWeight: project || chosen
-                                ? FontWeight.w600
-                                : FontWeight.w500,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          subtitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: metadataStyle,
-                        ),
-                        if (date.isNotEmpty)
-                          Text('修改于 $date', style: metadataStyle),
-                        if (relativeParent.isNotEmpty)
-                          Text(
-                            relativeParent,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: metadataStyle,
-                          ),
-                        if (progress != null)
-                          Padding(
-                            padding: const EdgeInsetsDirectional.only(
-                              top: 6,
-                              end: 8,
+                  Row(
+                    children: [
+                      WorkspaceFileIcon(file: file, size: iconSize),
+                      const SizedBox(width: titleGap),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              browserFileName(file),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.titleSmall?.copyWith(
+                                color: palette.ink,
+                                fontSize: 15.5,
+                                height: 1.25,
+                                letterSpacing: 0,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
-                            child: LinearProgressIndicator(
-                              value: progress,
-                              minHeight: 3,
+                            const SizedBox(height: 2),
+                            Text(
+                              subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: metadataStyle,
                             ),
-                          ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  if (selecting)
-                    SizedBox(
-                      width: actionWidth,
-                      child: Icon(
-                        chosen
-                            ? Icons.check_circle
-                            : Icons.radio_button_unchecked,
-                        size: 22,
-                        color: colors.primary,
+                            if (progress != null)
+                              Padding(
+                                padding: const EdgeInsetsDirectional.only(
+                                  top: 6,
+                                  end: 8,
+                                ),
+                                child: LinearProgressIndicator(
+                                  value: progress,
+                                  minHeight: 3,
+                                ),
+                              ),
+                          ],
+                        ),
                       ),
-                    )
-                  else if (pending)
-                    pendingSampleAction(file)
-                  else ...[
-                    Transform.translate(
-                      offset: const Offset(0, -4),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
+                      const SizedBox(width: 6),
+                      if (selecting)
+                        SizedBox(
+                          width: actionWidth,
+                          child: Icon(
+                            chosen
+                                ? Icons.check_circle
+                                : Icons.radio_button_unchecked,
+                            size: 22,
+                            color: palette.accent,
+                          ),
+                        )
+                      else if (pending)
+                        pendingSampleAction(file)
+                      else ...[
+                        Transform.translate(
+                          offset: const Offset(0, -4),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (canEdit)
+                                ActionIcon(
+                                  tooltip:
+                                      '${widget.readOnly ? '查看源码' : '编辑'}：${file['name']}',
+                                  width: actionWidth,
+                                  height: 48,
+                                  icon: Icon(
+                                    Icons.edit_outlined,
+                                    size: 18,
+                                    color: palette.muted,
+                                  ),
+                                  onPressed: () => openNativeEditor(file),
+                                ),
+                              if (canPreviewMarkdown || runnable(file) || project)
+                                ActionIcon(
+                                  tooltip:
+                                      '${project
+                                          ? '运行项目'
+                                          : canPreviewMarkdown
+                                          ? '预览 Markdown'
+                                          : previewLayout
+                                          ? '预览布局'
+                                          : '运行'}：${file['name']}',
+                                  width: actionWidth,
+                                  height: 48,
+                                  icon: Container(
+                                    width: 31,
+                                    height: 31,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: runningHere
+                                          ? palette.hairline
+                                          : palette.active,
+                                      border: Border.all(
+                                        color: palette.accent.withValues(alpha: .12),
+                                      ),
+                                    ),
+                                    child: Icon(
+                                      previewLayout || canPreviewMarkdown
+                                          ? Icons.visibility_outlined
+                                          : Icons.play_arrow_rounded,
+                                      size: previewLayout || canPreviewMarkdown ? 17 : 20,
+                                      color: runningHere
+                                          ? palette.muted.withValues(alpha: .55)
+                                          : palette.accent,
+                                    ),
+                                  ),
+                                  onPressed: canPreviewMarkdown
+                                      ? () => openMarkdown(file)
+                                      : runningHere
+                                      ? null
+                                      : () => run(file),
+                                )
+                              else if (canEdit)
+                                // Keep the edit column aligned with runnable files.
+                                const SizedBox(width: actionWidth),
+                            ],
+                          ),
+                        ),
+                        ActionIcon(
+                          tooltip: '更多操作：${file['name']}',
+                          width: actionWidth,
+                          height: 48,
+                          icon: Icon(
+                            Icons.more_vert_rounded,
+                            size: 21,
+                            color: palette.muted,
+                          ),
+                          onPressed: () => itemMenu(file),
+                        ),
+                      ],
+                    ],
+                  ),
+                  // Let timestamps and search paths use the space below the
+                  // action buttons, including when the system font is large.
+                  if (date.isNotEmpty || relativeParent.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsetsDirectional.only(
+                        start: iconSize + titleGap,
+                        end: 6,
+                        top: 1,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          if (canEdit)
-                            ActionIcon(
-                              tooltip:
-                                  '${widget.readOnly ? '查看源码' : '编辑'}：${file['name']}',
-                              width: actionWidth,
-                              height: 48,
-                              icon: Icon(
-                                Icons.edit_outlined,
-                                size: 19,
-                                color: colors.onSurfaceVariant,
-                              ),
-                              onPressed: () => openNativeEditor(file),
+                          if (date.isNotEmpty)
+                            Text('修改于 $date', style: metadataStyle.copyWith(
+                              fontSize: 12, color: palette.date,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            )),
+                          if (relativeParent.isNotEmpty)
+                            Text(
+                              relativeParent,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: metadataStyle,
                             ),
-                          if (canPreviewMarkdown || runnable(file) || project)
-                            ActionIcon(
-                              tooltip:
-                                  '${project
-                                      ? '运行项目'
-                                      : canPreviewMarkdown
-                                      ? '预览 Markdown'
-                                      : previewLayout
-                                      ? '预览布局'
-                                      : '运行'}：${file['name']}',
-                              width: actionWidth,
-                              height: 48,
-                              icon: Container(
-                                width: 30,
-                                height: 30,
-                                decoration: BoxDecoration(
-                                  color: runningHere
-                                      ? colors.onSurface.withValues(alpha: .05)
-                                      : colors.primary.withValues(alpha: .10),
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                child: Icon(
-                                  previewLayout || canPreviewMarkdown
-                                      ? Icons.visibility_outlined
-                                      : Icons.play_arrow_rounded,
-                                  size: 21,
-                                  color: runningHere
-                                      ? colors.onSurface.withValues(alpha: .38)
-                                      : colors.primary,
-                                ),
-                              ),
-                              onPressed: canPreviewMarkdown
-                                  ? () => openMarkdown(file)
-                                  : runningHere
-                                  ? null
-                                  : () => run(file),
-                            )
-                          else if (canEdit)
-                            // Keep the edit column aligned with runnable files.
-                            const SizedBox(width: actionWidth),
                         ],
                       ),
                     ),
-                    ActionIcon(
-                      tooltip: '更多操作：${file['name']}',
-                      width: actionWidth,
-                      height: 48,
-                      icon: Icon(
-                        Icons.more_vert_rounded,
-                        size: 21,
-                        color: colors.onSurfaceVariant,
-                      ),
-                      onPressed: () => itemMenu(file),
-                    ),
-                  ],
                 ],
               ),
             ),
@@ -2229,49 +2338,33 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     final visible = sortedFiles;
     final colors = Theme.of(context).colorScheme;
     final dark = colors.brightness == Brightness.dark;
-    final listColor = Color.alphaBlend(
-      colors.surfaceContainerHigh.withValues(alpha: .38),
-      colors.surface,
+    final palette = WorkspacePalette(dark);
+    final sheetShape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(17),
+      side: BorderSide(color: palette.outline, width: .8),
     );
-    final panelColor = Color.alphaBlend(
-      colors.surfaceContainerHighest.withValues(alpha: .52),
-      colors.surface,
-    );
-    final projectColor = Color.alphaBlend(
-      colors.primary.withValues(alpha: dark ? .09 : .06),
-      listColor,
-    );
-    final outline = BorderSide(
-      color: colors.outlineVariant.withValues(alpha: .5),
-    );
-    final projectOutline = BorderSide(
-      color: colors.primary.withValues(alpha: .18),
-    );
-    final separator = colors.outlineVariant.withValues(alpha: .55);
     final showCreate = !widget.readOnly && MediaQuery.viewInsetsOf(context).bottom == 0;
-    final currentProject = !widget.readOnly &&
-        (files ?? []).any((file) =>
-            file['name'] == 'project.json' && file['directory'] != true);
-    const androidBuildFiles = {
-      'AndroidManifest.xml',
-      'build.gradle',
-      'build.gradle.kts',
-      'settings.gradle',
-      'settings.gradle.kts',
-    };
-    final currentAndroidProject = !widget.readOnly &&
-        (files ?? []).any((file) =>
-            file['directory'] != true && androidBuildFiles.contains(file['name']));
     return Stack(children: [
+      Positioned.fill(
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [GlassBackground.colourFor(dark), palette.canvas],
+              stops: const [0, .08],
+            ),
+          ),
+        ),
+      ),
       Column(children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(8, 6, 8, 5),
           child: Material(
-            color: panelColor,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(18),
-              side: outline,
-            ),
+            color: palette.panel,
+            shape: sheetShape,
+            elevation: 1,
+            shadowColor: Colors.black.withValues(alpha: dark ? .24 : .13),
             clipBehavior: Clip.antiAlias,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2279,7 +2372,10 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                 if (selecting && !widget.readOnly)
                   selectionBar()
                 else
-                  directoryHeader(currentProject, currentAndroidProject),
+                  IconTheme.merge(
+                    data: IconThemeData(color: palette.muted),
+                    child: directoryHeader(currentProject, currentAndroidProject),
+                  ),
                 if (loading && files != null) const LinearProgressIndicator(minHeight: 2),
                 if (searching)
                   Padding(
@@ -2349,11 +2445,10 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
           child: Padding(
             padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
             child: Material(
-              color: listColor,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(18),
-                side: outline,
-              ),
+              color: palette.sheet,
+              shape: sheetShape,
+              elevation: 1,
+              shadowColor: Colors.black.withValues(alpha: dark ? .24 : .13),
               clipBehavior: Clip.antiAlias,
               child: error != null
                   ? SingleChildScrollView(
@@ -2388,29 +2483,21 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                         controller: scroll,
                         physics: const AlwaysScrollableScrollPhysics(),
                         padding: EdgeInsets.fromLTRB(
-                          0,
-                          2,
-                          0,
+                          4,
+                          3,
+                          4,
                           showCreate ? 104 : 16,
                         ),
                         itemCount: visible.isEmpty ? 1 : visible.length,
-                        separatorBuilder: (_, index) =>
-                            visible[index]['project'] == true ||
-                                visible[index + 1]['project'] == true
-                            ? const SizedBox(height: 5)
-                            : Divider(
-                                height: 1,
-                                thickness: 0,
-                                indent: 54,
-                                endIndent: 4,
-                                color: separator,
-                              ),
+                        separatorBuilder: (_, index) => Divider(
+                          height: 1,
+                          thickness: .8,
+                          indent: 52,
+                          endIndent: 8,
+                          color: palette.hairline,
+                        ),
                         itemBuilder: (_, index) => visible.isNotEmpty
-                            ? fileRow(
-                                visible[index],
-                                projectColor: projectColor,
-                                outline: projectOutline,
-                              )
+                            ? fileRow(visible[index], palette)
                             : browserFeedback(
                                 icon: search.isNotEmpty
                                     ? Icons.search_off_rounded
@@ -2449,7 +2536,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       if (showCreate && createExpanded)
         Positioned(
             right: 16,
-            bottom: 86,
+            bottom: 76,
             child: _WorkspaceCreateMenu(onSelected: busy ? null : create)),
       if (showCreate)
         Positioned(
@@ -2467,27 +2554,14 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                     ? null
                     : () => setState(() => createExpanded = !createExpanded),
                 child: ExcludeSemantics(
-                    child: FloatingActionButton.extended(
-                        heroTag: 'create-script',
-                        tooltip: createExpanded ? '收起新建菜单' : '新建菜单',
-                        backgroundColor: AppTheme.actionBackground(context,
-                            enabled: !busy),
-                        foregroundColor: AppTheme.actionForeground(context,
-                            enabled: !busy),
-                        onPressed: busy
-                            ? null
-                            : () => setState(
-                                () => createExpanded = !createExpanded),
-                        icon: Icon(busy
-                            ? Icons.hourglass_top_rounded
-                            : createExpanded
-                                ? Icons.close_rounded
-                                : Icons.add_rounded),
-                        label: Text(busy
-                            ? '处理中'
-                            : createExpanded
-                                ? '收起'
-                                : '新建')))))
+                  child: _WorkspaceCreateButton(
+                    palette: palette,
+                    expanded: createExpanded,
+                    onPressed: busy
+                        ? null
+                        : () => setState(() => createExpanded = !createExpanded),
+                  ),
+                )))
     ]);
   }
 }

@@ -10,11 +10,11 @@ var STORE_NAME = 'aijspro.yolo.models';
 var BUILTIN_ID = '@builtin';
 var BUILTIN = {
     id: BUILTIN_ID,
-    name: '内置 yolo26_160',
+    name: '示例 yolo26_160',
     model: 'asset://sample/QuickJS 引擎/YOLO目标检测/DNN/models/yolo26_160.onnx',
     labels: 'asset://sample/QuickJS 引擎/YOLO目标检测/DNN/models/labels.txt',
     inputSize: 160,
-    source: '内置资源（发布包自带，删不掉）'
+    source: '示例组件（首次加载自动下载，之后可离线使用）'
 };
 var DEFAULT_DIR = files.join(files.getSdcardPath(), '脚本', '模型库');
 var SCAN_DIRS = [
@@ -188,7 +188,7 @@ function labelsTextForId(id) {
     return baseName(path);
 }
 
-// 内置模型也允许改 inputSize / 标签（改完六个案例同样会读到）
+// 示例模型也允许改 inputSize / 标签（修改后各案例均可读到）
 function builtinEntry() {
     return {
         id: BUILTIN_ID,
@@ -323,6 +323,8 @@ function openDetector(entry) {
 function validate(entry, withFrame) {
     var opened = openDetector(entry);
     if (opened.error) {
+        if (entry.id === BUILTIN_ID) return '✗ 加载失败：' + opened.error +
+            '\n请检查组件中心的 YOLO 示例模型，或从模型库选择本地 ONNX。';
         return '✗ 加载失败：' + opened.error +
             '\n（需要 OpenCV DNN 能读的 ONNX，建议按 opset 12 / simplify / end2end 导出）';
     }
@@ -623,11 +625,11 @@ function buildLayout(rows) {
     xml.push('<text text="模型库还是空的" textSize="16sp" textStyle="bold" textColor="#374151"/>');
     xml.push('<text text="点下面的「导入模型」把 .onnx 复制进模型库；同目录同名 .txt 会一起导入。" textSize="12sp" textColor="#6B7280" marginTop="6"/>');
     xml.push('</linear>');
-    // 内置模型卡片（始终显示，可单独验证/切换）
+    // 示例模型卡片（始终显示，可单独验证/切换）
     xml.push('<linear id="builtinRow" orientation="vertical" background="#FFFFFF" padding="12" marginTop="10">');
     xml.push('<linear orientation="horizontal" gravity="center_vertical">');
     xml.push('<vertical layout_weight="1">');
-    xml.push('<text id="builtinName" text="内置 yolo26_160" textSize="15sp" textStyle="bold" textColor="#111827"/>');
+    xml.push('<text id="builtinName" text="示例 yolo26_160" textSize="15sp" textStyle="bold" textColor="#111827"/>');
     xml.push('<text id="builtinMeta" text="" textSize="11sp" textColor="#6B7280" marginTop="2"/>');
     xml.push('</vertical>');
     xml.push('<text id="builtinBadge" text="★ 当前" textSize="11sp" textColor="#FFFFFF" background="#1565C0" padding="5" visibility="8"/>');
@@ -657,7 +659,7 @@ function buildLayout(rows) {
     xml.push('<text id="more" text="" textSize="11sp" textColor="#B45309" marginTop="6"/>');
     xml.push('<linear orientation="horizontal" marginTop="12">');
     xml.push('<button id="import" text="＋ 导入模型" textSize="13sp" textColor="#FFFFFF" background="#1565C0" w="0dp" layout_weight="1"/>');
-    xml.push('<button id="useBuiltin" text="用内置模型" textSize="13sp" textColor="#1565C0" background="#E8F0FE" w="0dp" layout_weight="1"/>');
+    xml.push('<button id="useBuiltin" text="用示例模型" textSize="13sp" textColor="#1565C0" background="#E8F0FE" w="0dp" layout_weight="1"/>');
     xml.push('</linear>');
     xml.push('<linear orientation="horizontal" marginTop="8">');
     xml.push('<button id="size" text="输入尺寸" textSize="13sp" background="#FFFFFF" w="0dp" layout_weight="1"/>');
@@ -718,7 +720,7 @@ function bindActions() {
     ui.useBuiltin.click(function () { setCurrent(BUILTIN_ID); render(); });
     ui.builtinUse.click(function () { setCurrent(BUILTIN_ID); render(); });
     ui.builtinVerify.click(function () {
-        report('验证「' + BUILTIN.name + '」（' + shapeTextForId(BUILTIN_ID) + '）：');
+        report('首次加载需联网下载模型组件。验证「' + BUILTIN.name + '」（' + shapeTextForId(BUILTIN_ID) + '）：');
         report(validate(builtinEntry(), true));
         render();
     });
@@ -727,14 +729,14 @@ function bindActions() {
     ui.refresh.click(function () { render(); report('已刷新'); });
     ui.dir.click(function () { changeLibraryDir(); });
     ui.size.click(function () {
-        var items = ['内置 yolo26_160（' + shapeTextForId(BUILTIN_ID) + '）'].concat(
+        var items = ['示例 yolo26_160（' + shapeTextForId(BUILTIN_ID) + '）'].concat(
             models.map(function (m) { return m.name + '（' + shapeTextForId(m.id) + '）'; }));
         var choice = dialogs.singleChoice('设置输入尺寸', items, 0);
         if (choice === null || choice === undefined || choice < 0) return;
         changeInputSize(choice === 0 ? 'builtin' : models[choice - 1].id);
     });
     ui.labels.click(function () {
-        var items = ['内置 yolo26_160（' + labelsTextForId(BUILTIN_ID) + '）'].concat(
+        var items = ['示例 yolo26_160（' + labelsTextForId(BUILTIN_ID) + '）'].concat(
             models.map(function (m) {
                 return m.name + '（' + labelsTextForId(m.id) + '）';
             }));

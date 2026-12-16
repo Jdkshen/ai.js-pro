@@ -33,7 +33,7 @@ object TemplateSelfCheck {
     ) {
         /** 自足修法（永不含「装插件」）。 */
         fun fixes(): List<String> = listOf(
-            "1) 重装或升级主程序（内置模板随包分发，见 assets/template.apk）；",
+            "1) 在组件页重装打包模板（apk-template）；",
             "2) 清掉宿主的打包缓存后重试：删除 app 私有目录下的 files/apk-builder/；",
             "3) 或者手动覆盖：把一份可用的 template.apk 放到 /sdcard/template.apk（优先级最高）。"
         )
@@ -50,7 +50,7 @@ object TemplateSelfCheck {
 
         /** 给用户看的整段文案（错误路径用）。 */
         fun userMessage(): String = buildString {
-            append("内置打包模板自检未通过（").append(label).append("）：\n")
+            append("打包模板自检未通过（").append(label).append("）：\n")
             problems.forEach { append("· ").append(it).append("\n") }
             append("应用内修法：\n")
             fixes().forEach { append(it).append("\n") }

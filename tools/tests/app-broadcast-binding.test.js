@@ -68,6 +68,7 @@ check('rhino __app__.js 把三个 API 挂到脚本 app 上并真的调用登记�
     state.calls[0].onIntent('intent-1');
     assert.deepEqual(received, ['intent-1']);
     assert.equal(app.unregisterBroadcastReceiver(handle), true);
+    assert.equal(handle.active, false);
     assert.deepEqual(state.unregistered, ['bcr-1']);
 });
 
@@ -104,6 +105,7 @@ check('quickjs pro-modern-platform.js 把三个 API 拷进被冻结的 global ap
     assert.equal(qjsHandle.id, 'bcr-1');
     assert.equal(qjsHandle.exportFlag, 4);
     assert.equal(sandbox.app.unregisterBroadcastReceiver(qjsHandle.id), true);
+    assert.equal(qjsHandle.active, false);
     assert.deepEqual(qjsState.unregistered, ['bcr-1']);
 });
 
@@ -116,6 +118,11 @@ check('node24 legacy-runtime 把三个 API 挂到真实 appModule 上（缺 op �
         assert.match(source, new RegExp('appModule\\.' + name + '\\s*='), 'Node appModule 必须有 ' + name);
     }
     assert.match(source, /globalThis\.app = appModule/, 'Node 脚本 globals 必须指向同一个 appModule');
-    assert.match(source, /app\.registerBroadcastReceiver 在 nodejs 引擎暂不可用/, '缺宿主 op 时必须给出可辨识错误');
+    const host = fs.readFileSync(path.join(root, 'modules/engine/src/main/java/org/autojs/source/engine/android/Node24HostBridge.java'), 'utf8');
+    assert.match(host, /case "registerBroadcastReceiver": return registerAppReceiver\(/);
+    assert.match(host, /case "unregisterBroadcastReceiver": return unregisterAppReceiver\(/);
+    assert.doesNotMatch(source, /app\.registerBroadcastReceiver 在 nodejs 引擎暂不可用/);
+    assert.match(source, /subscribe\(filter\)/);
+    assert.match(source, /unsubscribe\(info\.token\)/);
 });
 console.log('RESULT ' + checks + ' assembly checks passed (real binding sources; no device claim)');

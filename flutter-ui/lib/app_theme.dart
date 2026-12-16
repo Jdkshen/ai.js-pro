@@ -1,14 +1,15 @@
 import 'package:flutter/material.dart';
 
 import 'glass.dart';
+import 'workspace_palette.dart';
 
 /// One palette for the host's controls, including dialogs and nested routes.
 class AppTheme {
   AppTheme._();
 
-  static const seed = Color(0xff008f91);
-  static Color primaryFor(bool dark) =>
-      dark ? const Color(0xff80d5d5) : const Color(0xff00696b);
+  static Color primaryFor(bool dark) => WorkspacePalette(dark).accent;
+  static Color successFor(bool dark) => WorkspacePalette(dark).success;
+  static Color warningFor(bool dark) => WorkspacePalette(dark).warning;
 
   static Color actionBackground(BuildContext context, {bool enabled = true}) {
     final scheme = Theme.of(context).colorScheme;
@@ -21,25 +22,59 @@ class AppTheme {
   }
 
   static ThemeData create(bool dark) {
-    final generated = ColorScheme.fromSeed(
-      seedColor: seed,
+    final palette = WorkspacePalette(dark);
+    final glassPanel = palette.panel;
+    final ink = palette.ink;
+    final muted = palette.muted;
+    final scheme = ColorScheme.fromSeed(
+      seedColor: const WorkspacePalette(false).accent,
       brightness: dark ? Brightness.dark : Brightness.light,
-    );
-    final scheme = generated.copyWith(
-      primary: primaryFor(dark),
-      secondary: primaryFor(dark),
-      onSecondary: generated.onPrimary,
+    ).copyWith(
+      primary: palette.accent,
+      onPrimary: palette.onAccent,
+      secondary: palette.accent,
+      onSecondary: palette.onAccent,
+      tertiary: dark ? const Color(0xffadcaff) : const Color(0xff395885),
+      onTertiary: dark ? const Color(0xff112e4b) : Colors.white,
+      tertiaryContainer: dark ? const Color(0xff243553) : const Color(0xffe4edff),
+      onTertiaryContainer: dark ? const Color(0xffdbe7ff) : const Color(0xff26416d),
+      surface: palette.sheet,
+      surfaceTint: palette.accent,
+      onSurface: ink,
+      onSurfaceVariant: muted,
+      surfaceContainerLowest: palette.canvas,
+      surfaceContainerLow: palette.field,
+      surfaceContainer: glassPanel,
+      surfaceContainerHigh: palette.raised,
+      surfaceContainerHighest: palette.control,
+      outline: palette.controlOutline,
+      outlineVariant: palette.outline,
+      primaryContainer: palette.selected,
+      onPrimaryContainer: palette.onSelected,
+      secondaryContainer: palette.control,
+      onSecondaryContainer: ink,
+      error: palette.error,
+      onError: dark ? const Color(0xff570819) : Colors.white,
+      inverseSurface: WorkspacePalette(!dark).panel,
+      onInverseSurface: WorkspacePalette(!dark).ink,
+      inversePrimary: WorkspacePalette(!dark).accent,
     );
     final disabled = scheme.onSurface.withValues(alpha: .38);
     final disabledBackground = scheme.onSurface.withValues(alpha: .12);
-    final glassPanel = GlassStyle.panelColor(dark);
     final glassShape = GlassStyle.shape(dark);
     // M2 RawChip ignores ChipThemeData.color and paints Ink over canvasColor.
     // Supply its legacy fields too, with an opaque tint so the canvas behind
     // a glass card cannot change the selected color.
-    final selectedChip = Color.alphaBlend(
-      scheme.primary.withValues(alpha: .16),
-      scheme.surface,
+    final selectedChip = scheme.primaryContainer;
+    final chipLabel = TextStyle(
+      fontFamily: 'sans-serif',
+      fontSize: 14,
+      color: WidgetStateColor.resolveWith((states) {
+        if (states.contains(WidgetState.disabled)) return disabled;
+        return states.contains(WidgetState.selected)
+            ? scheme.onPrimaryContainer
+            : scheme.onSurface;
+      }),
     );
     final foreground = WidgetStateProperty.resolveWith<Color>(
       (states) =>
@@ -93,17 +128,54 @@ class AppTheme {
       // Keep the established component geometry across Flutter upgrades.
       useMaterial3: false,
       brightness: scheme.brightness,
+      // Material 2 widgets also consult these colors outside ColorScheme.
+      primaryColor: scheme.primary,
+      primaryColorDark: const WorkspacePalette(false).accent,
+      primaryColorLight: const WorkspacePalette(true).accent,
+      unselectedWidgetColor: scheme.outline,
+      focusColor: scheme.primary.withValues(alpha: .12),
+      hoverColor: scheme.primary.withValues(alpha: .06),
+      highlightColor: scheme.primary.withValues(alpha: .08),
+      splashColor: scheme.primary.withValues(alpha: .12),
       colorScheme: scheme,
       scaffoldBackgroundColor: Colors.transparent,
       fontFamily: 'sans-serif',
       disabledColor: disabled,
-      iconTheme: IconThemeData(
-        color: dark ? const Color(0xffa5afb2) : const Color(0xff8d97ac),
+      canvasColor: scheme.surface,
+      hintColor: muted,
+      dividerColor: scheme.outlineVariant,
+      iconTheme: IconThemeData(color: muted),
+      listTileTheme: ListTileThemeData(
+        iconColor: muted,
+        selectedColor: scheme.primary,
+        subtitleTextStyle: TextStyle(
+          fontFamily: 'sans-serif', color: muted, fontSize: 14, height: 1.35,
+        ),
       ),
-      appBarTheme: const AppBarTheme(
+      textTheme: (dark ? Typography.whiteMountainView : Typography.blackMountainView)
+          .apply(bodyColor: ink, displayColor: ink),
+      textSelectionTheme: TextSelectionThemeData(
+        cursorColor: scheme.primary,
+        selectionHandleColor: scheme.primary,
+        selectionColor: scheme.primary.withValues(alpha: dark ? .30 : .19),
+      ),
+      appBarTheme: AppBarTheme(
         backgroundColor: Colors.transparent,
+        foregroundColor: ink,
+        systemOverlayStyle: GlassBackground.systemBarsFor(
+          dark, transparentStatusBar: true,
+        ),
         elevation: 0,
       ),
+      tabBarTheme: TabBarThemeData(
+        labelColor: scheme.primary,
+        unselectedLabelColor: muted,
+        indicatorColor: scheme.primary,
+        indicatorSize: TabBarIndicatorSize.label,
+        labelStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+        unselectedLabelStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+      ),
+      progressIndicatorTheme: ProgressIndicatorThemeData(color: scheme.primary),
       cardTheme: CardThemeData(
         elevation: 0,
         color: glassPanel,
@@ -145,7 +217,14 @@ class AppTheme {
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: scheme.surfaceContainerHighest.withValues(alpha: .45),
+        fillColor: scheme.surfaceContainerLow,
+        hintStyle: TextStyle(color: muted),
+        labelStyle: TextStyle(color: muted),
+        floatingLabelStyle: WidgetStateTextStyle.resolveWith((states) => TextStyle(
+          color: states.contains(WidgetState.error)
+              ? scheme.error
+              : states.contains(WidgetState.focused) ? scheme.primary : muted,
+        )),
         contentPadding: const EdgeInsets.symmetric(
           horizontal: 14,
           vertical: 14,
@@ -155,10 +234,23 @@ class AppTheme {
           borderRadius: BorderRadius.circular(12),
           borderSide: BorderSide(color: scheme.outlineVariant),
         ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: BorderSide(color: scheme.primary, width: 1.5),
+        ),
       ),
       dividerTheme: DividerThemeData(
-        color: scheme.outlineVariant.withValues(alpha: .6),
+        color: palette.hairline,
         thickness: .6,
+      ),
+      tooltipTheme: TooltipThemeData(
+        decoration: BoxDecoration(
+          color: scheme.inverseSurface,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        textStyle: TextStyle(
+          fontFamily: 'sans-serif', color: scheme.onInverseSurface, fontSize: 14,
+        ),
       ),
       switchTheme: SwitchThemeData(
         thumbColor: WidgetStateProperty.resolveWith((states) {
@@ -181,9 +273,27 @@ class AppTheme {
         fillColor: selectedFill,
         checkColor: WidgetStatePropertyAll(scheme.onPrimary),
       ),
+      segmentedButtonTheme: SegmentedButtonThemeData(
+        style: SegmentedButton.styleFrom(
+          backgroundColor: scheme.surface,
+          foregroundColor: scheme.onSurfaceVariant,
+          selectedBackgroundColor: scheme.primaryContainer,
+          selectedForegroundColor: scheme.onPrimaryContainer,
+          side: BorderSide(color: scheme.outline.withValues(alpha: .50)),
+        ),
+      ),
       chipTheme: ChipThemeData(
         selectedColor: selectedChip,
-        backgroundColor: scheme.surfaceContainerHighest,
+        // ChoiceChip reads the secondary pair, FilterChip reads the first.
+        secondarySelectedColor: selectedChip,
+        secondaryLabelStyle: chipLabel.copyWith(
+          fontWeight: FontWeight.w600,
+          color: WidgetStateColor.resolveWith((states) =>
+              states.contains(WidgetState.disabled)
+                  ? disabled
+                  : scheme.onPrimaryContainer),
+        ),
+        backgroundColor: scheme.surfaceContainerLow,
         disabledColor: Color.alphaBlend(disabledBackground, scheme.surface),
         color: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.disabled)) {
@@ -191,16 +301,10 @@ class AppTheme {
           }
           return states.contains(WidgetState.selected)
               ? selectedChip
-              : scheme.surfaceContainerHighest;
+              : scheme.surfaceContainerLow;
         }),
         checkmarkColor: scheme.primary,
-        labelStyle: TextStyle(
-          color: WidgetStateColor.resolveWith(
-            (states) => states.contains(WidgetState.disabled)
-                ? disabled
-                : scheme.onSurface,
-          ),
-        ),
+        labelStyle: chipLabel,
         side: BorderSide(color: scheme.outline.withValues(alpha: .5)),
       ),
       radioTheme: RadioThemeData(
@@ -241,8 +345,14 @@ class AppTheme {
         hoverColor: scheme.onPrimary.withValues(alpha: .08),
         splashColor: scheme.onPrimary.withValues(alpha: .12),
       ),
-      snackBarTheme: const SnackBarThemeData(
+      snackBarTheme: SnackBarThemeData(
         behavior: SnackBarBehavior.floating,
+        backgroundColor: scheme.inverseSurface,
+        contentTextStyle: TextStyle(
+          fontFamily: 'sans-serif', color: scheme.onInverseSurface, fontSize: 14,
+        ),
+        actionTextColor: scheme.inversePrimary,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
       ),
     );
   }

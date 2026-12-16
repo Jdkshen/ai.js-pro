@@ -184,6 +184,7 @@ public class NodeUiBridgeService extends Service {
                     case "addDailyTask": value = invokeModule(module, "addDailyTask", options); break;
                     case "addWeeklyTask": value = invokeModule(module, "addWeeklyTask", options); break;
                     case "addBroadcastIntentTask": value = invokeModule(module, "addBroadcastIntentTask", options); break;
+                    case "addActivityIntentTask": value = invokeModule(module, "addActivityIntentTask", options); break;
                     case "getTimedTask": value = invokeModule(module, "getTimedTask", request.optLong("id")); break;
                     case "removeTimedTask": value = invokeModule(module, "removeTimedTask", request.optLong("id")); break;
                     case "getIntentTask": value = invokeModule(module, "getIntentTask", request.optLong("id")); break;

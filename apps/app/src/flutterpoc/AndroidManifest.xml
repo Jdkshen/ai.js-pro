@@ -4,6 +4,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
           xmlns:tools="http://schemas.android.com/tools">
     <application>
+        <!-- One private control endpoint, never exposed across application UIDs. -->
+        <provider android:name="com.jdkshen.aijspro.lite.LiteProvider"
+            android:authorities="${applicationId}.lite.internal"
+            android:exported="false" android:process=":lite" />
+        <service android:name="com.jdkshen.aijspro.lite.GuestService"
+            android:exported="false" android:process=":lite" />
         <!-- Main Flutter workspace launched by SplashActivity. -->
         <activity
             android:name="com.jdkshen.aijspro.flutterpoc.GlassFlutterActivity"

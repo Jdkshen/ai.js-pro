@@ -1,6 +1,7 @@
 package com.jdkshen.aijspro.mcp
 
-internal class ToolkitException(val code: String, message: String, val argument: String? = null) :
+internal class ToolkitException(val code: String, message: String, val argument: String? = null,
+                                val retrySameArguments: Boolean = false) :
     IllegalArgumentException(message)
 
 /** One classification for every raw ZIP mutation; semantic editors use their own path. */

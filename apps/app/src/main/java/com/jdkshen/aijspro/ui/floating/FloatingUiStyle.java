@@ -13,6 +13,7 @@ import android.view.WindowManager;
 import androidx.core.graphics.ColorUtils;
 
 import com.afollestad.materialdialogs.Theme;
+import com.aijs.editor.theme.WorkspaceColors;
 import com.jdkshen.aijspro.R;
 import com.jdkshen.aijspro.theme.AppThemePalette;
 import com.jdkshen.aijspro.theme.AppThemeRepository;
@@ -59,10 +60,9 @@ public final class FloatingUiStyle {
     }
 
     /** Same display roles as flutter-ui/lib/app_theme.dart; persisted theme preferences stay intact. */
-    public static int workspacePrimary(boolean dark) { return dark ? 0xff80d5d5 : 0xff00696b; }
-    // AppTheme's fixed seed 0xff008f91, tonalSpot/contrast=0 (material_color_utilities 0.13).
-    public static int workspaceTertiary(boolean dark) { return dark ? 0xffb4c8e9 : 0xff4c5f7c; }
-    public static int workspaceSurface(boolean dark) { return dark ? 0xff0e1415 : 0xfff4fbfa; }
+    public static int workspacePrimary(boolean dark) { return WorkspaceColors.get(dark).accent; }
+    public static int workspaceTertiary(boolean dark) { return dark ? 0xffadcaff : 0xff395885; }
+    public static int workspaceSurface(boolean dark) { return WorkspaceColors.get(dark).popup; }
 
     public static int dp(Context context, float value) {
         return Math.round(value * context.getResources().getDisplayMetrics().density);
@@ -71,12 +71,12 @@ public final class FloatingUiStyle {
     public static int dp(Context context, int value) { return dp(context, (float) value); }
 
     public static int onColor(int background) {
-        if (background == workspacePrimary(true)) return 0xff003738;
+        if (background == workspacePrimary(true)) return WorkspaceColors.get(true).onAccent;
         if (background == workspacePrimary(false)) return 0xffffffff;
         return CircularMenuPalette.foreground(background);
     }
 
-    /** Text needs more contrast than filled icons, especially with dark-mode teal or light yellow seeds. */
+    /** Text needs more contrast than filled icons, especially with dark-mode lavender or light yellow seeds. */
     public static int textAccent(int accent, int background) {
         int source = accent | 0xff000000;
         if (CircularMenuPalette.contrast(source, background) >= 4.5) return source;
@@ -109,7 +109,7 @@ public final class FloatingUiStyle {
 
     public static int[] glassPanelColors(AppThemePalette colors) {
         // Match the detached Flutter panels, with a high-opacity tint for readability over other apps.
-        int base = colors.isDark ? 0xff262d30 : 0xfffbfcfc;
+        int base = colors.surfacePrimary;
         int highlight = ColorUtils.blendARGB(base, colors.accent, colors.isDark ? 0.05f : 0.025f);
         return new int[] {
                 ColorUtils.setAlphaComponent(highlight, 250),
@@ -118,7 +118,7 @@ public final class FloatingUiStyle {
     }
 
     public static int glassPanelBorderColor(AppThemePalette colors) {
-        return colors.isDark ? 0x30ffffff : 0x38527478;
+        return WorkspaceColors.get(colors.isDark).outline;
     }
 
     public static GradientDrawable surface(Context context, int color, float radiusDp) {

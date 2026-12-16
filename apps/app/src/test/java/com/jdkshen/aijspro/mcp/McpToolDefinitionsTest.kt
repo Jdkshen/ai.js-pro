@@ -105,10 +105,10 @@ class McpToolDefinitionsTest {
     @Test fun coreEndpointFiltersStayInsideTheProfile() {
         val result = listing()
         McpToolDefinitions.applyListing(result, options("category" to "device", "tier" to "core"), McpDiscoveryProfile.CORE)
-        assertEquals(listOf("get_ui_layout", "capture_screen", "app_freeform", "ui_find"), names(result))
+        assertEquals(listOf("get_ui_layout", "capture_screen", "android_vm", "app_freeform", "ui_find"), names(result))
         val filter = result.getAsJsonObject("toolFilter")
         assertEquals(McpToolDefinitions.coreEndpointToolNames.size, filter.get("profileCount").asInt)
-        assertEquals(4, filter.get("returned").asInt)
+        assertEquals(5, filter.get("returned").asInt)
     }
 
     @Test fun categoryAndLegacyFiltersIntersectWithoutAddingDispatchAliases() {

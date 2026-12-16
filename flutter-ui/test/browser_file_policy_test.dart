@@ -96,7 +96,7 @@ void main() {
     await show(tester);
     await tester.tap(find.byTooltip('更多操作：README.md'));
     await tester.pumpAndSettle();
-    expect(find.text('打包'), findsNothing);
+    expect(find.text('编译 APK'), findsNothing);
     expect(find.text('运行示例'), findsNothing);
     await tester.tap(find.text('查看示例'));
     await tester.pumpAndSettle();

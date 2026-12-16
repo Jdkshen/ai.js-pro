@@ -3,6 +3,7 @@ package com.stardust.autojs.core.floaty;
 import android.content.Context;
 import android.graphics.PixelFormat;
 import android.os.Build;
+import android.os.Looper;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -30,9 +31,25 @@ public class RawWindow extends FloatyWindow {
     private VolatileDispose<RuntimeException> mInflateException = new VolatileDispose<>();
     private RawFloaty mRawFloaty;
     private View mContentView;
+    private final java.util.function.Consumer<Runnable> windowDispatcher;
 
     public RawWindow(RawFloaty rawFloaty) {
+        this(rawFloaty, null);
+    }
+
+    public RawWindow(RawFloaty rawFloaty, java.util.function.Consumer<Runnable> windowDispatcher) {
         mRawFloaty = rawFloaty;
+        this.windowDispatcher = windowDispatcher;
+    }
+
+    @Override
+    public void updateWindowLayoutParams(WindowManager.LayoutParams params) {
+        // Legacy scripts also call this directly on the underlying RawWindow.
+        if (windowDispatcher != null && Looper.myLooper() != Looper.getMainLooper()) {
+            windowDispatcher.accept(() -> super.updateWindowLayoutParams(params));
+        } else {
+            super.updateWindowLayoutParams(params);
+        }
     }
 
     @Override

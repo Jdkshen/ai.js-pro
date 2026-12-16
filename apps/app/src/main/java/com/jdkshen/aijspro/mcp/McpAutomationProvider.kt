@@ -16,6 +16,12 @@ class McpAutomationProvider : ContentProvider() {
     override fun onCreate() = true
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
         check(Binder.getCallingUid() == android.os.Process.myUid()) { "Same UID required" }
+        // The normal client is dispatched by the :script main looper. Emergency reset
+        // must remain reachable on a Binder thread even when that looper is blocked.
+        if (method == McpViewHostRecovery.METHOD) return Bundle().apply {
+            putBoolean("revoked", McpViewHostRecovery.revoke(System.getProperties(), arg.orEmpty(),
+                extras?.getLong("deadline") ?: 0L))
+        }
         require(McpAutomationTransport.supports(method)) { "Unknown automation tool" }
         val request = extras?.getString("arguments") ?: "{}"
         require(request.toByteArray(Charsets.UTF_8).size <= 64 * 1024) { "Automation arguments too large" }
@@ -105,11 +111,9 @@ internal object McpAutomationTransport {
                 saveFormat,
             )
         }
-        var scoped = false
         val value = try {
             val target = McpUiWindowTarget.parse(args)
-            scoped = target != null
-            if (scoped && (name == "ui_swipe" || name == "ui_global" || name == "ui_scroll")) {
+            if (target != null && (name == "ui_swipe" || name == "ui_global" || name == "ui_scroll")) {
                 throw McpUiWindowException("WINDOW_TARGET_UNSUPPORTED",
                     "$name 无法保证作用于指定窗口；请使用该窗口中的节点及 ui_node_action")
             }
@@ -151,10 +155,9 @@ internal object McpAutomationTransport {
                 "ui_long_click" -> McpUiActions.longClick(args, target)
                 "ui_node_action" -> McpUiActions.nodeAction(args, str("action"), args.getAsJsonObject("args"), target)
                 "ui_input" -> {
-                    if (scoped && args.get("text")?.let { it.isJsonPrimitive && it.asJsonPrimitive.isString } != true) {
-                        throw McpUiWindowException("INVALID_TOOL_ARGS", "指定窗口输入时，text 必须是字符串")
-                    }
-                    McpUiActions.input(args, str("text"), target)
+                    val text = args.get("text")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+                        ?: throw McpUiWindowException("INVALID_TOOL_ARGS", "ui_input 需要字符串 text，清空时请显式传入空字符串")
+                    McpUiActions.input(args, text.asString, target)
                 }
                 "ui_swipe" -> McpUiActions.swipe(args)
                 "ui_global" -> McpUiActions.global(str("action"))
@@ -163,12 +166,11 @@ internal object McpAutomationTransport {
                 else -> error("Unknown automation tool")
             }
         } catch (error: McpUiWindowException) {
-            scoped = true
             error.toResult()
         }
         return JsonObject().apply {
-            val scopedFailure = scoped && value.get("success")?.asBoolean == false
-            if (scopedFailure) addProperty("isError", true)
+            val failed = value.get("success")?.asBoolean == false
+            if (failed) addProperty("isError", true)
             add("structuredContent", value)
             add("content", JsonArray().apply { add(JsonObject().apply {
                 addProperty("type", "text")
@@ -177,7 +179,7 @@ internal object McpAutomationTransport {
                         "无障碍窗口 ${value.getAsJsonArray("windows").size()} 个。窗口列表见 structuredContent。"
                     value.has("snapshotId") ->
                         "布局快照本页 ${value.get("nodeCount")} 个节点，节点和续页游标见 structuredContent。"
-                    !scopedFailure && name == "get_ui_layout" && !bool("includeXml", false) ->
+                    !failed && name == "get_ui_layout" && !bool("includeXml", false) ->
                         "界面节点 ${value.get("nodeCount")} 个；完整节点、窗口和诊断在 structuredContent。includeXml=true 可读取兼容 XML。"
                     else -> value.toString()
                 })

@@ -89,7 +89,7 @@ void main() {
         '运行项目',
         '打开工作区',
         '终端',
-        '项目配置与打包',
+        '项目配置与编译',
         '|',
         '复制',
         '剪切',
@@ -121,6 +121,56 @@ void main() {
     await tester.pumpAndSettle();
     expect(deleteLabel.hitTestable(), findsOneWidget);
     expect(tester.getRect(deleteLabel).bottom, lessThanOrEqualTo(bounds.bottom));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('ordinary directory can open native compile without a script marker', (
+    tester,
+  ) async {
+    const path = '/scripts/native';
+    final opened = <String>[];
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockDecodedMessageHandler<String>(LocalBridge.channel, (
+      message,
+    ) async {
+      final request = jsonDecode(message!) as Map;
+      final data = switch (request['method']) {
+        'list' => [
+          {'name': 'native', 'path': path, 'directory': true, 'project': false},
+        ],
+        'fileClipboard' => {'paths': []},
+        'projectLoad' => {
+          'projectKind': 'android',
+          'nativeBuildKind': 'gradle',
+          'name': 'Native Demo',
+          'path': path,
+          'revision': 'r1',
+        },
+        _ => null,
+      };
+      if (request['method'] == 'projectLoad') {
+        opened.add(request['args']['path'] as String);
+      }
+      return jsonEncode({'ok': true, 'data': data});
+    });
+    addTearDown(() =>
+        messenger.setMockDecodedMessageHandler<String>(LocalBridge.channel, null));
+
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(
+      body: FileBrowser(root: '/scripts', title: '脚本', revision: 0),
+    )));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('更多操作：native'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('编译此文件夹'));
+    await tester.pumpAndSettle();
+
+    expect(opened, [path]);
+    expect(find.text('Native Demo'), findsOneWidget);
+    expect(find.text('Android Gradle 工程'), findsOneWidget);
+    expect(find.text('编译 APK'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });

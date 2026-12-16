@@ -4,6 +4,7 @@ ace.config.set('basePath', location.origin + '/');
 const editor = window.editor = ace.edit('editor');
 installAndroidEditorTouch(editor);
 const editorClipboard = installEditorClipboard(editor);
+const editorShortcut = installEditorShortcut(editor);
 installEditorAppearance(editor);
 // The Android-flavoured Ace touch handler calls these hooks even without its
 // old `autojs` bridge. This host provides editing actions in the native toolbar;
@@ -54,9 +55,11 @@ function configureFileSize() {
 function snapshot(withText,saved) {
     saved=saved || sessions.get(currentSessionId);
     const session=saved?saved.session:editor.session, doc=session.doc, range=session.getSelection().getRange(), um=session.getUndoManager();
-    const value={id:saved?saved.id:'',sequence:++snapshotSequence,start:doc.positionToIndex(range.start),end:doc.positionToIndex(range.end),
+    const start=doc.positionToIndex(range.start);
+    const end=range.start.row===range.end.row ? start+range.end.column-range.start.column : doc.positionToIndex(range.end);
+    const value={id:saved?saved.id:'',sequence:++snapshotSequence,start,end,
         row:session.getSelection().getCursor().row,scrollX:session.getScrollLeft(),scrollY:session.getScrollTop(),
-        fontSize:saved && saved.id!==currentSessionId?saved.font:parseFloat(editor.getFontSize()),canUndo:um.hasUndo(),canRedo:um.hasRedo(),
+        fontSize:saved && saved.id!==currentSessionId?saved.font:pinch.fontSize(),canUndo:um.hasUndo(),canRedo:um.hasRedo(),
         breakpoints:Object.keys(session.getBreakpoints()).filter(r=>session.getBreakpoints()[r]).map(Number)};
     if(withText!==false)value.text=session.getValue();
     return value;
@@ -83,6 +86,7 @@ async function request(method,params) {
     });
 }
 function updateDocument() {
+    if(!worker || largeFile)return;
     send('textDocument/didChange',{textDocument:{uri:path,version:version},contentChanges:[{text:editor.getValue()}]});
 }
 function flushDocument() { if(documentTimer){clearTimeout(documentTimer);documentTimer=null;updateDocument();} }
@@ -190,15 +194,16 @@ editor.on('guttermousedown',event=>{
     if(!event.domEvent.target.classList.contains('ace_gutter-cell')) return;
     toggleBreakpoint(event.getDocumentPosition().row);event.stop();
 });
-const pinch=installEditorPinch(editor,schedulePublish);
+const pinch=installEditorPinch(editor,schedulePublish,()=>active && !destroyed);
 function rememberSession() {
     const saved=sessions.get(currentSessionId);
-    if(saved){saved.font=parseFloat(editor.getFontSize());saved.theme=editor.getTheme();saved.marker=marker;}
+    if(saved){saved.font=pinch.fontSize();saved.theme=editor.getTheme();saved.marker=marker;}
 }
 function useSession(saved) {
     currentSessionId=saved.id;path=saved.path;workspace=saved.workspace;
     largeFile=saved.largeFile;plainText=saved.plainText;marker=saved.marker;
-    editor.setSession(saved.session);pinch.setFontSize(saved.font);editor.setTheme(saved.theme);
+    editor.setSession(saved.session);pinch.setFontSize(saved.font);
+    if(editor.getTheme()!==saved.theme)editor.setTheme(saved.theme);
     // A session swap does not end an Ace command. Refresh the attached textarea
     // so the IME receives the new document's surrounding text and selection.
     editor.textInput.resetSelection();
@@ -224,7 +229,17 @@ async function openSession(id,docPath,font,theme,root,select) {
         try{await loadingSessions.get(id);}catch(error){loadingSessions.delete(id);if(window.EditorBridge)EditorBridge.error('读取编辑器文件失败：'+error);return;}
     }
     if(select && token===activation) {
-        if(currentSessionId!==id)editorSearch.close(false);
+        if(currentSessionId!==id) {
+            // Android's finishComposingText can reach WebView after this switch.
+            // End Ace's composition on its original document, including any
+            // still-pending text. Otherwise resetSelection skips the new tab.
+            const input=editor.textInput;
+            if(input.inComposition) {
+                if(input.getElement().value!==input.lastValue)input.onCompositionUpdate();
+                input.onCompositionEnd();
+            }
+            editorSearch.close(false);
+        }
         rememberSession();pauseLanguage();
         if(editor.completer)editor.completer.detach();
         const previous=sessions.get(currentSessionId);if(previous)previous.session.bgTokenizer.stop();
@@ -240,7 +255,8 @@ window.port={snapshot:snapshot,
     closeSearch:(restoreFocus,id)=>id==null || currentSessionId===id ? editorSearch.close(restoreFocus) : false,
     commitInitialFrame:function(id,ticket){
         if(destroyed || !active || currentSessionId!==id)return;
-        editor.resize(true);editor.renderer.updateFull(true);
+        // Ace's forced resize already paints. Keep the frame fence, not a second paint.
+        editor.resize(true);
         requestAnimationFrame(()=>requestAnimationFrame(()=>{
             if(!destroyed && active && currentSessionId===id && window.EditorBridge)
                 EditorBridge.frameReady(id,ticket);
@@ -252,6 +268,7 @@ window.port={snapshot:snapshot,
     copyLine:editorClipboard.copyLine,
     paste:editorClipboard.paste,
     selectAll:editorClipboard.selectAll,
+    insertShortcut:editorShortcut.insertShortcut,
     onNativeActionModeClosed:function(){editor.actionMode='';},
     snapshotSession:function(id){const saved=sessions.get(id);return saved?snapshot(true,saved):null;},
     withSession:function(id,action){
@@ -314,8 +331,14 @@ window.port={snapshot:snapshot,
     languageStatus:function(){return {active:active,worker:!!worker,path:path,version:version,error:lastLanguageError,
         sessionId:currentSessionId,sessions:sessions.size,
         pending:requests.size,largeFile:largeFile,plainText:plainText};},
-    destroy:function(){destroyed=true;cancelAnimationFrame(publishFrame);publishFrame=null;
+    destroy:function(){destroyed=true;viewportObserver.disconnect();cancelAnimationFrame(publishFrame);publishFrame=null;
         editorSearch.close(false);stopLanguage();pinch.destroy();editor.destroy();}
 };
-new ResizeObserver(()=>editor.resize(true)).observe(document.getElementById('editor'));
+const viewportObserver=new ResizeObserver(()=>{
+    if(destroyed)return;
+    const {clientWidth:w,clientHeight:h}=editor.container, size=editor.renderer.$size;
+    // IME, search and log panels can deliver the same size several times.
+    if(w && h && (w!==size?.width || h!==size?.height))editor.resize();
+});
+viewportObserver.observe(editor.container);
 if(window.EditorBridge)EditorBridge.ready();

@@ -32,11 +32,11 @@ internal object McpToolCategories {
         ).forEach { put(it, "status") }
         listOf(
             "list_scripts", "read_script", "search_scripts", "continue_result",
-            "run_script", "check_syntax", "list_executions", "get_execution", "wait_execution",
-            "stop_script", "stop_all_scripts",
+            "run_script", "check_syntax", "ui_studio", "list_executions", "get_execution", "wait_execution",
+            "stop_script", "execution_archive", "execution_artifacts", "execution_artifact_read", "stop_all_scripts",
         ).forEach { put(it, "script") }
         listOf(
-            "workspace_open", "workspace_list", "workspace_read", "workspace_write",
+            "workspace_open", "workspace_list", "workspace_read", "workspace_write", "workspace_edit_file", "workspace_write_files",
             "workspace_delete", "workspace_diff", "workspace_request_apply", "workspace_mkdir",
             "workspace_cancel", "workspace_cleanup",
         ).forEach { put(it, "workspace") }
@@ -46,9 +46,9 @@ internal object McpToolCategories {
         listOf(
             "get_ui_layout", "capture_screen", "dev_screen_diff", "dev_gesture_probe", "coordinate_convert",
             "ui_find", "ui_click", "ui_long_click", "ui_node_action", "ui_input", "ui_swipe", "ui_global", "ui_wait", "ui_scroll",
-        "vd_control",
+            "vd_control", "android_vm",
             "app_list", "app_info", "app_launch", "app_freeform", "app_open_settings", "app_open_url",
-            "apk_install", "apk_uninstall",
+            "apk_install", "apk_install_status", "apk_install_cancel", "apk_install_list", "apk_install_clear", "apk_uninstall",
             "app_exit_info", "app_trace_start", "app_trace_read", "app_trace_stop", "app_trace_list", "app_launch_trace",
             "floating_menu",
         ).forEach { put(it, "device") }
@@ -58,7 +58,7 @@ internal object McpToolCategories {
             "shell_capabilities", "shell_classify_failure", "node_script_command", "crash_buffer_semantics",
         ).forEach { put(it, "terminal") }
         listOf("viewhost_control", "list_overlays", "close_overlays").forEach { put(it, "overlay") }
-        listOf("list_samples", "read_sample", "learn_aijspro_skill", "search_api_docs", "read_api_doc").forEach { put(it, "asset") }
+        listOf("list_samples", "read_sample", "learn_aijspro_skill", "skills_list", "skill_read", "search_api_docs", "read_api_doc").forEach { put(it, "asset") }
     }
 
     /**
@@ -67,9 +67,9 @@ internal object McpToolCategories {
      */
     val coreToolNames: Set<String> = setOf(
         "get_status", "learn_aijspro_skill", "reverse_guide",
-        "list_scripts", "read_script", "search_scripts", "run_script", "check_syntax", "stop_script",
+        "list_scripts", "read_script", "search_scripts", "run_script", "check_syntax", "ui_studio", "stop_script",
         "file_list", "file_read_text", "file_write_bytes", "file_edit_text", "file_move", "file_stat",
-        "project_folder", "capture_screen",
+        "project_folder", "capture_screen", "android_vm",
         "terminal_exec", "terminal_read", "get_build_tools",
         "apk_workspace_open", "apk_session_create", "apk_search",
         "apk_decompile_class", "apk_decompile_method",

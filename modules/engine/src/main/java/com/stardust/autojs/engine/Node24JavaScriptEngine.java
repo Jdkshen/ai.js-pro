@@ -3,6 +3,8 @@ package com.stardust.autojs.engine;
 import android.content.Context;
 import android.util.Log;
 
+import com.stardust.autojs.engine.node24.NodeHostedCommands;
+import com.stardust.autojs.execution.ExecutionConfig;
 import com.stardust.autojs.runtime.api.Console;
 import com.stardust.autojs.runtime.exception.ScriptException;
 import com.stardust.autojs.runtime.exception.ScriptInterruptedException;
@@ -205,6 +207,7 @@ public class Node24JavaScriptEngine extends JavaScriptEngine {
         sRunningStartedAt = mStartedAt;
         sRunning = this;
         RUNNING.put(getId(), this);
+        NodeHostedCommands.Route hosted = null;
         try {
             if (mStopRequested) {
                 throw new ScriptInterruptedException();
@@ -233,6 +236,18 @@ public class Node24JavaScriptEngine extends JavaScriptEngine {
                     .put("holdMillis", holdMillis)
                     .put("uiScript", uiScript)
                     .put("features", features);
+            Object config = getTag(ExecutionConfig.getTag());
+            if (config instanceof ExecutionConfig) {
+                ExecutionConfig args = (ExecutionConfig) config;
+                String ticket = NodeHostedCommands.requested(args.getArgument("viewhost_headless"),
+                        args.getArgument(NodeHostedCommands.TICKET),
+                        (scriptSource.getExecutionMode() & JavaScriptSource.EXECUTION_MODE_UI) != 0,
+                        mPoolSlot != null && mPoolSlot.index() >= 0 && mPoolSlot.index() < 3);
+                if (ticket != null) {
+                    hosted = NodeHostedCommands.bind(ticket, id, client);
+                    request.put(NodeHostedCommands.TICKET, ticket);
+                }
+            }
             // task-168：evaluate 等待期间就把 stdout/stderr 行写进运行控制台；返回后只补缺失行。
             LiveLogSink liveLogs = new LiveLogSink();
             JSONObject result;
@@ -272,6 +287,7 @@ public class Node24JavaScriptEngine extends JavaScriptEngine {
         } catch (Throwable error) {
             throw new ScriptException(error);
         } finally {
+            if (hosted != null) hosted.close();
             RUNNING.remove(getId(), this);
             com.stardust.autojs.engine.node24.NodeEngineBridgeService.stopOwnedExecutions(getId());
             mRunningId = null;

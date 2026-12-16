@@ -70,7 +70,7 @@ import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
 
 /**
- * Builds a standalone APK from the bundled inrt runtime template and a user script.
+ * Builds a standalone APK from the selected inrt runtime template and a user script.
  *
  * <p>This is an API-compatible reconstruction of the class originally provided by the
  * Auto.js source, generated from the DEX signatures preserved in the archived Debug
@@ -463,6 +463,14 @@ public class ApkBuilder {
         notifyPrepare();
         new File(mWorkspacePath).mkdirs();
         mApkPackager.unzip();
+        // Script callers use prepare() directly, outside the Flutter build worker.
+        // Complete the extracted slim template once, without a second full APK cache.
+        File workspace = new File(mWorkspacePath);
+        int added = ensureTemplateLibs(GlobalAppContext.get(), workspace);
+        if (added == 0 && TemplateLibCompletion.abisWithLibs(workspace).isEmpty()) {
+            throw new IOException("打包模板缺少与宿主匹配的运行库，请检查打包模板组件版本");
+        }
+        Log.i("C-PKG", "template libs added=" + added);
         mTemplateResourcesDigest = ProjectResSidecarPolicy.sha256(new File(mWorkspacePath, "resources.arsc"));
         // A template supplies the runtime, never a second project's files or configuration.
         // Older templates contain main.js, project.json and auto.js.png here.

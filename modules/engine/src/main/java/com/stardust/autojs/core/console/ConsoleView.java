@@ -2,6 +2,7 @@ package com.stardust.autojs.core.console;
 
 import android.content.Context;
 import android.content.res.TypedArray;
+import androidx.annotation.Keep;
 import androidx.annotation.Nullable;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
@@ -182,6 +183,12 @@ public class ConsoleView extends FrameLayout implements ConsoleImpl.LogListener 
         }
     }
 
+    /** The log list itself, excluding the input row. Keep the View return type for FileConsoleView callers. */
+    @Keep
+    public View getContentView() {
+        return mLogListRecyclerView;
+    }
+
     /** AI.js Pro 的 {@code ui.console.input}：底部那个输入框。 */
     public EditText getInput() {
         return mEditText;
@@ -206,9 +213,9 @@ public class ConsoleView extends FrameLayout implements ConsoleImpl.LogListener 
     }
 
     /** AI.js Pro 的 {@code setColor("V", "#bdbdbd")}：按日志级别改颜色。 */
+    @Keep
     public void setColor(String level, String color) {
-        Integer logLevel = logLevelOf(level);
-        if (logLevel == null || android.text.TextUtils.isEmpty(color)) {
+        if (android.text.TextUtils.isEmpty(color)) {
             return;
         }
         final int parsed;
@@ -217,7 +224,14 @@ public class ConsoleView extends FrameLayout implements ConsoleImpl.LogListener 
         } catch (IllegalArgumentException e) {
             return;
         }
-        mColors.put(logLevel, parsed);
+        setColor(level, parsed);
+    }
+
+    @Keep
+    public void setColor(String level, int color) {
+        Integer logLevel = logLevelOf(level);
+        if (logLevel == null) return;
+        mColors.put(logLevel, color);
         post(() -> {
             if (mLogListRecyclerView != null && mLogListRecyclerView.getAdapter() != null) {
                 mLogListRecyclerView.getAdapter().notifyDataSetChanged();
@@ -236,7 +250,7 @@ public class ConsoleView extends FrameLayout implements ConsoleImpl.LogListener 
     }
 
     private static Integer logLevelOf(String level) {
-        if (level == null || level.isEmpty()) {
+        if (level == null || level.trim().isEmpty()) {
             return null;
         }
         switch (Character.toUpperCase(level.trim().charAt(0))) {
@@ -248,6 +262,14 @@ public class ConsoleView extends FrameLayout implements ConsoleImpl.LogListener 
             case 'A': return Log.ASSERT;
             default: return null;
         }
+    }
+
+    /** Script API shared by console, globalconsole and FileConsoleView. */
+    @Keep
+    public void setLogLevel(String level) {
+        Integer minimum = level != null && level.length() == 1 ? logLevelOf(level) : null;
+        if (minimum == null) throw new IllegalArgumentException("未知日志级别：" + level);
+        setMinimumLogLevel(minimum);
     }
 
     /** Filters the embedded console without deleting entries from the global console. */

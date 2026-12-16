@@ -170,6 +170,40 @@ public class ComponentMultiSourceDownloadTest {
         }
     }
 
+    @Test public void oneUnavailableCatalogAndOneMissingIdCanBeRetriedInEitherOrder() throws Exception {
+        byte[] other=catalog("1.0.7",8,component("1.0.7",8,10),"ocr.zip");
+        try(Server server=new Server()) {
+            server.handler.set(request -> {
+                if(!request.path.equals("/unavailable.json"))return new Reply(other);
+                Reply unavailable=new Reply(new byte[0]);unavailable.status=503;return unavailable;
+            });
+            String unavailable=server.url("/unavailable.json"),available=server.url("/other.json");
+            try {
+                for(boolean customFailed:new boolean[]{true,false}) {
+                    ComponentDownloader.setDefaultCatalogUrlForTests(customFailed?available:unavailable);
+                    ComponentDownloader.Result result=ComponentDownloader.downloadFromCatalog(temporary.newFolder(),
+                            customFailed?unavailable:available,"androidvm","arm64-v8a",1777,null,false);
+                    assertFalse(result.ok);
+                    assertEquals(ComponentDownloader.CODE_CATALOG_FETCH_FAILED,result.error);
+                    assertTrue(ComponentAutoProvisioner.isTransient(result.error));
+                    assertTrue(result.message.contains("androidvm"));
+                    assertTrue(result.message.contains("未能读取"));
+                    assertTrue(result.hint.contains("下载源地址"));
+                    assertTrue(result.hint.contains("重试"));
+                    assertTrue(result.warnings.toString().contains(unavailable));
+                }
+                server.handler.set(request -> new Reply(other));
+                ComponentDownloader.setDefaultCatalogUrlForTests(available);
+                ComponentDownloader.Result recovered=ComponentDownloader.downloadFromCatalog(temporary.newFolder(),
+                        unavailable,"androidvm","arm64-v8a",1777,null,false);
+                assertEquals(ComponentDownloader.CODE_CATALOG_MISSING_COMPONENT,recovered.error);
+                assertFalse(ComponentAutoProvisioner.isTransient(recovered.error));
+                assertTrue(recovered.message.contains("未找到组件 androidvm"));
+                assertTrue(recovered.warnings.isEmpty());
+            }finally{ComponentDownloader.setDefaultCatalogUrlForTests(null);}
+        }
+    }
+
     @Test public void aRateLimitedCatalogIsAFailureAndCannotReplaceAnInstalledComponent() throws Exception {
         byte[] previous=component("1.0.6",7,9);
         File root=temporary.newFolder("catalog-rate-limited"),archive=temporary.newFile("installed-before-limit.zip");

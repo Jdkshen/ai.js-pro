@@ -84,6 +84,8 @@ public final class ComponentDownloader {
     public static final int DEFAULT_MAX_ATTEMPTS = 2;
     /** 进度回调节流：每 256 KB 或百分比跨 5% 才回一次（不刷爆 UI）。 */
     public static final long PROGRESS_STEP_BYTES = 256L * 1024L;
+    /** 下载前可用空间预检的固定余量（解压/临时文件）：至少需要 2×sizeBytes + 此值。 */
+    public static final long DISK_SPACE_HEADROOM_BYTES = 64L * 1024L * 1024L;
 
     /** Default public component release. A configured catalog is additional and never disables it. */
     public static final String DEFAULT_CATALOG_URL = "https://raw.githubusercontent.com/Jdkshen/ai.js-pro/component-release/components.json";
@@ -125,6 +127,8 @@ public final class ComponentDownloader {
     public static final String CODE_SIZE_MISMATCH = "DOWNLOAD_SIZE_MISMATCH";
     public static final String CODE_SHA_MISMATCH = "DOWNLOAD_SHA_MISMATCH";
     public static final String CODE_DISK_FAILED = "DOWNLOAD_DISK_FAILED";
+    /** 瞬态：下载前可用空间预检不足（清理存储后可重试；不删旧 active/旧版本）。 */
+    public static final String CODE_DISK_FULL = "DOWNLOAD_DISK_FULL";
     public static final String CODE_INSTALL_FAILED = "DOWNLOAD_INSTALL_FAILED";
     /** 终态：本类内部不该发生的异常（有 bug），已记 logcat。 */
     public static final String CODE_INTERNAL = "DOWNLOAD_INTERNAL_ERROR";
@@ -439,6 +443,7 @@ public final class ComponentDownloader {
         if(host==null) return Result.fail(id,null,CODE_BAD_REQUEST,"Context 为 null","传入有效 Context",started,warnings);
         try {
             ComponentRegistry.installAndroidSink();
+            if (OnDemandAssets.supported(id)) return OnDemandAssets.download(host, catalogUrl, id, listener, repair);
             Result result=downloadFromCatalog(ComponentRegistry.root(host),catalogUrl,id,safeDeviceAbi(warnings),
                     appVersionCode,listener,repair);
             return result.atSource(result.selectedSource,warnings);
@@ -458,8 +463,17 @@ public final class ComponentDownloader {
             ComponentCatalogSources.Search search=ComponentCatalogSources.query(normalizedConfiguredSource(configured),defaultCatalogUrl(),
                     trimToEmpty(id),deviceAbi,appVersion,Catalog::fetch);
             warnings.addAll(search.warnings);
-            if(search.candidates.isEmpty()) return Result.fail(id,null,search.error,
-                    "默认公网与自定义目录没有可用的兼容组件："+id+"；"+warnings,hintFor(search.error),started,warnings);
+            if(search.candidates.isEmpty()) {
+                String message;
+                if(CODE_CATALOG_FETCH_FAILED.equals(search.error)) {
+                    message="未能读取全部组件目录，暂时无法确认下载源是否提供 "+id+"。";
+                } else if(CODE_CATALOG_MISSING_COMPONENT.equals(search.error)) {
+                    message="已检查所有下载源，均未找到组件 "+id+"。";
+                } else {
+                    message="组件目录中没有兼容的 "+id+" 版本。";
+                }
+                return Result.fail(id,null,search.error,message,hintFor(search.error),started,warnings);
+            }
             Result last=null;
             int attemptIndex=0;
             for(ComponentCatalogSources.Candidate candidate:search.candidates) {
@@ -480,6 +494,7 @@ public final class ComponentDownloader {
                         return last.atSource(selected?candidate.catalogUrl:"",warnings);
                     }
                     if("COMPONENT_CANCELLED".equals(last.error)) return last.atSource(candidate.catalogUrl,warnings);
+                    if(CODE_DISK_FULL.equals(last.error)) return last.atSource(candidate.catalogUrl,warnings);
                     warnings.add("组件附件源失败："+candidate.catalogUrl+" / "+entry.version+"："+last.error+" "+last.message);
                     attemptIndex++;
                     mirrorIndex++;
@@ -502,7 +517,8 @@ public final class ComponentDownloader {
                 || CODE_HTTP_FAILED.equals(code)
                 || CODE_LOCK_BUSY.equals(code)
                 || CODE_BUSY.equals(code)
-                || CODE_LOCK_FAILED.equals(code);
+                || CODE_LOCK_FAILED.equals(code)
+                || CODE_DISK_FULL.equals(code);
     }
 
     // ------------------------------------------------------------------ 清理
@@ -618,6 +634,13 @@ public final class ComponentDownloader {
         Result cached = cacheHitOrNull(componentsRoot, request, id, version, started, warnings);
         if (cached != null) {
             return cached;
+        }
+
+        // 3.5) 可用空间预检（缓存命中之后才判：缓存/已装旧版不该被空间不足拦住）。
+        //      至少 2×sizeBytes + 64 MiB（下载临时包 + 解压落盘余量）；失败不动旧版本/旧 active。
+        Result spaceShortage = checkDownloadSpace(componentsRoot, request, id, version, started, warnings);
+        if (spaceShortage != null) {
+            return spaceShortage;
         }
 
         // 4) 下载锁内：「复核缓存 → 下载 → 校验 → 安装」
@@ -746,6 +769,66 @@ public final class ComponentDownloader {
                 deleteQuietly(part, warnings);
             }
         }
+    }
+
+    // ------------------------------------------------------------------ 空间预检
+
+    /**
+     * 下载前可用空间预检（缓存命中之后、拿下载锁/真正下载之前调用）。
+     *
+     * <p>至少需要 {@code 2×sizeBytes + 64 MiB}：下载中的临时包和解压后的组件文件会同时占盘。
+     * 不足时返回可重试的 {@link #CODE_DISK_FULL}，此时还没有改动任何旧版本/旧 active。
+     * {@code sizeBytes<=0}（清单未声明）或读不到可用空间时跳过，不改变旧行为。
+     */
+    private static Result checkDownloadSpace(File root, Request request, String id, String version,
+                                             long started, List<String> warnings) {
+        if (request.sizeBytes <= 0) {
+            return null;
+        }
+        long usable;
+        try {
+            usable = root.getUsableSpace();
+        } catch (RuntimeException error) {
+            warnings.add("读取组件根目录可用空间失败（跳过下载前空间预检）：" + error);
+            return null;
+        }
+        if (usable < 0) {
+            warnings.add("组件根目录可用空间为负（跳过下载前空间预检）：" + usable);
+            return null;
+        }
+        if (hasEnoughDownloadSpace(usable, request.sizeBytes)) {
+            return null;
+        }
+        long required = requiredDownloadSpace(request.sizeBytes);
+        return Result.fail(id, version, CODE_DISK_FULL,
+                "[DOWNLOAD_DISK_FULL] 剩余空间不足：下载并解压 " + id + "@" + version + " 至少需要 "
+                        + mib(required) + "（2×" + mib(request.sizeBytes) + " + 64 MiB 余量），当前可用 "
+                        + mib(usable) + "（组件根 " + root.getAbsolutePath() + "）",
+                "清理设备存储后重试（至少留 " + mib(required) + " 可用空间）；已安装的旧版本与用户数据不会被删除",
+                started, warnings);
+    }
+
+    /** 下载前空间预检阈值：{@code 2×sizeBytes + 64 MiB}（饱和加法，避免超大 sizeBytes 溢出）。 */
+    static long requiredDownloadSpace(long sizeBytes) {
+        if (sizeBytes <= 0) {
+            return 0L;
+        }
+        if (sizeBytes > (Long.MAX_VALUE - DISK_SPACE_HEADROOM_BYTES) / 2L) {
+            return Long.MAX_VALUE;
+        }
+        return sizeBytes * 2L + DISK_SPACE_HEADROOM_BYTES;
+    }
+
+    /** 纯函数：sizeBytes 未声明或可用空间未知（<0）时放行；否则要求可用空间 ≥ 阈值。 */
+    static boolean hasEnoughDownloadSpace(long usableBytes, long sizeBytes) {
+        if (sizeBytes <= 0 || usableBytes < 0) {
+            return true;
+        }
+        return usableBytes >= requiredDownloadSpace(sizeBytes);
+    }
+
+    private static String mib(long bytes) {
+        return String.format(Locale.ROOT, "%.1f MiB", bytes / (1024.0 * 1024.0));
     }
 
     /** 「已准备好、可直接交给安装器」的包（{@code .part → .zip} 改名失败时仍用 {@code .part}）。 */
@@ -1185,21 +1268,23 @@ public final class ComponentDownloader {
     /** 失败码 → 可抄的修法（UI 直接展示 {@link Result#hint}）。 */
     static String hintFor(String code) {
         if (CODE_CATALOG_FETCH_FAILED.equals(code)) {
-            return "检查更新源地址与网络（serve-updates.ps1 是否在跑、IP 是否变了）；瞬态失败，稍后重试即可，"
-                    + "本版应回落 APK 插件路径";
+            return "请检查网络和下载源地址后重试。使用局域网下载源时，请确认服务器的 IP 地址和端口是否有变化。";
         }
         if (CODE_CATALOG_INVALID.equals(code)) {
             return "components.json 坏了：重新生成（node tools/components/build-components-manifest.mjs）；"
                     + "本版应回落 APK 插件路径";
         }
         if (CODE_CATALOG_MISSING_COMPONENT.equals(code)) {
-            return "清单里没有该组件：核对 components.json 的 components[].id；本版应回落 APK 插件路径";
+            return "请更新下载源，或从 ZIP 文件安装此组件。";
         }
         if (CODE_CATALOG_ABI_UNAVAILABLE.equals(code)) {
             return "清单只有别的 ABI：换对应 ABI 的组件包（不会静默降级）";
         }
         if (CODE_MIN_APP_VERSION.equals(code)) {
             return "宿主版本太低：先升级 App 再下组件（本版回落 APK 插件路径）";
+        }
+        if (CODE_DISK_FULL.equals(code)) {
+            return "清理设备存储后重试；已安装的旧版本与用户数据不会被删除";
         }
         return "稍后重试；仍失败请带 logcat（grep 'C-COMP " + TAG + "'）反馈";
     }

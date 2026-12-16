@@ -105,8 +105,23 @@ public class AppUtils {
      */
     @ScriptInterface
     public List<PackageInfo> getInstalledPackageList() {
+        return getInstalledPackageList(0);
+    }
+
+    @ScriptInterface
+    public List<ApplicationInfo> getInstalledApplicationList(int flags) {
+        PackageManager pm = mContext.getPackageManager();
+        List<ApplicationInfo> result = new java.util.ArrayList<>();
+        for (ApplicationInfo info : pm.getInstalledApplications(flags)) {
+            result.add(new LabeledApplicationInfo(info, pm));
+        }
+        return result;
+    }
+
+    @ScriptInterface
+    public List<PackageInfo> getInstalledPackageList(int flags) {
         PackageManager packageManager = mContext.getPackageManager();
-        List<PackageInfo> packages = packageManager.getInstalledPackages(0);
+        List<PackageInfo> packages = packageManager.getInstalledPackages(flags);
         for (PackageInfo info : packages) {
             if (info != null && info.applicationInfo != null) {
                 info.applicationInfo = new LabeledApplicationInfo(info.applicationInfo, packageManager);

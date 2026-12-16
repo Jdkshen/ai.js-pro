@@ -4,7 +4,7 @@
 // 直接回答三个问题（不依赖设备、不依赖 gradle、不依赖 Java）：
 //   1) 这个 zip 能不能按契约装进去？（清单规则镜像 ComponentManifest + 限额/条目名镜像 ComponentArchive）
 //   2) 包里内容与清单说的是一回事吗？（entry.dex 存在且是 dex、入口类真在 dex 里、
-//      native 库齐全、清单 files 的逐文件 sha256 不漏不多）
+//      native 库齐全、清单 files 的逐文件 sha256 不漏不多；纯资源组件仅接受指定单文件及其摘要）
 //   3) 有没有「装得上但跑不起来」的已知坑？（DT_NEEDED 未随包、4KB 页对齐、随包但未声明的 .so —— 只告警）
 //
 // 用法：
@@ -144,11 +144,9 @@ function selftest(baseBuffer, options) {
             return entries;
         });
     })(), "files-sha256");
-    expectFail("删掉 assets/scripts/index.js（清单 files 里列了它）", rebuild(baseEntries, (entries) => {
-        const index = entries.findIndex((entry) => entry.name === "assets/scripts/index.js");
-        if (index >= 0) entries.splice(index, 1);
-        return entries;
-    }), "files-sha256");
+    const listedFile = baseManifest.resource || Object.keys(baseManifest.files || {})[0];
+    expectFail("移除已声明文件 " + listedFile, rebuild(baseEntries, (entries) =>
+        entries.filter((entry) => entry.name !== listedFile)), "files-sha256");
     expectFail("多塞一个未列入清单的文件", rebuild(baseEntries, (entries) => {
         entries.push({ name: "assets/extra-unlisted.txt", data: Buffer.from("should be caught\n") });
         return entries;
@@ -157,10 +155,31 @@ function selftest(baseBuffer, options) {
         withManifest(entries, (manifest) => { manifest.id = "../evil"; });
         return entries;
     }), "manifest-rules");
-    expectFail("entry.dex 指向包里没有的文件", rebuild(baseEntries, (entries) => {
-        withManifest(entries, (manifest) => { manifest.entry.dex = "dex/nope.dex"; });
-        return entries;
-    }), "dex");
+    if (baseManifest.resource) {
+        const mismatched = Buffer.from(baseBuffer);
+        mismatched[30] ^= 1; // Local name differs; the central directory and all payload CRCs remain intact.
+        expectFail("本地文件头与中央目录文件名不一致", mismatched, "zip");
+        // Keep the original ZIP for payload tests. Manifest-only rejections can
+        // use a tiny placeholder instead of recompressing the entire APK.
+        const tiny = baseEntries.map((entry) => entry.name === MANIFEST_NAME
+            ? entry : { name: entry.name, data: Buffer.from("resource") });
+        for (const [title, mutate] of [
+            ["普通组件冒充资源包", (m) => { m.id = "ocr"; }],
+            ["资源路径与 ID 不符", (m) => { m.resource = "assets/other.bin"; }],
+            ["资源包带 entry", (m) => { m.entry = { class: "examples.Main" }; }],
+            ["资源包带 native", (m) => { m.native = { load: "none" }; }],
+            ["资源包缺少 SHA-256", (m) => { delete m.files; }],
+            ["资源包缺少 resource", (m) => { delete m.resource; m.entry = { class: "examples.Main" }; }],
+            ["资源包清单多声明文件", (m) => { m.files["extra.bin"] = "0".repeat(64); }]
+        ]) {
+            expectFail(title, rebuild(tiny, (entries) => withManifest(entries, mutate)), "manifest-rules");
+        }
+    } else {
+        expectFail("entry.dex 指向包里没有的文件", rebuild(baseEntries, (entries) => {
+            withManifest(entries, (manifest) => { manifest.entry.dex = "dex/nope.dex"; });
+            return entries;
+        }), "dex");
+    }
     expectFail("塞一个条目名 ../evil.txt（zip-slip）", rebuild(baseEntries, (entries) => {
         entries.push({ name: "../evil.txt", data: Buffer.from("zip-slip\n") });
         return entries;
@@ -247,9 +266,6 @@ function main() {
     const archiveName = path.basename(zipFile);
     const dexdumpPath = options.noDexdump ? null : (options.dexdump || findDexdump());
     console.log(TAG + " zip=" + path.relative(ROOT, zipFile) + " bytes=" + buffer.length + " sha256=" + sha256Hex(buffer));
-    if (!options.noDexdump && !dexdumpPath) {
-        console.log(TAG + " WARN 没找到 dexdump ⇒ 入口类检查退化成 dex 字符串池字节扫描（弱验证）");
-    }
 
     const safeNameRule = readManifestSafeNameRule(ROOT);
     console.log(TAG + " 库名规则（读自 " + safeNameRule.file + "）：SAFE_NAME=" + safeNameRule.source
@@ -264,6 +280,9 @@ function main() {
         archiveName,
         safeNamePattern: safeNameRule.pattern
     });
+    if (result.normalized?.dex && !options.noDexdump && !dexdumpPath) {
+        console.log(TAG + " WARN 没找到 dexdump ⇒ 入口类检查退化成 dex 字符串池字节扫描（弱验证）");
+    }
     printResult(result);
 
     let selftestOk = true;

@@ -15,6 +15,12 @@ internal object McpScreenshotOutput {
         val dataUri: Boolean,
     ) {
         val inline get() = image || dataUri
+
+        /** Inline clients can only decode images. Raw pixels are a file-only representation. */
+        fun responseFormat(effective: String, explicitFormat: Boolean, fileFormat: String?): String {
+            if (fileFormat != null && (!inline || (!explicitFormat && fileFormat != "raw"))) return fileFormat
+            return if (effective == "jpeg") "jpg" else effective
+        }
     }
 
     fun select(

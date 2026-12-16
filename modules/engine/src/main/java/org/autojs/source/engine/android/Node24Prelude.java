@@ -53,10 +53,12 @@ public final class Node24Prelude {
             "node24/modules/ocr.js",
             "node24/modules/media.js",
             "node24/modules/images.js",
+            "modules/opencv-api.js",
             "node24/modules/plugins.js",
             "node24/modules/root_automator.js",
             "node24/modules/console.js",
             "modules/common-api.js",
+            "modules/pro-base64.js",
             "modules/common-device.js",
             "modules/common-lang.js",
             "node24/modules/legacy-runtime.js"

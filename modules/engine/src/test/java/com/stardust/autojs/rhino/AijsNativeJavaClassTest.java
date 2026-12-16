@@ -9,6 +9,7 @@ import org.mozilla.javascript.ContextFactory;
 import org.mozilla.javascript.Scriptable;
 import org.mozilla.javascript.ScriptableObject;
 import org.mozilla.javascript.WrapFactory;
+import org.mozilla.javascript.WrappedException;
 
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
@@ -117,6 +118,71 @@ public class AijsNativeJavaClassTest {
                         "java.lang.reflect.Array.set(a, 0, 5);" +
                         "String(java.lang.reflect.Array.get(a, 0))");
         assertEquals("5", result);
+    }
+
+    @Test
+    public void typedArrayAccessorsReceiveUnderlyingPrimitiveArray() {
+        assertEquals("-1234567,0.75", evaluate(
+                "var A = java.lang.reflect.Array;" +
+                "var colors = A.newInstance(java.lang.Integer.TYPE, 2);" +
+                "var stops = A.newInstance(java.lang.Float.TYPE, 2);" +
+                "A.setInt(colors, 1, -1234567); A.setFloat(stops, 0, 0.75);" +
+                "String([A.getInt(colors, 1), A.getFloat(stops, 0)])"));
+    }
+
+    @Test
+    public void arrayCopyUnwrapsBothObjectParameters() {
+        assertEquals("42", evaluate(
+                "var A = java.lang.reflect.Array;" +
+                "var src = A.newInstance(java.lang.Integer.TYPE, 2);" +
+                "var dst = A.newInstance(java.lang.Integer.TYPE, 1);" +
+                "src[1] = 42; java.lang.System.arraycopy(src, 1, dst, 0, 1); String(dst[0])"));
+    }
+
+    public static final class ArrayTarget {
+        public static String pick(Object a, int i) { return a.getClass().getName(); }
+        public static String pick(int[] a, int i) { return "int[]"; }
+        public static String pick(Object[] a, int i) { return "Object[]"; }
+        public static String pick(String[] a, int i) { return "String[]"; }
+        public static void failAfterWrite(Object a, int i) {
+            ((int[]) a)[i]++;
+            throw new IllegalArgumentException("intentional");
+        }
+    }
+
+    @Test
+    public void arrayOverloadsPreferCompatibleTypesAndRejectUnrelatedArrays() {
+        assertEquals("int[],[F,String[],Object[]", evaluate(
+                "var T = Packages." + ArrayTarget.class.getName() + ";" +
+                "function pick(type) { return T.pick(java.lang.reflect.Array.newInstance(type, 1), 0); }" +
+                "String([pick(java.lang.Integer.TYPE), pick(java.lang.Float.TYPE)," +
+                "pick(java.lang.String), pick(java.lang.Integer)])"));
+    }
+
+    @Test
+    public void typedAccessorsKeepInvalidTypeAndIndexErrors() {
+        String setup = "var A = java.lang.reflect.Array; var a = A.newInstance(java.lang.Float.TYPE, 1);";
+        try {
+            evaluate(setup + "A.getInt(a, 0)");
+            fail("float[] cannot be read as int[]");
+        } catch (WrappedException e) {
+            assertTrue(e.getWrappedException() instanceof IllegalArgumentException);
+        }
+        try {
+            evaluate(setup + "A.setFloat(a, 1, 0.5)");
+            fail("array bounds must be enforced");
+        } catch (WrappedException e) {
+            assertTrue(e.getWrappedException() instanceof ArrayIndexOutOfBoundsException);
+        }
+    }
+
+    @Test
+    public void arrayTargetThrowingAfterMutationIsNotRetried() {
+        assertEquals("1", evaluate(
+                "var T = Packages." + ArrayTarget.class.getName() + ";" +
+                "var a = java.lang.reflect.Array.newInstance(java.lang.Integer.TYPE, 1);" +
+                "var failed = false; try { T.failAfterWrite(a, 0); } catch (e) { failed = true; }" +
+                "String(failed && a[0])"));
     }
 
     // ------------------------------------------------------------------

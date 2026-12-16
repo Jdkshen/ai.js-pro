@@ -36,8 +36,10 @@ import androidx.core.graphics.ColorUtils;
 
 import com.jdkshen.aijspro.R;
 import com.jdkshen.aijspro.external.HostScripts;
+import com.jdkshen.aijspro.model.sample.SampleFiles;
 import com.jdkshen.aijspro.theme.AppThemePalette;
 import com.jdkshen.aijspro.theme.AppThemeRepository;
+import com.jdkshen.aijspro.ui.editor.ProCodeEditorActivity;
 import com.jdkshen.aijspro.ui.floating.FloatingRunState;
 import com.jdkshen.aijspro.ui.floating.FloatingUiStyle;
 
@@ -63,20 +65,14 @@ import java.lang.ref.WeakReference;
  * 与音量上键/通知栏停止同一语义；切换脚本/关闭悬浮条时的内部清理不算 UI 入口。
  *
  * <p>Phase1 起运行/停止都交给主进程统一入口 {@link PocRuntime#runScript} /
- * {@link PocRuntime#stopRunningScript}：默认跑在 :script 宿主进程里（崩了不影响主界面），
+ * {@link PocRuntime#stopRunningTaskForNotification}：默认跑在 :script 宿主进程里（崩了不影响主界面），
  * 宿主不可用时回退 :native/主进程；开关关闭时保持 Phase0 的主进程引擎路径。
  */
 final class PocFloatingBar {
 
     private static final String TAG = "GlassFlutterPoc";
     private static final android.os.Handler MAIN = new android.os.Handler(android.os.Looper.getMainLooper());
-    private static final Runnable STATUS_TICK = new Runnable() {
-        @Override public void run() {
-            if (barView == null) return;
-            updateLabel();
-            MAIN.postDelayed(this, 1000L);
-        }
-    };
+    private static final Runnable STATUS_TICK = PocFloatingBar::updateLabel;
     private static final String PREFS = "flutter-glass";
     private static final String KEY_X = "floaty_bar.x";
     private static final String KEY_Y = "floaty_bar.y";
@@ -90,8 +86,6 @@ final class PocFloatingBar {
     private static TextView runView;
     private static Boolean renderedStopAction;
     private static FloatingRunState runState = new FloatingRunState();
-    private static final String EDITOR_ACTIVITY =
-            "com.jdkshen.aijspro.ui.editor.ProCodeEditorActivity";
 
     private static WindowManager windowManager;
     private static LinearLayout barView, actionRow, titleView;
@@ -103,6 +97,7 @@ final class PocFloatingBar {
     private static Rect safeBounds;
     private static Context appContext;
     private static File scriptFile;
+    private static String ownedToken;
     private static ScriptExecution execution;
 
     private static float touchDownX;
@@ -281,8 +276,6 @@ final class PocFloatingBar {
             applyTheme();
             resizeWindow();
             windowManager.addView(panel, params);
-            MAIN.removeCallbacks(STATUS_TICK);
-            MAIN.postDelayed(STATUS_TICK, 1000L);
         } catch (RuntimeException error) {
             clearViews();
             throw new IOException("无法打开脚本控制条，请检查悬浮窗权限", error);
@@ -479,13 +472,14 @@ final class PocFloatingBar {
         }
         // A new run starts a new stop cycle; the previous stop's debounce must not block it.
         sLastStopAllAt = 0L;
+        ownedToken = null;
+        execution = null;
         // auto 脚本在 AUTO 门控关闭时仍留主进程；门控打开（P1 验收后）即和普通脚本一样走 :script。
         boolean autoStaysInMainProcess = PocRuntime.isAutoModeScript(scriptFile)
                 && !PocRuntime.isAutoInScriptEnabled();
         if (PocScriptHost.isEnabled() && !autoStaysInMainProcess) {
             try {
-                PocRuntime.runScript(appContext, scriptFile.getPath());
-                updateLabel();
+                ownedToken = PocRuntime.runScript(appContext, scriptFile.getPath());
             } catch (Throwable error) {
                 runState.startFailed();
                 Log.w(TAG, "悬浮运行启动失败", error);
@@ -531,16 +525,13 @@ final class PocFloatingBar {
         updateLabel();
     }
 
-    /**
-     * 内部清理「控制条当前脚本」：换脚本/关闭悬浮条时用，不是用户可见的停止入口
-     * （UI 上已移除 ■ 停止当前，只保留 ⏹ 停止全部）。
-     *
-     * <p>宿主进程里按路径停（:script 优先，:native 兜底），旧主进程执行对象兼容。
-     */
+    /** 换脚本和关闭时只停止本条启动的实例。同一路径还可能由编辑器、MCP 或定时任务运行。 */
     private static void stopCurrentScript() {
-        if (scriptFile != null) {
+        String token = ownedToken;
+        ownedToken = null;
+        if (token != null) {
             try {
-                PocRuntime.stopRunningScript(scriptFile.getPath());
+                PocRuntime.stopRunningTaskForNotification(token);
             } catch (Throwable error) {
                 Log.w(TAG, "停止宿主进程脚本失败", error);
             }
@@ -549,7 +540,7 @@ final class PocFloatingBar {
         execution = null;
         if (current != null) {
             try {
-                if (current.getEngine() != null) {
+                if (!ScriptEngineService.getInstance().stopExecution(current) && current.getEngine() != null) {
                     current.getEngine().forceStop();
                 }
             } catch (Throwable error) {
@@ -572,6 +563,7 @@ final class PocFloatingBar {
         // task-165：统一停止入口（宿主进程 + 主进程 + Node UI overlay + 前台通知）。
         try {
             PocRuntime.stopAllScripts(appContext);
+            ownedToken = null;
             execution = null;
             updateLabel();
         } catch (RuntimeException error) {
@@ -611,11 +603,19 @@ final class PocFloatingBar {
             return;
         }
         try {
-            appContext.startActivity(new Intent().setClassName(appContext, EDITOR_ACTIVITY)
-                    .putExtra("path", scriptFile.getPath())
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            if (!scriptFile.isFile()) {
+                updateLabel("脚本不存在，请重新选择");
+                return;
+            }
+            File samples = SampleFiles.sampleRoot(appContext).getCanonicalFile();
+            String asset = PocIntegration.bundledSampleAssetPath(appContext, samples, scriptFile);
+            Intent intent = asset == null
+                    ? ProCodeEditorActivity.intent(appContext, scriptFile)
+                    : ProCodeEditorActivity.sampleIntent(appContext, scriptFile, asset);
+            appContext.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         } catch (Throwable error) {
             Log.w(TAG, "打开编辑器失败", error);
+            updateLabel("打开编辑器失败，请重试");
         }
     }
 
@@ -681,6 +681,8 @@ final class PocFloatingBar {
         JSONArray tasks = HostScripts.runningNotificationTasks();
         boolean running = tasks.length() > 0;
         runState.update(running, now);
+        MAIN.removeCallbacks(STATUS_TICK);
+        MAIN.postDelayed(STATUS_TICK, runState.nextRefreshDelay(now));
         AppThemePalette colors = FloatingUiStyle.palette(labelView.getContext());
         boolean stop = runState.stopAction();
         if (renderedStopAction == null || renderedStopAction != stop) {

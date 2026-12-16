@@ -77,6 +77,15 @@ body { display:flex; flex-direction:column; }
     font:inherit;
 }
 #editor-search input::placeholder { color:var(--search-muted); }
+#editor.ace_dark, :root[data-editor-theme="dark"] #editor-search {
+    --editor-selection:#205397;
+    --editor-caret:#98ceff;
+}
+:root[data-editor-theme="dark"] #editor-search input { caret-color:var(--editor-caret); }
+:root[data-editor-theme="dark"] #editor-search input::selection {
+    color:#fff;
+    background:var(--editor-selection);
+}
 #search-query::-webkit-search-cancel-button { display:none; }
 #editor-search button {
     appearance:none;
@@ -137,8 +146,24 @@ body { display:flex; flex-direction:column; }
 #signature { position:absolute; bottom:0; left:45px; right:8px; padding:5px 8px;
     display:none; color:#eee; background:#29323d; border-radius:4px; font:12px monospace;
     pointer-events:none; white-space:pre-wrap; max-height:64px; overflow:hidden; }
-.ace_dark .ace_marker-layer .ace_active-line { background:rgba(150,220,120,.2); }
 .ace_gutter-active-line { background:rgba(150,220,120,.2) !important; }
+/* Ace paints ranges behind the syntax layer. Keep the line neutral and reserve
+   the solid fill for the exact selection, including while the search field has focus. */
+#editor.ace_dark .ace_marker-layer .ace_active-line { background:#272c35; }
+#editor.ace_dark .ace_gutter-active-line { background:#333e50 !important; }
+#editor.ace_dark .ace_cursor { color:var(--editor-caret); }
+#editor.ace_dark .ace_marker-layer .ace_selected-word {
+    background:transparent;
+    border:1px solid #6285ab;
+}
+#editor.ace_dark .ace_marker-layer .ace_selection { background:var(--editor-selection); }
+/* Ace uses br15 for a single range, br1/br12 for the ends of a multiline
+   selection. Inset edges don't change columns or draw seams between lines. */
+#editor.ace_dark .ace_selection.ace_start { box-shadow:inset 1px 0 var(--editor-caret); }
+#editor.ace_dark .ace_selection.ace_br12 { box-shadow:inset -1px 0 var(--editor-caret); }
+#editor.ace_dark .ace_selection.ace_br15 {
+    box-shadow:inset 1px 0 var(--editor-caret), inset -1px 0 var(--editor-caret);
+}
 .ace_marker-layer .debug-marker { background:rgba(239,181,80,.35); position:absolute; }
 .ace_gutter-cell.ace_breakpoint { background:rgba(239,80,80,.35); }
 .ace_fold-widget,.ace_dark .ace_fold-widget:hover { background:none !important; border:0 !important;

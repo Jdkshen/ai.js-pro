@@ -1,9 +1,12 @@
 package com.stardust.autojs.engine.node24;
 
 import android.app.Activity;
+import android.graphics.Bitmap;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.View;
 import android.widget.ImageView;
 
 import com.bumptech.glide.Glide;
@@ -13,6 +16,7 @@ import com.bumptech.glide.load.engine.DiskCacheStrategy;
 import com.bumptech.glide.load.engine.GlideException;
 import com.bumptech.glide.load.resource.bitmap.DownsampleStrategy;
 import com.bumptech.glide.request.RequestListener;
+import com.bumptech.glide.request.FutureTarget;
 import com.bumptech.glide.request.Request;
 import com.bumptech.glide.request.RequestOptions;
 import com.bumptech.glide.request.target.CustomViewTarget;
@@ -28,8 +32,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -42,7 +49,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * 资源释放由 Glide 的 Target/RequestManager 负责。
  *
  * <p>线程模型与 {@code NodeUiLocalSession.ImageLoader} 保持一致：调用方在 Java IO
- * 线程同步等待结果，Glide 的 with/into/clear 全部切到主线程。主线程调用会立即抛错，
+ * 线程同步等待结果，控件更新在主线程执行。主线程调用会立即抛错，
  * 绝不在主线程上等待主线程。
  *
  * <p>每个 View 同时只有一个当前请求。新请求、显式 cancel、会话 close 都会让旧请求的
@@ -51,7 +58,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * <ul>
  *   <li>true：图片已在主线程写入 ImageView。</li>
  *   <li>false：被新请求替换、取消、关闭、owner 失效、等待超时或等待被中断。</li>
- *   <li>异常：URL 非法/协议不是 http(s)、加载失败、会话已关闭等。</li>
+ *   <li>异常：图片地址非法、加载失败、会话已关闭等。</li>
  * </ul>
  *
  * <p>loader 是会话级对象；{@link #close()} 后不可再用，下一次 Node UI 会话应创建新实例。
@@ -81,6 +88,8 @@ public final class NodeUiImageLoader implements AutoCloseable {
             new ConcurrentHashMap<NodeUiImageRequestState.Ticket, Pending>();
     private final ConcurrentHashMap<NodeUiImageRequestState.Ticket, RequestHandle> handles =
             new ConcurrentHashMap<NodeUiImageRequestState.Ticket, RequestHandle>();
+    private final ConcurrentHashMap<NodeUiImageRequestState.Ticket, FutureTarget<Bitmap>> decodes =
+            new ConcurrentHashMap<>();
 
     /**
      * 每个 ImageView 最近一次成功应用的请求。value 用弱引用，避免 loader 反过来强引用
@@ -97,11 +106,11 @@ public final class NodeUiImageLoader implements AutoCloseable {
     }
 
     /**
-     * 在 Java IO 线程加载 http(s) 图片并等待主线程写入 ImageView。
+     * 在 Java IO 线程加载远程或本地图片并等待主线程写入 ImageView。
      *
      * @return true 表示已经写入；false 表示被替换/取消/关闭/owner 失效/超时/中断
      * @throws MalformedURLException    URL 无法解析
-     * @throws IllegalArgumentException 协议不是 http/https
+     * @throws IllegalArgumentException 不支持的图片来源
      * @throws IOException              Glide 加载或请求启动失败
      * @throws IllegalStateException    loader 已关闭、Node UI 已关闭、或从主线程调用
      */
@@ -134,18 +143,13 @@ public final class NodeUiImageLoader implements AutoCloseable {
             cancelInternal(begin.superseded());
         }
 
-        final URL url;
+        final String requestUrl;
         try {
-            url = new URL(address);
-        } catch (MalformedURLException error) {
+            requestUrl = source(address);
+        } catch (MalformedURLException | IllegalArgumentException error) {
             discard(ticket, result);
             throw error;
         }
-        if (!"http".equals(url.getProtocol()) && !"https".equals(url.getProtocol())) {
-            discard(ticket, result);
-            throw new IllegalArgumentException("图片 URL 需要 http 或 https");
-        }
-        final String requestUrl = url.toString();
 
         boolean posted;
         try {
@@ -196,12 +200,108 @@ public final class NodeUiImageLoader implements AutoCloseable {
         }
     }
 
+    static String source(String address) throws MalformedURLException {
+        if (address == null || address.trim().isEmpty()) throw new IllegalArgumentException("图片地址不能为空");
+        if (address.startsWith("/") || address.startsWith("file://") || address.startsWith("content://")
+                || address.startsWith("android.resource://") || address.startsWith("data:image/")) return address;
+        URL url = new URL(address);
+        if (!("https".equals(url.getProtocol()) || "http".equals(url.getProtocol())) || url.getHost().isEmpty())
+            throw new IllegalArgumentException("不支持的图片地址");
+        return url.toString();
+    }
+
+    private Activity activeActivity() {
+        Activity activity = owner.getActivity();
+        if (state.isClosed() || !isOwnerCurrent(activity)) throw new IllegalStateException("Node UI 已关闭");
+        return activity;
+    }
+
+    public void clearMemoryCache() {
+        Activity activity = activeActivity();
+        NodeUiLocalSession.runOnMainAndWait(() -> {
+            if (!isOwnerCurrent(activity) || state.isClosed()) throw new IllegalStateException("Node UI 已关闭");
+            Glide.get(activity).clearMemory();
+        }, AWAIT_TIMEOUT_MS, "imageLoader.clearMemoryCache");
+    }
+
+    public void clearDiskCache() {
+        Glide.get(activeActivity()).clearDiskCache();
+    }
+
+    public Bitmap loadImageBitmap(View view, String address) throws Exception {
+        Bitmap bitmap = decode(view, address, false);
+        if (bitmap == null) throw new CancellationException("图片请求已取消");
+        return bitmap;
+    }
+
+    public Drawable loadImageDrawable(View view, String address) throws Exception {
+        return new BitmapDrawable(view.getResources(), loadImageBitmap(view, address));
+    }
+
+    public boolean loadImageIntoBackground(View view, String address) throws Exception {
+        return decode(view, address, true) != null;
+    }
+
+    // FutureTarget does not take over the foreground request tag on an ImageView.
+    // The script can retain or recycle its result; never expose a Glide-owned bitmap.
+    private Bitmap decode(View view, String address, boolean background) throws Exception {
+        if (Looper.myLooper() == Looper.getMainLooper()) throw new IllegalStateException("图片解码需要 IO 线程");
+        if (view == null) throw new IllegalArgumentException("需要 Android View");
+        Activity activity = activeActivity();
+        RequestManager manager = Glide.with(activity.getApplicationContext());
+        NodeUiImageRequestState.Begin begin = state.begin(view);
+        NodeUiImageRequestState.Ticket ticket = begin.ticket();
+        if (begin.superseded() != null) cancelInternal(begin.superseded());
+        FutureTarget<Bitmap> target = null;
+        try {
+            int[] dims = {Target.SIZE_ORIGINAL, Target.SIZE_ORIGINAL};
+            if (background) {
+                NodeUiLocalSession.runOnMainAndWait(() -> {
+                    if (view.getWidth() > 0 && view.getHeight() > 0) {
+                        dims[0] = view.getWidth();
+                        dims[1] = view.getHeight();
+                    }
+                }, AWAIT_TIMEOUT_MS, "imageLoader.measure");
+            }
+            if (!state.isCurrent(ticket)) return null;
+            target = manager.asBitmap().load(source(address))
+                    .apply(new RequestOptions().timeout(NETWORK_TIMEOUT_MS).disallowHardwareConfig())
+                    .submit(dims[0], dims[1]);
+            decodes.put(ticket, target);
+            if (!state.isCurrent(ticket)) return null;
+            Bitmap resource = target.get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            if (!state.isCurrent(ticket) || !isOwnerCurrent(activity)) return null;
+            Bitmap copy = resource.copy(Bitmap.Config.ARGB_8888, true);
+            if (copy == null) throw new IOException("图片复制失败");
+            if (!background) return state.applyIfCurrent(ticket, () -> isOwnerCurrent(activity)) ? copy : null;
+            AtomicBoolean applied = new AtomicBoolean();
+            NodeUiLocalSession.runOnMainAndWait(() -> applied.set(state.applyIfCurrent(ticket, () -> {
+                if (!isOwnerCurrent(activity)) return false;
+                view.setBackground(new BitmapDrawable(view.getResources(), copy));
+                return true;
+            })), AWAIT_TIMEOUT_MS, "imageLoader.loadImageIntoBackground");
+            return applied.get() ? copy : null;
+        } catch (CancellationException cancelled) {
+            return null;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return null;
+        } catch (ExecutionException | TimeoutException failure) {
+            if (!state.failIfCurrent(ticket)) return null;
+            throw new IOException("图片加载失败", failure);
+        } finally {
+            state.cancel(ticket);
+            decodes.remove(ticket);
+            if (target != null) manager.clear(target);
+        }
+    }
+
     /**
      * 取消某 View 当前仍在等待的请求。已经成功写入的图片不会被清掉。
      *
      * @return 是否确实取消了一个未完成请求
      */
-    public boolean cancel(ImageView view) {
+    public boolean cancel(View view) {
         if (view == null) {
             return false;
         }
@@ -221,14 +321,7 @@ public final class NodeUiImageLoader implements AutoCloseable {
     public void close() {
         List<NodeUiImageRequestState.Ticket> tickets = state.close();
         for (NodeUiImageRequestState.Ticket ticket : tickets) {
-            Pending result = pending.remove(ticket);
-            if (result != null) {
-                result.finish(false);
-            }
-            RequestHandle handle = handles.remove(ticket);
-            if (handle != null) {
-                clearHandle(handle);
-            }
+            cancelInternal(ticket);
         }
         // Completed targets still own displayed resources. Release them as well,
         // after any onResourceReady currently running on main has finished.
@@ -355,6 +448,8 @@ public final class NodeUiImageLoader implements AutoCloseable {
 
     private void cancelInternal(NodeUiImageRequestState.Ticket ticket) {
         state.cancel(ticket);
+        FutureTarget<Bitmap> decode = decodes.remove(ticket);
+        if (decode != null) decode.cancel(true);
         Pending result = pending.remove(ticket);
         if (result != null) {
             result.finish(false);

@@ -9,8 +9,34 @@ module.exports = function (runtime, global) {
      * 直接返回 Java List 的话，`list.forEach(pkg => ...)` 会走 Java 的 forEach(Consumer)，
      * 而 Rhino 1.7.7 无法把箭头函数转成 Java 接口 —— 所以这里转成真正的 JS 数组。
      */
-    app.getInstalledPackages = function () {
-        var list = runtime.app.getInstalledPackageList();
+    function installedFlags(options) {
+        if (options == null) return 128; // GET_META_DATA
+        if (typeof options === 'number' && (options | 0) === options) return options;
+        if (typeof options !== 'object' || Array.isArray(options)) throw new TypeError('应用查询选项必须是对象');
+        var flags = options.get == null ? 128 : 0;
+        ['get', 'match'].forEach(function (key) {
+            var names = options[key];
+            if (names == null) return;
+            if (!Array.isArray(names)) names = [names];
+            names.forEach(function (flag) {
+                if (typeof flag === 'number' && (flag | 0) === flag) { flags |= flag; return; }
+                var prefix = key.toUpperCase() + '_', name = String(flag).toUpperCase();
+                if (name.indexOf(prefix) !== 0) name = prefix + name;
+                var value;
+                try { value = android.content.pm.PackageManager[name]; } catch (ignored) {}
+                if (typeof value !== 'number') throw new Error('不支持的应用查询标志 ' + name);
+                flags |= value;
+            });
+        });
+        return flags;
+    }
+    app.getInstalledPackages = function (options) {
+        return asArray(runtime.app.getInstalledPackageList(installedFlags(options)));
+    };
+    app.getInstalledApps = function (options) {
+        return asArray(runtime.app.getInstalledApplicationList(installedFlags(options)));
+    };
+    function asArray(list) {
         var result = [];
         for (var i = 0; i < list.size(); i++) {
             result.push(list.get(i));
@@ -32,8 +58,7 @@ module.exports = function (runtime, global) {
             exportFlag: meta.exportFlag, active: true
         };
         handle.unregister = function () {
-            handle.active = app.unregisterBroadcastReceiver(handle.id);
-            return handle.active;
+            return app.unregisterBroadcastReceiver(handle);
         };
         handle.toString = function () { return handle.id; };
         return handle;
@@ -52,7 +77,9 @@ module.exports = function (runtime, global) {
     app.unregisterBroadcastReceiver = function (idOrHandle) {
         var id = idOrHandle && typeof idOrHandle === 'object' && idOrHandle.id != null ? idOrHandle.id : idOrHandle;
         if (id == null || String(id).trim() === '') return false;
-        return !!BroadcastReceivers.unregister(String(id).trim());
+        var removed = !!BroadcastReceivers.unregister(String(id).trim());
+        if (removed && idOrHandle && typeof idOrHandle === 'object') idOrHandle.active = false;
+        return removed;
     };
     app.unregisterAllBroadcastReceivers = function () {
         return Number(BroadcastReceivers.unregisterAll());

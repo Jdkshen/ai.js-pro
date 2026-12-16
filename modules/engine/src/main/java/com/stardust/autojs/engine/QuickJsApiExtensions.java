@@ -1,6 +1,8 @@
 package com.stardust.autojs.engine;
 
 import com.stardust.autojs.core.plugin.Plugin;
+import com.stardust.autojs.core.content.BroadcastReceiverRegistry;
+import com.stardust.autojs.core.content.ScriptBroadcastReceivers;
 import com.stardust.autojs.runtime.ScriptRuntime;
 import com.stardust.autojs.runtime.api.Images;
 import com.stardust.autojs.runtime.api.TouchSession;
@@ -16,7 +18,10 @@ public final class QuickJsApiExtensions {
         int id = runtime.engines.myEngine().getId();
         QuickJsApiExtensions api = new QuickJsApiExtensions(runtime, host);
         ACTIVE.put(id, api);
-        runtime.addCleanable(() -> ACTIVE.remove(id, api));
+        runtime.addCleanable(() -> {
+            ACTIVE.remove(id, api);
+            api.closeBroadcasts();
+        });
     }
     public static QuickJsApiExtensions forEngine(int id) {
         QuickJsApiExtensions api = ACTIVE.get(id);
@@ -24,6 +29,149 @@ public final class QuickJsApiExtensions {
         return api;
     }
     public Images getImages() { return (Images) runtime.getImages(); }
+    public ScriptRuntime getRuntime() { return runtime; }
+    // AutoJs.createRuntime() gives each script a separate AccessibilityBridge. Only a
+    // snapshot of accepted IDs may cross threads. A UI-thread search must never call JS.
+    public void selectWindows(String json) throws org.json.JSONException {
+        if (json == null) {
+            runtime.accessibilityBridge.setWindowFilter(null);
+            return;
+        }
+        if (com.stardust.autojs.runtime.api.remote.RemoteAutomationBridge.isActive()) {
+            throw new UnsupportedOperationException("远程无障碍后端不支持自定义窗口过滤");
+        }
+        org.json.JSONArray ids = new org.json.JSONArray(json);
+        java.util.HashSet<Integer> selected = new java.util.HashSet<>();
+        for (int i = 0; i < ids.length(); i++) selected.add(ids.getInt(i));
+        runtime.accessibilityBridge.setWindowFilter(window -> selected.contains(window.getId()));
+    }
+    private final java.util.Set<String> broadcasts = new java.util.HashSet<>();
+    private boolean broadcastsClosed;
+
+    public synchronized String registerBroadcast(String[] actions, String[] categories, String[] schemes,
+            String permission, boolean exported, long callback, long token) {
+        if (broadcastsClosed) throw new IllegalStateException("脚本引擎已经结束");
+        BroadcastReceiverRegistry.Handle handle = ScriptBroadcastReceivers.registerNative(
+                runtime.uiHandler.getContext().getApplicationContext(), actions, categories, schemes,
+                permission, exported, new BroadcastReceiverRegistry.Listener() {
+                    @Override public void onIntent(Object intent) {
+                        host.postBroadcastIntent(callback, token, intent);
+                    }
+                    @Override public void onError(Throwable error) {
+                        host.postJsCallback(callback, new org.json.JSONArray().put(token)
+                                .put(org.json.JSONObject.NULL).put(error.toString()).toString());
+                    }
+                });
+        broadcasts.add(handle.id);
+        return ScriptBroadcastReceivers.handleJson(handle);
+    }
+
+    public synchronized boolean unregisterBroadcast(String id) {
+        return broadcasts.remove(id) && ScriptBroadcastReceivers.unregister(id);
+    }
+
+    private synchronized void closeBroadcasts() {
+        broadcastsClosed = true;
+        for (String id : broadcasts) ScriptBroadcastReceivers.unregister(id);
+        broadcasts.clear();
+    }
+    private static boolean delegateInstalled;
+    private volatile long accessibilityCallback;
+
+    // One process-wide delegate, like Events, but separate from Rhino. Iterate active
+    // engines instead of retaining a script listener in AccessibilityService forever.
+    public void observeAccessibility(long token) {
+        if (token == 0) { accessibilityCallback = 0; return; }
+        if (com.stardust.view.accessibility.AccessibilityService.Companion.getInstance() == null) {
+            throw new IllegalStateException("当前进程没有连接无障碍服务");
+        }
+        accessibilityCallback = token;
+        ensureAccessibilityDelegate();
+    }
+
+    private static void ensureAccessibilityDelegate() {
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            if (delegateInstalled) return;
+            com.stardust.view.accessibility.AccessibilityService.Companion.addDelegate(9301,
+                    new com.stardust.view.accessibility.AccessibilityDelegate() {
+                        @Override public java.util.Set<Integer> getEventTypes() { return null; }
+                        @Override public boolean onAccessibilityEvent(
+                                android.accessibilityservice.AccessibilityService service,
+                                android.view.accessibility.AccessibilityEvent event) {
+                            if (event == null) return false;
+                            String args = null;
+                            for (QuickJsApiExtensions api : ACTIVE.values()) {
+                                long callback = api.accessibilityCallback;
+                                if (callback == 0) continue;
+                                try {
+                                    if (args == null) args = "[" + com.stardust.view.accessibility
+                                            .AccessibilityEventSnapshot.wrapperOf(event).toJson() + "]";
+                                    api.host.postJsCallback(callback, args);
+                                } catch (RuntimeException error) {
+                                    android.util.Log.w("QuickJsApiExtensions", "事件派发失败", error);
+                                }
+                            }
+                            return false;
+                        }
+                    });
+            delegateInstalled = true;
+        });
+    }
+    public long getTouchEventTimeout() { return host.eventsGetTouchTimeout(); }
+    public okhttp3.OkHttpClient httpClient() { return host.quickHttpClient(); }
+
+    public okhttp3.RequestBody fileBody(String path, String mime) {
+        java.io.File file = new java.io.File(path);
+        if (!file.isFile()) throw new IllegalArgumentException("上传文件不存在: " + path);
+        if (mime == null || mime.isEmpty()) mime = java.net.URLConnection.guessContentTypeFromName(path);
+        return okhttp3.RequestBody.create(okhttp3.MediaType.parse(
+                mime == null ? "application/octet-stream" : mime), file);
+    }
+    public String stageUiRoot(android.view.View view) { return host.stageUiRoot(view); }
+    public void discardUiRoot(String token) { host.discardUiRoot(token); }
+
+    public com.stardust.autojs.core.ui.inflater.ProjectResources projectResources() {
+        runtime.ui.get(com.stardust.autojs.runtime.api.UI.PROP_ANDROID_RESOURCES, runtime.ui);
+        com.stardust.autojs.core.ui.inflater.ProjectResources resources =
+                runtime.ui.getResourceParser().getProjectResources();
+        if (resources == null) {
+            throw new IllegalStateException("请在启用 androidResources 的工程中运行");
+        }
+        return resources;
+    }
+
+    // Existing Java APIs take Scriptable options. Convert data only, without running Rhino code.
+    public org.mozilla.javascript.NativeObject options(String json) throws org.json.JSONException {
+        org.json.JSONObject values = new org.json.JSONObject(json);
+        org.mozilla.javascript.NativeObject result = new org.mozilla.javascript.NativeObject();
+        java.util.Iterator<String> keys = values.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            Object value = values.get(key);
+            if (value != org.json.JSONObject.NULL) result.put(key, result, value);
+        }
+        return result;
+    }
+
+    public com.stardust.autojs.core.image.ImageWrapper copyImage(org.opencv.core.Mat source) {
+        com.stardust.autojs.core.opencv.Mat copy = new com.stardust.autojs.core.opencv.Mat();
+        try {
+            source.copyTo(copy);
+            return com.stardust.autojs.core.image.ImageWrapper.ofMat(copy);
+        } catch (RuntimeException | Error e) {
+            copy.release();
+            throw e;
+        }
+    }
+    public int bindStudioValue(android.view.View view, String type, long callback) {
+        return host.bindStudioValue(view, type, callback);
+    }
+    public int muteStudioValue(int token, boolean muted) {
+        return host.studioEvents.mute(token, muted);
+    }
+    public void unbindStudioValue(int token) {
+        host.studioEvents.unbind(token);
+    }
     public TouchSession createTouch(boolean adb) { return new TouchSession(runtime, adb); }
 
     /**

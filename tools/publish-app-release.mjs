@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // 用法：node tools/publish-app-release.mjs --tag dev-1694 --apk <apk> --notes-file <md>
 // 加 --prepare-only 只生成两套清单、校验文件和下载说明。
+// --from-lan 从当前工作区的更新源选已验收包，只复用 APK 和版本号，不公开本地历史和说明。
+// 正式发布默认核对本地 HEAD 与 GitHub main。发布已推送的历史版本时用 --target <commit>。
 import { createReadStream, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -55,8 +57,29 @@ async function releaseFile(path) {
   return { path, name, size, digest: digest.digest('hex') };
 }
 
+function localRelease(options) {
+  if (options.apk || options.manifest || options.assets) {
+    throw new Error('--from-lan 不能与 --apk、--manifest 或 --assets 混用');
+  }
+  const dir = join('.artifacts', 'updates');
+  const feed = JSON.parse(readFileSync(join(dir, 'update.json'), 'utf8').replace(/^\uFEFF/, ''));
+  const name = 'AI-js-Pro-Flutter-' + options.tag + '.apk';
+  if (!/^dev-\d+$/.test(options.tag) || feed.versionName !== options.tag ||
+      feed.versionCode !== Number(options.tag.slice(4)) || feed.apkUrl !== './' + name) {
+    throw new Error('局域网更新包与指定标签不一致');
+  }
+  const asset = feed.assets?.find(item => item.name === name);
+  if (!asset || asset.url !== feed.apkUrl || asset.sha256 !== feed.apkSha256 || asset.size !== feed.apkSize) {
+    throw new Error('局域网 APK 清单信息不一致');
+  }
+  return { path: join(dir, name), sha256: asset.sha256, size: asset.size,
+    versionCode: feed.versionCode, versionName: feed.versionName };
+}
+
 async function prepare(options) {
-  const { tag, apk = [] } = options;
+  const { tag } = options;
+  const local = options['from-lan'] ? localRelease(options) : null;
+  const apk = local ? [local.path] : options.apk ?? [];
   if (!tag || apk.length === 0 || !/^[A-Za-z0-9][A-Za-z0-9._+-]*$/.test(tag)) {
     throw new Error('需要有效的 --tag 和至少一个 --apk');
   }
@@ -67,7 +90,7 @@ async function prepare(options) {
   const notes = options['notes-file']
     ? readFileSync(options['notes-file'], 'utf8').replace(/^\uFEFF/, '')
     : seed.releaseNotes ?? '';
-  const { versionCode, versionName } = releaseVersion(options, seed);
+  const { versionCode, versionName } = releaseVersion(options, local ?? seed);
 
   const allPaths = [...apk, ...extra.filter(path => !metadataNames.has(basename(path)))];
   const inputNames = allPaths.map(path => basename(path));
@@ -78,6 +101,9 @@ async function prepare(options) {
   }
 
   const files = await Promise.all(allPaths.map(releaseFile));
+  if (local && (local.sha256 !== 'sha256:' + files[0].digest || local.size !== files[0].size)) {
+    throw new Error('局域网 APK 的大小或 SHA-256 与已发布清单不一致');
+  }
   const assets = files.slice(0, apk.length).map(file => ({
     name: file.name,
     url: DOWNLOAD + encodeURIComponent(tag) + '/' + encodeURIComponent(file.name),
@@ -139,7 +165,7 @@ function verifyAsset(asset, file) {
 }
 
 async function publish(options, prepared) {
-  const { tag, target = 'main', name = 'AI.js Pro ' + tag } = options;
+  const { tag, name = 'AI.js Pro ' + tag } = options;
   const headers = {
     Authorization: 'Bearer ' + token(),
     Accept: 'application/vnd.github+json',
@@ -156,12 +182,46 @@ async function publish(options, prepared) {
   function json(method, data) {
     return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) };
   }
+  async function commit(ref) {
+    const data = await request(API + '/commits/' + encodeURIComponent(ref) + '?per_page=1');
+    if (!/^[0-9a-f]{40}$/.test(data.sha)) throw new Error('GitHub 未返回有效提交：' + ref);
+    return data.sha;
+  }
+  const ref = options.target ?? 'main';
+  const explicitSha = /^[0-9a-f]{7,40}$/i.test(ref);
+  const expected = explicitSha ? ref.toLowerCase() : execFileSync(
+    'git', ['rev-parse', '--verify', 'HEAD^{commit}'],
+    { cwd: new URL('../', import.meta.url), encoding: 'utf8' },
+  ).trim();
+  const target = await commit(ref);
+  if (!target.startsWith(expected)) {
+    throw new Error(`GitHub ${ref} 指向 ${target}，与预期提交 ${expected} 不一致。请核对源码和推送状态`);
+  }
+  console.log(`发布源码 https://github.com/${REPO}/commit/${target}`);
+
+  // GitHub ignores target_commitish when a tag already exists. Check before uploading
+  // and again before publishing a draft, including retries after an interrupted upload.
+  async function verifyTarget(release) {
+    if (release && release.tag_name !== tag) throw new Error('发布标签已变更：' + release.tag_name);
+    const tagRef = await request(API + '/git/ref/tags/' + encodeURIComponent(tag), {}, true);
+    if (tagRef) {
+      const sha = tagRef.object.type === 'tag' ? await commit('tags/' + tag) : tagRef.object.sha;
+      if (sha !== target) throw new Error(`已有标签 ${tag} 指向 ${sha}，与发布提交 ${target} 不一致`);
+    } else if (release) {
+      if (!release.draft || !release.target_commitish) throw new Error('无法核对已有发布的源码：' + tag);
+      const draftRef = release.target_commitish;
+      if (draftRef !== target && await commit(draftRef) !== target) {
+        throw new Error('已有草稿的源码提交不一致：' + draftRef);
+      }
+    }
+  }
   const releaseByTag = API + '/releases/tags/' + encodeURIComponent(tag);
   let release = await request(releaseByTag, {}, true);
   if (!release) {
     const recent = await request(API + '/releases?per_page=100');
     release = recent.find(item => item.tag_name === tag);
   }
+  await verifyTarget(release);
   if (!release) {
     release = await request(API + '/releases', json('POST', {
       tag_name: tag, target_commitish: target, name, body: prepared.body,
@@ -192,9 +252,10 @@ async function publish(options, prepared) {
   const releaseUrl = API + '/releases/' + release.id;
   release = await request(releaseUrl);
   for (const file of prepared.files) verifyAsset(release.assets.find(asset => asset.name === file.name), file);
+  await verifyTarget(release);
   if (release.draft) {
     release = await request(releaseUrl, json('PATCH', {
-      draft: false, prerelease: false, make_latest: 'true', body: prepared.body,
+      target_commitish: target, draft: false, prerelease: false, make_latest: 'true', body: prepared.body,
     }));
   }
   console.log(release.html_url);
@@ -212,6 +273,7 @@ async function main() {
     'version-name': { type: 'string' },
     'notes-file': { type: 'string' },
     'out-dir': { type: 'string' },
+    'from-lan': { type: 'boolean' },
     'prepare-only': { type: 'boolean' },
   } });
   const prepared = await prepare(values);

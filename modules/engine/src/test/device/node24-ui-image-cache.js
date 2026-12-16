@@ -11,14 +11,14 @@ function png(r,g,b){
  return Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),chunk('IHDR',ihdr),chunk('IDAT',zlib.deflateSync(pixels)),chunk('IEND',Buffer.alloc(0))]);
 }
 const red=png(255,0,0),green=png(0,255,0);
-function pixel(view){return ui.runOnUiThread(()=>{
- const drawable=view.getDrawable(),bitmap=android.graphics.Bitmap.createBitmap(1,1,android.graphics.Bitmap.Config.ARGB_8888);
+function pixel(view,background=false){return ui.runOnUiThread(()=>{
+ const drawable=background?view.getBackground():view.getDrawable(),bitmap=android.graphics.Bitmap.createBitmap(1,1,android.graphics.Bitmap.Config.ARGB_8888);
  const canvas=new android.graphics.Canvas(bitmap),bounds=new android.graphics.Rect(drawable.getBounds());
  drawable.setBounds(0,0,1,1);drawable.draw(canvas);drawable.setBounds(bounds);
  const color=bitmap.getPixel(0,0);bitmap.recycle();return color;
 });}
 class Images extends ui.Activity {
- get layoutXml(){return '<column><img id="a" w="64" h="64"/><img id="b" w="64" h="64"/></column>';}
+ get layoutXml(){return '<column><img id="a" w="64" h="64"/><img id="b" w="64" h="64"/><text id="label" w="64" h="64" text="bg"/></column>';}
  onContentViewSet(root){setTimeout(()=>run(root).catch(fail),0);}
 }
 function fail(error){console.error('IMAGE_CACHE_FAILED',String(error.stack||error));process.exitCode=1;if(server)server.close();ui.close();}
@@ -44,6 +44,33 @@ async function run(root){
  let failed=false;try{await ui.imageLoader.loadImageInto(b,base+'/fail');}catch(error){failed=String(error).includes('图片');}
  check('load error rejects',failed);
  check('recover after image failure',await ui.imageLoader.loadImageInto(b,base+'/cached'));
+ const loader=ui.imageLoader,label=root.binding.label;
+ const decoded=await loader.loadImageBitmap(label,base+'/bitmap');
+ check('bitmap object and pixel',decoded.getWidth()===128&&decoded.getPixel(0,0)===-16711936);
+ decoded.recycle();
+ const drawable=await loader.loadImageDrawable(label,base+'/bitmap');
+ check('drawable lives beyond recycled previous bitmap',drawable.getBitmap().getPixel(0,0)===-16711936);
+ const data='data:image/png;base64,'+red.toString('base64');
+ check('plain view background',await loader.loadImageIntoBackground(label,data)&&await pixel(label,true)===-65536);
+ check('independent foreground and background',await loader.loadImageIntoBackground(a,data)&&await pixel(a,true)===-65536&&await pixel(a)===-16711936);
+ const pending=loader.loadImageIntoBackground(label,base+'/slow-bg');
+ for(let i=0;i<50&&!state.requests['/slow-bg'];i++)await new Promise(resolve=>setTimeout(resolve,10));
+ check('cancel non-image view',loader.cancel(label)===true&&await pending===false);
+ check('cancel is idempotent',loader.cancel(label)===false);
+ failed=false;
+ try{await loader.loadImageBitmap(label,base+'/fail');}catch(error){failed=String(error).includes('图片');}
+ check('decode failure rejects',failed);
+ await new Promise(resolve=>setTimeout(resolve,750));
+ check('cancelled background unchanged',await pixel(label,true)===-65536);
+ // Cache clears affect the whole Glide process. Only request them on an isolated test device.
+ if(process.env.AIJS_TEST_CLEAR_GLIDE==='1'){
+  await loader.clearMemoryCache();
+  await loader.clearDiskCache();
+  const again=await loader.loadImageBitmap(label,base+'/bitmap');
+  check('cache cleared and fetched again',state.requests['/bitmap']>=2&&again.getPixel(0,0)===-16711936);
+  again.recycle();
+  check('caller drawable remains valid',drawable.getBitmap().getPixel(0,0)===-16711936);
+ }
  // A dynamically generated View defined after show must be visible to XML inflation.
  class LateText extends android.widget.TextView {}
  await $java.defineClass(LateText,{packageName:'test.image'});

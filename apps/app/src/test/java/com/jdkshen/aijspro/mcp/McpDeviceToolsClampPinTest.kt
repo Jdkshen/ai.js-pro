@@ -1,13 +1,15 @@
 package com.jdkshen.aijspro.mcp
 
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Test
 import java.io.File
 
 /**
  * P3-1 A 类归一的「原值核对」钉子：McpDeviceTools 的 4 处用户参数夹紧改走 McpArgClamp，
  * 但**上下限必须逐字照抄原值**（1..10000 / 1..600 / 0..2000 ×2）—— 不许统一成一个数。
- * B 类（坐标/偏移/剩余时间等运行时尺寸夹紧）**不得**被改（本文件里就是 :232-235 那四处坐标裁剪）。
+ * 截图按捕获到的位图尺寸裁剪，完全越界时拒绝请求。
  */
 class McpDeviceToolsClampPinTest {
     private fun device(): String = File("src/main/java/com/jdkshen/aijspro/mcp/McpDeviceTools.kt").readText()
@@ -40,10 +42,15 @@ class McpDeviceToolsClampPinTest {
                 text.contains("\"effective\" to r.effective"))
     }
 
-    @Test fun geometryClampsRemainUntouched() {
-        val text = device()
-        assertTrue("坐标裁剪必须保持原样（依据是位图尺寸，不是固定上限）",
-            text.contains("coerceIn(0, bitmap.width - 1)") && text.contains("coerceIn(0, bitmap.height - 1)") &&
-                text.contains("coerceIn(it.left + 1, bitmap.width)") && text.contains("coerceIn(it.top + 1, bitmap.height)"))
+    @Test fun geometryClipsToBitmapBoundsAndRejectsEmptyIntersections() {
+        val oversized = McpCapturePreset.Region(-10, -20, 1200, 500)
+        assertEquals(McpCapturePreset.Region(0, 0, 1080, 320), oversized.clippedTo(1080, 320))
+        assertEquals(McpCapturePreset.Region(0, 0, 1200, 500), oversized.clippedTo(1440, 2560))
+        for (offscreen in listOf(
+            McpCapturePreset.Region(1080, 0, 1120, 30), McpCapturePreset.Region(-10, 5, 0, 15),
+            McpCapturePreset.Region(10, 320, 20, 480), McpCapturePreset.Region(10, -20, 20, 0),
+        )) {
+            assertThrows(McpToolArgException::class.java) { offscreen.clippedTo(1080, 320) }
+        }
     }
 }

@@ -55,6 +55,7 @@ import org.w3c.dom.NodeList;
 import java.io.ByteArrayInputStream;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
@@ -81,9 +82,12 @@ public class DynamicLayoutInflater {
      */
     @Nullable
     private ClassLoader mClassLoader;
+    // Only this runtime and its cloned inflaters see its explicitly loaded DEX/JAR files.
+    private final CopyOnWriteArrayList<ClassLoader> mScriptClassLoaders;
 
     public DynamicLayoutInflater(ResourceParser resourceParser) {
         mResourceParser = resourceParser;
+        mScriptClassLoaders = new CopyOnWriteArrayList<>();
         registerViewAttrSetters();
     }
 
@@ -94,6 +98,7 @@ public class DynamicLayoutInflater {
         this.mViewAttrSetters = new HashMap<>(inflater.mViewAttrSetters);
         this.mViewCreators = new HashMap<>(inflater.mViewCreators);
         this.mClassLoader = inflater.mClassLoader;
+        this.mScriptClassLoaders = inflater.mScriptClassLoaders;
     }
 
     public int getInflateFlags() {
@@ -127,6 +132,11 @@ public class DynamicLayoutInflater {
     @Nullable
     public ClassLoader getClassLoader() {
         return mClassLoader;
+    }
+
+    /** Register the defining loader returned by this script's runtime.loadDex/loadJar. */
+    public void addScriptClassLoader(@NonNull ClassLoader loader) {
+        mScriptClassLoaders.addIfAbsent(loader);
     }
 
     @NonNull
@@ -810,6 +820,7 @@ public class DynamicLayoutInflater {
      *       {@code com.stardust.autojs.*} 宿主类）；</li>
      *   <li>当前线程 context ClassLoader（:node24/overlay 里 Context 链异常时兜底）；</li>
      *   <li>调用方 ClassLoader（旧行为兜底）。</li>
+     *   <li>本脚本显式加载的 DEX/JAR 中定义的 View 子类。</li>
      * </ol>
      * 全部失败时抛带「已尝试哪些 ClassLoader」的 CNFE，便于真机日志定位。
      */
@@ -847,12 +858,24 @@ public class DynamicLayoutInflater {
                 tried.append("thread(").append(threadLoader).append("); ");
             }
         }
-        // 4) 调用方/系统 ClassLoader（保持旧行为兜底）
+        // 4) 调用方/系统 ClassLoader
         try {
             return Class.forName(name);
         } catch (ClassNotFoundException error) {
+            tried.append("caller(").append(DynamicLayoutInflater.class.getClassLoader()).append("); ");
+            // Never consult Rhino's global loader here: it also contains other running projects.
+            for (ClassLoader loader : mScriptClassLoaders) {
+                try {
+                    Class<?> candidate = Class.forName(name, false, loader);
+                    if (candidate.getClassLoader() == loader && View.class.isAssignableFrom(candidate)) {
+                        return candidate;
+                    }
+                } catch (ClassNotFoundException ignored) {
+                    // This script may have loaded several libraries in sequence.
+                }
+            }
             throw new ClassNotFoundException(name + "（已尝试 ClassLoader: " + tried
-                    + "caller(" + DynamicLayoutInflater.class.getClassLoader() + ")）", error);
+                    + "scriptDex=" + mScriptClassLoaders.size() + "）", error);
         }
     }
 

@@ -85,16 +85,15 @@ android {
  * <p>这里生成 template-manifest.json（记录模板里 Node 运行资产的 SHA-256），
  * 同时校验模板内容与清单一致；打包插件构建时会再核对一次，选到旧模板能立刻报出来。
  */
-task buildApkPlugin {
+def pluginTemplateDir = layout.buildDirectory.dir('generated/apkPluginTemplate')
+tasks.register('generateApkPluginTemplate') {
     dependsOn 'packageRelease'
     inputs.file('build/outputs/apk/release/inrt-arm64-v8a-release-unsigned.apk')
-    outputs.file(rootProject.file('plugins/apkbuilder-plugin/src/main/assets/template.apk'))
-    outputs.file(rootProject.file('plugins/apkbuilder-plugin/src/main/assets/template-manifest.json'))
+    inputs.file(rootProject.file('apps/app/src/main/java/com/jdkshen/aijspro/autojs/build/Node24TemplateManifest.java'))
+    outputs.dir(pluginTemplateDir)
     doLast {
-        // 运行时模板现在随「APK 打包插件」分发（宿主 APK 不再带这 43MB）：
-        // 打包插件模块的 assets/template.apk 就是这份 arm64 未签名产物，
-        // ApkBuilder 会重写它再签名。改 :inrt 后编译插件即可刷新模板。
-        def assetsDir = rootProject.file('plugins/apkbuilder-plugin/src/main/assets')
+        // 常规插件构建只在 build/ 写入，避免每次验证都改动已跟踪的模板。
+        def assetsDir = pluginTemplateDir.get().asFile
         def templateApk = new File(assetsDir, 'template.apk')
         def manifestFile = new File(assetsDir, 'template-manifest.json')
         copy {
@@ -112,9 +111,18 @@ task buildApkPlugin {
                 project.android.defaultConfig.versionName + '-' + project.android.defaultConfig.versionCode,
                 manifestFile)
         consistency.verifyManifest(templateApk, manifestFile)
-        logger.lifecycle('buildApkPlugin: template.apk ' + templateApk.length()
+        logger.lifecycle('generateApkPluginTemplate: template.apk ' + templateApk.length()
                 + ' bytes, manifest ' + manifestFile.length() + ' bytes, node runtime plan recorded')
     }
+}
+
+// 保留组件发布流程显式刷新仓库模板的入口。
+tasks.register('buildApkPlugin', Copy) {
+    dependsOn 'generateApkPluginTemplate'
+    from(pluginTemplateDir) {
+        include 'template.apk', 'template-manifest.json'
+    }
+    into rootProject.file('plugins/apkbuilder-plugin/src/main/assets')
 }
 
 tasks.whenTaskAdded { task ->

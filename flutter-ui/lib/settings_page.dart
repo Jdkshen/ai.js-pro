@@ -297,39 +297,15 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
 
   Future<void> editScriptRoot() async {
     if (updating != null) return;
-    final controller =
-        TextEditingController(text: configuredRoot ?? widget.root);
-    final value = await showDialog<String>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-              title: const Text('脚本目录'),
-              content: TextField(
-                controller: controller,
-                autofocus: true,
-                decoration: const InputDecoration(
-                    labelText: '目录路径', helperText: '新目录会自动创建，原目录中的文件不会移动'),
-              ),
-              actions: [
-                TextButton(
-                    onPressed: () => Navigator.pop(dialogContext),
-                    child: const Text('取消')),
-                TextButton(
-                    onPressed: () =>
-                        Navigator.pop(dialogContext, controller.text.trim()),
-                    child: const Text('保存')),
-              ],
-            ));
-    // Dispose after the dialog's exit animation has released its TextField.
-    await Future<void>.delayed(const Duration(milliseconds: 250));
-    controller.dispose();
+    final root = configuredRoot ?? widget.root;
+    final value = await _DirectoryPicker.open(context,
+        initial: root, root: root, settings: true);
     if (!mounted || value == null || value.isEmpty) return;
     setState(() => updating = 'scriptsRoot');
     try {
-      final result = await LocalBridge.call('scriptsRoot', {'path': value});
-      if (result is! Map || result['path'] is! String || result['saved'] != true)
-        throw StateError('目录保存结果未确认');
+      final updated = await _saveScriptRoot(value, root);
       if (mounted) {
-        setState(() => configuredRoot = result['path'] as String);
+        setState(() => configuredRoot = updated);
         message(context, '脚本目录已保存，返回脚本页即可使用');
       }
     } catch (e) {
@@ -411,7 +387,8 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
         child: Text(
           value,
           style: theme.textTheme.titleSmall?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
+            color: theme.colorScheme.primary,
+            fontWeight: FontWeight.w600,
           ),
         ),
       ),
@@ -485,7 +462,8 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                                     const SizedBox(height: 8),
                                     SelectableText(
                                         configuredRoot ?? widget.root,
-                                        style: const TextStyle(
+                                        style: TextStyle(
+                                            color: Theme.of(context).colorScheme.onSurfaceVariant,
                                             fontSize: 14, height: 1.5)),
                                     TextButton.icon(
                                         onPressed: updating == null
@@ -635,6 +613,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                                     trailing: const Icon(Icons.chevron_right),
                                     onTap: () =>
                                         aboutAction('checkUpdate', '检查更新')),
+                                _settingsDivider,
                                 ListTile(
                                     key: const ValueKey('about-update-source'),
                                     leading: const Icon(Icons.link),
@@ -653,6 +632,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                                     onTap: loading || updating != null
                                         ? null
                                         : editUpdateSource),
+                                _settingsDivider,
                                 ListTile(
                                     key: const ValueKey('about-issue-report'),
                                     leading:
@@ -662,12 +642,14 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                                         const Icon(Icons.open_in_new, size: 20),
                                     onTap: () => aboutAction(
                                         'openIssueReport', '打开问题反馈')),
+                                _settingsDivider,
                                 ListTile(
                                     key: const ValueKey('about-app'),
                                     leading: const Icon(Icons.info_outline),
                                     title: const Text('关于'),
                                     trailing: const Icon(Icons.chevron_right),
                                     onTap: openAboutPage),
+                                _settingsDivider,
                                 ListTile(
                                     key: const ValueKey('about-licenses'),
                                     leading:
@@ -736,6 +718,17 @@ class _AppearancePreview extends StatelessWidget {
     final surface = GlassBackground.colourFor(dark);
     final panel = GlassStyle.panelColor(dark);
     final accent = AppTheme.primaryFor(dark);
+    Widget bar(double fraction, Color color) => FractionallySizedBox(
+      widthFactor: fraction,
+      child: Container(
+        height: 3,
+        decoration: BoxDecoration(
+          color: color,
+          borderRadius: BorderRadius.circular(3),
+        ),
+      ),
+    );
+
     return ColoredBox(
       color: surface,
       child: Padding(
@@ -743,36 +736,25 @@ class _AppearancePreview extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Container(
-              width: 15,
-              height: 3,
-              decoration: BoxDecoration(
-                color: accent,
-                borderRadius: BorderRadius.circular(3),
-              ),
-            ),
+            bar(.40, accent),
             const SizedBox(height: 4),
             Expanded(
               child: Container(
                 width: double.infinity,
                 decoration: BoxDecoration(
                   color: panel,
-                  borderRadius: BorderRadius.circular(4),
-                  border: Border.all(color: accent.withValues(alpha: .24)),
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.fromBorderSide(GlassStyle.outline(dark)),
                 ),
-                padding: const EdgeInsets.all(4),
-                child: Align(
-                  alignment: AlignmentDirectional.topStart,
-                  child: FractionallySizedBox(
-                    widthFactor: .65,
-                    child: Container(
-                      height: 2,
-                      decoration: BoxDecoration(
-                        color: accent.withValues(alpha: .60),
-                        borderRadius: BorderRadius.circular(2),
-                      ),
-                    ),
-                  ),
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    bar(.68, accent.withValues(alpha: .78)),
+                    const SizedBox(height: 4),
+                    bar(.44, accent.withValues(alpha: .35)),
+                  ],
                 ),
               ),
             ),
@@ -794,9 +776,8 @@ class _AppearancePreview extends StatelessWidget {
     final shape = RoundedRectangleBorder(
       borderRadius: BorderRadius.circular(12),
       side: BorderSide(
-        color: selected
-            ? colors.primary
-            : colors.outline.withValues(alpha: .55),
+        color: selected ? colors.primary : colors.outlineVariant,
+        width: selected ? 1.5 : 1,
       ),
     );
     return Semantics(
@@ -809,12 +790,7 @@ class _AppearancePreview extends StatelessWidget {
       child: ExcludeSemantics(
         child: Material(
           shape: shape,
-          color: selected
-              ? Color.alphaBlend(
-                  colors.primary.withValues(alpha: .10),
-                  colors.surface,
-                )
-              : colors.surface,
+          color: selected ? colors.primaryContainer : colors.surface,
           clipBehavior: Clip.antiAlias,
           child: InkWell(
             onTap: onTap,
@@ -822,21 +798,42 @@ class _AppearancePreview extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(6, 6, 6, 8),
               child: Column(
                 children: [
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(7),
-                    child: SizedBox(
-                      height: 32,
-                      child: mode == ThemeMode.system
-                          ? Row(
-                              children: [
-                                Expanded(child: miniature(false)),
-                                Expanded(child: miniature(true)),
-                              ],
-                            )
-                          : miniature(mode == ThemeMode.dark),
-                    ),
+                  Stack(
+                    children: [
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(7),
+                        child: SizedBox(
+                          height: 42,
+                          child: mode == ThemeMode.system
+                              ? Row(
+                                  children: [
+                                    Expanded(child: miniature(false)),
+                                    Expanded(child: miniature(true)),
+                                  ],
+                                )
+                              : miniature(mode == ThemeMode.dark),
+                        ),
+                      ),
+                      if (selected)
+                        PositionedDirectional(
+                          end: 2,
+                          top: 2,
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: colors.primary,
+                              shape: BoxShape.circle,
+                              border: Border.all(color: colors.surface),
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.all(3),
+                              child: Icon(Icons.check_rounded,
+                                  color: colors.onPrimary, size: 12),
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
-                  const SizedBox(height: 5),
+                  const SizedBox(height: 6),
                   Text(
                     label,
                     textAlign: TextAlign.center,
@@ -1267,7 +1264,7 @@ class _GlassAboutPageState extends State<GlassAboutPage> {
 
   @override
   Widget build(BuildContext context) {
-    final muted = Theme.of(context).colorScheme.onSurface.withValues(alpha: .6);
+    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
     final versionName = _text('versionName', '');
     final versionCode = _text('versionCode', '');
     final versionLabel = versionName.isEmpty
@@ -1363,9 +1360,8 @@ class _GlassAboutPageState extends State<GlassAboutPage> {
                                                       _licenseUrl)),
                                             ])),
                                       ]),
-                                  Row(
-                                      mainAxisAlignment:
-                                          MainAxisAlignment.center,
+                                  Wrap(
+                                      alignment: WrapAlignment.center,
                                       children: [
                                         TextButton(
                                             onPressed: () =>

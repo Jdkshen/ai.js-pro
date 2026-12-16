@@ -1,7 +1,8 @@
 /* runtime.js —— 退出收尾、内存通道收发、哨兵唤醒、主循环
  * 退出顺序（不可调换）：标记 _exiting 放行 postToWin → restoreAll → 抽干 UI 队列 → 拉回被退回后台的宿主
- *   → 关窗 → exit()。若先置 shuttingDown 再还原，postToWin 会丢弃还原指令，宿主将停在占位牌/黑屏状态。 */
+ *   → 验证并关窗 → 定向停止 → 回执后退出。先关 UI 再停止脚本，避免进入已中断的 Rhino 上下文。 */
 var closed = false, _tornDown = false;
+var vhClosingLaunches = null, vhStopRequests = 0, vhClosedAfterRestore = false;
 
 /* 抽干 UI 队列：往同一个 handler 再排一个「标记」，它跑到了就说明之前的还原指令都跑完了。
  * 少了这步，win.close() 一关，队里没跑的活儿就永远不跑了（宿主停在占位牌上）。 */
@@ -53,21 +54,60 @@ function restoreBackedOffHosts(force_) {
 /* 还原一切并等它真落地（幂等：只跑一次） */
 function teardownAndWait(ms_) {
     if (_tornDown) return true;
+    // Node restore drops its tab. Capture both lists BEFORE restoring either,
+    // and keep the snapshot across partial failures so close can be retried.
+    if (vhClosingLaunches === null) {
+        vhClosingLaunches = [];
+        reg.concat(vhNodeItems).forEach(function (item) {
+            if ((item.hosted || item.restoreRecord || item.restorePending) && item.ownedLaunch &&
+                    vhClosingLaunches.indexOf(item.ownedLaunch) < 0)
+                vhClosingLaunches.push(item.ownedLaunch);
+        });
+    }
+    // Calling back into the UI thread after forceStop can enter a stopped
+    // Rhino context and interrupt the controller before it posts the reply.
+    if (!vhClosedAfterRestore && !vhRestoreAndCloseWindow(ms_)) return false;
+    vhLastUiError = null;
+    for (var i = vhClosingLaunches.length - 1; i >= 0; --i) {
+        try {
+            if (vhClosingLaunches[i].requestStop()) vhStopRequests++;
+            vhClosingLaunches.splice(i, 1);
+        } catch (stopError) {
+            vhLastUiError = "托管脚本停止失败: " + stopError;
+            logAlways(vhLastUiError);
+        }
+    }
+    _tornDown = vhClosingLaunches.length === 0;
+    return _tornDown;
+}
+function vhRestoreAndCloseWindow(ms_) {
+    if (typeof vhNodeRestoreAll==="function" && vhNodeItems.length) {
+        try { vhNodeRestoreAll(Date.now()+ms_); }
+        catch (err) { logAlways("Node 还原失败: "+err); return false; }
+    }
     vhLastUiError = null;
     _exiting = true;                                     // 放行 postToWin（否则全被 shuttingDown 挡掉）
     try { flushLog(); } catch (eFL) { }                                // 收尾前把日志的重复折叠计数补出来
-    try { restoreAll(); } catch (e) { logAlways("restoreAll fail: " + e); }
+    try { restoreAll(); } catch (e) { vhLastUiError="restoreAll fail: "+e;logAlways(vhLastUiError); }
     try { unregisterAutoHide(); } catch (e3) { logVerbose("摘自隐回调异常: " + e3); }   // 回调必须在引擎死之前摘掉
     try { restoreBackedOffHosts(); } catch (e2) { logAlways("拉回宿主异常: " + e2); }
-    var to_ = drainUiQueue(ms_);
-    if (to_) to_ = vhUi(function(){return vhVerifyRestored(true);});
-    if (vhLastUiError) to_ = false;
-    _exiting = false;
-    _tornDown = !!to_;
-    logAlways(to_ ? (wakeHost ? "宿主已还原（视图回原窗口 + 窗口 alpha/flags 复原 + 后台的拉回）"
-                        : "宿主已还原（视图回原窗口 + 窗口 alpha/flags 复原）；禁止后台唤起宿主 → 它留在后台，要看请手动切回")
-            : "⚠ 宿主还原没等到位");
-    return to_;
+    try {
+        if (!drainUiQueue(ms_) || vhLastUiError) return false;
+        return vhUi(function () {
+            if (!vhVerifyRestored(true) || vhLastUiError) return false;
+            for(var i=0;i<reg.length;i++) {
+                var item=reg[i];
+                if(item.winLsn_ && item.decor) {
+                    item.decor.removeOnAttachStateChangeListener(item.winLsn_);
+                    item.winLsn_=null;
+                }
+            }
+            win.close();
+            _winClosed = true;
+            vhClosedAfterRestore = true;
+            return true;
+        });
+    } finally { _exiting = false; }
 }
 
 function shutdown() {
@@ -76,20 +116,18 @@ function shutdown() {
        收尾一结束（_exiting=false）后面的 post 全丢掉 —— 否则窗口已经 close 了，
        再 post 就是 `win.bar` 为 null，刷一屏 "post fail: ... getContentView() ..." 的噪音。 */
     shuttingDown = true;
-    logAlways("退出：先还原宿主，再关浮窗");
-    if (!teardownAndWait(1500)) { vhClosing=true;logAlways("还原失败，保留本服务供重试");return; }
+    logAlways("退出：还原宿主并停止本次托管启动的脚本");
+    if (!teardownAndWait(1500)) { vhClosing=true;logAlways("关闭未完成，保留本服务供重试");return; }
     closed=true;
-    _winClosed = true;                                  // 关窗之后 post 全丢（防 NPE 噪音）
-    try { win.close(); } catch (e) { logAlways("close fail: " + e); }
-    exit();
 }
 events.on("exit", function () {
-    if (_tornDown) { logVerbose("退出事件：收尾已跑过，只关窗"); try { _winClosed = true; win.close(); } catch (e) { } vhForget(); return; }
+    if (_tornDown) { vhForget(); return; }
     logAlways("退出事件 → 还原宿主（强停这条路也要把宿主还回去）");
     shuttingDown = true;                 // 同上：收尾期靠 _exiting 放行，收尾后一律丢
-    var restoredOnExit=teardownAndWait(800);
-    if(restoredOnExit) { try { _winClosed = true; win.close(); } catch (e) { } }
-    vhForget();
+    try {
+        vhInFlight=null;
+        teardownAndWait(800);
+    } finally { vhForget(); }
 });
 
 /* ---------------- 主循环（没人叫就 90ms 一拍、快扫期 60ms；所有指令与视图操作都在这个线程上） ---------------- */
@@ -186,7 +224,11 @@ function pollRequests() {
         if (!raw) continue;
         var o; try { o=JSON.parse(raw); } catch(eParse) {continue;}
         if (!o.seq || k !== REQ_PREFIX + o.seq) continue;
-        var reply={requestId:o.seq,expiresAt:Date.now()+30000};
+        if (!vhCurrent()) return;
+        var reply={requestId:o.requestId||o.seq,expiresAt:Date.now()+30000};
+        var before=vhAcceptedRevision;
+        vhInFlight=o;
+        java.lang.System.setProperty(VH_CONFIG.namespace+"running",JSON.stringify({requestId:reply.requestId,deadline:o.deadline}));
         try {
             var answer=vhCommand(o), info=vhInfo();
             for(var field in info) if(Object.prototype.hasOwnProperty.call(info,field)) {
@@ -194,10 +236,19 @@ function pollRequests() {
             }
             reply.ok=true;reply.data=answer;
         } catch(eCommand) {
+            // A rejected mutation is settled, never applied. It must not poison later state reads.
+            if(vhAcceptedRevision>before && vhAppliedRevision<vhAcceptedRevision && !eCommand.unknownOutcome)
+                vhFailedRevision=vhAcceptedRevision;
             reply.ok=false;reply.error={code:eCommand.viewhostCode||"VIEW_HOST_ERROR",message:String(eCommand.message||eCommand)};
+            if (eCommand.unknownOutcome) reply.unknownOutcome=true;
             reply.sessionId=VH_CONFIG.sessionId;
+        } finally {
+            vhInFlight=null;
+            java.lang.System.clearProperty(VH_CONFIG.namespace+"running");
         }
-        if (Date.now() < o.deadline + 30000) java.lang.System.setProperty(RES_PREFIX + o.seq,JSON.stringify(reply));
+        if (!vhCurrent()) return;
+        if (!closed) vhPublishReady();
+        if (Date.now() < o.deadline) java.lang.System.setProperty(RES_PREFIX + o.seq,JSON.stringify(reply));
         if (closed) return;
     }
 }
@@ -210,10 +261,46 @@ var exitFlag = false;           // ✕ 点过就置位（点击回调在 UI 线�
 while (true) {
     try {
         if (closed) break;                                    // 已经在收尾/关窗了 → 出循环
-        if (exitFlag) { exitFlag = false; shutdown(); if (closed) break; }    // 收尾在脚本线程上做；shutdown 里会 exit()
+        if (!vhCurrent()) {
+            // Revoked outside the command queue. Only release what this controller owns.
+            shuttingDown=true;
+            try { teardownAndWait(1000); }
+            finally {
+                closed=true; _winClosed=true;
+                try {
+                    if (!vhClosedAfterRestore) win.close();
+                    var terminalKey=VH_CONFIG.namespace+"terminal";
+                    var prior=String(java.lang.System.getProperty(terminalKey)||"null");
+                    var receipt=JSON.parse(prior);
+                    if(receipt && receipt.reset && _tornDown) {
+                        receipt.closed=true;receipt.restored=true;receipt.unknownOutcome=false;
+                        java.lang.System.getProperties().replace(terminalKey,prior,JSON.stringify(receipt));
+                    }
+                } catch(ignore) {}
+            }
+            break;
+        }
+        if (exitFlag) { exitFlag = false; shutdown(); if (closed) break; }
         java.lang.System.setProperty(VH_CONFIG.namespace + "heartbeat", String(Date.now()));
         pollRequests();
         if (closed) break;
+        if (vhClosedAfterRestore) { sleepUntilWoken(90); continue; }
+        if (vhNodeItems.length) vhNodeReconcile();
+        if (vhRestoreRequested) {
+            vhRestoreRequested=false;
+            try {
+                var deadline=Date.now()+2400;
+                vhLastUiError=null;
+                vhNodeRestoreAll(deadline);
+                var expected=restoreAll();
+                dirty=true;
+                if (!vhDrain(deadline) || vhLastUiError || !vhUi(function(){return vhVerifyRestored(false,expected);}))
+                    throw Error(vhLastUiError || "RESTORE_TIMEOUT");
+            } catch (failed) {
+                logAlways("还原托管页失败: "+failed);
+                try {toast("还原未确认，请重试");} catch(ignoredToast) {}
+            }
+        }
         var nowT = Date.now();
         /* 大扫降频 600→1200ms：sync 的 JNI 工作约 90ms，占线时指令只能排队（毛刺主因）。
            补偿：已托管项的死活检查每拍做（零 JNI，isDestroyed 直问），界面死亡照常 ~90ms 内发现。 */

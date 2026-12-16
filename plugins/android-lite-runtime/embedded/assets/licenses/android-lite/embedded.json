@@ -1,0 +1,24 @@
+{
+  "commit": "99f64b19a62500f03ee3b82175fe06ebcf54299c",
+  "files": {
+    "libbinderd.so": "201cdb3472c2582d4ed505cb8b33605cf216d1dd79e005760a96fe6ebbfb1eb3",
+    "libc++_litevm.so": "01c3b18f1f52653e3754b773877e8eda03b0fdc9d6fb1028a9eac8c7cf7ee234",
+    "libgfxstream_backend.so": "e96d5b16a5e4c8b1d0da00d4e11bc1a70e603b72ff3027b4d2fcb9d9377cdc5f",
+    "liblite_gpu.so": "1fb0064d5777370ee4d4a4c3b4e114c3acd08279194c457cd5441c81ed224d5e",
+    "libtawcroot.so": "37399d4f59e0db7ce4960c8012c2fd41f3240ea264afe696c004e32fbc19cc9c",
+    "libvine_gralloc.so": "11f62fc859bcbf8b13ee6dfa3bca850373ce9f3b7a20420464c454eef76e5e9f",
+    "libvine_hal_service.so": "00b9aa4687f38ff8724b0375c99ec7ac62e621edf615bc856ac6ce2357b7a35e",
+    "libvine_helper.so": "c64da5a66fcd68cf0b95e4805730175edd1807e17a4fc8f910512a5dd09e4207",
+    "libvine_kumquat.so": "2b224cba1f90e29b1b1fa298b68b838f5a5b0b88c495450ebae2cca0cb822b61",
+    "libvine_lmkd.so": "80564d288482ba89dc970d91b5429635280826288b5a79f7e45342115e0d33ae",
+    "libvine_pulse.so": "56bfddef1f9f63d47b76fffb3652f629a5a51f1daa9dac2dc2f6ef9f9a04a676",
+    "libvine_runtime.so": "186399a01673d230686cbeeecb974595baa9d6a7d36fab8d0afb87ea2b8b2259",
+    "libvine_vk_gfxstream.so": "d2076f2d1d2e799ba1129d8e9e8c7d7a757e15023679a4ae43010f67fd56e59c",
+    "libvine_vold_shim.so": "54057a7513714a75ea405d4b47f4ce78de46021b7f85a5f00477e020bbb98978",
+    "libvine_wl.so": "b4aca7a2725a5613c6591a3bbfc7472dcb052861f3edd5dda464d88be0a85fe1"
+  },
+  "sha256": "f463d869674d64c8c0f6fbb57344c0cab0f7be4450a43eb007a6923861df3f51",
+  "size": 4659438,
+  "sourcesSha256": "3c027c7390ec68bd94d4dc174113a06e72d6f86e9c58f3ce94fb7bc368ea31fe",
+  "version": 5
+}

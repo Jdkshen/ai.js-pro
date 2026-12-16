@@ -138,6 +138,7 @@ public final class Node24LocalOverlay {
                 Overlay overlay = new Overlay(app, wm, "local-" + SEQ.incrementAndGet(),
                         ownerEngineId, ownerTag, touchable);
                 overlay.build(xml, text, x, y, width, height, flags, touchable);
+                com.stardust.autojs.engine.node24.StudioLiveRoot.overlay(overlay.root, "node", ownerEngineId, projectDir);
                 OVERLAYS.put(overlay.id, overlay);
                 return overlay.info();
             } catch (Throwable error) {

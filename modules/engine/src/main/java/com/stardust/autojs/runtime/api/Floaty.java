@@ -2,6 +2,7 @@ package com.stardust.autojs.runtime.api;
 
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.drawable.Drawable;
 import android.os.Looper;
 import android.view.ContextThemeWrapper;
 import android.view.View;
@@ -18,6 +19,7 @@ import com.stardust.autojs.core.ui.JsViewHelper;
 import com.stardust.autojs.core.ui.inflater.DynamicLayoutInflater;
 import com.stardust.autojs.core.ui.inflater.inflaters.Exceptions;
 import com.stardust.autojs.overlay.OverlayRegistry;
+import com.stardust.autojs.engine.node24.StudioLiveRoot;
 import com.stardust.autojs.runtime.ScriptRuntime;
 import com.stardust.autojs.runtime.exception.ScriptInterruptedException;
 import com.stardust.autojs.util.FloatingPermission;
@@ -204,13 +206,44 @@ public class Floaty {
         void close(boolean removeFromWindows);
     }
 
+    // A script can obtain a child View directly (e.g. ball.root.setBackground).
+    // Only marshal views owned by this runtime. The posted work contains no JS,
+    // and uses the same close check and queue as setSize / setPosition.
+    public boolean postWindowBackground(View view, Drawable background) {
+        if (Looper.myLooper() == Looper.getMainLooper() || mWindows.isEmpty()) return false;
+        View root = view.getRootView();
+        Runnable update = () -> {
+            if (view.getRootView() == root && root.getParent() != null) {
+                view.setBackground(background);
+            }
+        };
+        for (JsWindow window : mWindows) {
+            if (window instanceof JsRawWindow) {
+                JsRawWindow raw = (JsRawWindow) window;
+                RawWindow owner = raw.mWindow;
+                if (owner != null && owner.getWindowView() == root) {
+                    raw.runWithWindow(update);
+                    return true;
+                }
+            } else if (window instanceof JsResizableWindow) {
+                JsResizableWindow resizable = (JsResizableWindow) window;
+                BaseResizableFloatyWindow owner = resizable.mWindow;
+                if (owner != null && owner.getWindowView() == root) {
+                    resizable.runWithWindow(update);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public class JsRawWindow implements JsWindow {
 
-        private RawWindow mWindow;
+        private volatile RawWindow mWindow;
         private boolean mExitOnClose;
 
         public JsRawWindow(RawWindow.RawFloaty floaty) {
-            mWindow = new RawWindow(floaty);
+            mWindow = new RawWindow(floaty, this::runWithWindow);
             requestWindowCreation(mWindow);
             RuntimeException exception = mWindow.waitForCreation();
             if (exception != Exceptions.NO_EXCEPTION && exception != null) {
@@ -219,6 +252,7 @@ public class Floaty {
             boolean touchable = (mWindow.getWindowLayoutParams().flags
                     & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0;
             registerOverlay(mWindow.getWindowView(), mWindow.getWindowManager(), touchable);
+            StudioLiveRoot.overlay(mWindow.getContentView(), "rhino", mRuntime.getEngineId(), null);
         }
 
         public View findView(String id) {
@@ -278,11 +312,11 @@ public class Floaty {
         }
 
         public void requestFocus() {
-            mWindow.requestWindowFocus();
+            runWithWindow(() -> mWindow.requestWindowFocus());
         }
 
         public void disableFocus() {
-            mWindow.disableWindowFocus();
+            runWithWindow(() -> mWindow.disableWindowFocus());
         }
 
         public void close() {
@@ -325,8 +359,10 @@ public class Floaty {
             boolean touchable = (mWindow.getWindowLayoutParams().flags
                     & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0;
             registerOverlay(mWindow.getRootView(), mWindow.getWindowManager(), touchable);
+            StudioLiveRoot.overlay(mView, "rhino", mRuntime.getEngineId(), null);
             // The native decoration button is another outer Android callback.
-            mWindow.setOnCloseButtonClickListener(v -> MainThreadCallback.run(this::close, mRuntime::exit));
+            runWithWindow(() -> mWindow.setOnCloseButtonClickListener(
+                    v -> MainThreadCallback.run(this::close, mRuntime::exit)));
             //setSize(mWindow.getWindowBridge().getScreenWidth() / 2, mWindow.getWindowBridge().getScreenHeight() / 2);
         }
 
@@ -391,11 +427,11 @@ public class Floaty {
         }
 
         public void requestFocus() {
-            mWindow.requestWindowFocus();
+            runWithWindow(() -> mWindow.requestWindowFocus());
         }
 
         public void disableFocus() {
-            mWindow.disableWindowFocus();
+            runWithWindow(() -> mWindow.disableWindowFocus());
         }
 
         public void close() {

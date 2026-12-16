@@ -2,6 +2,8 @@ package com.jdkshen.aijspro.storage.file;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 
 /** Shared path rules for settings and legacy relative script-directory preferences. */
 public final class ScriptDirectory {
@@ -18,16 +20,66 @@ public final class ScriptDirectory {
 
     public static File prepare(String value, File externalRoot, File samples) throws IOException {
         File directory = resolve(value, externalRoot);
-        if (samples != null) {
-            String root = samples.getCanonicalPath();
-            if (directory.getPath().equals(root) || directory.getPath().startsWith(root + File.separator))
-                throw new IOException("内置示例目录不能作为我的脚本目录");
-        }
+        if (samples != null && within(directory, samples.getCanonicalFile()))
+            throw new IOException("内置示例目录不能作为我的脚本目录");
         if (!directory.exists() && !directory.mkdirs() && !directory.isDirectory())
             throw new IOException("无法创建脚本目录，请检查存储权限和路径");
         if (!directory.isDirectory()) throw new IOException("选择的路径是文件，请填写目录");
         if (!directory.canRead() || !directory.canWrite()) throw new IOException("脚本目录没有读写权限");
         return directory;
+    }
+
+    private static boolean within(File directory, File root) {
+        String base = root.getPath();
+        return directory.equals(root) || directory.getPath().startsWith(
+                base.endsWith(File.separator) ? base : base + File.separator);
+    }
+
+    /** Directory picker only. Browsing never changes the configured scripts root. */
+    public static final class Listing {
+        public final File directory, base;
+        public final List<String> folders = new ArrayList<>();
+        public boolean truncated;
+
+        private Listing(File directory, File base) {
+            this.directory = directory;
+            this.base = base;
+        }
+    }
+
+    public static Listing browse(String value, File externalRoot, File scripts, File samples,
+                                 boolean showHidden, String newFolder, int limit) throws IOException {
+        File storage = externalRoot.getCanonicalFile();
+        File directory = value.isEmpty() ? storage : resolve(value, storage);
+        File base = within(directory, storage) ? storage : scripts.getCanonicalFile();
+        File excluded = samples.getCanonicalFile();
+        if (!within(directory, base) || within(directory, excluded))
+            throw new IOException("请选择内部存储或脚本目录中的文件夹");
+        if (!directory.isDirectory()) throw new IOException("文件夹不存在或无法访问");
+        if (newFolder != null) {
+            if (newFolder.trim().isEmpty() || newFolder.equals(".") || newFolder.equals("..")
+                    || newFolder.indexOf('/') >= 0 || newFolder.indexOf('\\') >= 0
+                    || newFolder.indexOf('\0') >= 0)
+                throw new IOException("文件夹名无效");
+            File child = new File(directory, newFolder);
+            if (child.equals(excluded) || !child.mkdir())
+                throw new IOException("无法新建文件夹，请检查同名文件和写入权限");
+            directory = child;
+        }
+        File[] children = directory.listFiles();
+        if (children == null) throw new IOException("无法读取文件夹，请检查存储权限");
+        Listing result = new Listing(directory, base);
+        for (File child : children) {
+            if ((!showHidden && child.getName().startsWith(".")) || !child.isDirectory() || child.equals(excluded))
+                continue;
+            if (result.folders.size() >= limit) {
+                result.truncated = true;
+                break;
+            }
+            result.folders.add(child.getName());
+        }
+        result.folders.sort(String.CASE_INSENSITIVE_ORDER);
+        return result;
     }
 
     /** Old preferences used /脚本/ as an external-storage-relative suffix. */

@@ -808,7 +808,7 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
   Widget pluginBlock() {
     final muted = TextStyle(
         fontSize: 12,
-        color: Theme.of(context).colorScheme.onSurface.withValues(alpha: .6));
+        color: Theme.of(context).colorScheme.onSurfaceVariant);
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Row(children: [
         Icon(
@@ -817,8 +817,8 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
                 : Icons.desktop_windows_outlined,
             size: 18,
             color: connected
-                ? Theme.of(context).colorScheme.primary
-                : Theme.of(context).colorScheme.onSurface.withValues(alpha: .6)),
+                ? AppTheme.successFor(Theme.of(context).brightness == Brightness.dark)
+                : Theme.of(context).colorScheme.onSurfaceVariant),
         const SizedBox(width: 8),
         Expanded(
             child: Text(pluginStatus,
@@ -862,8 +862,8 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
         Icon(success ? Icons.check_circle_outline : Icons.info_outline,
             size: 18,
             color: success
-                ? Theme.of(context).colorScheme.primary
-                : Theme.of(context).colorScheme.onSurface.withValues(alpha: .6)),
+                ? AppTheme.successFor(Theme.of(context).brightness == Brightness.dark)
+                : Theme.of(context).colorScheme.onSurfaceVariant),
         const SizedBox(width: 8),
         Expanded(
             child: Text(text,
@@ -881,10 +881,7 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
                 child: Text(label,
                     style: TextStyle(
                         fontSize: 12,
-                        color: Theme.of(context)
-                            .colorScheme
-                            .onSurface
-                            .withValues(alpha: .55)))),
+                        color: Theme.of(context).colorScheme.onSurfaceVariant))),
             Expanded(
                 child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -897,10 +894,7 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
                         style: TextStyle(
                             fontSize: 11,
                             height: 1.4,
-                            color: Theme.of(context)
-                                .colorScheme
-                                .onSurface
-                                .withValues(alpha: .55))),
+                            color: Theme.of(context).colorScheme.onSurfaceVariant)),
                 ])),
           ]));
 
@@ -932,7 +926,7 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
         <String>[];
     final muted = TextStyle(
         fontSize: 13,
-        color: Theme.of(context).colorScheme.onSurface.withValues(alpha: .65));
+        color: Theme.of(context).colorScheme.onSurfaceVariant);
     final serverStatus = error != null
         ? '服务器状态暂时不可用，请刷新重试'
         : state == null

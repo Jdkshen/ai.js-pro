@@ -545,8 +545,7 @@ class _CodeSourceFieldState extends State<CodeSourceField> {
                                     style: codeStyle.copyWith(
                                         color: Theme.of(context)
                                             .colorScheme
-                                            .onSurface
-                                            .withValues(alpha: .45)),
+                                            .onSurfaceVariant),
                                     scale: scale,
                                     accent: Theme.of(context)
                                         .colorScheme
@@ -594,7 +593,10 @@ class _CodeSourceFieldState extends State<CodeSourceField> {
                                 height: 1.5,
                                 forceStrutHeight: true),
                             decoration: const InputDecoration(
+                                filled: false,
                                 border: InputBorder.none,
+                                enabledBorder: InputBorder.none,
+                                focusedBorder: InputBorder.none,
                                 isCollapsed: true,
                                 contentPadding: EdgeInsets.zero))
                         ]))))
