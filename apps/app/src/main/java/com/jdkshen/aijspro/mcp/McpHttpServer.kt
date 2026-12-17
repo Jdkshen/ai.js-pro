@@ -175,14 +175,22 @@ class McpHttpServer(
                     // W4 task-10 A：这里从 catch (_: Exception) 扩到 Throwable（覆盖 Error），并且**记录失败**：
                     // 记录 = 不会变成静默僵尸（get_status.mcp.listener.lastFailure/failureCount 可查），
                     // 继续循环 = 不回到「占着端口再也不 accept」。close/remove 一律放 finally。
-                    try {
-                        respondJson(socket, 503, serviceBusyBody(), null)
-                    } catch (writeFailure: Throwable) {
-                        noteListenerFailure("respond_503", writeFailure)
-                    } finally {
-                        runCatching { socket.close() }
-                        connections.remove(socket)
-                    }
+                    // P0-02 T3 Linux CI 复现：respond() 已 shutdownOutput 发完 503，但请求体还没被读走；
+                    // 立刻 close() 会让内核对未读数据发 RST，客户端正在写请求就会 Broken pipe。
+                    // 所以把「写 503 → 短时 drain → close」放到独立 daemon 线程：accept 循环不能
+                    // 被静默连接/慢客户端拖住（既有 floodedQueue 测试：40 个静默连接必须在 3s 内
+                    // 仍能让新 probe 拿到 503），而每个拒绝仍能在自身有界 750ms 内优雅收尾。
+                    Thread({
+                        try {
+                            respondJson(socket, 503, serviceBusyBody(), null)
+                            drainRejectedRequest(socket)
+                        } catch (writeFailure: Throwable) {
+                            noteListenerFailure("respond_503", writeFailure)
+                        } finally {
+                            runCatching { socket.close() }
+                            connections.remove(socket)
+                        }
+                    }, "mcp-http-reject").apply { isDaemon = true }.start()
                 } catch (failure: IOException) {
                     noteListenerFailure("prepare_socket", failure)
                     runCatching { socket.close() }
@@ -614,6 +622,29 @@ class McpHttpServer(
     }
 
     private fun busyRetryAfterSeconds(): Long = (BUSY_RETRY_AFTER_MS + 999L) / 1000L
+
+    /**
+     * P0-02 T3：accept 队列已满时还没读请求。respond() 的 shutdownOutput 让客户端能读到 503；
+     * 短暂 drain 未读请求直到对端关闭，避免 Linux close() 带未读数据触发 RST（Broken pipe）。
+     * 有界等待：慢客户端最多占用 accept 循环约 750ms。正常请求的 serve() 已读完请求，不走这里。
+     */
+    private fun drainRejectedRequest(socket: Socket) {
+        try {
+            socket.soTimeout = 200
+            val input = socket.getInputStream()
+            val buffer = ByteArray(1024)
+            val deadline = System.nanoTime() + 750_000_000L
+            while (System.nanoTime() < deadline) {
+                try {
+                    if (input.read(buffer) < 0) return
+                } catch (_: SocketTimeoutException) {
+                    // 对端可能还没开始关；到 deadline 为止继续等它读完响应后关闭。
+                }
+            }
+        } catch (_: IOException) {
+            // 对端已断开/reset：没有可读数据，正常结束。
+        }
+    }
 
     private fun respondJson(socket: Socket, status: Int, body: JsonObject, origin: String?) {
         respond(socket, status, reasonPhraseFor(status),

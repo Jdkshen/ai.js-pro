@@ -680,6 +680,10 @@ class McpHttpServerTest {
                 fake.acceptCalls.get() >= 2
             )
             // 第二次 accept 在阻塞、不会再记录，所以这里能精确断言「那次 Error 被记录了」。
+            // 503 拒绝现在在独立 daemon 线程中写响应/记录（accept 循环不被慢连接拖住），
+            // 记录相对 accept() 返回有短暂调度滞后，因此有界等待，不改变断言语义。
+            val recordDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (server.listenerFailureCount == 0 && System.nanoTime() < recordDeadline) Thread.sleep(10)
             assertEquals(1, server.listenerFailureCount)
             assertTrue(
                 "lastFailure 应指出 Error 类型与位置，实际：${server.lastListenerFailure}",
