@@ -1,8 +1,8 @@
 # Flutter ↔ 原生本地桥 API 契约
 
 > 适用：`apps/app/src/flutterpoc`（`GlassFlutterActivity` + `PocBridge` 家族）与 `flutter-ui/lib`。
-> 本文件是**成文契约**：方法名、参数、返回、事件、通道一旦改动，必须同步改这里并让 `tools/flutter-bridge-contract.mjs` PASS（0 缺口）。
-> 抽取自源码：`apps/app/src/flutterpoc/java/com/jdkshen/aijspro/flutterpoc/{PocBridge,PocRuntime,PocWorkspace,PocIntegration,PocPackaging,PocServices,PocAppInfo}.java`。
+> 本文件是**成文契约**：方法名、通道、事件名必须与源码一致并由 `tools/flutter-bridge-contract.mjs` 校验（0 缺口）。
+> **校验范围提醒**：脚本目前只比对方法名/通道/事件名（及 Dart 直接调用可达性），**不校验 args、返回字段、事件载荷或错误码**；这些列由人工维护，改桥时要同步人工 review。方法表根据源码整理：`apps/app/src/flutterpoc/java/com/jdkshen/aijspro/flutterpoc/{PocBridge,PocRuntime,PocWorkspace,PocIntegration,PocPackaging,PocServices,PocAppInfo}.java`。
 
 ## 一、三条通道
 
@@ -44,7 +44,7 @@ final data = await LocalBridge.call('方法名', {'参数': 值});   // 返回�
 
 ## 三、方法总表
 
-args / 返回列由脚本从源码抽取（`tools/flutter-bridge-contract.mjs` 同源可复跑）；`—` 表示该方法的参数或返回未在抽取窗口内出现（多为无参或返回的是非 JSON 对象），**以「实现位置」列的行号为准**。
+args / 返回列为人工整理；**核对脚本当前只校验方法名/通道/事件名，不校验 args/返回**。`—` 表示该方法的参数或返回未在整理窗口内标注（多为无参或返回非 JSON 对象），**以「实现位置」列的源码为准**。
 
 ### 桥内联（bootstrap / 目录 / 主题 / 编辑器等）（35）
 
@@ -258,7 +258,7 @@ args / 返回列由脚本从源码抽取（`tools/flutter-bridge-contract.mjs` �
 - 桥是**进程内**调用（同一 App 进程的 Flutter engine ↔ Activity），不走网络、不跨进程；因此**没有鉴权层**，不要把它当公网接口。
 - `toolkitCall` 的**能力边界是 McpToolkit 工具子集（`McpToolkitCatalog.names`）**，不等于整个 MCP 工具面：主进程 `McpTools` 的 `run_script`、`stop_script`、`get_ui_layout`、`ui_studio` 等不在其中；未收录的名称会以 `未知工具：<name>` 失败（经工具桥错误信封返回）。
 - 事件是**推送、可能丢**（进程被杀/engine 未挂载时不补发）；需要确定性请用对应的**拉取方法**（如 `tasks`/`pendingAction`/`mcpState`）。
-- 参数默认值以**源码**为准（`getXxx` 缺省），本文 args 列为抽取结果；改桥必须让核对脚本 PASS。
+- 参数默认值以**源码**为准（`getXxx` 缺省），本文 args 列为人工整理（脚本不校验）；改方法名/通道/事件必须让核对脚本 PASS，改 args/返回要同步本文并人工 review。
 - **引擎侧反射与函数原型语义不属于本桥契约**：`Method.invoke(target,argArray)` 的 varargs 展开、Java 函数包装的 `Function.prototype`（`apply`/`call`/`bind`）属 **Rhino/JS↔Java 语义层**，与 Flutter 桥无关；其回归测试见 `modules/engine/src/test/java/com/stardust/autojs/rhino/ScriptJavaSemanticsTest.java`（task-53 新增，文件已在仓库中）。桥契约只覆盖 `autojs.local.bridge` 上的方法/参数/返回与事件。
 
 ## 七、已知缺口（本批核对发现，待处理）
@@ -313,5 +313,5 @@ args / 返回列由脚本从源码抽取（`tools/flutter-bridge-contract.mjs` �
 node tools/flutter-bridge-contract.mjs
 ```
 
-本次核对得到 `native=123 dart=93 toolkits=10 doc=123 缺口=[]`。严格模式要求方法表与原生登记双向匹配、Dart 直接调用均可达、通道与事件已覆盖。新增桥方法后请重新执行核对。
+本次核对得到 `native=123 dart=93 toolkits=10 doc=123 缺口=[]`。严格模式要求方法表与原生登记双向匹配、Dart 直接调用均可达、通道与事件已覆盖；**它不校验 args/返回/事件载荷/错误码**。新增桥方法后请重新执行核对。
 
