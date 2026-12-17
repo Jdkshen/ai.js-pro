@@ -149,11 +149,13 @@ public class ProjectModulePathTest {
 
                 @Override protected ModuleSource loadFromPrivilegedLocations(String id, Object validator)
                         throws IOException, URISyntaxException {
-                    // Android absolute paths are valid URI paths. Windows drive paths need
-                    // file: notation at the URL loader, after require chose its cache key.
-                    if (File.separatorChar == '\\' && new File(id).isAbsolute()) {
+                    // Absolute filesystem paths (Windows drive paths and POSIX paths with
+                    // spaces) need file: URI notation at the URL loader after require chose
+                    // its cache key; otherwise Rhino percent-encodes spaces and the sandbox
+                    // root check rejects the module (seen on Linux CI).
+                    if (new File(id).isAbsolute()) {
                         URI file = new File(id.replace("%20", " ")).toURI();
-                        return loadFromUri(file, root.toUri(), validator);
+                        return loadFromUri(file, root.toFile().toURI(), validator);
                     }
                     return super.loadFromPrivilegedLocations(id, validator);
                 }
