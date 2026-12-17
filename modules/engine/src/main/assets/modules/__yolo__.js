@@ -8,6 +8,34 @@ module.exports = function (runtime, scope) {
         return value === undefined || value === null ? defaultValue : Number(value);
     }
 
+    function dimensionOption(value, name) {
+        if (typeof value !== "number" || !isFinite(value) || Math.floor(value) !== value) {
+            throw new Error("yolo " + name + " 必须是 16~4096 的整数（收到 " + String(value) + "）");
+        }
+        if (value < 16 || value > 4096) {
+            throw new Error("yolo " + name + " 必须在 16~4096 之间（收到 " + value + "）");
+        }
+        return value;
+    }
+
+    // 与 QuickJS/Node24 的 yolo.load 契约对齐：inputWidth/inputHeight 任一出现时必须两者都给
+    // （16~4096 的整数）并走矩形；两者都没给时沿用旧 inputSize（默认 640）方阵。
+    function resolveInputDimensions(options) {
+        var hasWidth = options.inputWidth !== undefined && options.inputWidth !== null;
+        var hasHeight = options.inputHeight !== undefined && options.inputHeight !== null;
+        if (!hasWidth && !hasHeight) {
+            var inputSize = Math.round(numberOption(options.inputSize, 640));
+            return { width: inputSize, height: inputSize };
+        }
+        if (!hasWidth || !hasHeight) {
+            throw new Error("yolo inputWidth 和 inputHeight 必须同时提供（16~4096 的整数）");
+        }
+        return {
+            width: dimensionOption(options.inputWidth, "inputWidth"),
+            height: dimensionOption(options.inputHeight, "inputHeight")
+        };
+    }
+
     function resolveModel(modelPath) {
         if (typeof modelPath !== "string" || modelPath.length === 0) {
             throw new Error("YOLO 模型路径不能为空");
@@ -128,14 +156,14 @@ module.exports = function (runtime, scope) {
         if (!javaYolo.isAvailable(backend)) {
             throw new Error(String(javaYolo.getUnavailableReason(backend)));
         }
-        var inputSize = Math.round(numberOption(options.inputSize, 640));
+        var input = resolveInputDimensions(options);
         var defaultThreads = Math.min(4, java.lang.Runtime.getRuntime().availableProcessors());
         var threads = Math.round(numberOption(options.threads, defaultThreads));
 
         var model = resolveModel(options.model || options.onnx);
         var nativeDetector = model.asset
-            ? javaYolo.createOpenCvFromAssets(model.path, inputSize, threads)
-            : javaYolo.createOpenCv(model.path, inputSize, threads);
+            ? javaYolo.createOpenCvFromAssets(model.path, input.width, input.height, threads)
+            : javaYolo.createOpenCv(model.path, input.width, input.height, threads);
         return new Detector(nativeDetector, options.labels || []);
     };
 

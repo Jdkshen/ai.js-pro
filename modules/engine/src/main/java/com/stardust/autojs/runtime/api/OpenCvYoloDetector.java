@@ -127,6 +127,13 @@ public final class OpenCvYoloDetector implements AutoCloseable {
         }
     }
 
+    /**
+     * 对 Bitmap 执行一次 YOLO26 端到端推理。
+     *
+     * <p>nmsThreshold 是历史兼容参数，当前不参与解码（no-op）：YOLO26 端到端模型自带 TopK，
+     * 本类不额外做 NMS；该值只按 0..1 校验（NaN/Inf/越界会抛），传值不会改变检测结果。
+     * confidence 为置信度下限：score &gt;= confidence 的行才输出。
+     */
     public synchronized float[] detect(ImageWrapper image, float confidence, float nmsThreshold) {
         if (mClosed || mNet == null) throw new IllegalStateException("YOLO detector 已关闭");
         if (image == null) throw new IllegalArgumentException("image == null");
@@ -140,6 +147,10 @@ public final class OpenCvYoloDetector implements AutoCloseable {
         return detectFromSource(mSource, width, height, confidence, nmsThreshold);
     }
 
+    /**
+     * 对 RGBA 直接缓冲区中的 region 执行推理，并把框/关键点平移回全图坐标。
+     * nmsThreshold 与 {@link #detect} 一样仅为兼容校验（no-op，不参与解码）。
+     */
     public synchronized float[] detectRgba(ByteBuffer rgba, int width, int height, int rowStride,
                                            int regionX, int regionY, int regionWidth, int regionHeight,
                                            float confidence, float nmsThreshold) {
@@ -220,7 +231,8 @@ public final class OpenCvYoloDetector implements AutoCloseable {
             return decodeResolvedOutput(raw, layout, width, height, scale, padX, padY,
                     confidence, preprocessMs, inferenceMs);
         } catch (Throwable error) {
-            throw new IllegalStateException("OpenCV 5.0 DNN 推理失败：" + error.getMessage(), error);
+            throw new IllegalStateException(
+                    explainInferenceFailure(error, mInputWidth, mInputHeight), error);
         } finally {
             if (rows != null) rows.release();
             if (output != null) output.release();
@@ -491,13 +503,48 @@ public final class OpenCvYoloDetector implements AutoCloseable {
         return value >= 6.0f && value <= 306.0f && value == Math.round(value);
     }
 
-    private static void validateThresholds(float confidence, float nmsThreshold) {
-        if (confidence < 0.0f || confidence > 1.0f) {
+    /**
+     * 校验 confidence / nmsThreshold 位于闭区间 [0,1]（NaN、±Inf 都拒绝）。
+     * 写法必须是「是否在区间内」：NaN 对 &lt; / &gt; 恒为 false，曾由此绕过校验并让
+     * `score &lt; confidence` 恒 false → 输出全部行。
+     * nmsThreshold 只做兼容校验，不参与解码（见 {@link #detect} 的说明）。
+     */
+    static void validateThresholds(float confidence, float nmsThreshold) {
+        if (!(confidence >= 0.0f && confidence <= 1.0f)) {
             throw new IllegalArgumentException("confidence 必须在 0~1 之间");
         }
-        if (nmsThreshold < 0.0f || nmsThreshold > 1.0f) {
+        if (!(nmsThreshold >= 0.0f && nmsThreshold <= 1.0f)) {
             throw new IllegalArgumentException("nms 必须在 0~1 之间");
         }
+    }
+
+    /**
+     * 组装 DNN 推理失败消息。仅当异常链中出现 OpenCV 的 reshape2_layer / outTotal == inpTotal
+     * 断言痕迹时，才追加「输入尺寸可能不匹配（当前 W×H）」的排查提示；其它异常原样保留消息。
+     * 调用方仍把原异常作为 cause 抛出，不吞栈。
+     */
+    static String explainInferenceFailure(Throwable error, int inputWidth, int inputHeight) {
+        String detail = error == null ? null : error.getMessage();
+        if (detail == null) detail = error == null ? "" : error.toString();
+        if (hasInputSizeMismatchSignal(error)) {
+            return "OpenCV 5.0 DNN 推理失败：输入尺寸可能不匹配（当前 " + inputWidth + "×" + inputHeight
+                    + "，请核对该 ONNX 导出时的 inputWidth/inputHeight）：" + detail;
+        }
+        return "OpenCV 5.0 DNN 推理失败：" + detail;
+    }
+
+    private static boolean hasInputSizeMismatchSignal(Throwable error) {
+        Throwable current = error;
+        for (int depth = 0; current != null && depth < 16; depth++) {
+            String text = current.getMessage();
+            if (text == null) text = current.toString();
+            if (text.contains("reshape2_layer") || text.contains("outTotal == inpTotal")
+                    || (text.contains("outTotal") && text.contains("inpTotal"))) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
     }
 
     private static float elapsedMs(long started) {

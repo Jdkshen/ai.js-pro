@@ -2,6 +2,7 @@ package com.stardust.autojs.runtime.api;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -304,6 +305,76 @@ public class OpenCvYoloDetectorDecodeTest {
         } catch (IllegalStateException expected) {
             // expected
         }
+    }
+
+    // ---- ARCH-03：NaN/Inf 阈值必须被拒绝；越界仍拒、0/1 边界收 ----
+
+    @Test
+    public void nanThresholdIsRejected() {
+        assertThresholdRejected("NaN confidence", Float.NaN, 0.45f, "confidence");
+        assertThresholdRejected("NaN nms", 0.25f, Float.NaN, "nms");
+        assertThresholdRejected("+Inf confidence", Float.POSITIVE_INFINITY, 0.45f, "confidence");
+        assertThresholdRejected("-Inf confidence", Float.NEGATIVE_INFINITY, 0.45f, "confidence");
+        assertThresholdRejected("+Inf nms", 0.25f, Float.POSITIVE_INFINITY, "nms");
+        assertThresholdRejected("-Inf nms", 0.25f, Float.NEGATIVE_INFINITY, "nms");
+    }
+
+    @Test
+    public void thresholdBoundariesZeroAndOneAreAccepted() {
+        OpenCvYoloDetector.validateThresholds(0f, 0f);
+        OpenCvYoloDetector.validateThresholds(1f, 1f);
+        OpenCvYoloDetector.validateThresholds(0.25f, 0.45f);
+    }
+
+    @Test
+    public void outOfRangeThresholdsAreRejected() {
+        assertThresholdRejected("negative confidence", -0.01f, 0.45f, "confidence");
+        assertThresholdRejected("confidence above 1", 1.01f, 0.45f, "confidence");
+        assertThresholdRejected("negative nms", 0.25f, -0.01f, "nms");
+        assertThresholdRejected("nms above 1", 0.25f, 1.01f, "nms");
+    }
+
+    private static void assertThresholdRejected(String label, float confidence, float nmsThreshold,
+                                                String expectedMessagePart) {
+        try {
+            OpenCvYoloDetector.validateThresholds(confidence, nmsThreshold);
+            fail("应拒绝 " + label + "（confidence=" + confidence + ", nms=" + nmsThreshold + "）");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(label + " 的消息应包含 " + expectedMessagePart + "，实际：" + expected.getMessage(),
+                    expected.getMessage().contains(expectedMessagePart));
+        }
+    }
+
+    // ---- ARCH-03 可选：输入尺寸错配的可诊断提示（只改消息，不改变解码语义） ----
+
+    @Test
+    public void inputShapeMismatchHintMentionsCurrentInputDimensions() {
+        String hint = OpenCvYoloDetector.explainInferenceFailure(
+                new RuntimeException("reshape2_layer.cpp:179: error: (-215:Assertion failed) outTotal == inpTotal"),
+                160, 320);
+        assertTrue("应提示输入尺寸: " + hint, hint.contains("输入尺寸"));
+        assertTrue("应带上当前输入尺寸 160×320: " + hint, hint.contains("160×320"));
+        assertTrue("应保留原始异常文本: " + hint, hint.contains("reshape2_layer.cpp:179")
+                && hint.contains("outTotal == inpTotal"));
+        assertTrue("应是推理失败消息: " + hint, hint.startsWith("OpenCV 5.0 DNN 推理失败："));
+    }
+
+    @Test
+    public void inputShapeMismatchHintFollowsWrappedCause() {
+        RuntimeException cause = new RuntimeException("outTotal == inpTotal assertion failed");
+        String hint = OpenCvYoloDetector.explainInferenceFailure(
+                new RuntimeException("DNN forward failed", cause), 640, 640);
+        assertTrue("包在 cause 里的断言也应识别: " + hint, hint.contains("输入尺寸"));
+        assertTrue("应带上当前输入尺寸 640×640: " + hint, hint.contains("640×640"));
+    }
+
+    @Test
+    public void unrelatedInferenceFailureGetsNoInputShapeHint() {
+        String hint = OpenCvYoloDetector.explainInferenceFailure(
+                new OutOfMemoryError("Java heap space"), 160, 320);
+        assertTrue(hint, hint.startsWith("OpenCV 5.0 DNN 推理失败："));
+        assertTrue(hint, hint.contains("Java heap space"));
+        assertFalse("普通异常不应被猜成输入尺寸错配: " + hint, hint.contains("输入尺寸"));
     }
 
     private static final int ROWS = 300;
