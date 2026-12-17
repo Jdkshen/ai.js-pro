@@ -15,6 +15,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -31,6 +32,11 @@ public class PocProjectEntryTest {
     private JSONObject frontend() throws Exception {
         return new JSONObject().put("main", "dist/main.node.js")
                 .put("scripts", new JSONObject().put("build-apk-pre-prepare", "sh build.sh"));
+    }
+
+    private void writeProject(File root, JSONObject config) throws IOException {
+        Files.write(new File(root, "project.json").toPath(),
+                config.toString().getBytes(StandardCharsets.UTF_8));
     }
 
     private void missing(JSONObject config) throws Exception {
@@ -102,6 +108,50 @@ public class PocProjectEntryTest {
         File resolved = PocProjectEntry.resolve(temp.getRoot(), config);
         assertEquals(entry, resolved);
         assertEquals("rhino", PocPackaging.preferredEngine(temp.getRoot(), config, resolved));
+    }
+
+    @Test public void nestedDirectEntryUsesProjectEngine() throws Exception {
+        File root = temp.getRoot().getCanonicalFile();
+        File entry = file("src/main.js");
+        File looseSibling = file("src/loose.js");
+        File staleRootMain = file("main.js");
+        JSONObject config = new JSONObject().put("name", "EngineProbe")
+                .put("packageName", "com.example.aijs.engineprobe")
+                .put("versionName", "1.0.0").put("versionCode", 1)
+                .put("main", "src/main.js").put("engine", "quickjs")
+                .put("scripts", new JSONObject().put("src/main.js",
+                        new JSONObject().put("engine", "rhino")));
+        writeProject(root, config);
+
+        // Directly running the declared nested entry finds the project root and its preferred engine.
+        assertEquals(root, PocProjectEntry.findProjectRoot(entry));
+        assertEquals("rhino", PocPackaging.preferredEngineForScript(entry));
+        // A loose sibling or a stale root main.js is NOT the declared entry and must stay loose.
+        assertNull(PocProjectEntry.findProjectRoot(looseSibling));
+        assertNull(PocProjectEntry.findProjectRoot(staleRootMain));
+        assertNull(PocPackaging.preferredEngineForScript(looseSibling));
+        assertNull(PocPackaging.preferredEngineForScript(staleRootMain));
+
+        // Without a script override the nested entry picks up the project engine.
+        writeProject(root, config.put("scripts", new JSONObject())
+                .put("main", "src/main.js").put("engine", "quickjs"));
+        assertEquals("quickjs", PocPackaging.preferredEngineForScript(entry));
+    }
+
+    @Test public void findProjectRootRejectsMalformedAndMissingDeclaredEntries() throws Exception {
+        File root = temp.getRoot().getCanonicalFile();
+        File nested = file("src/main.js");
+        File rootMain = file("main.js");
+        writeProject(root, new JSONObject().put("name", "EngineProbe")
+                .put("packageName", "com.example.aijs.engineprobe")
+                .put("versionName", "1.0.0").put("versionCode", 1)
+                .put("main", "src/main.js").put("engine", "quickjs"));
+        assertEquals(root, PocProjectEntry.findProjectRoot(nested));
+        assertNull(PocProjectEntry.findProjectRoot(rootMain));
+
+        Files.write(new File(root, "project.json").toPath(),
+                "{not-json".getBytes(StandardCharsets.UTF_8));
+        assertNull(PocProjectEntry.findProjectRoot(nested));
     }
 
     @Test public void everyBundledProjectHasARunnableIdeEntry() throws Exception {

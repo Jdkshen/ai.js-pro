@@ -2054,7 +2054,9 @@ public class ApkBuilder {
             if (!json.has("versionName")) {
                 json.put("versionName", "");
             }
-            mMainScriptFile = json.optString("main", "main.js");
+            // scripts / getEngine 的 key 必须是规范化的相对入口：./main.js、src\main.js 与
+            // runProject / PocPackaging 预判用同一个 key（见 ProjectConfig.normalizeEntryKey）。
+            mMainScriptFile = ProjectConfig.normalizeEntryKey(json.optString("main", "main.js"));
             json.put("main", mMainScriptFile);
             File source = singleScript == null ? getStagedEntryFile() : singleScript;
             if (!source.isFile()) {

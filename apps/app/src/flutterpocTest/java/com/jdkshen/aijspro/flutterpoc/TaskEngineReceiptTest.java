@@ -103,9 +103,17 @@ public class TaskEngineReceiptTest {
         assertEquals("QuickJS", PocScriptHost.engineLabel(JavaScriptSource.ENGINE_QUICKJS));
         assertEquals("Rhino", PocScriptHost.engineLabel(JavaScriptSource.ENGINE_RHINO));
         assertEquals("Node", PocScriptHost.engineLabel("Node24"));
+        assertEquals("Node", PocScriptHost.engineLabel("nodejs"));
+        assertEquals("QuickJS", PocScriptHost.engineLabel("quickjs"));
+        assertEquals("Rhino", PocScriptHost.engineLabel("rhino"));
+        assertEquals("Node", PocScriptHost.engineLabel("com.stardust.autojs.script.JavaScriptSource.Node24"));
         assertEquals("", PocScriptHost.engineLabel((String) null));
         assertEquals("", PocScriptHost.engineLabel(""));
         assertEquals("", PocScriptHost.engineLabel("mystery-engine"));
+        // Strict labels: lookalikes must not be guessed into an engine badge.
+        assertEquals("", PocScriptHost.engineLabel("vendor.node.engine"));
+        assertEquals("", PocScriptHost.engineLabel("quickjs-notes"));
+        assertEquals("", PocScriptHost.engineLabel("com.stardust.autojs.script.AutoFileSource.Engine"));
     }
 
     @Test public void previewUsesDirectiveAndSuffixInsteadOfHeadKeywords() throws Exception {

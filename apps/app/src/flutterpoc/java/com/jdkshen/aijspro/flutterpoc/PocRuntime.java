@@ -47,8 +47,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p>Phase1 P1 路由（见 {@link #runFile}）：{@code "ui";} 与 {@code "auto";} 执行模式脚本也走
  * {@code :script} 宿主进程（门控 {@link #isAutoInScriptEnabled()} 关闭时 auto 留主进程）；
  * 使用本机截图/投屏能力的图色脚本留在主进程（隔离进程没有本地 MediaProjection 帧）；
- * 只有<b>项目运行</b>（{@code runProject}，或入口是 main.js 且同目录有 project.json）里的
- * native 项目才走 Phase0 的 {@code :native}；其余脚本（含所有单文件 .js）默认走
+ * 只有<b>项目运行</b>（{@code runProject}，或直接运行 project.json 声明的入口——含嵌套入口）
+ * 里的 native 项目才走 Phase0 的 {@code :native}；其余脚本（含所有单文件 .js）默认走
  * {@code :script} 宿主进程（{@link PocScriptHost}），:script 不可用时回退主进程引擎。
  * 任务列表/停止仍然统一走本类，token 用 {@code "script:<id>"} / {@code "native:<id>"} /
  * 纯数字（主进程引擎）区分。
@@ -205,8 +205,9 @@ final class PocRuntime {
      *
      * <p><b>Phase1 真机回归修复</b>：单文件脚本默认<b>不做</b> NativeProjectDetector 递归检测 ——
      * 以前把脚本父目录当项目扫，{@code /sdcard/脚本} 里别处的 .so/.dex 会让普通 .js 被误判成
-     * native 项目，进 :native 后 staging 要复制整棵目录（超 256MB 直接失败）。只有「入口文件是
-     * main.js 且同目录存在 project.json」的手工工程才按项目路由（允许 native 检测）。
+     * native 项目，进 :native 后 staging 要复制整棵目录（超 256MB 直接失败）。只有「该文件是
+     * 某个 project.json 声明的入口（canonical 比较，含 src/main.js 这样的嵌套入口）」才按项目
+     * 路由（允许 native 检测、套项目首选引擎）；项目内未声明的松散兄弟脚本仍按散装脚本走。
      *
      * @param context 任意 Context（Activity/Application 均可；内部只用于绑定宿主进程与提示）
      * @param path    脚本路径（可为相对路径，内部转 canonical）
@@ -225,26 +226,14 @@ final class PocRuntime {
             acquireForegroundLease(context);
             return PocScriptHost.run(context, file, parent);
         }
-        // 单文件脚本只有「main.js + 同目录 project.json」才按项目路由；其它一律不做 native 递归检测。
-        boolean projectEntry = isProjectEntry(file, parent);
-        // 项目入口按原项目根 + 相对入口路径解析首选引擎；普通散装脚本不套用同目录 project.json。
+        // 只有「被某个 project.json 的 main 声明为入口」才按项目路由（含嵌套入口 src/main.js）；
+        // 项目内未声明的松散兄弟脚本仍按散装脚本，不做 native 递归检测、不套同目录 project.json。
+        File projectRoot = PocProjectEntry.findProjectRoot(file);
+        boolean projectEntry = projectRoot != null;
+        // 项目入口按原项目根 + 配置 main 规范化相对 key 解析首选引擎；工作目录也用项目根
+        // （嵌套入口的相对 import / 资源路径与「运行项目」一致）。
         String preferredEngine = projectEntry ? PocPackaging.preferredEngineForScript(file) : null;
-        return runFile(context, file, parent, projectEntry, preferredEngine);
-    }
-
-    /**
-     * 单文件是否其实是某个项目的入口：文件名是 main.js 且同目录有 project.json。
-     *
-     * <p>用来给 {@link #runScript} 放行 native 判定；普通 .js 平铺在脚本目录时绝不触发递归检测。
-     */
-    private static boolean isProjectEntry(File file, File parent) {
-        if (file == null || parent == null) {
-            return false;
-        }
-        if (!"main.js".equalsIgnoreCase(file.getName())) {
-            return false;
-        }
-        return new File(parent, "project.json").isFile();
+        return runFile(context, file, projectEntry ? projectRoot : parent, projectEntry, preferredEngine);
     }
 
     /**
@@ -390,12 +379,14 @@ final class PocRuntime {
         }
         File mainFile = PocProjectEntry.resolve(project, projectConfig);
         Log.i(TAG, "运行项目入口：" + mainFile.getPath());
-        // 用配置入口的相对路径（与打包端同一个 key）解析：scripts 是相对路径，暂存目录绝对路径查不到。
-        // 开发期 Node 入口回退到根 main.node.js 时仍按配置 main 查，保持与打包选择一致。
+        // 用配置入口规范化后的相对 key（与打包端同一个 key）解析：scripts 是相对路径，暂存目录
+        // 绝对路径查不到。./main.js / src\main.js 都规范成 main.js / src/main.js；开发期 Node
+        // 入口回退到根 main.node.js 时仍按配置 main 查，保持与打包选择一致。
         Object configuredMainValue = projectConfig.opt("main");
         String configuredMain = configuredMainValue == null || configuredMainValue == JSONObject.NULL
                 ? "main.js" : configuredMainValue.toString();
-        String preferredEngine = PocPackaging.preferredEngine(projectConfig, configuredMain);
+        String entryKey = PocPackaging.entryKey(project, configuredMain);
+        String preferredEngine = PocPackaging.preferredEngine(projectConfig, entryKey);
         if (preferredEngine.isEmpty()) preferredEngine = null;
         // 项目运行（有 project.json）：允许 native 递归检测。
         // 路由：UI → :script；native 项目 → :native；其余 → :script（失败回退主进程）。

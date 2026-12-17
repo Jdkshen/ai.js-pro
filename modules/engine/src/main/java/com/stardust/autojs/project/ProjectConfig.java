@@ -723,6 +723,39 @@ public class ProjectConfig {
         return getEngine();
     }
 
+    /**
+     * 把 project.json 的 main 相对路径规范成 scripts / {@link #getEngine(String)} 使用的入口 key。
+     *
+     * <p>去掉首尾空白、统一为 '/'、消掉前导 "./"、重复斜杠与 "." 段（{@code ./main.js}、
+     * {@code src\main.js}、{@code src/./main.js} → {@code main.js} / {@code src/main.js}）。
+     * 只做词法规范化、不碰文件系统：开发期 Node 入口的 {@code dist/main.node.js} 配置 key
+     * 保持原样，不能被替换成 fallback 的 main.node.js。IDE 运行与打包端都按这个 key 查
+     * scripts 覆盖，避免 {@code ./main.js} 这种写法出现「预判一个引擎、实跑/打包另一个」。
+     */
+    public static String normalizeEntryKey(String path) {
+        if (path == null) return null;
+        String value = path.trim().replace('\\', '/');
+        if (value.isEmpty()) return "";
+        boolean absolute = value.startsWith("/");
+        List<String> parts = new ArrayList<>();
+        for (String part : value.split("/")) {
+            if (part.isEmpty() || ".".equals(part)) continue;
+            if ("..".equals(part) && !parts.isEmpty()
+                    && !"..".equals(parts.get(parts.size() - 1))) {
+                parts.remove(parts.size() - 1);
+            } else {
+                parts.add(part);
+            }
+        }
+        StringBuilder normalized = new StringBuilder();
+        if (absolute) normalized.append('/');
+        for (int i = 0; i < parts.size(); i++) {
+            if (i > 0) normalized.append('/');
+            normalized.append(parts.get(i));
+        }
+        return normalized.toString();
+    }
+
     public ScriptConfig getScriptConfig(String path) {
         if (mScriptConfigs == null) {
             mScriptConfigs = new HashMap<>();

@@ -58,6 +58,8 @@ open class AssetsProjectLauncher(private val mAssetsProjectDir: String, private 
 
     private val mProjectDir: String = File(mActivity.filesDir, "project/").path
     private val mProjectConfig: ProjectConfig = ProjectConfig.fromAssets(mActivity, ProjectConfig.configFileOfDir(mAssetsProjectDir))
+    /** scripts / getEngine 的入口 key：main 可能是 ./main.js 等写法，查表前统一规范化。 */
+    private val mMainScriptKey: String = ProjectConfig.normalizeEntryKey(mProjectConfig.mainScriptFile)
     private val mMainScriptFile: File = File(mProjectDir, mProjectConfig.mainScriptFile)
     private val mHandler: Handler = Handler(Looper.getMainLooper())
     private var mScriptExecution: ScriptExecution? = null
@@ -174,10 +176,10 @@ open class AssetsProjectLauncher(private val mAssetsProjectDir: String, private 
                 EncryptedScripts.toSource(mMainScriptFile, "main")
                         ?: JavaScriptFileSource("main", mMainScriptFile)
             }
-            source.setPreferredEngine(mProjectConfig.getEngine(mProjectConfig.mainScriptFile))
+            source.setPreferredEngine(mProjectConfig.getEngine(mMainScriptKey))
             val config = ExecutionConfig(
                     workingDirectory = mProjectDir,
-                    scriptConfig = mProjectConfig.getScriptConfig(mProjectConfig.mainScriptFile))
+                    scriptConfig = mProjectConfig.getScriptConfig(mMainScriptKey))
             if (source.executionMode and JavaScriptSource.EXECUTION_MODE_UI != 0) {
                 config.intentFlags = Intent.FLAG_ACTIVITY_CLEAR_TASK or Intent.FLAG_ACTIVITY_TASK_ON_HOME
             } else {

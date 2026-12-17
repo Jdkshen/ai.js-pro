@@ -22,6 +22,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -175,7 +176,7 @@ public final class PocNativeRunner {
      * @param scriptFile 入口脚本文件（绝对路径）；为 null 时忽略
      * @param workDir    工作目录；为 null 时退回脚本所在目录
      */
-    public static String run(Context context, File scriptFile, File workDir) {
+    public static String run(Context context, File scriptFile, File workDir) throws IOException {
         return run(context, scriptFile, workDir, null);
     }
 
@@ -183,14 +184,21 @@ public final class PocNativeRunner {
      * 在 :native 隔离进程里运行一个脚本文件，并把项目首选引擎交给服务端。
      *
      * @param preferredEngine 原项目根 + 相对入口路径解析出的首选引擎；null 表示按脚本自身规则
+     * @throws IOException 同步绑定失败（服务未注册/不允许绑定/appContext 缺失）——
+     *                     与 {@code PocScriptHost.run} 一致，调用方据此向用户报错而不是拿到假 token
      */
-    public static String run(Context context, File scriptFile, File workDir, String preferredEngine) {
+    public static String run(Context context, File scriptFile, File workDir,
+                             String preferredEngine) throws IOException {
         if (scriptFile == null) {
             return null;
         }
         // 有新运行：取消上一次任务结束后的空闲释放。
         MAIN.removeCallbacks(IDLE_RELEASE);
         attach(context);
+        if (appContext == null) {
+            // 没有 Context 连 bindService 都发不出去：在分配 token 之前失败，不能返回假成功。
+            throw new IOException("隔离脚本进程不可用（缺少 Context，无法绑定 NativeScriptService）");
+        }
         final String path = scriptFile.getAbsolutePath();
         final File directory = workDir != null ? workDir : scriptFile.getParentFile();
         final String workDirPath = directory == null ? "" : directory.getAbsolutePath();
@@ -212,7 +220,15 @@ public final class PocNativeRunner {
         }
         message.setData(data);
         message.replyTo = CLIENT;
-        dispatch(message);
+        if (!dispatch(message)) {
+            // 连不上隔离进程：把刚登记的任务和排队的 RUN 撤回，不能返回一个永不启动的假成功 token。
+            // 与 PocScriptHost.run 的失败契约保持一致（PocRuntime.runFile 不 catch，由桥显示错误）。
+            synchronized (LOCK) {
+                TASKS.remove(token);
+                PENDING.remove(message);
+            }
+            throw new IOException("隔离脚本进程不可用（NativeScriptService 未注册或不允许绑定）");
+        }
         return TOKEN_PREFIX + token;
     }
 
@@ -623,14 +639,22 @@ public final class PocNativeRunner {
         }
     }
 
-    /** 懒连接：第一次 run 时 startService + bindService，之后复用同一条连接。 */
-    private static void ensureConnected() {
+    /**
+     * 懒连接：第一次 run 时 startService + bindService，之后复用同一条连接。
+     *
+     * @return false 表示同步就能确定连不上（appContext 缺失 / bindService 返回 false），
+     *         调用方（dispatch）据此让 run 抛 IOException；true 表示已连接或正在连接
+     */
+    private static boolean ensureConnected() {
         Context context;
         final Connection conn;
         int attempt;
         synchronized (LOCK) {
-            if (appContext == null || service != null || binding || bound) {
-                return;
+            if (appContext == null) {
+                return false;
+            }
+            if (service != null || binding || bound) {
+                return true;
             }
             binding = true;
             attempt = ++connectAttempt;
@@ -676,9 +700,10 @@ public final class PocNativeRunner {
                 // 提示已经给过一次，这里不重复弹窗。
                 Log.w(TAG, "隔离脚本进程不可用，已清理未启动的任务");
             }
-            return;
+            return false;
         }
         scheduleConnectTimeout(conn);
+        return true;
     }
 
     /** bindService 返回 true 但迟迟没有 onServiceConnected：按连接失败回收，等下次 run 重试。 */
@@ -792,8 +817,12 @@ public final class PocNativeRunner {
 
     // ---- 消息收发辅助 ----------------------------------------------------
 
-    /** 发送一条消息；连不上时按绑定状态排队或直接懒连接。 */
-    private static void dispatch(Message message) {
+    /**
+     * 发送一条消息；连不上时按绑定状态排队或直接懒连接。
+     *
+     * @return false 表示同步确定连不上服务（appContext 缺失 / bindService 返回 false）
+     */
+    private static boolean dispatch(Message message) {
         Messenger target;
         int attempt = 0;
         boolean needConnect = false;
@@ -809,9 +838,9 @@ public final class PocNativeRunner {
         }
         if (target != null) {
             send(target, message, attempt);
-        } else if (needConnect) {
-            ensureConnected();
+            return true;
         }
+        return !needConnect || ensureConnected();
     }
 
     private static void send(Messenger target, Message message, int attempt) {

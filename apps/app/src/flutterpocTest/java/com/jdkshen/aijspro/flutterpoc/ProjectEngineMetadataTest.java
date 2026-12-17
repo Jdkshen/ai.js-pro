@@ -154,6 +154,54 @@ public class ProjectEngineMetadataTest {
         JavaScriptFileSource source = new JavaScriptFileSource(resolved);
         source.setPreferredEngine(PocPackaging.preferredEngine(cfg, "dist/main.node.js"));
         assertEquals(JavaScriptSource.ENGINE_RHINO, source.getEngineName());
+        // G4 normalization keeps the configured main as the key (never the dev fallback file name).
+        assertEquals("dist/main.node.js", PocPackaging.entryKey(dir, "dist/main.node.js"));
+        write(dir, "project.json", cfg.toString());
+        assertEquals("rhino", PocPackaging.preferredEngineForScript(resolved));
+    }
+
+    @Test public void dotSlashMainSelectsTheSameEngineEverywhere() throws Exception {
+        File dir = temp.newFolder("dotslash");
+        File main = write(dir, "main.js", "console.log(\"probe\");\n");
+        JSONObject cfg = config("./main.js").put("engine", "quickjs")
+                .put("scripts", new JSONObject().put("main.js",
+                        new JSONObject().put("engine", "rhino")));
+        write(dir, "project.json", cfg.toString());
+        // runProject / preflight / direct run / packaging key all normalize ./main.js -> main.js.
+        assertEquals("main.js", PocPackaging.entryKey(dir, "./main.js"));
+        assertEquals("rhino", PocPackaging.preferredEngine(cfg, "./main.js"));
+        assertEquals("rhino", PocPackaging.preferredEngine(dir, cfg, main));
+        assertEquals("rhino", PocPackaging.projectEngine(dir, cfg));
+        assertEquals("rhino", PocPackaging.preferredEngineForScript(main));
+        // Packaging-side key (ApkBuilder / AssetsProjectLauncher call normalizeEntryKey).
+        assertEquals("main.js", ProjectConfig.normalizeEntryKey("./main.js"));
+        ProjectConfig project = ProjectConfig.fromJson(cfg.toString());
+        assertNotNull(project);
+        assertEquals("rhino", project.getEngine(
+                PocPackaging.entryKey(dir, cfg.getString("main"))));
+        assertEquals("rhino", project.getEngine(
+                ProjectConfig.normalizeEntryKey(cfg.getString("main"))));
+
+        // Backslash main: same key everywhere too.
+        File srcDir = temp.newFolder("backslash");
+        File srcMain = write(srcDir, "src/main.js", "console.log(\"probe\");\n");
+        JSONObject bcfg = config("src\\main.js").put("engine", "quickjs")
+                .put("scripts", new JSONObject().put("src/main.js",
+                        new JSONObject().put("engine", "rhino")));
+        write(srcDir, "project.json", bcfg.toString());
+        assertEquals("src/main.js", PocPackaging.entryKey(srcDir, "src\\main.js"));
+        assertEquals("rhino", PocPackaging.preferredEngine(bcfg, "src\\main.js"));
+        assertEquals("rhino", PocPackaging.projectEngine(srcDir, bcfg));
+        assertEquals("rhino", PocPackaging.preferredEngineForScript(srcMain));
+
+        // A normal main must keep selecting exactly what it did before.
+        File plainDir = temp.newFolder("plainmain");
+        File plainMain = write(plainDir, "main.js", "console.log(\"probe\");\n");
+        JSONObject plainCfg = config("main.js").put("engine", "quickjs");
+        write(plainDir, "project.json", plainCfg.toString());
+        assertEquals("main.js", PocPackaging.entryKey(plainDir, "main.js"));
+        assertEquals("quickjs", PocPackaging.preferredEngine(plainDir, plainCfg, plainMain));
+        assertEquals("quickjs", PocPackaging.projectEngine(plainDir, plainCfg));
     }
 
     @Test public void directMainEntryAppliesProjectEngineButLooseSiblingsDoNot() throws Exception {

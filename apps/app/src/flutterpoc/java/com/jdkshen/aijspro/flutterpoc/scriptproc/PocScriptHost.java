@@ -198,6 +198,8 @@ public final class PocScriptHost {
         String engine;
         String name;
         String state = "starting";
+        /** 是否已收到 STARTED 回执；用于区分「启动前失败」与运行期错误（后者引擎侧已 Toast）。 */
+        boolean started;
 
         Task(String token, String name, String path, String workDir) {
             this.token = token;
@@ -516,6 +518,7 @@ public final class PocScriptHost {
             // 更新已登记任务，迟到/未知 token 已在上面忽略，stopping 状态不因迟到回执回退。
             String receivedEngine = engineLabel(engine);
             if (!receivedEngine.isEmpty()) task.engine = receivedEngine;
+            task.started = true;
             if (!"stopping".equals(task.state)) task.state="running";
             // 服务能正常回消息，说明这一轮连接是好的：只对命中存活任务时恢复自动重连预算。
             consecutiveDeaths = 0;
@@ -538,27 +541,54 @@ public final class PocScriptHost {
         if (actor!=null) actor.finished(data==null ? null : new Bundle(data));
     }
 
-    private static void onError(String token, String message,Bundle data) {
+    /**
+     * 处理服务端 102 ERROR。
+     *
+     * @return true 表示这是「任务尚未 STARTED 就失败」并已在本进程补了用户可见的启动失败提示；
+     *         运行期错误（引擎侧已有 Toast）、未知 token、用户主动停止、actor 路径返回 false
+     */
+    private static boolean onError(String token, String message,Bundle data) {
+        boolean startupFailure = false;
         if (token != null) {
             synchronized (LOCK) {
-                if (TASKS.remove(token) != null) {
+                Task task = TASKS.remove(token);
+                if (task != null) {
                     // 只有命中存活任务时才清零：迟到的旧 ERROR 不能重置自动重连预算。
                     consecutiveDeaths = 0;
+                    // 未知 engine / staging 失败等启动前异常：引擎还没创建，引擎侧的「错误:」Toast
+                    // 不会出现，必须由主进程补一条可见提示。已 STARTED 的运行期错误保持旧行为
+                    // （引擎侧 Toast），stopping 表示用户已主动停止，都不再提示。
+                    startupFailure = shouldSurfaceStartupError(true, task.started,
+                            "stopping".equals(task.state));
                 }
             }
         }
         RemoteScriptExecution actor=token==null ? null : ACTORS.remove(token);
-        if (actor!=null) { actor.failed(data==null ? null : new Bundle(data),message); return; }
+        if (actor!=null) { actor.failed(data==null ? null : new Bundle(data),message); return false; }
         if (message == null || message.isEmpty()) {
-            return;
+            return false;
         }
         if (STOP_MESSAGE.equals(message)) {
             // 用户在任务页点「停止」：不是错误，不弹错误提示（stop() 已经移出列表）。
             Log.i(TAG, "脚本进程任务已停止：" + token);
-            return;
+            return false;
         }
-        // task-191 P1：引擎侧已有「错误: <message>」Toast（Pro 同款），host 不再重复弹。
         Log.w(TAG, "脚本进程任务失败：" + message);
+        if (startupFailure) {
+            // 未知 engine / 暂存失败等发生在 STARTED 之前：引擎还没跑过，引擎侧没有错误 Toast。
+            showToast("脚本启动失败：" + message);
+        }
+        return startupFailure;
+    }
+
+    /**
+     * 102 ERROR 是否需要在主进程补一条「脚本启动失败」提示。
+     *
+     * <p>只有已登记、尚未 STARTED、且不是 stopping 的任务才是启动前失败；未知 token / 已开始
+     * 运行的任务 / 用户主动停止的任务都保持静默（运行期错误由引擎侧自己 Toast，避免双报）。
+     */
+    static boolean shouldSurfaceStartupError(boolean tracked, boolean started, boolean stopping) {
+        return tracked && !started && !stopping;
     }
 
     /**
@@ -995,10 +1025,26 @@ public final class PocScriptHost {
         if (JavaScriptSource.ENGINE_NODE24.equals(value)) return "Node";
         if (JavaScriptSource.ENGINE_RHINO.equals(value)) return "Rhino";
         String lower = value.toLowerCase(Locale.ROOT);
-        if (lower.contains("quickjs")) return "QuickJS";
-        if (lower.contains("node")) return "Node";
-        if (lower.contains("rhino")) return "Rhino";
-        return "";
+        // 严格映射：只认已知别名 / canonical 全名，未知名称保持 ""（待确认）。不要用
+        // contains/endsWith 启发式——那会把 vendor.node.engine、AutoFileSource.Engine 之类
+        // 的名字误判成三引擎之一：任务页 task_page.dart 的映射与此表一致。
+        switch (lower) {
+            case "quickjs":
+            case "com.stardust.autojs.script.javascriptsource.engine.quickjs":
+            case "com.stardust.autojs.script.javascriptsource.quickjs":
+                return "QuickJS";
+            case "node":
+            case "nodejs":
+            case "node24":
+            case "com.stardust.autojs.script.javascriptsource.engine.node24":
+            case "com.stardust.autojs.script.javascriptsource.node24":
+                return "Node";
+            case "rhino":
+            case "com.stardust.autojs.script.javascriptsource.engine":
+                return "Rhino";
+            default:
+                return "";
+        }
     }
 
     /**

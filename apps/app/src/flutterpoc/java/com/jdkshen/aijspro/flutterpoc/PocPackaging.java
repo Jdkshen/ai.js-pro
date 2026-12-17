@@ -794,13 +794,46 @@ final class PocPackaging {
         return preferredEngine(config, relativeEntryPath(directory, entryFile));
     }
 
+    /** project.json 的 main 原始值（缺省 main.js），与 runProject / PocProjectEntry.resolve 口径一致。 */
+    private static String configuredMain(JSONObject config) {
+        if (config == null) return "main.js";
+        Object value = config.opt("main");
+        return value == null || value == JSONObject.NULL ? "main.js" : value.toString();
+    }
+
+    /**
+     * 把配置 main 规范成 scripts / ProjectConfig.getEngine 使用的入口 key（{@code ./main.js}、
+     * {@code src\main.js} → {@code main.js} / {@code src/main.js}）。
+     *
+     * <p>按项目根 canonical 化后取相对路径；开发期 Node 入口 fallback 到根 main.node.js 时，
+     * key 仍是配置里的 main（dist/main.node.js），不能换成实际文件名——那是 scripts 覆盖与
+     * 打包端共用的 key。项目根之外或解析失败时退回词法规范化。
+     */
+    static String entryKey(File root, String configuredMain) {
+        if (configuredMain == null) return null;
+        String configured = configuredMain.trim();
+        if (configured.isEmpty()) return "";
+        String lexical = ProjectConfig.normalizeEntryKey(configured);
+        if (root != null) {
+            try {
+                File canonicalRoot = root.getCanonicalFile();
+                File entry = new File(canonicalRoot, lexical).getCanonicalFile();
+                String relative = relativeEntryPath(canonicalRoot, entry);
+                if (relative != null && !relative.isEmpty()) return relative;
+            } catch (IOException | RuntimeException ignored) {
+                // 词法结果兜底（至少 ./main.js 与 src/main.js 已规范化）。
+            }
+        }
+        return lexical;
+    }
+
     /**
      * 以配置入口的相对路径查 {@link ProjectConfig#getEngine(String)}（RunProject 使用配置 main
      * 的写法，与 ApkBuilder / AssetsProjectLauncher / PocPackaging 打包预判保持同一个 key）。
      */
     static String preferredEngine(JSONObject config, String relativeEntry) {
         if (config == null || relativeEntry == null) return "";
-        String relative = relativeEntry.trim().replace('\\', '/');
+        String relative = ProjectConfig.normalizeEntryKey(relativeEntry);
         if (relative.isEmpty()) return "";
         String engine = null;
         try {
@@ -840,18 +873,17 @@ final class PocPackaging {
     }
 
     /**
-     * 直接运行单文件（PocRuntime.runScript）时的项目首选引擎：只有既有的
-     * 「main.js + 同目录 project.json」才按项目入口处理；其它同目录散装脚本继续走自己的
+     * 直接运行单文件（PocRuntime.runScript）时的项目首选引擎：只有「该文件是某个 project.json
+     * 声明的入口（含嵌套入口，canonical 比较）」才按项目入口处理；松散兄弟脚本继续走自己的
      * 首行指令 / .node.js 后缀 / 默认规则。project.json 解析失败不影响直接运行（返回 null）。
      */
     static String preferredEngineForScript(File file) {
         if (file == null) return null;
-        File parent = file.getParentFile();
-        if (parent == null || !"main.js".equalsIgnoreCase(file.getName())
-                || !new File(parent, "project.json").isFile()) return null;
+        File root = PocProjectEntry.findProjectRoot(file);
+        if (root == null) return null;
         try {
-            JSONObject config = new JSONObject(PFiles.read(new File(parent, "project.json")));
-            String engine = preferredEngine(config, relativeEntryPath(parent, file));
+            JSONObject config = new JSONObject(PFiles.read(new File(root, "project.json")));
+            String engine = preferredEngine(config, entryKey(root, configuredMain(config)));
             return engine.isEmpty() ? null : engine;
         } catch (Exception error) {
             Log.w(TAG, "直接运行入口的 project.json 无法解析，按脚本自身规则选择引擎", error);
@@ -860,13 +892,16 @@ final class PocPackaging {
     }
 
     static String projectEngine(File directory, JSONObject config) {
-        String main = config.optString("main", "main.js");
+        String main = configuredMain(config);
+        String key = entryKey(directory, main);
+        if (key == null || key.isEmpty()) return "";
         try {
-            File file = new File(directory, main).getCanonicalFile();
-            if (!file.getPath().startsWith(directory.getPath() + File.separator)
+            File root = directory.getCanonicalFile();
+            File file = new File(root, key).getCanonicalFile();
+            if (!file.getPath().startsWith(root.getPath() + File.separator)
                     || !file.isFile() || file.length() > 1024L * 1024L) return "";
             JavaScriptFileSource source = new JavaScriptFileSource(file);
-            String preferred = preferredEngine(directory, config, file);
+            String preferred = preferredEngine(config, key);
             if (!preferred.isEmpty()) source.setPreferredEngine(preferred);
             switch (source.getEngineName()) {
                 case JavaScriptSource.ENGINE_NODE24:

@@ -8,18 +8,27 @@ class RuntimeTask {
 
   factory RuntimeTask(Map<String, dynamic> row) {
     final rawKind = row['kind'] as String? ?? '';
-    final rawEngine = (row['engine'] as String? ?? '').toLowerCase();
+    final rawEngine = (row['engine'] as String? ?? '').trim().toLowerCase();
     final kind =
         rawKind == 'script' || rawKind == 'running' ? 'running' : rawKind;
-    // Runtime receipts may carry canonical JavaScriptSource.ENGINE_* names or the display
-    // labels Node/QuickJS/Rhino; missing or unknown values stay pending instead of Node.
-    final engine = rawEngine.contains('quickjs')
-        ? 'QuickJS'
-        : rawEngine.contains('node')
-            ? 'Node'
-            : (rawEngine.contains('rhino') || rawEngine.endsWith('.engine'))
-                ? 'Rhino'
-                : '待确认';
+    // Strict mapping: runtime receipts carry the canonical JavaScriptSource.ENGINE_*
+    // names or the known aliases (Node/QuickJS/Rhino and their lowercase forms). Unknown
+    // names — including other *.Engine sources such as AutoFileSource.Engine — must stay
+    // pending; never guess from a substring or a ".engine" suffix.
+    final engine = switch (rawEngine) {
+      'quickjs' ||
+      'com.stardust.autojs.script.javascriptsource.engine.quickjs' ||
+      'com.stardust.autojs.script.javascriptsource.quickjs' =>
+        'QuickJS',
+      'node' ||
+      'nodejs' ||
+      'node24' ||
+      'com.stardust.autojs.script.javascriptsource.engine.node24' ||
+      'com.stardust.autojs.script.javascriptsource.node24' =>
+        'Node',
+      'rhino' || 'com.stardust.autojs.script.javascriptsource.engine' => 'Rhino',
+      _ => '待确认',
+    };
     return RuntimeTask._(
       row['token'] as String,
       kind,

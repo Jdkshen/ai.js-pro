@@ -17,11 +17,25 @@ void main() {
     expect(_task('QuickJS').engine, 'QuickJS');
     expect(_task('Rhino').engine, 'Rhino');
     expect(_task('quickjs').engine, 'QuickJS');
+    expect(_task('node').engine, 'Node');
+    expect(_task('nodejs').engine, 'Node');
+    expect(_task('node24').engine, 'Node');
+    expect(_task('rhino').engine, 'Rhino');
     expect(_task('com.stardust.autojs.script.JavaScriptSource.Node24').engine, 'Node');
     expect(_task('com.stardust.autojs.script.JavaScriptSource.QuickJS').engine, 'QuickJS');
     expect(_task('com.stardust.autojs.script.JavaScriptSource.Engine').engine, 'Rhino');
+    expect(_task('  QuickJS  ').engine, 'QuickJS');
     expect(_task('').engine, '待确认');
     expect(_task('unknown-engine').engine, '待确认');
+    // Strict mapping: only canonical ENGINE_* values and known aliases are badges. Any
+    // other name ending in .engine (recording AutoFileSource.Engine, vendor names) or
+    // merely containing a known engine word must stay pending.
+    expect(_task('mystery.engine').engine, '待确认');
+    expect(_task('com.stardust.autojs.script.AutoFileSource.Engine').engine, '待确认');
+    expect(_task('vendor.node.engine').engine, '待确认');
+    expect(_task('node-engineer').engine, '待确认');
+    expect(_task('quickjs-notes').engine, '待确认');
+    expect(_task('rhino-vendor').engine, '待确认');
     expect(_task('Node').matches('node'), isTrue);
     expect(_task('QuickJS').matches('quickjs'), isTrue);
     expect(_task('待确认').matches('node'), isFalse);
