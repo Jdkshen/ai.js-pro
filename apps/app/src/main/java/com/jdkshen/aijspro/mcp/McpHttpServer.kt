@@ -27,6 +27,7 @@ import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /** Stateless Streamable HTTP: one JSON response per POST, with no SSE/session allocation. */
@@ -81,7 +82,9 @@ class McpHttpServer(
         val server = ServerSocket()
         try {
             server.reuseAddress = true
-            server.bind(InetSocketAddress(InetAddress.getByName(host), port), QUEUED_CONNECTIONS)
+            // P0-02 T3：listen backlog 必须独立于 worker 排队容量。原值 QUEUED_CONNECTIONS=16，
+            // 50/100 并发建连会先被内核 accept 队列拒掉（ConnectException），拿不到约定的 503。
+            server.bind(InetSocketAddress(InetAddress.getByName(host), port), ACCEPT_BACKLOG)
         } catch (e: Exception) {
             server.close()
             throw e
@@ -203,6 +206,52 @@ class McpHttpServer(
         finally { connections.remove(socket) }
     }
 
+    /**
+     * P0-02 T1：wait 槽的断连探测（每个已受理的 waiter 一个 daemon 线程，最多 WAIT_WORKER_COUNT 个）。
+     *
+     * 同步等待的 handler 会阻塞在 latch/session 上，等待期间没人读 socket，所以客户端关闭连接
+     * 也看不到、槽位要等到 timeout 才释放。探测线程用短 soTimeout 在空闲连接上做 read：
+     * - SocketTimeoutException = 连接还在（客户端没关），继续等；
+     * - read 返回 -1（EOF）或 IOException = 客户端已断开 → CAS 一次 active 后 interrupt waiter；
+     * - handler 正常返回时 complete() 先置 active=false，避免把响应阶段的 EOF 误判为断连。
+     * 探测是 best-effort：不占 worker，不改正常等待的 latch 语义；stop() 的 shutdownNow/close 仍会
+     * 中断 waiter 并让探测线程退出。
+     */
+    private class WaiterDisconnectLease(
+        private val socket: Socket,
+        private val input: BufferedInputStream,
+        private val waiter: Thread
+    ) {
+        private val active = AtomicBoolean(true)
+        private val probe = Thread({ probeForDisconnect() }, "mcp-http-wait-probe").apply { isDaemon = true }
+
+        fun start() { probe.start() }
+
+        /** handler 已返回（即将/已经写响应）：不再把对端 EOF 当作断连信号。 */
+        fun complete() { active.set(false) }
+
+        private fun probeForDisconnect() {
+            try {
+                socket.soTimeout = WAIT_DISCONNECT_PROBE_MS
+                while (active.get()) {
+                    val byte = try {
+                        input.read()
+                    } catch (_: SocketTimeoutException) {
+                        continue
+                    } catch (_: IOException) {
+                        -1
+                    }
+                    if (byte < 0 && active.compareAndSet(true, false)) {
+                        waiter.interrupt()
+                        return
+                    }
+                }
+            } catch (_: Throwable) {
+                // 探测是 best-effort：socket 已关闭/服务 stop() 时直接退出；正常等待与 stop() 的中断不受影响。
+            }
+        }
+    }
+
     /** Returns true only when an admitted waiter now owns the connection's response and close. */
     private fun serve(socket: Socket, waiting: Executor?): Boolean {
         var corsOrigin: String? = null
@@ -308,9 +357,18 @@ class McpHttpServer(
                 val responseOrigin = corsOrigin
                 try {
                     waiting.execute {
+                        // P0-02 T1：等待期间 handler 不读 socket，对端关闭（FIN/RST）要等响应写入才发现。
+                        // 给已占用的 wait 槽起只读探测线程：空闲读按 WAIT_DISCONNECT_PROBE_MS 分片，
+                        // 读到 EOF/IOException 就认定客户端已断开并 interrupt waiter；waitFor 的
+                        // InterruptedException 分支会让它提前收尾并释放槽位。正常等待不经过这条路径。
+                        val lease = WaiterDisconnectLease(socket, input, Thread.currentThread())
+                        lease.start()
                         try { dispatchRpc(socket, request, requestHandler, responseOrigin) }
                         catch (_: IOException) { /* Client disconnected or service stopped. */ }
-                        finally { finishConnection(socket) }
+                        finally {
+                            lease.complete()
+                            finishConnection(socket)
+                        }
                     }
                 } catch (_: RejectedExecutionException) {
                     respondJson(socket, 503, waiterBusyBody(), responseOrigin)
@@ -640,6 +698,10 @@ class McpHttpServer(
         private const val WORKER_COUNT = 4
         private const val WAIT_WORKER_COUNT = 2
         private const val QUEUED_CONNECTIONS = 16
+        /** P0-02 T3：ServerSocket listen backlog（与 4 worker + QUEUED_CONNECTIONS 的排队容量无关）。 */
+        private const val ACCEPT_BACKLOG = 128
+        /** P0-02 T1：等待槽断连探测的单次空闲 read 超时。EOF 最多在一个周期内被发现。 */
+        private const val WAIT_DISCONNECT_PROBE_MS = 250
         /** 503 的退避建议（毫秒）：body.retryAfterMs 与 HTTP Retry-After 头同源（W4 task-12 A）。 */
         private const val BUSY_RETRY_AFTER_MS = 1000L
         /** accept() 瞬时失败后的重试间隔；只影响异常路径，正常 accept 不等待。 */

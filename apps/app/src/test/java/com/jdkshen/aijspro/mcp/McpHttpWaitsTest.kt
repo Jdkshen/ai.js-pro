@@ -7,6 +7,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.HttpURLConnection
+import java.net.Socket
 import java.net.URL
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -95,10 +96,99 @@ class McpHttpWaitsTest {
         }
     }
 
+    /**
+     * P0-02 T1：客户端断开后必须释放同步等待槽。
+     * 2 个 wait_execution 进入 handler 后直接关掉 socket（不读响应）→ 5 秒内第 3 个 wait 应进入 handler。
+     * 修复前两个 waiter 会一直等到 timeout，第 3 个只能拿到 503 wait_busy。
+     */
+    @Test fun disconnectedWaitersReleaseTheirWaitSlots() {
+        val waiterEntries = AtomicInteger()
+        val occupied = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        val interrupted = CountDownLatch(2)
+        val handler: (JsonObject) -> JsonObject = { request ->
+            if (McpRequestWaits.mayBlock(request)) {
+                val entry = waiterEntries.incrementAndGet()
+                if (entry <= 2) {
+                    occupied.countDown()
+                    try {
+                        release.await(20, TimeUnit.SECONDS)
+                    } catch (e: InterruptedException) {
+                        interrupted.countDown()
+                        throw e
+                    }
+                }
+            }
+            JsonObject().apply {
+                addProperty("jsonrpc", "2.0")
+                add("id", request.get("id"))
+                add("result", JsonObject())
+            }
+        }
+        val server = McpHttpServer("127.0.0.1", 0, "local-test", handler = handler, coreHandler = handler)
+        server.start()
+        val sockets = ArrayList<Socket>()
+        try {
+            val port = server.localPort
+            repeat(2) { index ->
+                val socket = Socket("127.0.0.1", port)
+                socket.soTimeout = 5000
+                sockets.add(socket)
+                writeWaitRequest(socket, port, index + 1)
+            }
+            assertTrue("both wait slots entered the handler", occupied.await(5, TimeUnit.SECONDS))
+
+            // 客户端放弃等待：直接关闭两条连接，此时服务端 handler 仍阻塞在 wait 里。
+            for (socket in sockets) socket.close()
+            sockets.clear()
+
+            // 修复前：每次都会立刻 503 wait_busy，直到 5 秒窗口结束都没有一次进入 handler。
+            var lastStatus = -1
+            var lastErrorCode = ""
+            var admittedAt = 0L
+            val startedAt = System.nanoTime()
+            val deadline = startedAt + TimeUnit.SECONDS.toNanos(5)
+            while (System.nanoTime() < deadline) {
+                val response = send(port, call(3, "wait_execution"))
+                lastStatus = response.status
+                lastErrorCode = response.body.get("errorCode")?.asString.orEmpty()
+                if (response.status == 200) {
+                    admittedAt = System.nanoTime()
+                    break
+                }
+                assertEquals("第 3 个 wait 若被拒只能是 wait_busy", "wait_busy", lastErrorCode)
+                Thread.sleep(50)
+            }
+            assertTrue(
+                "断连 2 个 wait 后 5 秒内第 3 个 wait 仍未进入 handler（lastStatus=$lastStatus, errorCode=$lastErrorCode, waiterEntries=${waiterEntries.get()}）",
+                admittedAt > 0
+            )
+            assertEquals("3 个 wait 请求都进入了 handler", 3, waiterEntries.get())
+            assertTrue("断连的 2 个 waiter 应被中断释放槽位", interrupted.await(5, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            sockets.forEach { runCatching { it.close() } }
+            server.stop()
+        }
+    }
+
     private data class Response(val status: Int, val body: JsonObject, val retryAfter: String?)
 
     private fun call(id: Int, tool: String, args: String = "{}"): String =
         """{"jsonrpc":"2.0","id":$id,"method":"tools/call","params":{"name":"$tool","arguments":$args}}"""
+
+    /** 直接写一条 wait_execution 请求但不读响应：模拟进入 handler 后客户端放弃等待。 */
+    private fun writeWaitRequest(socket: Socket, port: Int, id: Int) {
+        val body = call(id, "wait_execution").toByteArray(Charsets.UTF_8)
+        val header = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n" +
+            "Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\n" +
+            "MCP-Protocol-Version: 2025-06-18\r\nContent-Length: ${body.size}\r\n\r\n"
+        socket.getOutputStream().apply {
+            write(header.toByteArray(Charsets.US_ASCII))
+            write(body)
+            flush()
+        }
+    }
 
     private fun send(port: Int, request: String, endpoint: String = "/mcp"): Response {
         val connection = URL("http://127.0.0.1:$port$endpoint").openConnection() as HttpURLConnection

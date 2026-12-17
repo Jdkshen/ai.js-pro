@@ -11,10 +11,13 @@ import org.junit.Test
 import java.io.IOException
 import java.io.OutputStream
 import java.net.BindException
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.Collections
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -554,6 +557,78 @@ class McpHttpServerTest {
         return null
     }
 
+    /**
+     * P0-02 T3：50 个并发请求不能在建连阶段被内核 accept backlog 拒掉（ConnectException）。
+     * 不重试建连；handler 每次 200ms，4 worker + 16 排队之外的请求必须拿到结构化 503。
+     * 修复前 QUEUED_CONNECTIONS=16 同时当 listen backlog：约 30+ 个直接 connection refused。
+     */
+    @Test
+    fun burstOf50ConcurrentRequestsHasNoConnectRefusal() {
+        val burst = 50
+        val slow = McpHttpServer("127.0.0.1", 0, token) { request ->
+            Thread.sleep(200)
+            JsonObject().apply {
+                addProperty("jsonrpc", "2.0")
+                add("id", request.get("id"))
+                add("result", JsonObject())
+            }
+        }
+        slow.start()
+        val pool = Executors.newFixedThreadPool(burst)
+        val ready = CountDownLatch(burst)
+        val go = CountDownLatch(1)
+        val statuses = Collections.synchronizedList(ArrayList<Int>())
+        val failures = Collections.synchronizedList(ArrayList<String>())
+        val busyBodies = Collections.synchronizedList(ArrayList<String>())
+        val latencies = Collections.synchronizedList(ArrayList<Long>())
+        try {
+            val port = slow.localPort
+            val futures = (1..burst).map { id ->
+                pool.submit {
+                    ready.countDown()
+                    go.await(5, TimeUnit.SECONDS)
+                    val started = System.nanoTime()
+                    try {
+                        val response = rawPost(port, """{"jsonrpc":"2.0","id":$id,"method":"ping"}""")
+                        statuses.add(response.status)
+                        if (response.status == 503) busyBodies.add(response.body)
+                    } catch (failure: Throwable) {
+                        failures.add(failure.javaClass.simpleName + ": " + (failure.message ?: ""))
+                    } finally {
+                        latencies.add((System.nanoTime() - started) / 1_000_000L)
+                    }
+                }
+            }
+            assertTrue("50 个并发客户端未在 5s 内就绪", ready.await(5, TimeUnit.SECONDS))
+            go.countDown()
+            futures.forEach { it.get(30, TimeUnit.SECONDS) }
+
+            assertEquals("不应有建连失败/丢回执：${failures.take(5)}", 0, failures.size)
+            assertEquals("每个请求都必须有响应", burst, statuses.size)
+            assertTrue("状态只能是 200 或 503，实际=${statuses.groupingBy { it }.eachCount()}",
+                statuses.all { it == 200 || it == 503 })
+            assertTrue("至少应有 1 个 200", statuses.any { it == 200 })
+            assertEquals("503 数量应等于收集到的 503 body 数", statuses.count { it == 503 }, busyBodies.size)
+            for (body in busyBodies) {
+                val json = JsonParser().parse(body).asJsonObject
+                assertEquals("503 必须带 errorCode", "service_busy", json.get("errorCode")?.asString)
+                assertEquals("service_busy", json.getAsJsonObject("error").get("code").asString)
+                assertTrue("503 必须带 retryAfterMs", (json.get("retryAfterMs")?.asInt ?: 0) > 0)
+            }
+            val sorted = latencies.sorted()
+            val ok = statuses.count { it == 200 }
+            System.out.println(
+                "T3 burst50: 200=$ok 503=${statuses.size - ok} " +
+                    "p50=${sorted[sorted.size / 2]}ms p95=${sorted[(sorted.size * 95 / 100).coerceAtMost(sorted.size - 1)]}ms " +
+                    "p99=${sorted[(sorted.size * 99 / 100).coerceAtMost(sorted.size - 1)]}ms max=${sorted.last()}ms"
+            )
+            assertEquals("burst 之后服务应仍健康", 200, rawPost(port, INITIALIZE).status)
+        } finally {
+            pool.shutdownNow()
+            slow.stop()
+        }
+    }
+
     /** 带短超时的正常 POST；连接被拒/超时/无响应一律返回 null（不抛断言）。 */
     private fun probe(): Response? = try {
         Socket("127.0.0.1", server.localPort).use { socket ->
@@ -720,6 +795,24 @@ class McpHttpServerTest {
     ): Response {
         val bytes = body.toByteArray(Charsets.UTF_8)
         return exchange(headers(bytes.size, method, path, overrides), bytes)
+    }
+
+    /** T3：一次建连就发请求，不重试；用于 50 并发 burst 验证从 TCP 层就不会失败。 */
+    private fun rawPost(port: Int, body: String): Response {
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress("127.0.0.1", port), 5000)
+            socket.soTimeout = 30000
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            val header = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n" +
+                "Accept: application/json\r\nContent-Type: application/json\r\n" +
+                "MCP-Protocol-Version: 2025-06-18\r\nContent-Length: ${bytes.size}\r\n\r\n"
+            val output = socket.getOutputStream()
+            output.write(header.toByteArray(Charsets.US_ASCII))
+            output.write(bytes)
+            output.flush()
+            val raw = socket.getInputStream().readBytes().toString(Charsets.UTF_8)
+            return parseResponse(raw)
+        }
     }
 
     private fun headers(
