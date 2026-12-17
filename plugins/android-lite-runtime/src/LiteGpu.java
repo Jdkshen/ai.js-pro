@@ -5,6 +5,7 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.ColorSpace;
 import android.hardware.HardwareBuffer;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
@@ -145,6 +146,9 @@ final class LiteGpu {
                 Bitmap copy;
                 try (HardwareBuffer ahb = colorBuffer(fb.getParent(), frame[1], w, h)) {
                     if (ahb == null) throw new IOException("GPU_EMPTY_BUFFER");
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                        throw new IOException("GPU 截图需要 Android 10 (API 29) 及以上");
+                    }
                     Bitmap image = Bitmap.wrapHardwareBuffer(ahb, ColorSpace.get(ColorSpace.Named.SRGB));
                     if (image == null) throw new IOException("GPU_BITMAP_IMPORT_FAILED");
                     try { copy = image.copy(Bitmap.Config.ARGB_8888, false); }

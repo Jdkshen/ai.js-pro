@@ -3,6 +3,7 @@ package com.jdkshen.aijspro.lite;
 
 import android.content.Context;
 import android.content.pm.PackageInfo;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
@@ -34,7 +35,7 @@ final class GuestFiles {
     private static final long MAX_BYTES = 512L << 20;
     private static final long RESERVE = 300L << 20;
     private static final String SHARE = "/storage/emulated/0/Download/AIjsPro";
-    private static final int READ = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
+    private static final int READ = O_RDONLY | O_NOFOLLOW | LiteOs.O_CLOEXEC | O_NONBLOCK;
     private static final Pattern BAD_NAME = Pattern.compile(
             "[/\\\\:*?\"<>|\\p{Cc}\\p{Cs}\\u202a-\\u202e\\u2066-\\u2069\\u200e\\u200f\\u061c]");
     private final File instance;
@@ -154,7 +155,7 @@ final class GuestFiles {
 
         Staged(ParcelFileDescriptor dir, String name, byte[] bytes) throws Exception {
             target = path(dir) + "/" + name;
-            fd = Os.open(target, O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_RDWR, 0400);
+            fd = Os.open(target, O_CREAT | O_EXCL | O_NOFOLLOW | LiteOs.O_CLOEXEC | O_RDWR, 0400);
             boolean ready = false;
             try {
                 StructStat stamp = Os.fstat(fd);
@@ -366,7 +367,7 @@ final class GuestFiles {
         }
         String leaf = ".aijs-" + UUID.randomUUID() + (install ? ".apk" : ".part");
         String temp = root + "/" + leaf;
-        FileDescriptor dest = Os.open(temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        FileDescriptor dest = Os.open(temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | LiteOs.O_CLOEXEC, 0600);
         boolean moved = false;
         try {
             StructStat stamp = Os.fstat(dest);
@@ -397,6 +398,12 @@ final class GuestFiles {
         }
     }
 
+    @SuppressWarnings("deprecation")
+    private static long versionCode(PackageInfo info) {
+        if (Build.VERSION.SDK_INT >= 28) return info.getLongVersionCode();
+        return info.versionCode;
+    }
+
     private JSONObject install(PackageInfo apk, String leaf, long bytes) throws Exception {
         int budget = Math.min(60000, remaining() - 12000);
         if (budget < 1000) throw new IOException("传输超时，未开始安装");
@@ -410,10 +417,10 @@ final class GuestFiles {
         try {
             String out = command(Math.min(8000, remaining() - 2500), "核验", "/system/bin/cmd", "package", "list", "packages",
                     "--show-versioncode", "--user", "0", apk.packageName);
-            String expected = "package:" + apk.packageName + " versionCode:" + apk.getLongVersionCode();
+            String expected = "package:" + apk.packageName + " versionCode:" + versionCode(apk);
             for (String line : out.split("\n")) {
                 if (line.trim().equals(expected)) return new JSONObject().put("installed",true)
-                        .put("packageName",apk.packageName).put("versionCode",apk.getLongVersionCode())
+                        .put("packageName",apk.packageName).put("versionCode",versionCode(apk))
                         .put("versionName",apk.versionName == null ? "" : apk.versionName);
             }
             throw new IOException("未找到匹配的包名和版本号 · " + detail(out));

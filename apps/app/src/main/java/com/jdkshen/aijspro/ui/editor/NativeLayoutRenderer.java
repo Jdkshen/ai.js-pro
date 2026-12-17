@@ -381,8 +381,11 @@ public final class NativeLayoutRenderer {
         int size=p.px(a.get("android:textSize"),0);
         if (size>0) t.setTextSize(TypedValue.COMPLEX_UNIT_PX,Math.min(512,size));
         String style=a.get("android:textStyle");
-        if (style!=null) t.setTypeface(t.getTypeface(),(style.contains("bold")?Typeface.BOLD:0)
-                | (style.contains("italic")?Typeface.ITALIC:0));
+        if (style!=null) {
+            boolean bold=style.contains("bold"), italic=style.contains("italic");
+            int face=bold&&italic?Typeface.BOLD_ITALIC:(bold?Typeface.BOLD:(italic?Typeface.ITALIC:Typeface.NORMAL));
+            t.setTypeface(t.getTypeface(),face);
+        }
         if (a.containsKey("android:textAllCaps")) t.setAllCaps(yes(a.get("android:textAllCaps")));
         if (a.containsKey("android:gravity")) t.setGravity(gravity(a.get("android:gravity"),t.getGravity()));
         if ("center".equals(a.get("android:textAlignment"))) t.setTextAlignment(View.TEXT_ALIGNMENT_CENTER);

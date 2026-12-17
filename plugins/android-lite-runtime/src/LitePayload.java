@@ -141,7 +141,7 @@ final class LitePayload {
         for (Map.Entry<String,String> entry : manifest.files.entrySet()) {
             String path = new File(dir, entry.getKey()).getPath();
             check(Os.access(path, R_OK | X_OK), "系统不允许运行此组件 · " + entry.getKey());
-            FileDescriptor fd = Os.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+            FileDescriptor fd = Os.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | LiteOs.O_CLOEXEC, 0);
             try {
                 StructStat expected = before.get(index++);
                 check(same(expected, Os.fstat(fd)), "运行库已变化");
@@ -235,7 +235,7 @@ final class LitePayload {
                 String name = entry.getName();
                 check(manifest.files.containsKey(name) && seen.add(name), "未知或重复的运行库");
                 String path = new File(stage, name).getPath();
-                FileDescriptor fd = Os.open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0500);
+                FileDescriptor fd = Os.open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | LiteOs.O_CLOEXEC, 0500);
                 try {
                     long size = 0;
                     for (int n; (n = in.read(block)) != -1;) {
