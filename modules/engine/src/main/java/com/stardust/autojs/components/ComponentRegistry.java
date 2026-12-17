@@ -127,10 +127,28 @@ public final class ComponentRegistry {
         return FileComponentLoader.primaryAbi();
     }
 
-    /** 装一个组件 zip（校验 → 解压 → READY → active）；失败点名。 */
+    /** 宿主 versionCode（{@code <= 0} = 不判 minAppVersion，与 ComponentAutoProvisioner 同语义）。 */
+    static int hostAppVersionCode(Context host) {
+        try {
+            return host.getPackageManager().getPackageInfo(host.getPackageName(), 0).versionCode;
+        } catch (Throwable error) {
+            ComponentLog.w(TAG, "取宿主 versionCode 失败（按 0 处理 = 不判 minAppVersion）：" + error);
+            return 0;
+        }
+    }
+
+    /**
+     * 装一个组件 zip（校验 → 解压 → READY → active）；失败点名。
+     *
+     * <p>手动 ZIP 安装（Flutter {@code componentsFileInstall} / MCP {@code file_component_install}）
+     * 不走目录选条目的 minAppVersion 过滤，所以这里把宿主 versionCode 交给安装器校验；读不到按 0 =
+     * 不判（与下载路径同语义）。</p>
+     */
     public static ComponentInstaller.Result install(Context host, File zipFile, String expectedId,
                                                    boolean replaceExisting) {
-        return ComponentInstaller.install(root(host), zipFile, expectedId, replaceExisting, deviceAbi());
+        return ComponentInstaller.install(new ComponentInstaller.InstallRequest(root(host), zipFile)
+                .expectedId(expectedId).replaceExisting(replaceExisting).deviceAbi(deviceAbi())
+                .appVersionCode(hostAppVersionCode(host)));
     }
 
     /** 卸载 = 删 active 标记（立刻不可见）；目录由 {@link #gcOnStartup} 回收。 */

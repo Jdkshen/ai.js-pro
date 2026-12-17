@@ -12,23 +12,36 @@
 //   node tools/check-component-consistency.mjs --json
 //   node tools/check-component-consistency.mjs --write-tool-index   校验工具包后更新局域网汇总目录
 //   node tools/check-component-consistency.mjs --device cccc62c7
+//   node tools/check-component-consistency.mjs --root <仓库/夹具根> --catalog <components.json>
+//   （--root 默认=脚本上级仓库；--catalog 默认=<root>/.artifacts/updates/components/components.json；
+//    zip 内的 component.json 用纯 Node 读取，不依赖 PowerShell，干净克隆/Linux 也能跑。）
 // 退出码：0 = 一致；1 = 发现不一致。
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
 const JSON_OUT = args.includes('--json');
 const deviceIdx = args.indexOf('--device');
 const DEVICE = deviceIdx >= 0 ? args[deviceIdx + 1] : null;
 
-const UPDATES = path.join(ROOT, '.artifacts', 'updates');
-const COMP_DIR = path.join(UPDATES, 'components');
-const CATALOG = path.join(COMP_DIR, 'components.json');
+function optionValue(name) {
+  const index = args.indexOf(name);
+  if (index < 0) return null;
+  const value = args[index + 1];
+  if (!value || value.startsWith('--')) { console.error(name + ' 需要一个路径参数'); process.exit(2); }
+  return value;
+}
+const rootArg = optionValue('--root');
+const catalogArg = optionValue('--catalog');
+const ROOT = path.resolve(rootArg || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'));
+const CATALOG = catalogArg ? path.resolve(catalogArg)
+    : path.join(ROOT, '.artifacts', 'updates', 'components', 'components.json');
+const COMP_DIR = path.dirname(CATALOG);
+const UPDATES = path.dirname(COMP_DIR);
 const problems = [];
 const notes = [];
 
@@ -42,19 +55,75 @@ function sha256(file) {
   } finally { fs.closeSync(fd); }
   return h.digest('hex');
 }
+// ---------------------------------------------------------------------------
+// 纯 Node ZIP 读取（只需根目录 component.json；不依赖 PowerShell/额外 npm 依赖）。
+// 路径：EOCD → central directory（取 compressed size/method/local offset）→
+// local file header → data。支持 store(0) 与 deflate(8)；组件包不触发 ZIP64。
+// ---------------------------------------------------------------------------
+const ZIP_EOCD_SIGNATURE = 0x06054b50;
+const ZIP_CENTRAL_SIGNATURE = 0x02014b50;
+const ZIP_LOCAL_SIGNATURE = 0x04034b50;
+const MAX_COMPONENT_JSON_BYTES = 4 * 1024 * 1024;
+
+function readZipEntryBytes(zipPath, entryName) {
+  const data = fs.readFileSync(zipPath);
+  if (data.length < 22) throw new Error('ZIP 太小，缺少 EOCD');
+  let eocd = -1;
+  const floor = Math.max(0, data.length - 22 - 0xffff);
+  for (let i = data.length - 22; i >= floor; i--) {
+    if (data.readUInt32LE(i) === ZIP_EOCD_SIGNATURE) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('找不到 ZIP 的 EOCD');
+  const count = data.readUInt16LE(eocd + 10);
+  const cdSize = data.readUInt32LE(eocd + 12);
+  const cdOffset = data.readUInt32LE(eocd + 16);
+  if (count === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) throw new Error('不支持 ZIP64');
+  let p = cdOffset;
+  const cdEnd = cdOffset + cdSize;
+  if (cdEnd > data.length) throw new Error('ZIP 中央目录越界');
+  for (let i = 0; i < count; i++) {
+    if (p + 46 > cdEnd || data.readUInt32LE(p) !== ZIP_CENTRAL_SIGNATURE) throw new Error('ZIP 中央目录损坏');
+    const flags = data.readUInt16LE(p + 8);
+    const method = data.readUInt16LE(p + 10);
+    const compressedSize = data.readUInt32LE(p + 20);
+    const uncompressedSize = data.readUInt32LE(p + 24);
+    const nameLen = data.readUInt16LE(p + 28);
+    const extraLen = data.readUInt16LE(p + 30);
+    const commentLen = data.readUInt16LE(p + 32);
+    const localOffset = data.readUInt32LE(p + 42);
+    const name = data.subarray(p + 46, p + 46 + nameLen).toString('utf8');
+    p += 46 + nameLen + extraLen + commentLen;
+    if (name !== entryName) continue;
+    if (flags & 1) throw new Error('ZIP 条目已加密');
+    if (uncompressedSize > MAX_COMPONENT_JSON_BYTES) throw new Error('component.json 过大');
+    if (localOffset + 30 > data.length || data.readUInt32LE(localOffset) !== ZIP_LOCAL_SIGNATURE) {
+      throw new Error('ZIP local header 损坏');
+    }
+    const localNameLen = data.readUInt16LE(localOffset + 26);
+    const localExtraLen = data.readUInt16LE(localOffset + 28);
+    const start = localOffset + 30 + localNameLen + localExtraLen;
+    if (start + compressedSize > data.length) throw new Error('ZIP 条目数据越界');
+    const raw = data.subarray(start, start + compressedSize);
+    let bytes;
+    if (method === 0) bytes = raw;
+    else if (method === 8) bytes = zlib.inflateRawSync(raw);
+    else throw new Error('不支持的 ZIP 压缩方式 ' + method);
+    if (bytes.length !== uncompressedSize) throw new Error('ZIP 条目解压大小不符');
+    return bytes;
+  }
+  return null;
+}
+
 function readZipComponentJson(zipPath) {
-  // 用 PowerShell 读 zip 里的 component.json（避免额外依赖）
-  const escaped = zipPath.replace(/'/g, "''");
-  const ps = [
-    'Add-Type -AssemblyName System.IO.Compression.FileSystem',
-    '$z=[System.IO.Compression.ZipFile]::OpenRead(\'' + escaped + '\')',
-    '$e=$z.Entries | Where-Object { $_.FullName -eq "component.json" }',
-    'if($e){ $r=New-Object System.IO.StreamReader($e.Open()); $t=$r.ReadToEnd(); $r.Close(); $z.Dispose(); $t } else { $z.Dispose(); "" }'
-  ].join('; ');
-  const out = execFileSync('powershell', ['-NoProfile', '-Command', ps], { encoding: 'utf8', timeout: 120000 });
-  const txt = String(out || '').trim();
-  if (!txt) return null;
-  try { return JSON.parse(txt.replace(/^\uFEFF/, '')); } catch (e) { return null; }
+  try {
+    const bytes = readZipEntryBytes(zipPath, 'component.json');
+    if (!bytes) return null;
+    const text = bytes.toString('utf8').replace(/^\uFEFF/, '').trim();
+    if (!text) return null;
+    return JSON.parse(text);
+  } catch (error) {
+    return null;
+  }
 }
 
 const report = { catalog: null, rows: [], orphans: [], device: null };

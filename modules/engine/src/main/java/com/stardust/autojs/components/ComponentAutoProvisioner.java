@@ -1082,12 +1082,7 @@ public final class ComponentAutoProvisioner {
 
     /** 宿主 versionCode（{@code <= 0} = 不判 minAppVersion，由下载器解释）。 */
     private static int appVersionCode(Context host) {
-        try {
-            return host.getPackageManager().getPackageInfo(host.getPackageName(), 0).versionCode;
-        } catch (Throwable error) {
-            ComponentLog.w(TAG, "取宿主 versionCode 失败（按 0 处理 = 不判 minAppVersion）：" + error);
-            return 0;
-        }
+        return ComponentRegistry.hostAppVersionCode(host);
     }
 
     private static void rememberRoot(Context host) {

@@ -59,6 +59,8 @@ public final class ComponentInstaller {
         /** Catalog identity must be checked before extraction or active changes. Null = undeclared. */
         public String expectedVersion;
         public Integer expectedVersionCode;
+        /** 宿主 App 的 versionCode；{@code <= 0} 或 minAppVersion<=0 = 不判（离线/旧调用兼容）。 */
+        public int appVersionCode;
         /** 设备首选 ABI；null/空 = 不校验 ABI（离线用例/发布侧预检用）。 */
         public String deviceAbi;
         /** 同 version 目录已存在时是否覆盖（默认 false：.so 不可卸载，覆盖升级请 bump version）。 */
@@ -84,6 +86,7 @@ public final class ComponentInstaller {
 
         public InstallRequest expectedVersion(String value) { expectedVersion=value; return this; }
         public InstallRequest expectedVersionCode(Integer value) { expectedVersionCode=value; return this; }
+        public InstallRequest appVersionCode(int value) { appVersionCode=value; return this; }
         public InstallRequest preserveNewer(boolean value) { preserveNewer=value; return this; }
 
         public InstallRequest deviceAbi(String value) {
@@ -224,6 +227,16 @@ public final class ComponentInstaller {
             throw new ComponentException("NATIVE_ABI_MISMATCH", id, zip.getAbsolutePath(),
                     "组件只提供 " + declaredAbi + "，本机首选 ABI 是 " + deviceAbi
                             + "；请下载对应 ABI 的组件包（不会静默降级）");
+        }
+        // 手动 ZIP 安装（Flutter/MCP）不走目录选条目的 minAppVersion 过滤；宿主版本由
+        // ComponentRegistry.install 传入。0 = 不判（离线/旧调用兼容）；必须在解压/落盘前拒绝，
+        // 这样不会建组件目录、临时目录，也不会动已安装版本。
+        if (request.appVersionCode > 0 && metadata.minAppVersion() > 0
+                && request.appVersionCode < metadata.minAppVersion()) {
+            throw new ComponentException(ComponentDownloader.CODE_MIN_APP_VERSION, id, zip.getAbsolutePath(),
+                    "组件包 minAppVersion=" + metadata.minAppVersion()
+                            + " 高于本机 appVersionCode=" + request.appVersionCode
+                            + "（宿主版本过低）：请升级 App 后重试；未解压，已安装版本未改动");
         }
 
         if (request.preserveNewer) {
