@@ -54,6 +54,7 @@ jobs:
           pwsh -NoProfile -File tools/flutter-poc/build-aot.ps1 -FlutterSdk "$sdk"
           git diff --exit-code -- flutter-ui/pubspec.lock
           (cd flutter-ui && "$sdk/bin/flutter" test --concurrency=2)
+          node tools/flutter-bridge-contract.mjs --strict
           node --test tools/test-publish-app-release.mjs tools/test-resource-table-parity.mjs
 
       - name: Retain the verified Flutter payload for this release
@@ -70,6 +71,7 @@ jobs:
           chmod +x ./gradlew
           set -o pipefail
           ./gradlew \
+            :engine:testDebugUnitTest \
             :app:testMiuixCompatDebugUnitTest \
             :app:testMiuixLiteDebugUnitTest \
             :app:lintMiuixCompatDebug \

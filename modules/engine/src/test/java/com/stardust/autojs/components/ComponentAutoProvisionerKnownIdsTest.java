@@ -44,7 +44,7 @@ public class ComponentAutoProvisionerKnownIdsTest {
             assertTrue(new File(temporary.getRoot(), name).mkdir());
         }
         assertTrue(new File(temporary.getRoot(), "ordinary-file").createNewFile());
-        List<String> expected = new ArrayList<>(Arrays.asList("ocr", "apkbuilder", "xiangqi", "privilege-adb", "vendor.feature-2_test", "ThirdParty"));
+        List<String> expected = new ArrayList<>(Arrays.asList("ocr", "apkbuilder", "apk-template", "yolo-sample", "xiangqi", "privilege-adb", "vendor.feature-2_test", "ThirdParty"));
         java.util.Collections.sort(expected);
         assertEquals(expected, ComponentAutoProvisioner.knownIds(null));
     }
@@ -60,6 +60,8 @@ public class ComponentAutoProvisionerKnownIdsTest {
         assertFalse(ids.contains(".data"));
         assertFalse(ids.contains(".future-internal"));
         assertTrue(ids.contains("vendor.discovered-in-script"));
-        assertEquals(5, ids.size());
+        assertTrue(ids.contains("apk-template"));
+        assertTrue(ids.contains("yolo-sample"));
+        assertEquals(7, ids.size());
     }
 }
