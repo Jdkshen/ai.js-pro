@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "radare2",
-  "version": "v1",
+  "version": "v2",
   "abi": "arm64-v8a",
   "minSdk": 26,
   "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/radare2-arm64-v1.zip",

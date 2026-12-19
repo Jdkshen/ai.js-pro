@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "android-sdk",
-  "version": "35.2",
+  "version": "35.3",
   "abi": "arm64-v8a",
   "minSdk": 26,
   "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/android-sdk-35-34.0.4-arm64-r2.zip",

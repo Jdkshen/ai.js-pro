@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "apk-resources",
-  "version": "v2",
+  "version": "v3",
   "abi": "arm64-v8a",
   "minSdk": 26,
   "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-resources-arm64-v2.zip",

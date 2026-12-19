@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "frida",
-  "version": "v2-token",
+  "version": "v3-token",
   "abi": "arm64-v8a",
   "minSdk": 26,
   "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/frida-arm64-v2-token.zip",

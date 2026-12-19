@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "android-gradle",
-  "version": "8.9-r1",
+  "version": "8.9-r2",
   "abi": "arm64-v8a",
   "minSdk": 26,
   "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/android-gradle-8.9-arm64-r1.zip",
