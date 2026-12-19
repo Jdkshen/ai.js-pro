@@ -1,20 +1,110 @@
 {
   "schema": 1,
-  "generatedAt": "2026-12-13T07:00:59.556522+00:00",
+  "generatedAt": "2026-12-19T05:30:50.574915+00:00",
   "components": [
     {
-      "id": "yolo-sample",
-      "name": "YOLO 示例模型",
-      "version": "1.0.0",
-      "versionCode": 1,
-      "minAppVersion": 1768,
+      "id": "apk-template",
+      "name": "轻量打包模板",
+      "version": "1.0.10",
+      "versionCode": 11,
+      "minAppVersion": 1810,
       "abi": "arm64-v8a",
-      "sizeBytes": 8834283,
-      "sha256": "dd24ce9bf84ddcb605be2658ba964a7ed4475af5f49f759952eaa5fa0fd9d2c2",
-      "notes": "OpenCV DNN 目标检测示例，首次运行下载，已缓存时可离线使用。",
-      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/yolo-sample-component-1.0.0.zip",
+      "sizeBytes": 19371825,
+      "sha256": "bffe98363ff29b87598804907c8dd9d320166e7e25da8a5894e5120922387089",
+      "notes": "Rhino、QuickJS、Node.js 独立 APK 共用。打包时复用宿主的运行库，无需另装完整 SDK。",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.10.zip",
       "mirrors": [
-        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/yolo-sample-component-1.0.0.zip"
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.10.zip"
+      ]
+    },
+    {
+      "id": "apk-template",
+      "name": "轻量打包模板",
+      "version": "1.0.9",
+      "versionCode": 10,
+      "minAppVersion": 1809,
+      "abi": "arm64-v8a",
+      "sizeBytes": 19368011,
+      "sha256": "65b52138a2fd467cec0dcb2a95de1964e93b9678e6d1eb55b92009ed0ffcf6b0",
+      "notes": "Rhino、QuickJS、Node.js 独立 APK 共用。打包时复用宿主的运行库，无需另装完整 SDK。",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.9.zip",
+      "mirrors": [
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.9.zip"
+      ]
+    },
+    {
+      "id": "apk-template",
+      "name": "轻量打包模板",
+      "version": "1.0.8",
+      "versionCode": 9,
+      "minAppVersion": 1809,
+      "abi": "arm64-v8a",
+      "sizeBytes": 19367962,
+      "sha256": "bea4da241f3f07a83aebcf620a12460289276517494e9d0fc74fcff5627c0dd0",
+      "notes": "Rhino、QuickJS、Node.js 独立 APK 共用。打包时复用宿主的运行库，无需另装完整 SDK。",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.8.zip",
+      "mirrors": [
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.8.zip"
+      ]
+    },
+    {
+      "id": "apk-template",
+      "name": "轻量打包模板",
+      "version": "1.0.7",
+      "versionCode": 8,
+      "minAppVersion": 1809,
+      "abi": "arm64-v8a",
+      "sizeBytes": 19367392,
+      "sha256": "a9e67edff67c8804b3fbf4d00b8a1e8b9f45e228c0e99cd580b5ddca240e55ba",
+      "notes": "Rhino、QuickJS、Node.js 独立 APK 共用。打包时复用宿主的运行库，无需另装完整 SDK。",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.7.zip",
+      "mirrors": [
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.7.zip"
+      ]
+    },
+    {
+      "id": "apk-template",
+      "name": "轻量打包模板",
+      "version": "1.0.6",
+      "versionCode": 7,
+      "minAppVersion": 1808,
+      "abi": "arm64-v8a",
+      "sizeBytes": 19350042,
+      "sha256": "40898f5727d47476731eb5f2edf623d8fc9373512c0421559e6f6a9a1b95ef57",
+      "notes": "Rhino、QuickJS、Node.js 独立 APK 共用。打包时复用宿主的运行库，无需另装完整 SDK。",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.6.zip",
+      "mirrors": [
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.6.zip"
+      ]
+    },
+    {
+      "id": "apk-template",
+      "name": "轻量打包模板",
+      "version": "1.0.5",
+      "versionCode": 6,
+      "minAppVersion": 1808,
+      "abi": "arm64-v8a",
+      "sizeBytes": 19356879,
+      "sha256": "233321569aa9cbca0b1a14f77094dcbe452084d25d6ecb204dca80a341911990",
+      "notes": "Rhino、QuickJS、Node.js 独立 APK 共用。打包时复用宿主的运行库，无需另装完整 SDK。",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.5.zip",
+      "mirrors": [
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.5.zip"
+      ]
+    },
+    {
+      "id": "apk-template",
+      "name": "轻量打包模板",
+      "version": "1.0.4",
+      "versionCode": 5,
+      "minAppVersion": 1807,
+      "abi": "arm64-v8a",
+      "sizeBytes": 19356514,
+      "sha256": "1955ff0ee761d74f17aa0e7dc7e755e5072e61fd77f50cfdc386dbf9d615ac54",
+      "notes": "Rhino、QuickJS、Node.js 独立 APK 共用。打包时复用宿主的运行库，无需另装完整 SDK。",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.4.zip",
+      "mirrors": [
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.4.zip"
       ]
     },
     {
@@ -33,6 +123,36 @@
       ]
     },
     {
+      "id": "yolo-sample",
+      "name": "YOLO 示例模型",
+      "version": "1.0.0",
+      "versionCode": 1,
+      "minAppVersion": 1768,
+      "abi": "arm64-v8a",
+      "sizeBytes": 8834283,
+      "sha256": "dd24ce9bf84ddcb605be2658ba964a7ed4475af5f49f759952eaa5fa0fd9d2c2",
+      "notes": "OpenCV DNN 目标检测示例，首次运行下载，已缓存时可离线使用。",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/yolo-sample-component-1.0.0.zip",
+      "mirrors": [
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/yolo-sample-component-1.0.0.zip"
+      ]
+    },
+    {
+      "id": "apkbuilder",
+      "version": "1.0.19",
+      "versionCode": 20,
+      "minAppVersion": 1767,
+      "name": "APK 打包组件",
+      "abi": "arm64-v8a",
+      "sizeBytes": 83743622,
+      "sha256": "5c04a33dbd64bc175117b1fa1095ddd228896facc323175c99984a360ad1da1e",
+      "notes": "完整打包 SDK 与 arm64-v8a 运行模板，支持 Rhino、QuickJS、Node.js 和 OpenCV 5.0。",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apkbuilder-component-1.0.19.zip",
+      "mirrors": [
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apkbuilder-component-1.0.19.zip"
+      ]
+    },
+    {
       "id": "apkbuilder",
       "name": "APK 打包组件",
       "version": "1.0.11",
@@ -45,21 +165,6 @@
       "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apkbuilder-component-1.0.11.zip",
       "mirrors": [
         "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apkbuilder-component-1.0.11.zip"
-      ]
-    },
-    {
-      "id": "privilege-adb",
-      "name": "内置 ADB 组件",
-      "version": "1.0.1",
-      "versionCode": 2,
-      "minAppVersion": 1627,
-      "abi": "arm64-v8a",
-      "sizeBytes": 529417,
-      "sha256": "78bdc6e5bcdf91538db21a7c8fa1f79fc7fc7aae11c4f7e2fe56e5eb8f77864f",
-      "notes": "dev1627 内置ADB组件及应用自用执行后端；首次配对需手动确认。",
-      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/privilege-adb-1.0.1-arm64-v8a.zip",
-      "mirrors": [
-        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/privilege-adb-1.0.1-arm64-v8a.zip"
       ]
     },
     {
@@ -93,6 +198,36 @@
       ]
     },
     {
+      "id": "apkbuilder",
+      "name": "APK 打包组件",
+      "version": "1.0.7",
+      "versionCode": 8,
+      "minAppVersion": 1620,
+      "abi": "arm64-v8a",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apkbuilder-component-1.0.7.zip",
+      "sha256": "17b18b2ee28a172829267c8e0670ce89f1f4634f39882e6937ef50381753b6d5",
+      "sizeBytes": 75970140,
+      "notes": "仅在「内置打包模板损坏」时作为最后手段；默认打包路径不依赖它（内置瘦身模板 + 宿主 lib 合成）。",
+      "mirrors": [
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apkbuilder-component-1.0.7.zip"
+      ]
+    },
+    {
+      "id": "privilege-adb",
+      "name": "内置 ADB 组件",
+      "version": "1.0.1",
+      "versionCode": 2,
+      "minAppVersion": 1627,
+      "abi": "arm64-v8a",
+      "sizeBytes": 529417,
+      "sha256": "78bdc6e5bcdf91538db21a7c8fa1f79fc7fc7aae11c4f7e2fe56e5eb8f77864f",
+      "notes": "dev1627 内置ADB组件及应用自用执行后端；首次配对需手动确认。",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/privilege-adb-1.0.1-arm64-v8a.zip",
+      "mirrors": [
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/privilege-adb-1.0.1-arm64-v8a.zip"
+      ]
+    },
+    {
       "id": "ocr",
       "name": "OCR 组件",
       "version": "1.0.2",
@@ -110,6 +245,21 @@
     {
       "id": "xiangqi",
       "name": "象棋引擎组件",
+      "version": "1.3.1",
+      "versionCode": 16,
+      "minAppVersion": 465,
+      "abi": "arm64-v8a",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/xiangqi-component-1.3.1.zip",
+      "sha256": "f7693b08daf43d6894ca302992a966a0579af5b9b9db95750145ac8641e5079b",
+      "sizeBytes": 64295461,
+      "notes": "文件组件：Pikafish JNI（含 dotprod/cpu 探测库）、原生温控与温度分档自适应线程、棋风 style 与 drawPolicy、Node UCI、NNUE 与完整棋盘识别工程；不需安装组件 APK。只支持 arm64-v8a。",
+      "mirrors": [
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/xiangqi-component-1.3.1.zip"
+      ]
+    },
+    {
+      "id": "xiangqi",
+      "name": "象棋引擎组件",
       "version": "1.2.2",
       "versionCode": 10,
       "minAppVersion": 1620,
@@ -120,21 +270,6 @@
       "notes": "文件组件：Pikafish JNI、Node UCI、NNUE 与完整棋盘识别工程；不需安装组件 APK。只支持 arm64-v8a。",
       "mirrors": [
         "https://github.com/Jdkshen/ai.js-pro/releases/download/components/xiangqi-component-1.2.2.zip"
-      ]
-    },
-    {
-      "id": "apkbuilder",
-      "name": "APK 打包组件",
-      "version": "1.0.7",
-      "versionCode": 8,
-      "minAppVersion": 1620,
-      "abi": "arm64-v8a",
-      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apkbuilder-component-1.0.7.zip",
-      "sha256": "17b18b2ee28a172829267c8e0670ce89f1f4634f39882e6937ef50381753b6d5",
-      "sizeBytes": 75970140,
-      "notes": "仅在「内置打包模板损坏」时作为最后手段；默认打包路径不依赖它（内置瘦身模板 + 宿主 lib 合成）。",
-      "mirrors": [
-        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apkbuilder-component-1.0.7.zip"
       ]
     }
   ]

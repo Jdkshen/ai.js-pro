@@ -4,7 +4,7 @@
   "version": "35.2",
   "abi": "arm64-v8a",
   "minSdk": 26,
-  "url": "https://github.com/Jdkshen/ai.js-pro/releases/download/components/android-sdk-35-34.0.4-arm64-r2.zip",
+  "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/android-sdk-35-34.0.4-arm64-r2.zip",
   "size": 85627982,
   "sha256": "88cf01dc900509cc04240b6b4cc06e4a9300fcce0a63e8d891f4fe2bc78661f1",
   "unpackedSize": 179271630,
@@ -47,5 +47,8 @@
     "build-tools/34.0.4/zipalign"
   ],
   "license": "AOSP and AndroidIDE upstream notices included",
-  "source": "https://android.googlesource.com/platform/prebuilts/fullsdk/platforms/+/f40140c79226b1a491c5c76c12c532a3e688418e/android-35/ + https://github.com/AndroidIDEOfficial/androidide-tools/releases/download/v34.0.4/build-tools-34.0.4-aarch64.tar.xz + https://github.com/AndroidIDE-Dev/platform-tools/releases/download/v35.0.2/aapt2-arm64-v8a"
+  "source": "https://android.googlesource.com/platform/prebuilts/fullsdk/platforms/+/f40140c79226b1a491c5c76c12c532a3e688418e/android-35/ + https://github.com/AndroidIDEOfficial/androidide-tools/releases/download/v34.0.4/build-tools-34.0.4-aarch64.tar.xz + https://github.com/AndroidIDE-Dev/platform-tools/releases/download/v35.0.2/aapt2-arm64-v8a",
+  "mirrors": [
+    "https://github.com/Jdkshen/ai.js-pro/releases/download/components/android-sdk-35-34.0.4-arm64-r2.zip"
+  ]
 }

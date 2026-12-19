@@ -4,7 +4,7 @@
   "version": "17.0.21.1-r1",
   "abi": "arm64-v8a",
   "minSdk": 26,
-  "url": "https://github.com/Jdkshen/ai.js-pro/releases/download/components/android-jdk-17.0.21.1-r1-arm64.zip",
+  "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/android-jdk-17.0.21.1-r1-arm64.zip",
   "size": 116346296,
   "sha256": "8d7d9b69ddcd82ad66570e0979ce5fd6070b6c212c2354bdceb68c22cc075264",
   "unpackedSize": 220840186,
@@ -46,6 +46,12 @@
     "name": "android-jdk-17.0.21.1-r1-arm64-sources.zip",
     "size": 134191173,
     "sha256": "8fe11dd8a76a52ccf291961882262d6fd538ab9dd28d794a5fe0d6eed2510719",
-    "url": "https://github.com/Jdkshen/ai.js-pro/releases/download/components/android-jdk-17.0.21.1-r1-arm64-sources.zip"
-  }
+    "url": "https://github.com/Jdkshen/ai.js-pro/releases/download/components/android-jdk-17.0.21.1-r1-arm64-sources.zip",
+    "mirrors": [
+      "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/android-jdk-17.0.21.1-r1-arm64-sources.zip"
+    ]
+  },
+  "mirrors": [
+    "https://github.com/Jdkshen/ai.js-pro/releases/download/components/android-jdk-17.0.21.1-r1-arm64.zip"
+  ]
 }
