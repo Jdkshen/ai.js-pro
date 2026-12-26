@@ -11,18 +11,23 @@
 
 ## 本次更新
 
-配套主程序为 dev-1825。请先安装主程序，再到组件管理点「检查更新」，按需下载。旧版本仍可使用兼容的组件。
+配套主程序为 dev-1874。请先安装主程序，再到组件管理点「检查更新」，按需下载。旧版本仍可使用兼容的组件。
 
 | 文件组件 | 版本 | 最低主程序版本 |
 | --- | --- | --- |
-| 轻量打包模板 | 1.0.11 | 1825 |
-| APK 打包组件 | 1.0.20 | 1767 |
-| OCR 组件 | 1.0.3 | 1620 |
+| 轻量打包模板 | 1.0.17 | 1874 |
+| APK 打包组件 | 1.0.23 | 1874 |
+| OCR 组件 | 1.0.4 | 1620 |
+| FFmpeg 音视频组件 | 1.0.0 | 1829 |
 | 内置 ADB 组件 | 1.0.2 | 1627 |
 | 象棋引擎组件 | 1.3.2 | 465 |
 | YOLO 示例模型 | 1.0.1 | 1825 |
 
-13 项工具和编译环境本次更新分发清单，沿用原有工具文件、校验值和上游版本。清单链接和压缩包名保持稳定。JDK 对应源码见 JDK 清单的 `correspondingSource`。
+两种打包模板均修复独立 APK 重复打印结束日志的问题。已打出的 APK 需要重新生成才能应用新样式。手动指定的模板仍优先。
+
+FFmpeg 使用 FFmpegKit Audio 6.0.1 和 smart-exception 0.2.1。许可与上游源码说明随 ZIP 提供，见 assets/licenses 目录和 [FFmpegKit 源码](https://github.com/maxrave-dev/ffmpeg-kit-16KB)、[smart-exception 源码](https://github.com/tanersener/smart-exception)。
+
+13 项工具和编译环境保留已发布的版本与校验值。清单链接和压缩包名保持稳定。JDK 对应源码见 JDK 清单的 `correspondingSource`。
 
 | 工具 ID | 分发版本 |
 | --- | --- |
@@ -70,4 +75,4 @@ MCP 对应 `file_component_remove {"id":"..."}` 与 `apk_component_remove {"comp
 成功检查 `installed=false`，再刷新清单；占用返回 COMPONENT_IN_USE，下载/安装冲突返回 COMPONENT_BUSY。
 先结束脚本、编译任务和常驻分析；文件组件已加载时需完全退出应用并重开后再删。
 源 ZIP、脚本、工程和其它组件保留；身份不明的断点通过 warnings 说明，锁和管理状态保留用于安全复装。
-内建 D8、Smali、apksig 是主 APK 能力，不能单独删除。APK 打包组件 1.0.20 要求主程序版本号至少为 1767，旧兼容包继续保留。
+内建 D8、Smali、apksig 是主 APK 能力，不能单独删除。APK 打包组件 1.0.23 要求主程序版本号至少为 1874，旧兼容包继续保留。
