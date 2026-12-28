@@ -77,6 +77,15 @@ public class PluginsMlkitCompatibilityTest {
                 + "catch(e){failed=String(e).indexOf('NameNotFoundException')>=0;} failed+':'+created;"));
     }
 
+    @Test public void forwardsOverloadsAndPreservesHandleMethods() throws Exception {
+        FakeRuntime runtime = new FakeRuntime();
+        runtime.plugins.missing = false;
+        assertEquals("18:8:installed.js:undefined", evaluate(runtime,
+                "require = function(){return function(p){return p;};};"
+                + "var p=plugins.load('installed'); var f=p.add;"
+                + "f(7,11)+':'+f(7)+':'+p.getMainScriptPath()+':'+typeof p.then;"));
+    }
+
     private static String evaluate(FakeRuntime runtime,String script) throws Exception {
         String source = new String(Files.readAllBytes(Paths.get("src/main/assets/modules/__plugins__.js")),
                 StandardCharsets.UTF_8);
@@ -108,6 +117,9 @@ public class PluginsMlkitCompatibilityTest {
     }
     public static class FakePlugin {
         public String getMainScriptPath() { return "installed.js"; }
+        public String[] getPluginMethodNames() { return new String[]{"add", "getMainScriptPath", "then"}; }
+        public int add(int a, int b) { return a + b; }
+        public int add(int a) { return a + 1; }
         public Object unwrap() { return this; }
     }
 }

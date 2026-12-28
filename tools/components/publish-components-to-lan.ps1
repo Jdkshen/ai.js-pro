@@ -98,7 +98,7 @@ Write-Host '真机端到端（下载器本身，走 Provisioner/UI 或脚本桥�
 Write-Host ("  ComponentDownloader.downloadFromCatalog(ctx, 'http://" + $PcHost + ':' + $Port + "/components/components.json', 'ocr', appVersionCode, null)")
 Write-Host ''
 Write-Host '注意：静态服务不是本脚本起的（不改 tools/serve-updates.ps1）。要起服务，用下面任一方式：'
-Write-Host ('  python -m http.server ' + $Port + ' --bind 0.0.0.0 --directory "' + $UpdatesDir + '"')
+Write-Host ('  python "' + (Join-Path $PSScriptRoot '..\serve_update_ranges.py') + '" ' + $Port + ' --bind 0.0.0.0 --directory "' + $UpdatesDir + '"')
 Write-Host '  或在发版时照常跑 tools/serve-updates.ps1（它默认 -Dir .artifacts\updates -Port 8080，components/ 在其下）'
 Write-Host ''
 Write-Host ('RESULT: COMPONENTS-PUBLISHED base=' + $BaseUrl + ' manifest=' + $manifestPath)

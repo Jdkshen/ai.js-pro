@@ -4,9 +4,12 @@
 // 前置：悬浮窗权限
 // 覆盖：floaty / timers / 手势/输入
 
-var BALL = 96;          // 悬浮球尺寸
-var ITEM = 120;         // 菜单项尺寸
-var RADIUS = 260;       // 环形菜单半径
+var target = $plugins.getDisplayInfo();
+// 菜单整体居中，宽高按虚拟屏短边缩放，主球和五个按钮一起适配。
+var zoom = target ? Math.min(1, Math.min(target.width, target.height) / 720) : 1;
+var BALL = Math.floor(96 * zoom);
+var ITEM = Math.floor(120 * zoom);
+var RADIUS = Math.floor(260 * zoom);
 var ITEMS = ['图色', '点击', '滑动', '脚本', '设置'];
 
 // 1) 创建即定位：visible:false + {x, y}，show() 之前不会出现在 (0,0)
@@ -15,7 +18,9 @@ var ball = floaty.window(
     '<frame w="' + BALL + 'px" h="' + BALL + 'px" bg="#CC1E88E5" gravity="center">' +
     '  <text id="label" text="球" textSize="14sp" textColor="#FFFFFFFF"/>' +
     '</frame>',
-    { x: 900, y: 1800, visible: false, touchable: true });
+    { x: target ? Math.floor((target.width - BALL) / 2) : 900,
+      y: target ? Math.floor((target.height - BALL) / 2) : 1800,
+      visible: false, touchable: true });
 ball.show();
 console.log('球位置 = ' + ball.getX() + '/' + ball.getY()
     + '，真实值 = ' + ball.getX(true) + '/' + ball.getY(true));
@@ -24,10 +29,11 @@ console.log('球位置 = ' + ball.getX() + '/' + ball.getY()
 var xml = ['<frame w="' + (RADIUS * 2 + ITEM) + 'px" h="' + (RADIUS * 2 + ITEM) + 'px">'];
 for (var i = 0; i < ITEMS.length; i++) {
     var angle = Math.PI * 2 * i / ITEMS.length - Math.PI / 2;   // 从正上方开始
-    var x = Math.round(RADIUS + RADIUS * Math.cos(angle));
-    var y = Math.round(RADIUS + RADIUS * Math.sin(angle));
+    var center = RADIUS + (target ? ITEM / 2 : 0);
+    var x = Math.round(center + RADIUS * Math.cos(angle));
+    var y = Math.round(center + RADIUS * Math.sin(angle));
     xml.push('<button id="item' + i + '" w="' + ITEM + 'px" h="' + ITEM + 'px"'
-        + ' margin="' + (x - ITEM / 2) + 'px ' + (y - ITEM / 2) + 'px 0px 0px"'
+        + ' margin="' + Math.round(x - ITEM / 2) + 'px ' + Math.round(y - ITEM / 2) + 'px 0px 0px"'
         + ' text="' + ITEMS[i] + '" textSize="12sp"/>');
 }
 xml.push('</frame>');

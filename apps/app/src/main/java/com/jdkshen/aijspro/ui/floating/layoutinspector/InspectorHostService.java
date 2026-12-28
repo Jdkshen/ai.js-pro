@@ -71,6 +71,7 @@ public final class InspectorHostService extends FloatyService {
         try { clientBinder.linkToDeath(clientDeath, 0); }
         catch (RemoteException dead) { finishRenderer(false); return; }
         String token = extras.getString(InspectorProcessBridge.TOKEN);
+        int[] projection = extras.getIntArray(InspectorProcessBridge.PREVIEW);
         if (token == null) { fail("缺少布局快照"); return; }
         applyTheme(extras);
         try {
@@ -81,6 +82,10 @@ public final class InspectorHostService extends FloatyService {
                     // deserialization so opening a large tree does not block the renderer frame.
                     if (Thread.currentThread().isInterrupted()) return;
                     InspectorSession session = new InspectorSession(snapshot.root, snapshot.windows);
+                    if (projection != null) {
+                        session.target = com.jdkshen.aijspro.vd.VdInspectionTarget.decode(projection);
+                        session.source = "虚拟屏 " + session.target.getSlot() + " · ID " + session.target.getDisplayId();
+                    }
                     if (Thread.currentThread().isInterrupted()) return;
                     MAIN.post(() -> {
                         if (destroying || requestGeneration != generation || !sessionOwner.equals(owner)) return;

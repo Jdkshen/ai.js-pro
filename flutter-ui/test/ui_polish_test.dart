@@ -17,7 +17,7 @@ void main() {
     expect(task.contains('暂无运行中的任务'), isTrue);
     expect(task.contains('运行脚本后会出现在这里'), isTrue);
     expect(
-        task.contains('(loaded && active.isEmpty && pending.isEmpty) ? null : Semantics('),
+        task.contains('!loaded || active.isEmpty ? null : Semantics('),
         isTrue,
         reason: '没有任务可停时不该显示含义不明的 X FAB');
 

@@ -46,17 +46,25 @@ public final class RemoteAccessibilityBridge extends AccessibilityBridge {
     @Override
     public void ensureServiceEnabled() {
         if (RemoteAutomationBridge.isActive()) {
-            // 与原版 auto() 语义一致：无障碍不可用时抛中文异常（不会拉起设置页）。
+            if (RemoteAutomationBridge.isAccessibilityReady()) return;
+            if (!isDisplayScript()) requestAccessibilityIfNeeded();
+            // Host confirmation does not replace the remote backend check.
             RemoteAutomationBridge.ensureAccessibility();
             return;
         }
-        mDelegate.ensureServiceEnabled();
+        if (!requestAccessibilityIfNeeded()) mDelegate.ensureServiceEnabled();
     }
 
     @Override
     public void waitForServiceEnabled() {
         if (!RemoteAutomationBridge.isActive()) {
-            mDelegate.waitForServiceEnabled();
+            if (!requestAccessibilityIfNeeded()) mDelegate.waitForServiceEnabled();
+            return;
+        }
+        if (RemoteAutomationBridge.isAccessibilityReady()) return;
+        if (!isDisplayScript()) requestAccessibilityIfNeeded();
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            RemoteAutomationBridge.ensureAccessibility();
             return;
         }
         long deadline = SystemClock.elapsedRealtime() + WAIT_TIMEOUT_MILLIS;
@@ -113,6 +121,7 @@ public final class RemoteAccessibilityBridge extends AccessibilityBridge {
         if (!RemoteAutomationBridge.isActive()) {
             return "";
         }
+        if (!isDisplayScript() && !RemoteAutomationBridge.isAccessibilityReady()) requestAccessibilityIfNeeded();
         try {
             return RemoteAutomationBridge.screenshot(targetPath);
         } catch (Throwable error) {

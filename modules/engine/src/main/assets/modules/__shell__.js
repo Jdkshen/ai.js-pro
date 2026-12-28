@@ -22,7 +22,30 @@ module.exports = function(__runtime__, scope){
          __runtime__.getRootShell().Screencap(path);
     }
 
+    var shortcutCodes = [3,4,19,20,21,22,23,24,25,26,27,66,67,82];
+    function useAdbForKey(code) {
+        if (defaults.root || (!scope.shizuku && !defaults.adb && !defaults.shizuku) || __runtime__.getScriptDisplay()) return false;
+        if (defaults.adb || defaults.shizuku) {
+            if (!scope.shizuku) throw new Error('ADB 后端不可用');
+            if (shortcutCodes.indexOf(code) === -1) throw new TypeError('ADB 快捷键不支持此键码');
+            return true;
+        }
+        if (shortcutCodes.indexOf(code) === -1) return false;
+        if (defaults.adb === false || defaults.shizuku === false || defaults.root === false) return false;
+        if (scope.shizuku.hasPermission()) return true;
+        // An idle paired provider may reconnect on demand. Never request permission here.
+        var state = scope.shizuku.getState();
+        return state.provider === 'internal-adb' && state.selected && state.backendOnDemand;
+    }
+
     scope.KeyCode = function(keyCode){
+        var code = Number(keyCode);
+        if (useAdbForKey(code)) {
+            var input = scope.device.sdkInt >= 29 ? 'input -d 0' : 'input';
+            var result = scope.shizuku.shell(input + ' keyevent ' + code);
+            if (!result || result.code !== 0) throw new Error(result && result.error || 'ADB 按键发送失败');
+            return;
+        }
         __runtime__.getRootShell().KeyCode(keyCode);
     }
 
@@ -67,7 +90,7 @@ module.exports = function(__runtime__, scope){
     }
 
     scope.Menu = function(){
-        return KeyCode(1);
+        return KeyCode(82);
     }
 
     scope.Camera = function(){
@@ -96,6 +119,9 @@ module.exports = function(__runtime__, scope){
     }
     function shell(cmd, opts) {
         var options = opts == null ? defaults : parse(opts);
+        if (__runtime__.getScriptDisplay() && (options.display != null || options.displayId != null || options.shell || options.cwd || options.env)) {
+            throw new Error('VD_SHELL_UNSUPPORTED：虚拟屏使用脚本工作目录和目标屏');
+        }
         if (options.shizuku || options.adb) {
             if (!scope.shizuku) throw new Error('ADB 后端不可用');
             return scope.shizuku.shell(cmd, options);

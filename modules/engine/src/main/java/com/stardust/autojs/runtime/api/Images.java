@@ -105,6 +105,19 @@ public class Images {
     private Context mContext;
     private ScreenCaptureFrameLease<Image> mPreCapture;
     private ImageWrapper mPreCaptureImage;
+
+    /** Each streamed image belongs to the caller, independent of mPreCaptureImage. */
+    public com.stardust.autojs.execution.ScriptFrameStream openFrameStream(int displayId) {
+        com.stardust.autojs.execution.ScriptFrameStream stream =
+                new com.stardust.autojs.execution.ScriptFrameStream(mContext, mScriptRuntime.getScriptDisplay(), displayId);
+        mScriptRuntime.addCleanable(stream);
+        return stream;
+    }
+
+    public void closeFrameStream(com.stardust.autojs.execution.ScriptFrameStream stream) {
+        stream.close();
+        mScriptRuntime.removeCleanable(stream);
+    }
     private ScreenMetrics mScreenMetrics;
     private volatile boolean mOpenCvInitialized = false;
 
@@ -134,6 +147,12 @@ public class Images {
      */
     @RequiresApi(api = Build.VERSION_CODES.LOLLIPOP)
     public synchronized ScriptPromiseAdapter requestScreenCapture(int orientation, int width, int height, boolean async) {
+        if (mScriptRuntime.getScriptDisplay() != null) {
+            requestDisplayCapture(async);
+            ScriptPromiseAdapter ready = new ScriptPromiseAdapter();
+            ready.resolve(true);
+            return ready;
+        }
         ScriptRuntime.requiresApi(21);
         if (mSharedCapture != null) releaseScreenCapturer();
         mScreenCaptureOrientation = orientation;
@@ -257,6 +276,12 @@ public class Images {
      */
     @ScriptInterface
     public synchronized Object getScreenCaptureOptions() {
+        if (mScriptRuntime.getScriptDisplay() != null) {
+            if (!displayCaptureRequested) return null;
+            android.util.DisplayMetrics metrics = mScriptRuntime.getScriptDisplay().metrics(mContext);
+            return new ScreenCapturer.Options(metrics.widthPixels, metrics.heightPixels,
+                    ScreenCapturer.ORIENTATION_AUTO, metrics.densityDpi, false);
+        }
         if (mSharedCapture != null) return mSharedCapture.use(SharedCaptureBackend::options);
         ScreenCapturer capturer = mScreenCapturer;
         boolean projectionReady = capturer != null && !capturer.isReleased();
@@ -357,24 +382,31 @@ public class Images {
     @ScriptInterface
     public EventEmitter select() {
         final Timer timer = mScriptRuntime.timers.getTimerForCurrentThread();
+        if (timer == null) {
+            throw new IllegalStateException("images.select() 需要在脚本线程或 UI 回调中调用");
+        }
         final EventEmitter eventEmitter = new EventEmitter(mScriptRuntime.bridges, timer);
         final int waitId = mScriptRuntime.loopers.waitWhenIdle();
         final int requestId = SelectImageRequests.register((image, uri) -> timer.post(() -> {
-            if (uri != null) {
-                eventEmitter.emit("process", uri);
+            try {
+                if (uri != null) eventEmitter.emit("process", uri);
+                eventEmitter.emit("result", image);
+            } finally {
+                timer.post(() -> mScriptRuntime.loopers.doNotWaitWhenIdle(waitId));
             }
-            eventEmitter.emit("result", image);
-            timer.postDelayed(() -> mScriptRuntime.loopers.doNotWaitWhenIdle(waitId), 0);
         }));
-        Intent intent = new Intent(SelectImageRequests.ACTION_SELECT_IMAGE);
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
-        intent.putExtra(SelectImageRequests.EXTRA_REQUEST_ID, requestId);
         try {
+            String process = com.stardust.autojs.execution.ScriptProcessIdentity.suffix(mContext);
+            Intent intent = new Intent(":script".equals(process)
+                    ? SelectImageRequests.ACTION_SELECT_IMAGE_SCRIPT : SelectImageRequests.ACTION_SELECT_IMAGE);
+            intent.setPackage(mContext.getPackageName());
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+            intent.putExtra(SelectImageRequests.EXTRA_REQUEST_ID, requestId);
             mContext.startActivity(intent);
-        } catch (Throwable e) {
-            SelectImageRequests.discard(requestId);
-            eventEmitter.emit("result", null);
-            timer.postDelayed(() -> mScriptRuntime.loopers.doNotWaitWhenIdle(waitId), 0);
+            // A background activity launch can be refused without throwing.
+            mCaptureMainHandler.postDelayed(() -> SelectImageRequests.cancelPending(requestId), 8000L);
+        } catch (RuntimeException unavailable) {
+            SelectImageRequests.cancelPending(requestId);
         }
         return eventEmitter;
     }
@@ -406,6 +438,7 @@ public class Images {
 
     @RequiresApi(api = Build.VERSION_CODES.LOLLIPOP)
     public boolean requestScreenCaptureBlocking(int orientation, int width, int height, boolean async) {
+        if (mScriptRuntime.getScriptDisplay() != null) return requestDisplayCapture(async);
         if (Looper.myLooper() == Looper.getMainLooper()) {
             throw new IllegalStateException("Blocking screen capture permission cannot run on the main thread");
         }
@@ -416,7 +449,29 @@ public class Images {
         return result.blockedGet();
     }
 
-    public synchronized boolean requestAccessibilityScreenCapture() {
+    private boolean displayCaptureRequested;
+
+    private synchronized boolean requestDisplayCapture(boolean async) {
+        if (async) throw new UnsupportedOperationException("虚拟屏只支持同步截图");
+        mScriptRuntime.getScriptDisplay().checkAvailable(mContext);
+        displayCaptureRequested = true;
+        return true;
+    }
+
+    public boolean requestAccessibilityScreenCapture() {
+        if (mScriptRuntime.getScriptDisplay() != null) return requestDisplayCapture(false);
+        requestCaptureAccessibility();
+        return enableAccessibilityCapture();
+    }
+
+    // Do not hold the capture lock while waiting for foreground consent.
+    private void requestCaptureAccessibility() {
+        if (Build.VERSION.SDK_INT >= 30 && !AccessibilityScreenCapturer.isAvailable()) {
+            mScriptRuntime.accessibilityBridge.requestAccessibilityIfNeeded();
+        }
+    }
+
+    private synchronized boolean enableAccessibilityCapture() {
         if (Build.VERSION.SDK_INT < 30 || !AccessibilityScreenCapturer.isAvailable()) {
             throw new SecurityException("录屏兼容截图需要 Android 11+，请开启 AI.js Pro 无障碍服务；更新后若已开启，请关闭再开启一次");
         }
@@ -426,9 +481,15 @@ public class Images {
         return true;
     }
 
-    public synchronized boolean requestAutoScreenCapture(int orientation) {
+    public boolean requestAutoScreenCapture(int orientation) {
+        if (mScriptRuntime.getScriptDisplay() != null) return requestDisplayCapture(false);
+        requestCaptureAccessibility();
+        return enableAutoCapture(orientation);
+    }
+
+    private synchronized boolean enableAutoCapture(int orientation) {
+        enableAccessibilityCapture();
         mScreenCaptureOrientation = orientation;
-        requestAccessibilityScreenCapture();
         mAutoCapturePolicy = new AutoCapturePolicy();
         mRecordingMonitor = new ScreenRecordingMonitor();
         mAutoOrientation = orientation;
@@ -528,15 +589,26 @@ public class Images {
     }
 
     public boolean isWindowCaptureAvailable() {
-        return com.stardust.autojs.core.image.capture.WindowCapture.isAvailable();
+        return mScriptRuntime.getScriptDisplay() == null
+                && com.stardust.autojs.core.image.capture.WindowCapture.isAvailable();
+    }
+
+    private void requirePrimaryWindowCapture() {
+        // WindowCapture enumerates the default display only. A bound script must never
+        // silently switch to that display, even when an explicit window ID is supplied.
+        if (mScriptRuntime.getScriptDisplay() != null) {
+            throw new IllegalStateException("VD_WINDOW_CAPTURE_UNSUPPORTED：虚拟屏请用 images.captureScreen()，未访问主屏窗口");
+        }
     }
 
     public String listCaptureWindows() {
+        requirePrimaryWindowCapture();
         return com.stardust.autojs.core.image.capture.WindowCapture.list(mScriptRuntime.uiHandler.getContext());
     }
 
     public com.stardust.autojs.core.image.capture.WindowCapture.Frame captureWindow(
             int windowId, String packageName, long timeout, boolean screenCoordinates) {
+        requirePrimaryWindowCapture();
         return com.stardust.autojs.core.image.capture.WindowCapture.capture(
                 mScriptRuntime.uiHandler.getContext(), windowId, packageName, timeout, screenCoordinates);
     }
@@ -587,6 +659,7 @@ public class Images {
 
     @RequiresApi(api = Build.VERSION_CODES.LOLLIPOP)
     public synchronized ImageWrapper captureScreen() {
+        if (mScriptRuntime.getScriptDisplay() != null) return captureScreen(false, 0);
         if (RemoteAutomationBridge.isActive() && mScreenCapturer == null && mSharedCapture == null) {
             return captureScreenRemote();
         }
@@ -596,6 +669,12 @@ public class Images {
 
     @RequiresApi(api = Build.VERSION_CODES.LOLLIPOP)
     public synchronized ImageWrapper captureScreen(boolean fresh, long timeoutMillis) {
+        if (mScriptRuntime.getScriptDisplay() != null) {
+            Bitmap bitmap = mScriptRuntime.getScriptDisplay().capture(mContext);
+            if (mPreCaptureImage != null) mPreCaptureImage.recycle();
+            mPreCaptureImage = ImageWrapper.ofBitmap(bitmap);
+            return mPreCaptureImage;
+        }
         if (RemoteAutomationBridge.isActive() && mScreenCapturer == null && mSharedCapture == null) {
             return captureScreenRemote();
         }
@@ -710,7 +789,7 @@ public class Images {
             width = img1.getWidth() + img2.getWidth();
             height = Math.max(img1.getHeight(), img2.getHeight());
         } else {
-            width = Math.max(img1.getWidth(), img2.getHeight());
+            width = Math.max(img1.getWidth(), img2.getWidth());
             height = img1.getHeight() + img2.getHeight();
         }
         Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
@@ -792,12 +871,15 @@ public class Images {
     public ImageWrapper load(String src) {
         try {
             URL url = new URL(src);
+            if (!"http".equalsIgnoreCase(url.getProtocol()) && !"https".equalsIgnoreCase(url.getProtocol())) {
+                return null;
+            }
             HttpURLConnection connection = (HttpURLConnection) url.openConnection();
-            connection.setDoInput(true);
-            connection.connect();
-            InputStream input = connection.getInputStream();
-            Bitmap bitmap = BitmapFactory.decodeStream(input);
-            return ImageWrapper.ofBitmap(bitmap);
+            try (InputStream input = connection.getInputStream()) {
+                return ImageWrapper.ofBitmap(BitmapFactory.decodeStream(input));
+            } finally {
+                connection.disconnect();
+            }
         } catch (IOException e) {
             return null;
         }
@@ -825,6 +907,7 @@ public class Images {
     }
 
     public synchronized void releaseScreenCapturer() {
+        displayCaptureRequested = false;
         ++mCaptureGeneration;
         mScreenCaptureRequester.cancel();
         mAutoCapturePolicy = null;

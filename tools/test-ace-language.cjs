@@ -47,6 +47,43 @@ request('textDocument/diagnostic');
 const drawingDiagnostics = messages.findLast(m => m.method === 'textDocument/publishDiagnostics');
 assert.deepEqual(Array.from(drawingDiagnostics.params.diagnostics), [],
     'Rhino Canvas and Paint globals are available to the editor worker');
+function diagnostics(text) {
+    open(text);
+    request('textDocument/diagnostic');
+    const report=messages.findLast(m=>m.method==='textDocument/publishDiagnostics');
+    assert.equal(report.params.version,version);
+    return Array.from(report.params.diagnostics);
+}
+function members(expr) {
+    open(expr);
+    return Array.from(request('textDocument/completion',{position:{line:0,character:expr.length}}),i=>i.label);
+}
+const controllerSample=path.resolve(folder,'../../../sample/Rhino 引擎/项目与打包/悬浮控制/main.js');
+assert.deepEqual(diagnostics(fs.readFileSync(controllerSample,'utf8')),[],
+    'Rhino floating controller sample, including XML layout and dynamic view IDs');
+const init=fs.readFileSync(path.resolve(__dirname,'../modules/engine/src/main/assets/init.js'),'utf8');
+const aliases=init.match(/var aliasNames\s*=\s*\[([^\]]+)\]/)[1].match(/\w+/g);
+assert(aliases.includes('floaty') && aliases.includes('engines') && aliases.includes('ui'));
+assert.deepEqual(diagnostics(aliases.map(name=>'void $'+name+';').join('\n')),[],
+    'the worker must recognize the Pro names exposed by the engine bootstrap');
+for (const [name,method] of [['ui','layout'],['floaty','checkPermission'],['engines','startFloatingController'],
+        ['dialogs','confirm'],['files','read']]) {
+    const names=members(name+'.');
+    assert(names.includes(method),name+'.'+method);
+    assert.deepEqual(members('$'+name+'.'),names,'alias member completion for '+name);
+}
+const controllerCall='$engines.startFloatingController(';
+open(controllerCall);
+const controllerHelp=request('textDocument/signatureHelp',{position:{line:0,character:controllerCall.length}});
+assert(controllerHelp.signatures.some(s=>s.label.includes('path: string') && s.label.includes('runImmediately')));
+assert(members(controllerCall+'"worker.js").').includes('isRunning'));
+assert.deepEqual(diagnostics('let ocr = $ocr.create({}); const $java = $autojs.java;'),[],
+    'local variables may shadow runtime modules');
+assert.deepEqual(diagnostics('floaty.window("<frame/>", {x: 20, visible: false});'),[],
+    'QuickJS supports optional initial window properties');
+assert(diagnostics('$engines.startFloatingController(42)').some(d=>d.code===2345),'invalid controller argument');
+assert(diagnostics('$ui.layout(<vertical><text /></horizontal>)').some(d=>d.code===17002),'unbalanced XML');
+assert(diagnostics('$floatz.checkPermission()').some(d=>[2304,2552].includes(d.code)),'misspelled global');
 open('const broken = ;');
 request('textDocument/diagnostic');
 const d=messages.findLast(m=>m.method==='textDocument/publishDiagnostics');

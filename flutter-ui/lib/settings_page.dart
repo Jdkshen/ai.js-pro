@@ -30,7 +30,8 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
     with WidgetsBindingObserver {
   Map<String, dynamic>? preferences;
   String? error, updating;
-  String? configuredRoot;
+  String? configuredRoot, previousRoot;
+  bool privateWorkspace = false;
   bool loading = false;
   // 「编辑器」分组：原生 Ace 工作区的真实字号（8–40，默认 14）。
   int editorTextSize = 14;
@@ -112,13 +113,16 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
         if (mounted && !reloadQueued) {
           setState(() {
             preferences = values;
-            if (root is Map && root['path'] is String)
+            if (root is Map && root['path'] is String) {
               configuredRoot = root['path'] as String;
+              privateWorkspace = root['privateWorkspace'] == true;
+              previousRoot = root['previousRoot'] as String?;
+            }
             error = null;
           });
         }
       } catch (e) {
-        if (mounted && !reloadQueued) setState(() => error = e.toString());
+        if (mounted && !reloadQueued) setState(() => error = BridgeCall.readable(e));
       } finally {
         if (mounted) setState(() => loading = false);
       }
@@ -157,7 +161,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
       if (mounted) {
         setState(() => error = key == _npmRegistryKey
             ? 'npm 镜像未保存，请检查地址后重试。'
-            : e.toString());
+            : BridgeCall.readable(e));
       }
     } finally {
       if (mounted) {
@@ -214,7 +218,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
       }
       if (mounted) setState(() => editorTextSize = size.round());
     } catch (e) {
-      if (mounted) message(context, '编辑器字号未保存：$e');
+      if (mounted) message(context, '编辑器字号未保存：${BridgeCall.readable(e)}');
     } finally {
       if (mounted) setState(() => updating = null);
     }
@@ -264,7 +268,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
       if (url is! String) throw StateError('更新源保存结果未确认');
       if (mounted) setState(() => updateSource = url);
     } catch (e) {
-      if (mounted) message(context, '更新源未保存：$e');
+      if (mounted) message(context, '更新源未保存：${BridgeCall.readable(e)}');
     } finally {
       if (mounted) setState(() => updating = null);
     }
@@ -291,7 +295,34 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
       final result = await LocalBridge.call(method);
       if (result == false) throw StateError('原生功能未确认执行');
     } catch (e) {
-      if (mounted) message(context, '$label失败：$e');
+      if (mounted) message(context, '$label失败：${BridgeCall.readable(e)}');
+    }
+  }
+
+  Future<void> switchWorkspace() async {
+    if (updating != null || loading) return;
+    final old = configuredRoot ?? widget.root;
+    final restore = privateWorkspace ? previousRoot : null;
+    if (privateWorkspace && restore == null) return;
+    if (!await _confirmScriptWorkspace(context, restore: restore) || !mounted) return;
+    if (updating != null || old != (configuredRoot ?? widget.root)) return;
+    setState(() => updating = 'scriptsRoot');
+    try {
+      final updated = await _selectScriptWorkspace(old, restore: restore != null);
+      if (!mounted) return;
+      setState(() {
+        configuredRoot = updated;
+        previousRoot = restore == null ? old : null;
+        privateWorkspace = restore == null;
+      });
+      message(context, restore == null ? '已切换到专属目录，可从「新建 → 导入」添加脚本' : '已恢复原目录');
+    } catch (e) {
+      if (mounted) message(context, '切换失败：${BridgeCall.readable(e)}');
+    } finally {
+      if (mounted) {
+        setState(() => updating = null);
+        if (reloadQueued) unawaited(load());
+      }
     }
   }
 
@@ -305,13 +336,19 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
     try {
       final updated = await _saveScriptRoot(value, root);
       if (mounted) {
-        setState(() => configuredRoot = updated);
+        setState(() {
+          configuredRoot = updated;
+          reloadQueued = true;
+        });
         message(context, '脚本目录已保存，返回脚本页即可使用');
       }
     } catch (e) {
-      if (mounted) message(context, '脚本目录未修改：$e');
+      if (mounted) message(context, '脚本目录未修改：${BridgeCall.readable(e)}');
     } finally {
-      if (mounted) setState(() => updating = null);
+      if (mounted) {
+        setState(() => updating = null);
+        if (reloadQueued) unawaited(load());
+      }
     }
   }
 
@@ -401,7 +438,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
         widget.onTheme(mode == ThemeMode.dark);
       }
     } catch (error) {
-      message(context, error.toString());
+      message(context, BridgeCall.readable(error));
     }
   }
 
@@ -419,9 +456,13 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                     onPressed: loading || updating != null ? null : load)
               ]),
           body: Column(children: [
-            if (loading && preferences == null && error == null)
-              const LinearProgressIndicator(
-                  minHeight: 2, semanticsLabel: '正在读取运行设置'),
+            SizedBox(
+              height: 2,
+              child: loading && preferences == null && error == null
+                  ? const LinearProgressIndicator(
+                      minHeight: 2, semanticsLabel: '正在读取运行设置')
+                  : null,
+            ),
             if (error != null)
               Padding(
                   padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
@@ -465,12 +506,21 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                                         style: TextStyle(
                                             color: Theme.of(context).colorScheme.onSurfaceVariant,
                                             fontSize: 14, height: 1.5)),
-                                    TextButton.icon(
-                                        onPressed: updating == null
-                                            ? editScriptRoot
-                                            : null,
-                                        icon: const Icon(Icons.folder_open),
-                                        label: const Text('更改目录')),
+                                    if (privateWorkspace) ...[
+                                      const SizedBox(height: 6),
+                                      const Text('应用专属目录 · 卸载或清除数据前请备份'),
+                                    ],
+                                    Wrap(spacing: 4, children: [
+                                      TextButton.icon(
+                                          onPressed: updating == null ? editScriptRoot : null,
+                                          icon: const Icon(Icons.folder_open),
+                                          label: const Text('更改目录')),
+                                      if (!privateWorkspace || previousRoot != null)
+                                        TextButton.icon(
+                                            onPressed: updating == null && !loading ? switchWorkspace : null,
+                                            icon: Icon(privateWorkspace ? Icons.restore : Icons.folder_special_outlined),
+                                            label: Text(privateWorkspace ? '恢复原目录' : '应用专属目录')),
+                                    ]),
                                   ])),
                           heading('外观'),
                           GlassSurface(
@@ -528,9 +578,13 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage>
                                       ? null
                                       : editEditorTextSize)),
                           heading('运行与日志'),
-                          if ((loading && preferences != null) || updating != null)
-                            const LinearProgressIndicator(
-                                minHeight: 2, semanticsLabel: '正在更新运行设置'),
+                          SizedBox(
+                            height: 2,
+                            child: (loading && preferences != null) || updating != null
+                                ? const LinearProgressIndicator(
+                                    minHeight: 2, semanticsLabel: '正在更新运行设置')
+                                : null,
+                          ),
                           if (preferences == null)
                             GlassSurface(
                                 blur: false,
@@ -1030,7 +1084,7 @@ class _TrashPageState extends State<TrashPage> {
         });
       }
     } catch (e) {
-      if (mounted) setState(() => error = e.toString());
+      if (mounted) setState(() => error = BridgeCall.readable(e));
     } finally {
       if (mounted) setState(() => loading = false);
     }
@@ -1086,7 +1140,7 @@ class _TrashPageState extends State<TrashPage> {
       await load(afterRestore: true);
       if (mounted) message(context, '已恢复\n${result['path']}');
     } catch (e) {
-      if (mounted) setState(() => error = e.toString());
+      if (mounted) setState(() => error = BridgeCall.readable(e));
     } finally {
       if (mounted) setState(() => restoring = null);
     }
@@ -1114,7 +1168,10 @@ class _TrashPageState extends State<TrashPage> {
                     onPressed: loading || restoring != null ? null : load)
               ]),
           body: Column(children: [
-            if (loading) const LinearProgressIndicator(minHeight: 2),
+            SizedBox(
+              height: 2,
+              child: loading ? const LinearProgressIndicator(minHeight: 2) : null,
+            ),
             if (error != null)
               Padding(
                   padding: const EdgeInsets.all(12),
@@ -1229,7 +1286,7 @@ class _GlassAboutPageState extends State<GlassAboutPage> {
     try {
       await LocalBridge.call('openUrl', {'url': url});
     } catch (e) {
-      if (mounted) message(context, '打开链接失败：$e');
+      if (mounted) message(context, '打开链接失败：${BridgeCall.readable(e)}');
     }
   }
 
@@ -1342,7 +1399,7 @@ class _GlassAboutPageState extends State<GlassAboutPage> {
                                             blur: false,
                                             padding: EdgeInsets.zero,
                                             child: Column(children: [
-                                              _link('Github 仓库', Icons.code,
+                                              _link('GitHub 仓库', Icons.code,
                                                   () => _openUrl(_repoUrl)),
                                               _link(
                                                   '更新日志',
@@ -1350,7 +1407,7 @@ class _GlassAboutPageState extends State<GlassAboutPage> {
                                                   () => _openUrl(
                                                       _releasesUrl)),
                                               _link(
-                                                  '问题反馈 / 联系我们',
+                                                  '问题反馈',
                                                   Icons.bug_report_outlined,
                                                   _issueReport),
                                               _link(

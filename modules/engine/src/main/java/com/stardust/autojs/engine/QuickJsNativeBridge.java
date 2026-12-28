@@ -17,6 +17,8 @@ final class QuickJsNativeBridge {
                                          int width, int height, int rowStride, int pixelStride,
                                          int targetShortEdge);
 
+    static native long createNativeFrameFromBitmap(long engineHandle, android.graphics.Bitmap bitmap);
+
     static native long createNativeProjectionFrame(long engineHandle, long frameVersion,
             ByteBuffer rgbaBuffer, int width, int height, int rowStride, int pixelStride,
             int targetShortEdge);
@@ -53,6 +55,8 @@ final class QuickJsNativeBridge {
     static native void setGlobal(long handle, String name, Object value);
 
     static native void requestInterrupt(long handle);
+
+    static native boolean consumeInterruption(long handle);
 
     static native void notifyHostTask(long handle);
 

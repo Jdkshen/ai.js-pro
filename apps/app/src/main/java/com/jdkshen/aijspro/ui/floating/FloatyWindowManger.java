@@ -2,7 +2,6 @@ package com.jdkshen.aijspro.ui.floating;
 
 import android.content.Context;
 import android.content.Intent;
-import android.os.Build;
 import android.view.WindowManager;
 import android.widget.Toast;
 
@@ -132,10 +131,6 @@ public class FloatyWindowManger {
     }
 
     public static int getWindowType() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            return WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
-        } else {
-            return WindowManager.LayoutParams.TYPE_SYSTEM_ALERT;
-        }
+        return WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
     }
 }

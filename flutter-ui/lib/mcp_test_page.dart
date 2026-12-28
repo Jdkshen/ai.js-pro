@@ -532,12 +532,14 @@ class _McpTestPageState extends State<McpTestPage> {
         items: [
           DropdownMenuItem(
             value: '',
-            child: Text(hint == null ? '未设置' : '默认 · $hint'),
+            child: Text(hint == null ? '未设置' : '默认 · $hint',
+                maxLines: 1, overflow: TextOverflow.ellipsis),
           ),
           for (var index = 0; index < choices.length; index++)
             DropdownMenuItem(
               value: '$index',
-              child: Text(choices[index].toString()),
+              child: Text(choices[index].toString(),
+                  maxLines: 1, overflow: TextOverflow.ellipsis),
             ),
         ],
         onChanged: _busy ? null : (value) => _values[name] = value ?? '',
@@ -625,7 +627,10 @@ class _McpTestPageState extends State<McpTestPage> {
               ),
             ],
           ),
-          if (_loading) const LinearProgressIndicator(minHeight: 2),
+          SizedBox(
+            height: 2,
+            child: _loading ? const LinearProgressIndicator(minHeight: 2) : null,
+          ),
           if (_connectionError != null)
             SelectableText(
               _connectionError!,
@@ -731,6 +736,11 @@ class _McpTestPageState extends State<McpTestPage> {
             ),
           ],
         ),
+        if (_jsonEdited)
+          Text(
+            _jsonMode ? '执行当前 JSON，已保留表单草稿。' : '执行当前表单，已保留独立的 JSON 草稿。',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
         if (_jsonMode)
           TextField(
             controller: _json,
@@ -741,7 +751,9 @@ class _McpTestPageState extends State<McpTestPage> {
               fontFamilyFallback: monoFontFallback,
             ),
             decoration: const InputDecoration(labelText: '请求参数（JSON 对象）'),
-            onChanged: (_) => _jsonEdited = true,
+            onChanged: (_) {
+              if (!_jsonEdited) setState(() => _jsonEdited = true);
+            },
             minLines: 3,
             maxLines: 9,
           )
@@ -958,7 +970,10 @@ class _McpTestPageState extends State<McpTestPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  if (_running) const LinearProgressIndicator(minHeight: 2),
+                  SizedBox(
+                    height: 2,
+                    child: _running ? const LinearProgressIndicator(minHeight: 2) : null,
+                  ),
                   Row(
                     children: [
                       Expanded(

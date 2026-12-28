@@ -86,7 +86,9 @@ new StrokeDescription(points, duration, delay); // 与 Pro 参数顺序一致，
 `t` 后作为 stroke 内偏移。
 
 `takeScreenshot()` 返回 `image.Image` 包装（不是裸 `{id,...}`），可直接传给 `writeImage`。
-无障碍截图受系统限制：Android 11+、频率约 1 秒 1 次；宿主/设备不支持时 reject。
+普通运行使用无障碍截图，要求 Android 11+，频率约 1 秒 1 次，宿主或设备不支持时 reject。
+绑定虚拟屏的任务直接读取目标虚拟屏，取得整张 JPEG 后再按上限缩放。连续预览可单独使用
+`await require('images').openFrameStream({})`。详见 [API 参考](API_REFERENCE.md) 5.1 的虚拟屏连续取帧示例。
 
 ### 1.3 image
 

@@ -1,5 +1,5 @@
 "rhino";
-//以写入模式打开SD卡根目录文件1.txt
+//以写入模式打开工作目录中的 sample-text.txt，已有内容会被覆盖
 var file = open("./sample-text.txt", "w")
 //写入aaaa
 file.write("aaaa");

@@ -71,7 +71,7 @@ public class LaunchConfig {
     }
 
     /**
-     * Runtime permissions the packaged app asks for on start-up. Null/empty keeps the
+     * Runtime permissions the packaged app asks for on start-up. An empty list skips requests. Null keeps the
      * runtime default (storage + phone state), so packages made before this field existed
      * behave exactly as before.
      */

@@ -1,5 +1,7 @@
 package com.stardust.autojs.runtime.tool;
 
+import com.stardust.autojs.components.ComponentTransfer;
+import com.stardust.autojs.components.SegmentedTransfer;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -38,11 +40,13 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -68,8 +72,8 @@ public final class ToolchainStore {
     private static final int MAX_URL_CHARS = 8192;
     private static final int MAX_ACTIVE_BYTES = 256 * 1024;
     private static final int MAX_METADATA_BYTES = 256 * 1024;
-    private static final int CONNECT_TIMEOUT_MS = 15_000;
-    private static final int READ_TIMEOUT_MS = 30_000;
+    private static final int CONNECT_TIMEOUT_MS = ComponentTransfer.CONNECT_MS;
+    private static final int READ_TIMEOUT_MS = 15_000;
     private static final int MAX_REDIRECTS = 5;
 
     private static final String VERSIONS_DIR = "versions";
@@ -202,7 +206,56 @@ public final class ToolchainStore {
         }
         requireHttpUrl(manifestUrl);
 
-        return install(manifestUrl, fetchManifest(manifestUrl, progress), abi, sdk, progress);
+        ensureActive();
+        JSONObject snapshot = fetchManifest(manifestUrl, progress);
+        List<String> routes = attachmentUrls(manifestUrl, snapshot);
+        if (routes.size() == 1) return install(manifestUrl, snapshot, abi, sdk, progress);
+
+        JSONObject installed = status();
+        int remaining = routes.size();
+        for (String route : routes) {
+            ensureActive();
+            JSONObject pinned = new JSONObject(snapshot.toString()).put("url", route);
+            try {
+                return install(manifestUrl, pinned, abi, sdk, progress, installed, --remaining > 0);
+            } catch (ArchiveDownloadException failure) {
+                ensureActive();
+                if (remaining == 0) throw failure;
+                progress(progress, "附件下载失败，正在切换镜像：" + failure.getMessage());
+            }
+        }
+        throw new IOException("清单缺少下载地址");
+    }
+
+    /** Terminal and app installers share the same bounded set of transports for one pinned archive. */
+    public static List<String> attachmentUrls(URL logical, JSONObject manifest) throws Exception {
+        LinkedHashSet<String> urls = new LinkedHashSet<>();
+        urls.add(archiveRoute(logical, requiredString(manifest, "url")));
+        Object raw = manifest.opt("mirrors");
+        if (raw != null && raw != JSONObject.NULL) {
+            if (!(raw instanceof JSONArray) || ((JSONArray) raw).length() > 2) {
+                throw new IOException("manifest.mirrors 必须为最多2个网址的数组");
+            }
+            JSONArray mirrors = (JSONArray) raw;
+            for (int i = 0; i < mirrors.length(); i++) {
+                Object value = mirrors.get(i);
+                if (!(value instanceof String) || ((String) value).trim().isEmpty()) {
+                    throw new IOException("manifest.mirrors 仅允许网址字符串，不接受独立校验值");
+                }
+                urls.add(archiveRoute(logical, (String) value));
+            }
+        }
+        return new ArrayList<>(urls);
+    }
+
+    private static String archiveRoute(URL logical, String route) throws IOException {
+        if (route.trim().isEmpty()) throw new IllegalArgumentException("manifest.url 无效");
+        URL url = new URL(logical, route.trim());
+        requireHttpUrl(url);
+        if (url.getUserInfo() != null || url.getRef() != null) {
+            throw new IOException("仅允许不带凭据的 HTTP(S) 附件网址");
+        }
+        return url.toString();
     }
 
     /**
@@ -225,6 +278,12 @@ public final class ToolchainStore {
     public JSONObject install(final URL manifestUrl, final JSONObject snapshot,
                               final String abi, final int sdk, final PrintStream progress,
                               final JSONObject expectedActive) throws Exception {
+        return install(manifestUrl, snapshot, abi, sdk, progress, expectedActive, false);
+    }
+
+    public JSONObject install(final URL manifestUrl, final JSONObject snapshot,
+                              final String abi, final int sdk, final PrintStream progress,
+                              final JSONObject expectedActive, final boolean hasMirror) throws Exception {
         if (manifestUrl == null || snapshot == null) {
             throw new IllegalArgumentException("manifestUrl 和 snapshot 不能为空");
         }
@@ -254,9 +313,15 @@ public final class ToolchainStore {
                         throw new ActiveVersionChangedException();
                     }
                 }
-                return installLocked(manifest, progress);
+                return installLocked(manifest, progress, hasMirror);
             }
         });
+    }
+
+    public static final class ArchiveDownloadException extends IOException {
+        private ArchiveDownloadException(IOException cause) {
+            super(cause.getMessage(), cause);
+        }
     }
 
     public static final class ActiveVersionChangedException extends IOException {
@@ -448,8 +513,11 @@ public final class ToolchainStore {
     // Install
     // ------------------------------------------------------------------
 
-    private JSONObject installLocked(ParsedManifest manifest, PrintStream progress) throws Exception {
-        int cleanedTemporaryPaths = cleanupTemporaryPathsLocked();
+    private JSONObject installLocked(ParsedManifest manifest, PrintStream progress, boolean hasMirror) throws Exception {
+        // The repository lock serializes downloads. Keep only the exact artifact on retries,
+        // including when the attachment URL changed to a mirror of the same release.
+        Path partial = rootPath.resolve(DOWNLOAD_PREFIX + manifest.sha256 + "-" + manifest.size + ".part");
+        int cleanedTemporaryPaths = cleanupTemporaryPathsLocked(partial);
         if (cleanedTemporaryPaths > 0) {
             progress(progress, "清理 " + cleanedTemporaryPaths + " 个中断暂存路径");
         }
@@ -472,6 +540,8 @@ public final class ToolchainStore {
                         + " 已存在但元数据不一致；拒绝覆盖已安装版本");
             }
             verifyExecutables(versionDirectory, manifest.executables);
+            SegmentedTransfer.clear(partial.toFile());
+            Files.deleteIfExists(partial);
             JSONObject active = activationRecord(installed);
             writeActiveLocked(active, manifest.version);
             progress(progress, "复用已安装的 cpp " + manifest.version);
@@ -483,7 +553,15 @@ public final class ToolchainStore {
         Path movedDirectory = null;
         boolean committed = false;
         try {
-            download = downloadArchiveLocked(manifest, progress);
+            try {
+                download = downloadArchiveLocked(manifest, partial, progress, hasMirror);
+            } catch (IOException error) {
+                ensureActive();
+                if (error instanceof java.nio.channels.ClosedByInterruptException
+                        || (error instanceof java.io.InterruptedIOException
+                        && !(error instanceof java.net.SocketTimeoutException))) throw error;
+                throw new ArchiveDownloadException(error);
+            }
             stage = createUniqueDirectory(rootPath, STAGE_PREFIX);
             extractArchiveLocked(download, stage, manifest);
             verifyExecutables(stage, manifest.executables);
@@ -530,7 +608,7 @@ public final class ToolchainStore {
             Files.delete(activePath);
         }
 
-        int cleanupCount = cleanupTemporaryPathsLocked();
+        int cleanupCount = cleanupTemporaryPathsLocked(null);
         List<String> removedVersions = new ArrayList<>();
         Path versions = rootPath.resolve(VERSIONS_DIR);
         if (Files.exists(versions, LinkOption.NOFOLLOW_LINKS)) {
@@ -572,11 +650,13 @@ public final class ToolchainStore {
         return result;
     }
 
-    private int cleanupTemporaryPathsLocked() throws IOException {
+    private int cleanupTemporaryPathsLocked(Path partial) throws IOException {
         int count = 0;
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(rootPath)) {
             for (Path child : stream) {
                 String name = child.getFileName().toString();
+                if (partial != null && (child.equals(partial)
+                        || name.equals(partial.getFileName() + ".ranges"))) continue;
                 if (name.startsWith(DOWNLOAD_PREFIX)
                         || name.startsWith(STAGE_PREFIX)
                         || (name.startsWith(ACTIVE_TEMP_PREFIX)
@@ -657,7 +737,7 @@ public final class ToolchainStore {
 
     private JSONObject fetchManifest(URL manifestUrl, PrintStream progress) throws Exception {
         progress(progress, "读取 cpp manifest");
-        HttpURLConnection connection = openHttp(manifestUrl);
+        HttpURLConnection connection = openHttp(manifestUrl, ComponentTransfer.READ_MS);
         try {
             long contentLength = connection.getContentLengthLong();
             if (contentLength > MAX_MANIFEST_BYTES) {
@@ -763,68 +843,63 @@ public final class ToolchainStore {
                 unpackedSize, sha256, archiveUrl, executables);
     }
 
-    private Path downloadArchiveLocked(ParsedManifest manifest, PrintStream progress) throws Exception {
-        HttpURLConnection connection = openHttp(manifest.archiveUrl);
-        Path temporary = uniquePath(rootPath, DOWNLOAD_PREFIX, "");
-        try {
-            long contentLength = connection.getContentLengthLong();
-            if (contentLength >= 0 && contentLength != manifest.size) {
-                throw new IOException("archive Content-Length=" + contentLength
-                        + " 与 manifest.size=" + manifest.size + " 不一致");
-            }
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            long step = Math.max(1024L * 1024L, manifest.size / 10L);
-            long nextProgress = step;
-            long total = 0L;
-            progress(progress, "下载 cpp " + manifest.version + " (" + manifest.size + " 字节)");
-
-            try (InputStream input = new BufferedInputStream(connection.getInputStream());
-                 OutputStream output = new BufferedOutputStream(Files.newOutputStream(
-                         temporary, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE))) {
-                byte[] buffer = new byte[64 * 1024];
-                int read;
-                while ((read = input.read(buffer)) != -1) {
-                ensureActive();
-                    total += read;
-                    if (total > manifest.size || total > MAX_ARCHIVE_BYTES) {
-                        throw new IOException("下载的 archive 超过 manifest.size 或 512MiB 上限");
-                    }
-                    output.write(buffer, 0, read);
-                    digest.update(buffer, 0, read);
-                    if (total >= nextProgress || total == manifest.size) {
-                        progress(progress, "cpp " + manifest.version + " 已下载 "
-                                + total + "/" + manifest.size + " 字节");
-                        while (nextProgress <= total) {
-                            nextProgress += step;
-                        }
-                    }
-                }
-                output.flush();
-            }
-            if (total != manifest.size) {
-                throw new IOException("archive 大小=" + total
-                        + " 与 manifest.size=" + manifest.size + " 不一致");
-            }
-            String actualSha256 = hex(digest.digest());
-            if (!manifest.sha256.equals(actualSha256)) {
-                throw new IOException("archive SHA-256 与 manifest 不一致");
-            }
-            return temporary;
-        } catch (Exception error) {
-            deleteQuietly(temporary);
-            throw error;
-        } finally {
-            connection.disconnect();
+    private Path downloadArchiveLocked(ParsedManifest manifest, Path partial, PrintStream progress,
+                                       boolean hasMirror) throws Exception {
+        if (Files.exists(partial, LinkOption.NOFOLLOW_LINKS)
+                && !Files.isRegularFile(partial, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("组件下载缓存不是普通文件");
         }
+        long step = Math.max(1024L * 1024L, manifest.size / 10L);
+        progress(progress, "下载 " + componentId + " " + manifest.version + " (" + manifest.size + " 字节)");
+        try {
+            SegmentedTransfer.download(partial.toFile(), manifest.archiveUrl.toString(),
+                    manifest.size, manifest.sha256, CONNECT_TIMEOUT_MS,
+                    hasMirror ? ComponentTransfer.READ_MS : READ_TIMEOUT_MS, hasMirror,
+                    new SegmentedTransfer.Progress() {
+                        long next = step;
+                        @Override public void onProgress(long done, long total) {
+                            if (done >= next || done == total) {
+                                progress(progress, componentId + " " + manifest.version + " 已下载 "
+                                        + done + "/" + total + " 字节");
+                                next = done + step;
+                            }
+                        }
+                    });
+        } catch (CancellationException cancelled) {
+            java.io.InterruptedIOException error = new java.io.InterruptedIOException("组件操作已取消");
+            error.initCause(cancelled);
+            throw error;
+        } catch (SegmentedTransfer.SizeFailure badSize) {
+            SegmentedTransfer.clear(partial.toFile());
+            Files.deleteIfExists(partial);
+            throw badSize;
+        }
+        // Re-read the assembled bytes, including ranges retained across processes, before extraction.
+        ensureActive();
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        try (InputStream input = Files.newInputStream(partial, LinkOption.NOFOLLOW_LINKS)) {
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = input.read(buffer)) != -1) {
+                ensureActive();
+                digest.update(buffer, 0, read);
+            }
+        }
+        if (Files.size(partial) != manifest.size || !manifest.sha256.equals(hex(digest.digest()))) {
+            SegmentedTransfer.clear(partial.toFile());
+            Files.deleteIfExists(partial);
+            throw new IOException("archive 大小或 SHA-256 与 manifest 不一致");
+        }
+        return partial;
     }
 
-    private static HttpURLConnection openHttp(URL initial) throws IOException {
+    private static HttpURLConnection openHttp(URL initial, int readTimeoutMs) throws IOException {
         URL current = initial;
         for (int redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
             requireHttpUrl(current);
             HttpURLConnection connection = (HttpURLConnection) current.openConnection();
             connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            connection.setReadTimeout(READ_TIMEOUT_MS);
+            connection.setReadTimeout(readTimeoutMs);
             connection.setInstanceFollowRedirects(false);
             connection.setUseCaches(false);
             connection.setRequestProperty("Accept-Encoding", "identity");

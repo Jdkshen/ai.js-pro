@@ -79,6 +79,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
   Set<String> permissions = <String>{};
   Set<String> startupPermissions = <String>{};
   Map<String, dynamic> features = {}, plugins = {}, selectedSigning = {};
+  List<String>? explicitComponents;
   Map<String, bool> optimization = {
     'unusedResources': false,
     'removeOpenCv': false,
@@ -157,6 +158,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
         ],
         'features': features,
         'plugins': plugins,
+        'components': explicitComponents,
         'optimization': optimization,
         'signingConfig': {
           ...selectedSigning,
@@ -312,6 +314,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
       features = config['features'] is Map
           ? Map<String, dynamic>.from(config['features'] as Map)
           : {};
+      explicitComponents = (config['components'] as List?)?.whereType<String>().toList();
       plugins = config['plugins'] is Map
           ? Map<String, dynamic>.from(config['plugins'] as Map)
           : {};
@@ -363,7 +366,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
       acceptLoaded(value);
     } catch (failure) {
       if (mounted && token == loadToken)
-        setState(() => error = failure.toString());
+        setState(() => error = BridgeCall.readable(failure));
     } finally {
       if (mounted && token == loadToken) {
         setState(() => loading = false);
@@ -432,8 +435,30 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
 
   Future<bool> save() async {
     if (loading || saving || loaded == null || running || nativeProject) return false;
-    if (!(form.currentState?.validate() ?? false)) {
-      setState(() => expandedSections.addAll(configurationSections));
+    final invalid = form.currentState?.validateGranularly();
+    if (invalid == null) return false;
+    if (invalid.isNotEmpty) {
+      final sections = <String>{};
+      for (final field in invalid) {
+        field.context.visitAncestorElements((element) {
+          final key = element.widget.key;
+          if (element.widget is Offstage && key is ValueKey<String> &&
+              configurationSections.contains(key.value)) {
+            sections.add(key.value);
+            return false;
+          }
+          return element.widget is! Form;
+        });
+      }
+      FocusManager.instance.primaryFocus?.unfocus();
+      setState(() => expandedSections.addAll(sections));
+      final first = invalid.first;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !first.mounted || !first.hasError) return;
+        Scrollable.ensureVisible(first.context,
+            alignment: .25, duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOut);
+      });
       return false;
     }
     final change = patch();
@@ -455,7 +480,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
       message(context, '项目配置已保存');
       return true;
     } catch (failure) {
-      if (mounted) setState(() => error = '保存配置失败：$failure');
+      if (mounted) setState(() => error = '保存配置失败：${BridgeCall.readable(failure)}');
       return false;
     } finally {
       if (mounted) setState(() => saving = false);
@@ -464,6 +489,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
 
   void acceptJob(dynamic value) {
     if (value == null) {
+      if (job == null && statusError == null) return;
       setState(() {
         job = null;
         statusError = null;
@@ -481,6 +507,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
         expected) {
       throw StateError('编译状态属于其他项目，已忽略');
     }
+    if (statusError == null && _sameBridgeSnapshot(job, next)) return;
     setState(() {
       job = next;
       statusError = null;
@@ -488,7 +515,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
   }
 
   Future<void> pollStatus() async {
-    if (!foreground || loaded == null || statusBusy || submitting) return;
+    if (!foreground || loaded == null || statusBusy || submitting || actionBusy) return;
     final generation = jobGeneration;
     final id = job?['id'];
     statusBusy = true;
@@ -498,8 +525,10 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
       if (!mounted || generation != jobGeneration) return;
       acceptJob(value);
     } catch (failure) {
-      if (mounted && generation == jobGeneration)
-        setState(() => statusError = '读取编译状态失败：$failure');
+      final reason = '读取编译状态失败：${BridgeCall.readable(failure)}';
+      if (mounted && generation == jobGeneration && statusError != reason) {
+        setState(() => statusError = reason);
+      }
     } finally {
       statusBusy = false;
       if (mounted) armPolling();
@@ -514,21 +543,25 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
     });
     try {
       jobGeneration++;
-      final value = await LocalBridge.call('projectBuild', {
+      final value = await _submitApkBuild({
         'path': projectPath,
         'revision': revision,
         'compileSource': true,
         if (finalRelease) 'releaseStage': 'final',
       });
       if (!mounted) return;
-      if (value == null) throw StateError('没有返回编译任务');
       acceptJob(value);
       if (running) message(context, '编译已在后台开始，离开页面后仍会继续');
     } catch (failure) {
       if (mounted)
         setState(() {
-          error = '启动编译失败：$failure';
-          statusError = '提交未确认，可刷新本机任务状态核对';
+          statusError = null;
+          if (failure is BridgeRequestError && failure.unknownOutcome) {
+            job = null;
+            error = failure.message;
+          } else {
+            error = '启动编译失败：${BridgeCall.readable(failure)}';
+          }
         });
     } finally {
       if (mounted) {
@@ -575,11 +608,13 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
     }
   }
 
-  Future<bool> back() async {
-    if (!await leave() || !mounted) return false;
-    if (!editingConfiguration) return true;
-    setState(() => editingConfiguration = false);
-    return false;
+  Future<void> back() async {
+    if (!await leave() || !mounted || ModalRoute.isCurrentOf(context) == false) return;
+    if (editingConfiguration) {
+      setState(() => editingConfiguration = false);
+    } else {
+      Navigator.of(context).pop();
+    }
   }
 
   Future<void> clearSigningPassword() async {
@@ -641,7 +676,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
           value['path'] is String)
         fields['icon']!.text = value['path'] as String;
     } catch (failure) {
-      if (mounted) setState(() => error = '选择图标失败：$failure');
+      if (mounted) setState(() => error = '选择图标失败：${BridgeCall.readable(failure)}');
     } finally {
       if (mounted) setState(() => actionBusy = false);
     }
@@ -815,7 +850,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
             password: secret['password'],
             aliasPassword: secret['aliasPassword']);
     } catch (failure) {
-      if (mounted) setState(() => error = '读取签名失败：$failure');
+      if (mounted) setState(() => error = '读取签名失败：${BridgeCall.readable(failure)}');
     } finally {
       if (mounted) setState(() => actionBusy = false);
     }
@@ -829,7 +864,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
       result =
           await LocalBridge.call('importProjectSigning', {'path': projectPath});
     } catch (failure) {
-      if (mounted) setState(() => error = '导入签名失败：$failure');
+      if (mounted) setState(() => error = '导入签名失败：${BridgeCall.readable(failure)}');
     } finally {
       if (mounted) setState(() => actionBusy = false);
     }
@@ -845,7 +880,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
       result =
           await LocalBridge.call('projectSigningList', {'path': projectPath});
     } catch (failure) {
-      if (mounted) setState(() => error = '读取签名列表失败：$failure');
+      if (mounted) setState(() => error = '读取签名列表失败：${BridgeCall.readable(failure)}');
     } finally {
       if (mounted) setState(() => actionBusy = false);
     }
@@ -913,52 +948,110 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
             password: values['password'],
             aliasPassword: values['aliasPassword']);
     } catch (failure) {
-      if (mounted) setState(() => error = '创建签名失败：$failure');
+      if (mounted) setState(() => error = '创建签名失败：${BridgeCall.readable(failure)}');
     } finally {
       if (mounted) setState(() => actionBusy = false);
     }
   }
 
+  Iterable<Map> get componentCatalog =>
+      (loaded?['installedPlugins'] as List? ?? const []).whereType<Map>();
+
+  String componentId(String key) {
+    for (final item in componentCatalog) {
+      if (item['packageName'] == key || item['id'] == key) {
+        return item['id']?.toString() ?? key;
+      }
+    }
+    return key;
+  }
+
+  Set<String> get selectedComponents {
+    final manual = explicitComponents;
+    if (manual != null) return manual.map(componentId).toSet();
+    final analysis = loaded?['dependencies'] as Map?;
+    return {
+      ...(analysis?['components'] as List? ?? const []).whereType<String>(),
+      if (const {'with-default-models', 'with-slim-models', 'with-models'}
+          .contains(features['builtInOCR']) ||
+          (plugins.containsKey('org.autojs.autojspro.plugin.mlkit.ocr') &&
+              plugins['org.autojs.autojspro.plugin.mlkit.ocr'] != false)) 'ocr',
+      for (final entry in plugins.entries)
+        if (entry.value != false && componentCatalog.any((item) =>
+              item['id'] == entry.key || item['packageName'] == entry.key))
+          componentId(entry.key),
+    };
+  }
+
+  Widget dependencySummary() {
+    final analysis = loaded?['dependencies'] as Map?;
+    final issue = loaded?['dependencyError'];
+    if (analysis == null && issue == null) return const SizedBox.shrink();
+    final missing = analysis?['missing'] as List? ?? const [];
+    final warnings = analysis?['warnings'] as List? ?? const [];
+    final ids = selectedComponents.where((id) =>
+        id != 'ocr' || (optimization['removeOcr'] != true &&
+            (explicitComponents != null || features['builtInOCR'] != 'disabled'))).toList();
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      const SizedBox(height: 10),
+      if (analysis != null) ...[
+        Text('入口依赖 · ${analysis['scriptCount']} 个脚本 · ${analysis['resourceCount']} 个资源',
+            key: const ValueKey('project-dependency-summary')),
+        Text('${explicitComponents == null ? '自动识别' : '手动指定'} · ${ids.isEmpty ? '无附加组件' : ids.join('、')}',
+            style: Theme.of(context).textTheme.bodySmall),
+      ],
+      if (analysis != null && analysis.containsKey('usesImages')) ...[
+        if (analysis['complete'] == false || features['runtimeModules'] == 'full')
+          Text(analysis['complete'] == false
+              ? '含动态依赖，保留运行库。请手动补充动态调用的组件。'
+              : '按配置保留运行库', style: Theme.of(context).textTheme.bodySmall)
+        else
+          Text('代码引用 · ${[
+            if (analysis['usesNode'] == true || loaded?['engine'] == 'nodejs') 'Node.js',
+            if (analysis['usesQuickJs'] == true || loaded?['engine'] == 'quickjs') 'QuickJS',
+            if (loaded?['engine'] == 'rhino') 'Rhino',
+            if (analysis['usesImages'] == true) '图色',
+          ].join('、')}', style: Theme.of(context).textTheme.bodySmall),
+      ],
+      if (issue != null || missing.isNotEmpty)
+        Text(issue?.toString() ?? '待补齐 · ${missing.take(3).join('、')}',
+            style: TextStyle(color: Theme.of(context).colorScheme.error)),
+      if (warnings.isNotEmpty)
+        Text(warnings.first.toString(), style: Theme.of(context).textTheme.bodySmall),
+    ]);
+  }
+
   Future<void> addPlugin() async {
-    final choices = (loaded?['installedPlugins'] as List? ?? [])
-        .whereType<Map>()
-        .where((item) => !plugins.containsKey(item['packageName']))
+    final selected = selectedComponents;
+    final choices = componentCatalog
+        .where((item) => !selected.contains(item['id']))
         .toList();
     if (choices.isEmpty) {
-      message(context, '没有可添加的已安装 SDK 组件，请先到组件页安装，再重新读取项目配置');
+      message(context, '没有更多可选的脚本组件');
       return;
     }
-    final name = await showDialog<String>(
+    final item = await showDialog<Map>(
         context: context,
-        builder: (dialog) =>
-            AlertDialog(
-                title: const Text('添加已安装组件'),
-                content: SizedBox(
-                    width: 360,
-                    child: SingleChildScrollView(
-                        child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: choices
-                                .map((item) => ListTile(
-                                    title: Text(item['name']?.toString() ??
-                                        item['packageName'].toString()),
-                                    subtitle:
-                                        Text(item['packageName'].toString()),
-                                    onTap: () => Navigator.pop(dialog,
-                                        item['packageName'].toString())))
-                                .toList()))),
-                actions: [
-                  TextButton(
-                      onPressed: () => Navigator.pop(dialog),
-                      child: const Text('取消'))
-                ]));
-    if (mounted && name != null)
-      setState(() => plugins = {...plugins, name: {}});
+        builder: (dialog) => SimpleDialog(title: const Text('添加脚本组件'),
+          children: choices.map((item) => ListTile(
+              title: Text(item['id']?.toString() ?? item['packageName'].toString()),
+              subtitle: Text(item['installed'] == true
+                  ? '已安装 ${item['version']}' : '编译时下载'),
+              onTap: () => Navigator.pop(dialog, item))).toList()));
+    if (mounted && item != null) {
+      setState(() {
+        if (explicitComponents == null) {
+          plugins = {...plugins, item['packageName'].toString(): {}};
+        } else {
+          explicitComponents = [...explicitComponents!, item['id'].toString()];
+        }
+      });
+    }
   }
 
   Widget featureChoice(String key, String label, Map<String, String> options) {
     final value = features[key];
-    final choice = value == null
+    final choice = value == null || (value == 'auto' && options.containsKey('auto'))
         ? '__default'
         : options.containsKey(value)
             ? value.toString()
@@ -967,7 +1060,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
         padding: const EdgeInsets.only(bottom: 14),
         child: DropdownButtonFormField<String>(
             key: ValueKey('project-feature-$key'),
-            value: choice,
+            initialValue: choice,
             isExpanded: true,
             borderRadius:
                 const BorderRadius.all(Radius.circular(GlassStyle.panelRadius)),
@@ -975,9 +1068,10 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                 Theme.of(context).brightness == Brightness.dark),
             decoration: InputDecoration(labelText: label, isDense: true),
             items: [
-              const DropdownMenuItem(
-                  value: '__default', child: Text('沿用模板默认设置')),
-              ...options.entries.map((entry) =>
+              DropdownMenuItem(
+                  value: '__default',
+                  child: Text(options['auto'] ?? (key == 'builtInOCR' ? '按脚本依赖自动识别' : '沿用模板默认设置'))),
+              ...options.entries.where((entry) => entry.key != 'auto').map((entry) =>
                   DropdownMenuItem(value: entry.key, child: Text(entry.value, maxLines: 1, overflow: TextOverflow.ellipsis))),
               if (choice == '__custom')
                 const DropdownMenuItem(
@@ -1006,8 +1100,8 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
         text.contains(':') ||
         text.replaceAll('\\', '/').split('/').contains('..'))
       return '请使用项目内的相对路径';
-    if (script && !RegExp(r'\.(js|mjs)$', caseSensitive: false).hasMatch(text))
-      return '入口必须是 JS 或 MJS 脚本';
+    if (script && !RegExp(r'\.(js|mjs|cjs)$', caseSensitive: false).hasMatch(text))
+      return '入口必须是 JS、MJS 或 CJS 脚本';
     return null;
   }
 
@@ -1138,7 +1232,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                             size: 22, color: scheme.onSurfaceVariant)
                       ]))),
               // Keep collapsed fields mounted: validators and unsaved values still apply.
-              Offstage(offstage: !expanded,
+              Offstage(key: ValueKey<String>(title), offstage: !expanded,
                   child: Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
                       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children)))
             ])));
@@ -1183,6 +1277,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
               ])
             ]))
           ]),
+          if (!nativeProject) dependencySummary(),
           const SizedBox(height: 15),
           Container(height: 1, color: scheme.primary.withValues(alpha: .10)),
           const SizedBox(height: 10),
@@ -1253,6 +1348,19 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
       job?['size'] is num &&
       (job!['size'] as num) > 0;
 
+  // Reading the ZIP directory is expensive. Sharing, installing or selecting
+  // log text must not start a second scan of an unchanged APK.
+  (String, String, String)? _artifactKey;
+  Future<Map<String, dynamic>?>? _breakdown;
+  Future<Map<String, dynamic>?> artifactBreakdown(Map current) {
+    final key = ('${current['id']}', '${current['path']}', '${current['sha256']}');
+    if (key != _artifactKey) {
+      _artifactKey = key;
+      _breakdown = apkBreakdown(key.$2);
+    }
+    return _breakdown!;
+  }
+
   /// task-96：只读查询产物的大小构成（桥方法 apkBreakdown）；拿不到就返回 null，页面据此不显示。
   Future<Map<String, dynamic>?> apkBreakdown(String path) async {
     try {
@@ -1282,24 +1390,28 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
   }
 
   Future<void> artifactAction(String method) async {
-    if (actionBusy || !validArtifact) return;
+    if (busy || !validArtifact) return;
     final id = job!['id'];
+    jobGeneration++;
     setState(() => actionBusy = true);
     try {
-      final result = await LocalBridge.call(method, {'id': id});
-      if (mounted && method == 'projectBuildInstall' && result is Map) {
-        if (job?['id'] == id) setState(() => job!['installation'] = result);
-        message(context, _installStatus(result));
+      if (method == 'projectBuildInstall') {
+        final result = await _submitApkInstall(job!);
+        if (!mounted || job?['id'] != id) return;
+        final row = result.row;
+        setState(() {
+          if (row != null) job!['installation'] = row;
+          error = result.warning;
+        });
+        if (result.warning == null) {
+          message(context, row == null ? '已打开安装页面，请在系统页面确认' : _installStatus(row));
+        }
         return;
       }
-      if (mounted)
-        message(
-            context,
-            method == 'projectBuildInstall'
-                ? '已打开安装页面，请在系统页面确认'
-                : '已打开 APK 分享页面');
+      await LocalBridge.call('projectBuildShare', {'id': id});
+      if (mounted) message(context, '已打开 APK 分享页面');
     } catch (failure) {
-      if (mounted) message(context, failure.toString());
+      if (mounted) message(context, BridgeCall.readable(failure));
     } finally {
       if (mounted) setState(() => actionBusy = false);
     }
@@ -1308,9 +1420,6 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
   Widget buildStatus() {
     final current = job;
     if (current == null && statusError == null) return const SizedBox.shrink();
-    final events = (current?['events'] as List? ?? [])
-        .map((entry) => entry.toString())
-        .toList();
     final status = current?['status'];
     return card('本地编译', [
       if (statusError != null)
@@ -1343,7 +1452,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                           : '编译失败',
                   style: const TextStyle(fontSize: 16)))
         ]),
-        if ((current['stage']?.toString() ?? '').isNotEmpty)
+        if (current['stage'] != 'error' && (current['stage']?.toString() ?? '').isNotEmpty)
           Padding(
               padding: const EdgeInsets.only(top: 8),
               child: Text(stageLabel(current['stage'].toString()),
@@ -1357,7 +1466,12 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
           Padding(
               padding: const EdgeInsets.only(top: 8),
               child: SelectableText(
-                  current['error']?.toString() ?? '编译失败，请查看日志。')),
+                  (current['error']?.toString().trim() ?? '').isEmpty
+                      ? '编译失败，请查看日志。'
+                      : current['error'].toString(),
+                  style: TextStyle(
+                      height: 1.45,
+                      color: Theme.of(context).colorScheme.error))),
         if (status == 'success' && !validArtifact)
           const Padding(
               padding: EdgeInsets.only(top: 8),
@@ -1386,7 +1500,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
           // task-96：只读的「大小构成」（数据来自产物本身；拿不到就不显示，绝不写死估算）
           FutureBuilder<Map<String, dynamic>?>(
               key: const ValueKey('project-build-breakdown'),
-              future: apkBreakdown(current['path'].toString()),
+              future: artifactBreakdown(current),
               builder: (context, snapshot) {
                 final data = snapshot.data;
                 // task-100：不再静默 —— 调用失败要显式说出来（原因来自桥/异常）
@@ -1428,13 +1542,13 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                 icon: const Icon(Icons.copy, size: 18),
                 label: const Text('复制路径')),
             TextButton.icon(
-                onPressed: actionBusy
+                onPressed: busy
                     ? null
                     : () => artifactAction('projectBuildShare'),
                 icon: const Icon(Icons.share_outlined, size: 18),
                 label: const Text('分享 APK')),
             TextButton.icon(
-                onPressed: actionBusy || current['installation']?['pending'] == true
+                onPressed: busy || current['installation']?['pending'] == true
                     ? null
                     : () => artifactAction('projectBuildInstall'),
                 icon: const Icon(Icons.install_mobile_outlined, size: 18),
@@ -1449,13 +1563,18 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                 child: Text('打包模板：' + (current['templateLabel'] as String),
                     key: const ValueKey('project-build-template-source'),
                     style: const TextStyle(fontSize: 12))),
+          if ((current['templateSha256'] ?? '').toString().isNotEmpty)
+            Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: SelectableText('模板 SHA-256：${current['templateSha256']}',
+                    style: Theme.of(context).textTheme.bodySmall)),
           // task-110：打包提示（可折叠）。没有提示就不显示；字段缺失/读取失败要说出来（不静默）
           if (status == 'success')
             current['warnings'] is List
                 ? ((current['warnings'] as List).isEmpty
                     ? const SizedBox.shrink()
                     : ExpansionTile(
-                        key: ValueKey('project-build-warnings-' + current['id'].toString()),
+                        key: PageStorageKey('project-build-warnings-' + current['id'].toString()),
                         tilePadding: EdgeInsets.zero,
                         title: Text(
                             '打包提示（' + (current['warnings'] as List).length.toString() + '）',
@@ -1472,27 +1591,21 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                         UiCopy.packagingWarningsUnavailable +
               UiCopy.packagingWarningsUnavailableDetail,
                         style: TextStyle(fontSize: 12))),
-        ExpansionTile(
-            key: ValueKey('project-events-${current['id']}'),
-            tilePadding: EdgeInsets.zero,
-            title: Text('编译日志（${events.length}）',
-                style: const TextStyle(fontSize: 14)),
-            children: [
-              Align(
-                  alignment: Alignment.centerLeft,
-                  child: SelectableText(
-                      events.isEmpty ? '当前没有阶段日志' : events.join('\n'),
-                      style: const TextStyle(
-                          fontFamily: 'monospace',
-                          fontFamilyFallback: monoFontFallback,
-                          fontSize: 12,
-                          height: 1.5)))
-            ])
+        _ProjectBuildLog(
+          key: PageStorageKey('project-events-${current['id']}'),
+          events: current['events'] is List ? current['events'] as List : const [],
+          failure: status == 'failed' ? current['error']?.toString() : null,
+        )
       ],
       Align(
           alignment: Alignment.centerLeft,
           child: TextButton.icon(
-              onPressed: statusBusy || submitting ? null : pollStatus,
+              onPressed: submitting ? null : () {
+                if (statusBusy) return;
+                _artifactKey = null;
+                pollStatus();
+                if (validArtifact) setState(() {});
+              },
               icon: const Icon(Icons.refresh, size: 18),
               label: const Text('刷新编译状态')))
     ]);
@@ -1541,7 +1654,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
           DropdownButtonFormField<int>(
               isExpanded: true,
               key: const ValueKey('project-encryptLevel'),
-              value: [0, 1, 2, 3].contains(encryptLevel) ? encryptLevel : null,
+              initialValue: [0, 1, 2, 3].contains(encryptLevel) ? encryptLevel : null,
               borderRadius: const BorderRadius.all(
                   Radius.circular(GlassStyle.panelRadius)),
               dropdownColor: GlassStyle.panelColor(
@@ -1600,10 +1713,14 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                   icon: const Icon(Icons.image_outlined)))
         ]),
         card('运行库与资源', [
+          featureChoice('runtimeModules', '运行库打包方式', {
+            'auto': '按入口与模块自动精简',
+            'full': '保留运行库，适合动态加载脚本'
+          }),
           featureChoice('nodejs', 'Node.js 运行库', {
             'auto': '自动按项目决定',
             'enabled': '包含 Node.js 运行库',
-            'disabled': '不包含 Node.js 运行库（产物少约 1.4 MB）'
+            'disabled': '不包含 Node.js 运行库'
           }),
           featureChoice('builtInOCR', '内置 OCR', {
             'disabled': '关闭 OCR',
@@ -1641,10 +1758,31 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                 icon: const Icon(Icons.add, size: 18),
                 label: const Text('添加'))
           ]),
+          SwitchListTile(
+              key: const ValueKey('project-auto-components'),
+              contentPadding: EdgeInsets.zero,
+              title: const Text('从入口自动识别组件'),
+              subtitle: Text(explicitComponents == null
+                  ? '合并代码引用和手动添加的组件，缺少的官方组件在编译时下载。'
+                  : '只包含下方指定的文件组件。重新开启将恢复自动识别和原插件声明。'),
+              value: explicitComponents == null,
+              onChanged: busy ? null : (enabled) => setState(() {
+                explicitComponents = enabled ? null : selectedComponents.toList();
+              })),
+          if (explicitComponents != null) ...[
+            for (final id in explicitComponents!)
+              ListTile(contentPadding: EdgeInsets.zero, title: Text(id),
+                  trailing: IconButton(
+                      tooltip: '移除组件 $id',
+                      icon: const Icon(Icons.close),
+                      onPressed: busy ? null : () => setState(() =>
+                          explicitComponents = [...explicitComponents!]..remove(id)))),
+            if (explicitComponents!.isEmpty) const Text('不额外打包文件组件'),
+          ] else ...[
           if (plugins.isEmpty)
             const Align(
                 alignment: Alignment.centerLeft,
-                child: Text('未添加组件', style: TextStyle(fontSize: 12))),
+                child: Text('未手动添加组件', style: TextStyle(fontSize: 12))),
           ...plugins.keys.map((name) => ListTile(
               contentPadding: EdgeInsets.zero,
               title: Text(name),
@@ -1655,7 +1793,8 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                       ? null
                       : () => setState(
                           () => plugins = {...plugins}..remove(name))))),
-          const Text('组件需要已安装在本机，打包时会包含选中的组件 APK。',
+          ],
+          const Text('组件经校验后随 APK 分发。第三方插件、动态引用和外部文件请另行核对。',
               style: TextStyle(fontSize: 12))
         ]),
         card('打包优化', [
@@ -1663,7 +1802,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
             'unusedResources': '移除未使用资源',
             'removeOpenCv': '移除 OpenCV',
             // task-103：与 removeOpenCv 同一套 optimization 读写路径；默认不勾（键不在 map 里 ⇒ 不写回）
-            'removeOcr': '移除内建 OCR（产物少约 7.8 MB）',
+            'removeOcr': '移除内建 OCR',
             'removeAccessibilityService': '移除无障碍服务',
             'obfuscateComponents': '混淆 Android 组件名'
           }.entries.map((entry) => CheckboxListTile(
@@ -1683,12 +1822,9 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                         }
                         optimization = next;
                       }))),
-          const Text('移除 OpenCV 后不能使用相关图像功能；移除无障碍服务后不能使用无障碍自动操作。',
-              style: TextStyle(fontSize: 12)),
           const Text(
-              '「移除内建 OCR」会剔除 libppocr / libmlkit 的 OCR 库与识别模型：'
-              '产物少约 7.8 MB（未压缩约 17 MB）；'
-              '剔除后脚本里 \$ocr 的可用性会变（调用时会点名提示未随包）。',
+              '自动精简会按入口和引用的脚本选择运行库。QuickJS 原生桥依赖 OpenCV。'
+              '手动移除 OCR 或无障碍服务后，对应功能将不可用。',
               style: TextStyle(fontSize: 12))
         ]),
         card('架构与权限', [
@@ -1697,7 +1833,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
           DropdownButtonFormField<String>(
               isExpanded: true,
               key: const ValueKey('project-abi'),
-              value: abiChoice,
+              initialValue: abiChoice,
               borderRadius: const BorderRadius.all(
                   Radius.circular(GlassStyle.panelRadius)),
               dropdownColor: GlassStyle.panelColor(
@@ -1782,6 +1918,7 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
                     '项目已有的 ${extraPermissions.length} 项权限不在列表中，会原样保留：${extraPermissions.join('、')}',
                     style: const TextStyle(fontSize: 12))),
           ExpansionTile(
+              key: const PageStorageKey('project-startup-permissions'),
               tilePadding: EdgeInsets.zero,
               title: Text('启动时申请权限（${startupPermissions.length} 项）'),
               children: [
@@ -1961,16 +2098,17 @@ class _ProjectPageState extends State<ProjectPage> with WidgetsBindingObserver {
     final scheme = Theme.of(context).colorScheme;
     final toolsNote = loaded?['buildToolsNote']?.toString().trim() ?? '';
     return GlassBackground(
-      child: WillPopScope(
-        onWillPop: back,
+      child: PopScope(
+        canPop: !busy && !editingConfiguration && !leaving && !dirty,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) unawaited(back());
+        },
         child: Scaffold(
           backgroundColor: scheme.surfaceContainerLowest,
           appBar: AppBar(
             foregroundColor: scheme.onSurface,
             systemOverlayStyle: utilitySystemBars(context),
-            leading: BackButton(onPressed: () async {
-              if (await back() && context.mounted) Navigator.pop(context);
-            }),
+            leading: BackButton(onPressed: back),
             title: Text(editingConfiguration ? '项目配置' : '项目编译', style: const TextStyle(fontSize: 18)),
             actions: [
               ActionIcon(tooltip: '重新读取工程', onPressed: busy ? null : reload, icon: const Icon(Icons.refresh)),

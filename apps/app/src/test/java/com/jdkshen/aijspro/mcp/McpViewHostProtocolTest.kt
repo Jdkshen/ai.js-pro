@@ -4,6 +4,59 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class McpViewHostProtocolTest {
+    private fun target(action: String, vararg fields: Pair<String, Any>) = McpViewHostProtocol.parse(
+        ToolkitIo.json("action" to action, "sessionId" to "s", "targetId" to "node:1:s", *fields))
+        .body.getAsJsonObject("params")
+
+    @Test fun neverAcceptATargetOnSessionClose() {
+        assertThrows(IllegalArgumentException::class.java) { target("close") }
+        assertEquals("node:1:s", target("closeTarget")["targetId"].asString)
+        assertThrows(IllegalArgumentException::class.java) {
+            McpViewHostProtocol.parse(ToolkitIo.json("action" to "closeTarget", "sessionId" to "s"))
+        }
+        assertThrows(IllegalArgumentException::class.java) { target("closeTarget", "index" to 0) }
+        assertEquals("close", McpViewHostProtocol.parse(ToolkitIo.json("action" to "close", "sessionId" to "s")).action)
+    }
+
+    @Test fun queriesAndActionsAgreeOnPagingAndSelection() {
+        val page = target("query", "scope" to "all", "offset" to 300, "limit" to 30)
+        assertEquals(300, page["offset"].asInt)
+        assertEquals("all", page["scope"].asString)
+        assertEquals(30, page["limit"].asInt)
+        assertEquals("visible", target("query", "scope" to "visible")["scope"].asString)
+        assertEquals("two", target("tap", "id" to "two")["id"].asString)
+        assertEquals(12345, target("tap", "id" to 12345)["id"].asInt)
+        assertEquals(2, target("tap", "text" to "保存", "occurrence" to 2)["occurrence"].asInt)
+        assertEquals(-200, target("scroll", "dy" to -200, "id" to "list")["dy"].asInt)
+        assertEquals("preserve", target("setText", "index" to 301, "value" to "", "autofill" to "preserve")["autofill"].asString)
+        for (pair in listOf("limit" to 301, "offset" to -1, "scope" to "bad", "dy" to 200))
+            assertThrows(IllegalArgumentException::class.java) { target("query", pair) }
+        for (pair in listOf("occurrence" to 0, "text" to "保存", "x" to 123, "index" to 0))
+            assertThrows(IllegalArgumentException::class.java) { target("tap", "id" to "two", pair) }
+        for (bad in listOf(0, -1, " ", true, 1.5))
+            assertThrows(IllegalArgumentException::class.java) { target("tap", "id" to bad) }
+        assertThrows(IllegalArgumentException::class.java) { target("scroll", "dy" to 0) }
+        assertThrows(IllegalArgumentException::class.java) { target("scroll", "dy" to "200") }
+        assertThrows(IllegalArgumentException::class.java) { target("setText", "value" to "test", "autofill" to "off") }
+    }
+
+    @Test fun generationPinsTheEnvelopeAndEmergencyReset() {
+        val args = ToolkitIo.json("action" to "reset", "sessionId" to "mine", "generation" to "current")
+        val body = McpViewHostProtocol.parse(args).body
+        assertEquals("current", body["generation"].asString)
+        assertEquals(0, body.getAsJsonObject("params").size())
+        assertThrows(IllegalArgumentException::class.java) {
+            McpViewHostProtocol.parse(ToolkitIo.json("action" to "state", "generation" to "current"))
+        }
+        val props = java.util.Properties()
+        val ns = "aijs.viewhost.v1.mine."
+        args.addProperty("namespace", ns)
+        props.setProperty("aijs.viewhost.v1.active", args.toString())
+        assertFalse(McpViewHostRecovery.revoke(props, "mine", Long.MAX_VALUE, "previous"))
+        assertTrue(McpViewHostRecovery.revoke(props, "mine", Long.MAX_VALUE, "current"))
+        assertTrue(props.getProperty(ns + "terminal").contains("current"))
+    }
+
     @Test fun wholeIsOptInAndStrictlyBooleanForSnapshotsOnly() {
         val args = ToolkitIo.json("action" to "snap", "sessionId" to "mine", "targetId" to "p:3")
         fun params() = McpViewHostProtocol.parse(args).body.getAsJsonObject("params")
@@ -45,9 +98,9 @@ class McpViewHostProtocolTest {
 
     @Test fun startingControllerAllowsColdInflationAndHonorsShorterDeadlines() {
         val start = ToolkitIo.json("action" to "start")
-        assertEquals(6000L, McpViewHostProtocol.parse(start).timeoutMillis)
+        assertEquals(12000L, McpViewHostProtocol.parse(start).timeoutMillis)
         start.addProperty("timeoutSeconds", 20)
-        assertEquals(6000L, McpViewHostProtocol.parse(start).timeoutMillis)
+        assertEquals(12000L, McpViewHostProtocol.parse(start).timeoutMillis)
         start.addProperty("timeoutSeconds", 2)
         assertEquals(2000L, McpViewHostProtocol.parse(start).timeoutMillis)
     }

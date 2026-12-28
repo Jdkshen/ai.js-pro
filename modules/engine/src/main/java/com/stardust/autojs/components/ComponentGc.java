@@ -91,24 +91,46 @@ public final class ComponentGc {
             return new Plan(root, delete, kept);
         }
         String mapsText = ComponentMaps.text(mapsSource);
+        ComponentTransaction.Snapshot group = ComponentTransaction.snapshot(root);
         boolean mapsAvailable = !mapsText.isEmpty();
         long now = System.currentTimeMillis();
         for (File idDir : idDirs) {
             if (!idDir.isDirectory() || idDir.getName().startsWith(".")) {
                 continue;
             }
-            List<String> problems = new ArrayList<String>();
-            String activeVersion = ComponentStore.activeVersionOrNull(root, idDir.getName(), problems);
+            String activeVersion = group.version(idDir.getName());
+            if (activeVersion == null) activeVersion = ComponentStore.markerVersion(root, idDir.getName(), null);
             File[] children = idDir.listFiles();
             if (children == null) {
                 continue;
             }
+            // A missing active directory can mean a kill between renames. Keep all candidates
+            // (including an older version) until an intact active release is available.
+            boolean activeReady = activeVersion != null && !activeVersion.startsWith(".")
+                    && ComponentDescriptor.isReadyDir(new File(idDir, activeVersion));
+            Boolean activeVerified = null;
             for (File child : children) {
                 if (!child.isDirectory()) {
                     continue;
                 }
                 String name = child.getName();
                 String abs = child.getAbsolutePath();
+                if (group.retained(idDir.getName(), name)) {
+                    kept.add(abs + " ⇐ 上一组签名版本");
+                    continue;
+                }
+                if (activeVersion != null && !activeReady) {
+                    kept.add(abs + " ⇐ active 目录尚未恢复");
+                    continue;
+                }
+                if (loadedVersionDirs != null && loadedVersionDirs.contains(abs)) {
+                    kept.add(abs + " ⇐ 本进程已加载");
+                    continue;
+                }
+                if (ComponentMaps.anyPathUnder(mapsText, abs)) {
+                    kept.add(abs + " ⇐ maps 里仍被映射");
+                    continue;
+                }
                 if (name.startsWith(ComponentStore.TMP_PREFIX)) {
                     long age = now - child.lastModified();
                     if (child.lastModified() <= 0 || age >= STALE_TMP_MS) {
@@ -118,9 +140,15 @@ public final class ComponentGc {
                     }
                     continue;
                 }
-                if (name.startsWith(ComponentStore.TRASH_PREFIX)) {
-                    if (!mapsAvailable || ComponentMaps.anyPathUnder(mapsText, abs)) {
-                        kept.add(abs + " ⇐ 替换暂存目录仍被映射");
+                if (name.startsWith(ComponentStore.TRASH_PREFIX)
+                        || name.startsWith(ComponentInstaller.ROLLBACK_PREFIX)) {
+                    // Hash a payload at most once, and only when there is a backup to release.
+                    if (activeVerified == null) {
+                        activeVerified = mapsAvailable && activeReady && ComponentInstaller.verifiedDirectory(
+                                new File(idDir, activeVersion), idDir.getName(), activeVersion);
+                    }
+                    if (!activeVerified) {
+                        kept.add(abs + " ⇐ 未确认 active 完整可用，保留替换备份");
                     } else {
                         delete.add(child);
                     }
@@ -128,14 +156,6 @@ public final class ComponentGc {
                 }
                 if (name.equals(activeVersion)) {
                     kept.add(abs + " ⇐ active");
-                    continue;
-                }
-                if (loadedVersionDirs != null && loadedVersionDirs.contains(abs)) {
-                    kept.add(abs + " ⇐ 本进程已加载");
-                    continue;
-                }
-                if (ComponentMaps.anyPathUnder(mapsText, abs)) {
-                    kept.add(abs + " ⇐ maps 里仍被映射");
                     continue;
                 }
                 if (activeVersion == null) {
@@ -165,6 +185,12 @@ public final class ComponentGc {
         }
         ComponentUseLease.Lease lease = ComponentUseLease.tryExclusiveForGc(root);
         if (lease == null) {
+            // A loader in another process prevents deletion but must not prevent restoring
+            // an already-active name. Recovery is rename-only, protected by the install lock.
+            ComponentInstaller.withInstallLock(root, () -> {
+                restoreInterrupted(root);
+                return null;
+            });
             List<String> kept = new ArrayList<String>();
             kept.add(root.getAbsolutePath() + " ⇐ 本进程或其它进程已加载组件，跳过启动 GC");
             return new Result(new ArrayList<String>(), kept, new ArrayList<String>());
@@ -173,12 +199,22 @@ public final class ComponentGc {
             return ComponentInstaller.withInstallLock(root, new ComponentInstaller.LockedAction<Result>() {
             @Override
             public Result run() {
+                restoreInterrupted(root);
                 Plan plan = plan(root, mapsSource, loadedVersionDirs);
                 return apply(plan);
             }
             });
         } finally {
             lease.close();
+        }
+    }
+
+    private static void restoreInterrupted(File root) {
+        ComponentTransaction.recoverLocked(root);
+        File[] entries = root.listFiles();
+        if (entries == null) return;
+        for (File dir : entries) {
+            if (dir.isDirectory()) ComponentInstaller.recoverActiveLocked(root, dir.getName());
         }
     }
 

@@ -4,7 +4,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.os.Build;
+import androidx.core.content.ContextCompat;
 
 /** Legacy UI, dialogs and fallback overlays live together, outside the app's main process. */
 public final class NodeUiRenderService extends NodeUiBridgeService {
@@ -22,8 +22,7 @@ public final class NodeUiRenderService extends NodeUiBridgeService {
     @Override public void onCreate() {
         super.onCreate();
         IntentFilter filter = new IntentFilter(ACTION);
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(controls, filter, Context.RECEIVER_NOT_EXPORTED);
-        else registerReceiver(controls, filter);
+        ContextCompat.registerReceiver(this, controls, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
     }
     @Override public void onDestroy() {
         unregisterReceiver(controls);

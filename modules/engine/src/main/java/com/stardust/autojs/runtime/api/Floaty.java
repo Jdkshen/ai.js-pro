@@ -60,13 +60,18 @@ public class Floaty {
     /** PDF §2.14：`floaty.requestPermission()` —— 跳到系统悬浮窗权限界面（不阻塞、不等待）。 */
     @ScriptInterface
     public void requestPermission() {
+        if (mRuntime.getScriptDisplay() != null) {
+            if (!FloatingPermission.canDrawOverlays(mUiHandler.getContext()))
+                throw new IllegalStateException("请先在 AI.js Pro 中手动授予悬浮窗权限");
+            return;
+        }
         FloatingPermission.manageDrawOverlays(mUiHandler.getContext());
     }
 
     @ScriptInterface
     public JsResizableWindow window(BaseResizableFloatyWindow.ViewSupplier supplier) {
         try {
-            FloatingPermission.waitForPermissionGranted(mContext);
+            if (mRuntime.getScriptDisplay() == null) FloatingPermission.waitForPermissionGranted(mContext);
         } catch (InterruptedException e) {
             throw new ScriptInterruptedException();
         }
@@ -77,7 +82,7 @@ public class Floaty {
 
     public JsResizableWindow window(View view) {
         try {
-            FloatingPermission.waitForPermissionGranted(view.getContext());
+            if (mRuntime.getScriptDisplay() == null) FloatingPermission.waitForPermissionGranted(view.getContext());
         } catch (InterruptedException e) {
             throw new ScriptInterruptedException();
         }
@@ -89,7 +94,7 @@ public class Floaty {
 
     public JsRawWindow rawWindow(RawWindow.RawFloaty floaty) {
         try {
-            FloatingPermission.waitForPermissionGranted(mContext);
+            if (mRuntime.getScriptDisplay() == null) FloatingPermission.waitForPermissionGranted(mContext);
         } catch (InterruptedException e) {
             throw new ScriptInterruptedException();
         }
@@ -100,7 +105,7 @@ public class Floaty {
 
     public JsRawWindow rawWindow(View view) {
         try {
-            FloatingPermission.waitForPermissionGranted(mContext);
+            if (mRuntime.getScriptDisplay() == null) FloatingPermission.waitForPermissionGranted(mContext);
         } catch (InterruptedException e) {
             throw new ScriptInterruptedException();
         }
@@ -132,6 +137,8 @@ public class Floaty {
     }
 
     private void registerOverlay(View view, WindowManager wm, boolean touchable) {
+        if (mRuntime.getScriptDisplay() != null && view != null)
+            mRuntime.getScriptDisplay().confirm(view.getContext(), view);
         try {
             OverlayRegistry.register(mRuntime.getEngineId(), "", "rhino",
                     OverlayRegistry.Kind.RHINO_FLOATY, view, wm, touchable);
@@ -150,8 +157,16 @@ public class Floaty {
         mWindows.add(window);
     }
 
+    public boolean hasOpenWindows() {
+        return !mWindows.isEmpty();
+    }
+
     private synchronized boolean removeWindow(JsWindow window) {
-        return mWindows.remove(window);
+        if (!mWindows.remove(window)) return false;
+        if (!hasOpenWindows() && mRuntime.loopers != null) {
+            mRuntime.loopers.onLastWindowClosed();
+        }
+        return true;
     }
 
     /**
@@ -163,6 +178,16 @@ public class Floaty {
      * Context 就地创建，并把窗口登记给服务做生命周期管理（服务启动时会跳过已创建窗口）。
      */
     private void requestWindowCreation(FloatyWindow window) {
+        if (mRuntime.getScriptDisplay() != null) {
+            Context visual = mRuntime.getScriptDisplay().overlayContext(mUiHandler.getContext());
+            Runnable attach = () -> {
+                window.onCreate(visual, (WindowManager) visual.getSystemService(Context.WINDOW_SERVICE));
+                FloatyService.registerWindow(window);
+            };
+            if (Looper.myLooper() == Looper.getMainLooper()) attach.run();
+            else mUiHandler.post(attach);
+            return;
+        }
         Context context = mUiHandler.getContext();
         if (Looper.myLooper() == Looper.getMainLooper()) {
             startFloatyService(context);
@@ -199,7 +224,10 @@ public class Floaty {
         for (JsWindow window : mWindows) {
             window.close(false);
         }
-        mWindows.clear();
+        if (hasOpenWindows()) {
+            mWindows.clear();
+            if (mRuntime.loopers != null) mRuntime.loopers.onLastWindowClosed();
+        }
     }
 
     public interface JsWindow {

@@ -789,7 +789,7 @@ class McpWorkspaceStore private constructor(
         private const val CLEANUP_ITEM_LIMIT = 100
         /** 脚本工作区默认归本机 MCP 宿主；其它 owner 视为未知并保护。 */
         private val KNOWN_WORKSPACE_OWNERS = setOf("mcp-host", "local", "script-host")
-        private val TEXT_EXTENSIONS = setOf("js", "json", "txt", "md", "xml", "css", "html")
+        private val TEXT_EXTENSIONS = setOf("js", "mjs", "cjs", "json", "txt", "md", "xml", "css", "html")
         private fun sha256(bytes: ByteArray) = ToolkitIo.version(bytes)
     }
 }

@@ -25,6 +25,11 @@ final class RadialMenuGeometry {
         this.itemY = itemY;
     }
 
+    /** Compare the free space either side without rounding odd pixel widths. */
+    static boolean nearestEdgeIsRight(int screenWidth, int ballWidth, int x) {
+        return x >= screenWidth - ballWidth - x;
+    }
+
     static int dockX(int screenWidth, int ballWidth, boolean right, boolean hidden) {
         return right ? screenWidth - ballWidth + (hidden ? ballWidth / 2 : 0)
                 : hidden ? -ballWidth / 2 : 0;

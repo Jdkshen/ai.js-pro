@@ -1,5 +1,6 @@
 package com.stardust.autojs.engine;
 
+import com.stardust.autojs.core.console.ConsoleView;
 import com.stardust.autojs.core.plugin.Plugin;
 import com.stardust.autojs.core.content.BroadcastReceiverRegistry;
 import com.stardust.autojs.core.content.ScriptBroadcastReceivers;
@@ -20,6 +21,7 @@ public final class QuickJsApiExtensions {
         ACTIVE.put(id, api);
         runtime.addCleanable(() -> {
             ACTIVE.remove(id, api);
+            api.closeLogFilters();
             api.closeBroadcasts();
         });
     }
@@ -30,6 +32,16 @@ public final class QuickJsApiExtensions {
     }
     public Images getImages() { return (Images) runtime.getImages(); }
     public ScriptRuntime getRuntime() { return runtime; }
+
+    public com.stardust.autojs.runtime.api.FloatingController startFloatingController(
+            String path, String configJson, String workingDirectory, boolean runImmediately) {
+        // Reuse execScriptFile's JSON bridge for nested arguments. The shared controller
+        // resolves the target directory if neither workingDirectory nor path is specified.
+        com.stardust.autojs.execution.ExecutionConfig config = host.buildExecConfig(configJson, workingDirectory);
+        if (!workingDirectory.isEmpty()) config.setWorkingDirectory(workingDirectory);
+        return runtime.engines.startFloatingController(path, config, runImmediately);
+    }
+
     // AutoJs.createRuntime() gives each script a separate AccessibilityBridge. Only a
     // snapshot of accepted IDs may cross threads. A UI-thread search must never call JS.
     public void selectWindows(String json) throws org.json.JSONException {
@@ -82,6 +94,7 @@ public final class QuickJsApiExtensions {
     // engines instead of retaining a script listener in AccessibilityService forever.
     public void observeAccessibility(long token) {
         if (token == 0) { accessibilityCallback = 0; return; }
+        if (runtime.getScriptDisplay() == null) runtime.accessibilityBridge.requestAccessibilityIfNeeded();
         if (com.stardust.view.accessibility.AccessibilityService.Companion.getInstance() == null) {
             throw new IllegalStateException("当前进程没有连接无障碍服务");
         }
@@ -163,6 +176,71 @@ public final class QuickJsApiExtensions {
             throw e;
         }
     }
+    // The callback only wakes the script loop. Never evaluate JS in a View's draw/refresh path.
+    private final ConcurrentHashMap<String, ConsoleView> logFilters = new ConcurrentHashMap<>();
+    private boolean filtersClosed;
+
+    private ConsoleView requireConsole(int windowId, String id) {
+        android.view.View view = host.findScriptView(windowId, id);
+        if (!(view instanceof ConsoleView)) throw new IllegalArgumentException("需要控制台控件：" + id);
+        return (ConsoleView) view;
+    }
+
+    public String getLogFilterToken(int windowId, String id) {
+        return getLogFilterToken(requireConsole(windowId, id));
+    }
+
+    public String getLogFilterToken(ConsoleView view) {
+        for (java.util.Map.Entry<String, ConsoleView> entry : logFilters.entrySet())
+            if (entry.getValue() == view) return entry.getKey();
+        return null;
+    }
+
+    public void reloadConsole(int windowId, String id) {
+        requireConsole(windowId, id).reload();
+    }
+
+    public String bindLogFilter(int windowId, String id, long callback) {
+        return bindLogFilter(requireConsole(windowId, id), callback);
+    }
+
+    public String bindLogFilter(ConsoleView console, long callback) {
+        if (console == null || callback <= 0) throw new IllegalArgumentException("setLogFilter 需要控制台控件和函数");
+        synchronized (logFilters) {
+            if (filtersClosed) throw new IllegalStateException("脚本引擎已经结束");
+            if (!console.hasConsole()) console.setConsole(runtime.console);
+            String token = console.beginLogFilter();
+            logFilters.put(token, console);
+            console.setLogFilterReadyListener(token, () -> {
+                if (logFilters.containsKey(token))
+                    host.postJsCallback(callback, new org.json.JSONArray().put(token).toString());
+            });
+            return token;
+        }
+    }
+
+    public String pollLogFilter(String token) {
+        ConsoleView view = logFilters.get(token);
+        return view == null ? null : view.pollLogFilter(token);
+    }
+
+    public void applyLogFilter(String token, String batch, String mask) {
+        ConsoleView view = logFilters.get(token);
+        if (view != null) view.applyLogFilter(token, batch, mask);
+    }
+
+    public void unbindLogFilter(String token) {
+        ConsoleView view = logFilters.remove(token);
+        if (view != null) view.endLogFilter(token);
+    }
+
+    private void closeLogFilters() {
+        synchronized (logFilters) {
+            filtersClosed = true;
+            for (String token : logFilters.keySet()) unbindLogFilter(token);
+        }
+    }
+
     public int bindStudioValue(android.view.View view, String type, long callback) {
         return host.bindStudioValue(view, type, callback);
     }
@@ -174,12 +252,19 @@ public final class QuickJsApiExtensions {
     }
     public TouchSession createTouch(boolean adb) { return new TouchSession(runtime, adb); }
 
+    public String pluginDisplayInfoJson() { return runtime.plugins.displayInfoJson(); }
+    public boolean launchPlugin(String packageName) { return runtime.plugins.launch(packageName); }
+
+    public boolean isPluginInstalled(String packageName) {
+        return runtime.plugins.isInstalled(packageName);
+    }
+
     /**
      * QuickJS 侧的 `$plugins.load(包名)`：拿插件 SDK 实例 + 入口脚本路径
      * （scripts/qjs-plugins.js 再 require 入口 index.js 并把本对象交给它）。
      *
      * <p>与 Rhino 走的是同一段 Java（{@link com.stardust.autojs.runtime.api.Plugins#load}）：
-     * 反射注册类、拷 assets/scripts 到 cache。QuickJS 没有 TopLevelScope，传给插件的 scope 是 null，
+     * 优先加载文件组件，旧插件走 APK 注册类。QuickJS 没有 TopLevelScope，传给插件的 scope 是 null，
      * 插件不应依赖它（官方 SDK 的插件会自己判空）。
      *
      * @return 宿主侧插件包装对象（getMainScriptPath/getAssetsScriptDir/unwrap）

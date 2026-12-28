@@ -21,6 +21,7 @@ let preparations = 0;
 
 const sandbox = {
     process: fakeProcess,
+    URLSearchParams,
     console,
     setInterval,
     clearInterval,

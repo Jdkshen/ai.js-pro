@@ -1,7 +1,6 @@
 package com.jdkshen.aijspro.autojs.build
 
 import android.content.Context
-import android.os.Build
 import com.android.apksig.ApkSigner
 import com.jdkshen.aijspro.autojs.build.sign.AutoSigningIdentity
 import com.jdkshen.aijspro.autojs.build.sign.KeyStoreApkSigner
@@ -69,7 +68,6 @@ object NativeApkCompiler {
     @JvmStatic
     @Throws(IOException::class)
     fun build(context: Context, project: File, workspace: File, output: File, log: Consumer<String>): File {
-        require(Build.VERSION.SDK_INT >= 26) { "Android 原生编译需要 Android 8.0 或更高版本" }
         val root = project.canonicalFile
         val destination = output.canonicalFile
         require(output.name.endsWith(".apk", true)) { "编译输出应为 .apk" }

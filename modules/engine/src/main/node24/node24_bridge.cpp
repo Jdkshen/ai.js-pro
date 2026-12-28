@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT
-// Original bridge against the public Node 24 embedder API. Not Pluto/J2V8 ABI.
+// Node 24 embedder bridge. Not Pluto/J2V8 ABI.
 #include <jni.h>
 #include <node.h>
-#include <cppgc/platform.h>
 #include <v8-version.h>
+// Node 24.22 exposes the process platform publicly but per-run trace writer
+// shutdown only through this pinned internal interface.
+#define NODE_WANT_INTERNALS 1
+#include <tracing/agent.h>
+#undef NODE_WANT_INTERNALS
 #include "host_jni.h"
 
 #include <atomic>
@@ -71,7 +75,6 @@ struct Runtime {
   std::mutex activeRun;
   std::exception_ptr startupFailure;
   std::shared_ptr<node::InitializationResult> initialization;
-  std::unique_ptr<node::MultiIsolatePlatform> platform;
   void ensure() {
     std::call_once(initialized, [&] {
       try {
@@ -79,10 +82,9 @@ struct Runtime {
           std::to_string(V8_BUILD_NUMBER)+"."+std::to_string(V8_PATCH_LEVEL);
       if(std::string(v8::V8::GetVersion()).rfind(expected,0) != 0)
         throw std::runtime_error("Loaded V8 does not match the pinned Node 24 headers; use an isolated process");
-      initialization = node::InitializeOncePerProcess({"autojs-node24"}, {
-        node::ProcessInitializationFlags::kNoInitializeV8,
-        node::ProcessInitializationFlags::kNoInitializeNodeV8Platform,
-        node::ProcessInitializationFlags::kNoInitializeCppgc,
+      // Node creates its tracing agent before the platform threads. A custom
+      // MultiIsolatePlatform alone leaves node:trace_events without an agent.
+      initialization = node::InitializeOncePerProcess({"autojs-node24","--v8-pool-size=2"}, {
         node::ProcessInitializationFlags::kDisableNodeOptionsEnv,
         node::ProcessInitializationFlags::kNoStdioInitialization,
         node::ProcessInitializationFlags::kNoDefaultSignalHandling,
@@ -90,17 +92,23 @@ struct Runtime {
       });
       if(!initialization || initialization->early_return())
         throw std::runtime_error("Node process initialization failed");
-      platform = node::MultiIsolatePlatform::Create(2);
-      if(!platform) throw std::runtime_error("Node V8 platform initialization failed");
-      v8::V8::InitializePlatform(platform.get());
-      cppgc::InitializeProcess(platform->GetPageAllocator());
-      if(!v8::V8::Initialize()) throw std::runtime_error("V8 initialization failed");
+      if(!initialization->platform()) throw std::runtime_error("Node V8 platform initialization failed");
       } catch(...) { startupFailure=std::current_exception(); }
     });
     // Never retry partially initialized process-global Node/V8 state.
     if(startupFailure) std::rethrow_exception(startupFailure);
   }
 };
+
+// Tracing.disable() only removes categories. The JSON suffix and descriptor
+// are finalized at process exit in the CLI. A pooled process must instead
+// release the writer after its environment and workers, before the next run.
+struct SessionTracing {
+  ~SessionTracing() {
+    if(auto* agent = node::tracing::Agent::GetInstance()) agent->StopTracing();
+  }
+};
+
 Runtime& runtime() {
   // This JNI library owns a process-lifetime Node platform. Android must use a
   // dedicated process, not load Node 24 next to the legacy Node 16/libv8 pair.
@@ -194,7 +202,8 @@ jobject execute(JNIEnv* jni,const std::shared_ptr<Session>& session,const std::s
   process.ensure();
   auto host=std::make_shared<Node24Callbacks>(jni,javaHost,session->id);
   std::vector<std::string> errors;
-  auto setup=node::CommonEnvironmentSetup::Create(process.platform.get(),&errors,
+  SessionTracing tracing;
+  auto setup=node::CommonEnvironmentSetup::Create(process.initialization->platform(),&errors,
       std::vector<std::string>{"autojs-node24",source,file},std::vector<std::string>{});
   if(!setup) throw std::runtime_error(errors.empty()?"Cannot create Node environment":errors.front());
   PublishedEnvironment active(session,setup->env(),timeout);

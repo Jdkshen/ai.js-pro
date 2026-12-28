@@ -21,6 +21,7 @@ class RuntimeTask {
       'com.stardust.autojs.script.javascriptsource.quickjs' =>
         'QuickJS',
       'node' ||
+      'node.js' ||
       'nodejs' ||
       'node24' ||
       'com.stardust.autojs.script.javascriptsource.engine.node24' ||
@@ -39,9 +40,21 @@ class RuntimeTask {
       (row['nextTime'] as num?)?.toInt() ?? 0,
     );
   }
-  bool matches(String needle) => '$name $path $detail $engine'
-      .toLowerCase()
-      .contains(needle.trim().toLowerCase());
+  bool _sameAs(RuntimeTask other) =>
+      token == other.token &&
+      kind == other.kind &&
+      name == other.name &&
+      path == other.path &&
+      engine == other.engine &&
+      detail == other.detail &&
+      nextTime == other.nextTime;
+
+  bool matches(String needle) {
+    final label = engine == 'Node' ? 'Node.js NodeJS' : engine;
+    return '$name $path $detail $label'
+        .toLowerCase()
+        .contains(needle.trim().toLowerCase());
+  }
   String get description {
     if (nextTime <= 0) return detail;
     final date = DateTime.fromMillisecondsSinceEpoch(nextTime);
@@ -68,11 +81,13 @@ class TaskEngineBadge extends StatelessWidget {
       label: engine,
       excludeSemantics: true,
       child: CircleAvatar(
-        radius: 22,
+        radius: 19,
         backgroundColor: background,
         foregroundColor: foreground,
-        child: Text(glyph,
-            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(glyph, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+        ),
       ),
     );
   }
@@ -92,7 +107,9 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
   final search = TextEditingController();
   final notices = GlobalKey<ScaffoldMessengerState>();
   Timer? timer;
+  StreamSubscription<Map<String, dynamic>>? taskEvents;
   Future<bool>? inFlight;
+  final _reads = BridgeReadScope();
   // Stop acknowledgements are asynchronous. A later task with the same script
   // path must not keep a previous stop request pending.
   final Set<String> unconfirmedStops = {};
@@ -108,12 +125,30 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
 
   void updatePolling() {
     timer?.cancel();
-    if (!widget.active) return;
-    refresh();
+    taskEvents?.cancel();
+    taskEvents = null;
+    if (!widget.active || !foreground) {
+      _reads.cancelPending();
+      return;
+    }
+    taskEvents = LocalBridge.taskChanged.listen((_) {
+      if (canObserve) refresh(requireFresh: true);
+    });
+    refresh(requireFresh: true);
+    // Some isolated engines don't post lifecycle events. Keep their fast
+    // fallback while active, but avoid rescanning project files on an idle tab.
+    var idleTicks = 0;
     timer = Timer.periodic(const Duration(seconds: 2), (_) {
-      if (foreground && ModalRoute.of(context)?.isCurrent != false) refresh();
+      if (!canObserve || changing) return;
+      if (loaded && running.isEmpty && unconfirmedStops.isEmpty &&
+          error == null && ++idleTicks < 5) return;
+      idleTicks = 0;
+      refresh();
     });
   }
+
+  bool get canObserve => mounted && foreground && widget.active &&
+      ModalRoute.of(context)?.isCurrent != false;
 
   @override
   void didUpdateWidget(TaskPage oldWidget) {
@@ -123,13 +158,17 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    foreground = state == AppLifecycleState.resumed;
-    if (foreground && widget.active) refresh();
+    final resumed = state == AppLifecycleState.resumed;
+    if (foreground == resumed) return;
+    foreground = resumed;
+    updatePolling();
   }
 
   @override
   void dispose() {
+    _reads.dispose();
     timer?.cancel();
+    taskEvents?.cancel();
     search.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -153,10 +192,19 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
     return completed.future;
   }
 
+  bool _sameTasks(List<RuntimeTask> current, List<RuntimeTask> next) {
+    if (current.length != next.length) return false;
+    for (var i = 0; i < current.length; i++) {
+      if (!current[i]._sameAs(next[i])) return false;
+    }
+    return true;
+  }
+
   Future<bool> readSnapshot() async {
-    setState(() => loading = true);
+    // Keep the toolbar and rows stable while a background poll is in flight.
+    if (!loaded) setState(() => loading = true);
     try {
-      final value = await LocalBridge.call('tasks') as Map<String, dynamic>;
+      final value = await _reads.read('tasks') as Map<String, dynamic>;
       final active = (value['running'] as List)
           .map((e) => RuntimeTask(Map<String, dynamic>.from(e)))
           .toList();
@@ -164,9 +212,18 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
           .map((e) => RuntimeTask(Map<String, dynamic>.from(e)))
           .toList();
       if (!mounted) return false;
+      if (loaded &&
+          error == null &&
+          unconfirmedStops.isEmpty &&
+          _sameTasks(running, active) &&
+          _sameTasks(scheduled, pending)) {
+        return true;
+      }
       setState(() {
-        if (!loaded) {
+        if (!loaded || running.isEmpty && active.isNotEmpty) {
           runningExpanded = active.isNotEmpty;
+        }
+        if (!loaded || scheduled.isEmpty && pending.isNotEmpty) {
           scheduledExpanded = pending.isNotEmpty;
         }
         running = active;
@@ -179,10 +236,13 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
       });
       return true;
     } catch (e) {
-      if (mounted) setState(() => error = BridgeCall.readable(e));
+      if (mounted && foreground && widget.active) {
+        final message = BridgeCall.readable(e);
+        if (error != message) setState(() => error = message);
+      }
       return false;
     } finally {
-      if (mounted) setState(() => loading = false);
+      if (mounted && loading) setState(() => loading = false);
     }
   }
 
@@ -293,15 +353,15 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
       context: context,
       builder: (context) => AlertDialog(
               title: Text(task.name),
-              content: SingleChildScrollView(
-                  child: Column(
+              scrollable: true,
+              content: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       mainAxisSize: MainAxisSize.min,
                       children: [
                     Text(task.description),
                     const SizedBox(height: 12),
                     SelectableText(task.path.isEmpty ? '内存脚本' : task.path)
-                  ])),
+                  ]),
               actions: [
                 TextButton(
                     onPressed: () => Navigator.pop(context),
@@ -322,10 +382,11 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
           VoidCallback toggle) =>
       ListTile(
           contentPadding: const EdgeInsets.symmetric(horizontal: 18),
-          leading: Icon(icon, size: 24, color: Theme.of(context).colorScheme.primary),
+          minLeadingWidth: 24,
+          leading: Icon(icon, size: 21, color: Theme.of(context).colorScheme.primary),
           title: Text(title,
-              style: TextStyle(fontSize: 20,
-                  color: Theme.of(context).colorScheme.primary)),
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600,
+                  color: Theme.of(context).colorScheme.onSurface)),
           trailing: Row(mainAxisSize: MainAxisSize.min, children: [
             if (count > 0) Text('$count', style: const TextStyle(fontSize: 13)),
             const SizedBox(width: 10),
@@ -333,34 +394,29 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
           ]),
           onTap: toggle);
 
-  Widget empty(String label, String searchLabel) => Semantics(
-      label: search.text.isEmpty ? label : searchLabel,
-      child: SizedBox(
-          height: 160,
-          child: Center(
-              child: ExcludeSemantics(
-                  child: Text(search.text.isEmpty ? '空无一物' : searchLabel,
-                      style: TextStyle(
-                          fontSize: 15,
-                          color: Theme.of(context).colorScheme.onSurfaceVariant))))));
+  Widget empty(String label, String searchLabel) => Padding(
+      padding: const EdgeInsets.fromLTRB(58, 0, 16, 18),
+      child: Text(search.text.trim().isEmpty ? label : searchLabel,
+          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+              color: Theme.of(context).colorScheme.onSurfaceVariant)));
 
   Widget row(RuntimeTask task) => Column(children: [
         InkWell(
             onTap: () => details(task),
             child: Padding(
-                padding: const EdgeInsets.fromLTRB(18, 8, 6, 8),
+                padding: const EdgeInsets.fromLTRB(12, 8, 0, 8),
                 child: Row(children: [
                   TaskEngineBadge(engine: task.engine),
-                  const SizedBox(width: 14),
+                  const SizedBox(width: 10),
                   Expanded(
                       child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                         Text(task.name,
-                            maxLines: 1,
+                            maxLines: 2,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 17)),
-                        Text(task.description,
+                            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                        if (task.description.isNotEmpty) Text(task.description,
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -392,20 +448,32 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                               : cancel(task))
                 ]))),
         const Padding(
-            padding: EdgeInsets.only(left: 82),
+            padding: EdgeInsets.only(left: 60, right: 12),
             child: Divider(height: 1))
       ]);
 
   @override
   Widget build(BuildContext context) {
-    final active = running.where((t) => t.matches(search.text)).toList();
-    final pending = scheduled.where((t) => t.matches(search.text)).toList();
+    final query = search.text.trim();
+    final active = query.isEmpty
+        ? running
+        : running.where((t) => t.matches(query)).toList();
+    final pending = query.isEmpty
+        ? scheduled
+        : scheduled.where((t) => t.matches(query)).toList();
+    final noMatches = active.isEmpty && pending.isEmpty;
+    final stopLabel = query.isEmpty ? '停止全部脚本' : '停止匹配的 ${active.length} 个脚本';
+    // A search must never stop scripts that are outside the filtered snapshot.
+    final VoidCallback? stopVisible = loaded && error == null && !changing
+        ? (query.isEmpty ? stopAll : () => stop(active))
+        : null;
     return ScaffoldMessenger(
         key: notices,
         child: Scaffold(
             backgroundColor: Colors.transparent,
             resizeToAvoidBottomInset: false,
-            body: Column(children: [
+            body: LayoutBuilder(builder: (_, viewport) => Column(children: [
+              if (!searching || viewport.maxHeight >= 200)
               Padding(
                   padding: const EdgeInsets.fromLTRB(16, 0, 6, 0),
                   child: Row(children: [
@@ -422,13 +490,24 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                   ])),
               if (searching)
                 Padding(
+                    key: const ValueKey('task-search-input'),
                     padding: const EdgeInsets.fromLTRB(18, 0, 18, 6),
                     child: TextField(
                         controller: search,
                         autofocus: true,
                         onChanged: (_) => setState(() {}),
-                        decoration: const InputDecoration(
-                            hintText: '搜索任务名称、路径或引擎', isDense: true))),
+                        decoration: InputDecoration(
+                            hintText: '名称、路径或引擎', isDense: true,
+                            suffixIcon: IconButton(
+                                tooltip: search.text.isEmpty ? '关闭搜索' : '清除搜索',
+                                icon: const Icon(Icons.close_rounded),
+                                onPressed: () {
+                                  if (search.text.isEmpty) {
+                                    clearSearch();
+                                  } else {
+                                    setState(search.clear);
+                                  }
+                                })))),
               if (loading && !loaded) const LinearProgressIndicator(),
               if (error != null || operationError != null)
                 Padding(
@@ -465,23 +544,24 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                           physics: const AlwaysScrollableScrollPhysics(),
                           padding: const EdgeInsets.only(bottom: 90),
                           children: [
-                            // task-151：整页空态（两段都空时给一句说明 + 去哪看；不用展开也知道 ✗）
-                            if (loaded && active.isEmpty && pending.isEmpty)
-                              const Padding(
-                                  key: ValueKey('task-empty-all'),
-                                  padding: EdgeInsets.fromLTRB(18, 24, 18, 8),
-                                  child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text('暂无运行中的任务',
-                                            style: TextStyle(fontSize: 15)),
-                                        SizedBox(height: 6),
-                                        Text(
-                                            '运行脚本后会出现在这里；定时任务与意图任务也会列在下面。',
-                                            style: TextStyle(
-                                                fontSize: 12, height: 1.5)),
-                                      ])),
+                            if (loaded && noMatches && error == null)
+                              Padding(
+                                key: query.isEmpty ? const ValueKey('task-empty-all') : const ValueKey('task-empty-search'),
+                                padding: const EdgeInsets.fromLTRB(24, 48, 24, 12),
+                                child: Column(children: [
+                                  Icon(query.isEmpty ? Icons.task_alt_rounded : Icons.search_off_rounded,
+                                      size: 36, color: Theme.of(context).colorScheme.primary),
+                                  const SizedBox(height: 14),
+                                  Text(query.isEmpty ? '暂无运行中的任务' : '没有匹配的任务',
+                                      style: Theme.of(context).textTheme.titleMedium),
+                                  const SizedBox(height: 6),
+                                  Text(query.isEmpty ? '运行脚本后会出现在这里，也可查看计划任务。' : '请尝试其他名称、路径或引擎。',
+                                      textAlign: TextAlign.center,
+                                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                        color: Theme.of(context).colorScheme.onSurfaceVariant)),
+                                ]),
+                              ),
+                            if (!noMatches) ...[
                             heading(
                                 '运行中任务',
                                 Icons.play_arrow,
@@ -495,7 +575,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                               ...active.map(row)
                             ],
                             heading(
-                                '任务',
+                                '计划任务',
                                 Icons.schedule,
                                 pending.length,
                                 scheduledExpanded,
@@ -506,25 +586,26 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                                 empty('没有定时或意图任务', '没有匹配的计划任务'),
                               ...pending.map(row)
                             ]
+                            ],
                           ])))
-            ]),
+            ])),
             // task-151：没有任务可停时不显示「停止全部」FAB（空页上那个 X 含义不明 ✗）
+            floatingActionButtonAnimator: FloatingActionButtonAnimator.noAnimation,
             floatingActionButton:
-                (loaded && active.isEmpty && pending.isEmpty) ? null : Semantics(
-                label: '停止全部脚本',
+                !loaded || active.isEmpty ? null : Semantics(
+                label: stopLabel,
                 button: true,
                 enabled: loaded && error == null && !changing,
-                onTap: loaded && error == null && !changing ? stopAll : null,
+                onTap: stopVisible,
                 child: ExcludeSemantics(
                     child: FloatingActionButton(
                         heroTag: 'task-stop-all',
-                        tooltip: '停止全部脚本',
+                        tooltip: stopLabel,
                         backgroundColor: AppTheme.actionBackground(context,
                             enabled: loaded && error == null && !changing),
                         foregroundColor: AppTheme.actionForeground(context,
                             enabled: loaded && error == null && !changing),
-                        onPressed:
-                            loaded && error == null && !changing ? stopAll : null,
+                        onPressed: stopVisible,
                         child: changing
                             ? SizedBox(
                                 width: 22,
@@ -533,7 +614,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
                                     strokeWidth: 2,
                                     color: AppTheme.actionForeground(context,
                                         enabled: false)))
-                            : const Icon(Icons.close))))));
+                            : const Icon(Icons.stop_rounded, size: 28))))));
   }
 }
 

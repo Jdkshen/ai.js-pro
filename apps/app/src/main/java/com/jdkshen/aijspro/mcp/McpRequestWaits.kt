@@ -29,8 +29,10 @@ internal object McpRequestWaits {
         val args = params.get("arguments")?.takeIf { it.isJsonObject }?.asJsonObject ?: return false
         if (backgroundFalse(args)) return true
         return when (tool) {
-            "run_script" -> args.get("wait")
-                ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean == true
+            "vd_control" -> McpVdScript.matches(args) || args.get("op")?.takeIf { it.isJsonPrimitive }
+                ?.asString?.trim()?.lowercase() in setOf("vdfloat", "pip", "vdmulti", "vdcompare", "vdtriple")
+            "run_test", "run_script" -> args.get("wait")
+                ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean ?: (tool == "run_test")
             "terminal_exec", "terminal_read", "apk_job_status" -> positiveWait(args)
             else -> false
         }

@@ -116,7 +116,7 @@ class _GuestCastPageState extends State<_GuestCastPage>
   }
 
   Future<dynamic> _call(Map<String, dynamic> args) => widget.vmos
-      ? LocalBridge.call('androidVmosControl', args)
+      ? LocalBridge.call('androidVmosControl', {...args, ...widget.target})
       : LocalBridge.call('androidGuestVmControl', {...args, ...widget.target});
 
   void _schedule([int elapsedMs = 0]) {
@@ -415,31 +415,40 @@ class _GuestCastPageState extends State<_GuestCastPage>
                           ),
                         ),
                       ),
-                      PopupMenuButton<int>(
-                        tooltip: '刷新上限',
-                        initialValue: _fps,
-                        itemBuilder: (_) => [
-                          for (final rate in [
-                            1,
-                            2,
-                            4,
-                            if (widget.incremental) 8,
-                            if (widget.fast) ...[12, 20, 30],
-                          ])
-                            PopupMenuItem(
-                              value: rate,
-                              child: Text('每秒最多 $rate 帧'),
+                      Flexible(
+                        flex: 2,
+                        child: PopupMenuButton<int>(
+                          tooltip: '刷新上限',
+                          initialValue: _fps,
+                          itemBuilder: (_) => [
+                            for (final rate in [
+                              1,
+                              2,
+                              4,
+                              if (widget.incremental) 8,
+                              if (widget.fast) ...[12, 20, 30],
+                            ])
+                              PopupMenuItem(
+                                value: rate,
+                                child: Text('每秒最多 $rate 帧'),
+                              ),
+                          ],
+                          onSelected: (rate) {
+                            setState(() => _fps = rate);
+                            _schedule();
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 12,
                             ),
-                        ],
-                        onSelected: (rate) {
-                          setState(() => _fps = rate);
-                          _schedule();
-                        },
-                        child: Padding(
-                          padding: const EdgeInsets.all(12),
-                          child: Text(
-                            '$_fps FPS',
-                            style: const TextStyle(color: Colors.white70),
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                '$_fps FPS',
+                                style: const TextStyle(color: Colors.white70),
+                              ),
+                            ),
                           ),
                         ),
                       ),

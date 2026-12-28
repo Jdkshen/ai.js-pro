@@ -381,6 +381,7 @@ void main() {
             'engine': 'rhino',
           },
           'projectBuildStatus' => null,
+          'hostedRun' => true,
           _ => {},
         };
       });
@@ -403,6 +404,18 @@ void main() {
       expect(calls.singleWhere((call) => call.$1 == 'runProject').$2, {
         'path': directory,
       });
+
+      await tester.longPress(find.byTooltip('运行项目'));
+      await tester.pumpAndSettle();
+      await tester.tap(menu);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('托管运行'));
+      await tester.pumpAndSettle();
+      expect(calls.where((call) => call.$1 == 'hostedRun').map((c) => c.$2), [
+        {'path': directory},
+        {'path': directory},
+      ]);
+      expect(calls.where((call) => call.$1 == 'runProject'), hasLength(1));
 
       final previousReads = calls.where((call) => call.$1 == 'list').length;
       await tester.tap(menu);

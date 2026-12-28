@@ -73,6 +73,8 @@ def templateDir = project(':inrt').layout.buildDirectory.dir('generated/apkPlugi
 def pluginAssets = layout.buildDirectory.dir('generated/apkPluginAssets')
 def stagePluginAssets = tasks.register('stagePluginAssets', Sync) {
     dependsOn ':inrt:generateApkPluginTemplate'
+    // Explicit refresh writes the assets directory. Order it only if both tasks were requested.
+    mustRunAfter ':inrt:buildApkPlugin'
     from('src/main/assets') {
         exclude 'template.apk', 'template-manifest.json'
     }

@@ -34,32 +34,45 @@ struct Range {
 struct Probe {
     std::ptrdiff_t delta;
     Range range;
+    uint32_t color;
 };
 
 #if defined(__ARM_NEON)
 struct NeonRgbaRange {
-    uint8x16_t low[3], high[3];
+    uint8x16_t target[3], tolerance;
 
-    explicit NeonRgbaRange(const Range& range) {
-        for (int channel = 0; channel < 3; ++channel) {
-            low[channel] = vdupq_n_u8(range.low[channel]);
-            high[channel] = vdupq_n_u8(range.high[channel]);
-        }
+    NeonRgbaRange(uint32_t color, int threshold, int red) {
+        target[0] = vdupq_n_u8(red == 0 ? color >> 16 : color);
+        target[1] = vdupq_n_u8(color >> 8);
+        target[2] = vdupq_n_u8(red == 0 ? color : color >> 16);
+        tolerance = vdupq_n_u8(threshold);
     }
 
     uint8x16_t matches(const uint8x16x4_t& pixels) const {
-        auto hits = vandq_u8(vcgeq_u8(pixels.val[0], low[0]), vcleq_u8(pixels.val[0], high[0]));
-        for (int channel = 1; channel < 3; ++channel) {
-            hits = vandq_u8(hits, vandq_u8(vcgeq_u8(pixels.val[channel], low[channel]),
-                                           vcleq_u8(pixels.val[channel], high[channel])));
-        }
-        return hits;
+        // The largest absolute RGB difference is within tolerance iff all three
+        // channels are. Unsigned absolute difference cannot wrap at 0 or 255.
+        const auto a = vabdq_u8(pixels.val[0], target[0]);
+        const auto b = vabdq_u8(pixels.val[1], target[1]);
+        const auto c = vabdq_u8(pixels.val[2], target[2]);
+        return vcleq_u8(vmaxq_u8(vmaxq_u8(a, b), c), tolerance);
     }
 
     uint8x16_t matches(const uint8_t* data) const {
         return matches(vld4q_u8(data));
     }
 };
+#if defined(__aarch64__)
+// Narrow pairs of 00/ff flags to two nibbles, one per pixel. On Android's
+// little-endian ABIs the least significant nibble represents the leftmost pixel.
+inline uint64_t hitNibbles(uint8x16_t mask) {
+    return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(mask), 4)), 0);
+}
+inline int nextHit(uint64_t& hits) {
+    const int bit = __builtin_ctzll(hits);
+    hits ^= uint64_t(15) << bit;
+    return bit / 4;
+}
+#endif
 #endif
 
 // Count only, so a dense match does not have to emit a coordinate for each lane.
@@ -69,7 +82,7 @@ inline size_t countRgba(const uint8_t* data, std::ptrdiff_t rowStride, uint32_t 
     if (threshold == 255) return size_t(width) * height;
     const Range range(color, threshold, 0, 2);
 #if defined(__ARM_NEON)
-    const NeonRgbaRange vectorRange(range);
+    const NeonRgbaRange vectorRange(color, threshold, 0);
 #endif
     size_t count = 0;
     for (int row = 0; row < height; ++row) {
@@ -159,10 +172,10 @@ bool scan(const uint8_t* data, int frameWidth, int frameHeight,
     if (left >= right || top >= bottom) return true;
     std::vector<Probe> probes;
     probes.reserve(offsets.size() + 1);
-    probes.push_back({0, Range(firstColor, threshold, red, blue)});
+    probes.push_back({0, Range(firstColor, threshold, red, blue), firstColor});
     for (const auto& p : offsets) {
         probes.push_back({std::ptrdiff_t(p.y) * rowStride + std::ptrdiff_t(p.x) * pixelStride,
-                          Range(p.color, threshold, red, blue)});
+                          Range(p.color, threshold, red, blue), p.color});
     }
     bool valid = true;
     auto matches = [&](const Range& range, const uint8_t* pixel) {
@@ -198,7 +211,7 @@ bool scan(const uint8_t* data, int frameWidth, int frameHeight,
         }
         if (best != 0) std::swap(probes[0], probes[best]);
     }
-    const auto& anchor = probes[0];
+    const auto anchor = probes[0];
     auto check = [&](const uint8_t* base, int col, int row) {
         for (size_t i = 1; i < probes.size(); ++i) {
             if (!matches(probes[i].range, base + probes[i].delta)) return valid;
@@ -211,7 +224,7 @@ bool scan(const uint8_t* data, int frameWidth, int frameHeight,
     const bool useBuckets = (right - left) * (bottom - top) >= 4096;
 #endif
 #if defined(__ARM_NEON)
-    const NeonRgbaRange vectorRange(anchor.range);
+    const NeonRgbaRange vectorRange(anchor.color, threshold, red);
 #endif
     for (int row = static_cast<int>(top); row < bottom; ++row) {
         int col = static_cast<int>(left);
@@ -237,10 +250,10 @@ bool scan(const uint8_t* data, int frameWidth, int frameHeight,
                     }
                     mask = buckets.matches(pixels);
                 }
-                if (!vmaxvq_u8(mask)) continue;
-                uint8_t hits[16]; vst1q_u8(hits, mask);
-                for (int i = 0; i < 16; ++i) {
-                    if (hits[i] && (opaque || matches(anchor.range, base + anchor.delta + i * 4))
+                auto hits = hitNibbles(mask);
+                while (hits) {
+                    const int i = nextHit(hits);
+                    if ((opaque || matches(anchor.range, base + anchor.delta + i * 4))
                         && !check(base + i * 4, col + i, row)) return valid;
                 }
             }
@@ -249,10 +262,15 @@ bool scan(const uint8_t* data, int frameWidth, int frameHeight,
             for (; col + 16 <= right; col += 16, base += 64) {
                 const auto mask = vectorRange.matches(base + anchor.delta);
 #if defined(__aarch64__)
-                if (!vmaxvq_u8(mask)) continue;
-#endif
+                auto hits = hitNibbles(mask);
+                while (hits) {
+                    const int i = nextHit(hits);
+                    if (!check(base + i * 4, col + i, row)) return true;
+                }
+#else
                 uint8_t hits[16]; vst1q_u8(hits, mask);
                 for (int i = 0; i < 16; ++i) if (hits[i] && !check(base + i * 4, col + i, row)) return true;
+#endif
             }
         }
 #elif defined(__SSE2__)
@@ -260,14 +278,20 @@ bool scan(const uint8_t* data, int frameWidth, int frameHeight,
             uint32_t low, high;
             // memcpy avoids alignment and strict-aliasing assumptions.
             __builtin_memcpy(&low, anchor.range.low, 4); __builtin_memcpy(&high, anchor.range.high, 4);
-            const auto lo = _mm_set1_epi32(static_cast<int>(low)), hi = _mm_set1_epi32(static_cast<int>(high));
+            const auto lo = _mm_set1_epi32(static_cast<int>(low));
+            const auto span = _mm_sub_epi8(_mm_set1_epi32(static_cast<int>(high)), lo);
             for (; col + 4 <= right; col += 4, base += 16) {
                 const auto value = _mm_loadu_si128(reinterpret_cast<const __m128i*>(base + anchor.delta));
-                const auto mask = _mm_and_si128(_mm_cmpeq_epi8(_mm_max_epu8(value, lo), value),
-                                               _mm_cmpeq_epi8(_mm_min_epu8(value, hi), value));
-                const unsigned hits = static_cast<unsigned>(_mm_movemask_epi8(mask));
-                for (int i = 0; i < 4; ++i) if (((hits >> (i * 4)) & 15) == 15
-                    && !check(base + i * 4, col + i, row)) return true;
+                // Bytes below low wrap to values greater than high - low.
+                // Alpha's span is 255, so it cannot reject a pixel.
+                const auto diff = _mm_sub_epi8(value, lo);
+                const auto mask = _mm_cmpeq_epi32(_mm_min_epu8(diff, span), diff);
+                unsigned hits = static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(mask)));
+                while (hits) {
+                    const int i = __builtin_ctz(hits);
+                    hits &= hits - 1;
+                    if (!check(base + i * 4, col + i, row)) return true;
+                }
             }
         }
 #endif

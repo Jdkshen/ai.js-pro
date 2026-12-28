@@ -37,7 +37,7 @@ public final class FileComponentPackaging {
         return select(project).ids;
     }
 
-    private static final class Selection {
+    static final class Selection {
         final Set<String> ids;
         final boolean inferenceComplete;
         Selection(Set<String> ids, boolean complete) {
@@ -47,6 +47,10 @@ public final class FileComponentPackaging {
     }
 
     private static Selection select(File project) throws IOException {
+        return select(project, null);
+    }
+
+    static Selection select(File project, ScriptBuildDependencies plan) throws IOException {
         try {
             File config = project.isDirectory() ? new File(project, "project.json") : null;
             JSONObject json = config != null && config.isFile() ? new JSONObject(read(config, 1024 * 1024)) : new JSONObject();
@@ -70,9 +74,23 @@ public final class FileComponentPackaging {
                         if (Boolean.FALSE.equals(plugins.opt(name))) continue;
                         String id = ComponentPluginAliases.idForPackage(name);
                         if (id != null) ids.add(id);
+                        else if ("org.autojs.autojspro.plugin.mlkit.ocr".equals(name)) ids.add("ocr");
                     }
                 }
-                scan(project, ids, budget, 0);
+                if (plan == null) {
+                    scan(project, ids, budget, 0);
+                } else {
+                    ids.addAll(plan.inferredComponents());
+                    if (!plan.complete()) budget[2] = 1;
+                }
+                JSONObject features = json.optJSONObject("features");
+                String mode = features == null ? "" : features.optString("builtInOCR");
+                if ("disabled".equalsIgnoreCase(mode)) {
+                    ids.remove("ocr");
+                } else if ("with-default-models".equals(mode) || "with-slim-models".equals(mode)
+                        || "with-models".equals(mode)) {
+                    ids.add("ocr");
+                }
             }
             JSONObject optimization = json.optJSONObject("optimization");
             if (optimization != null && optimization.optBoolean("removeOcr", false)) ids.remove("ocr");
@@ -114,8 +132,10 @@ public final class FileComponentPackaging {
     private static void scanSource(File file, Set<String> ids, long[] budget) throws IOException {
         if (++budget[0] > MAX_SOURCE_FILES || (budget[1] += file.length()) > SOURCE_BUDGET) { budget[2] = 1;return; }
         String text = read(file, SOURCE_BUDGET);
-        for (String id : new String[]{"ocr", "apkbuilder", "xiangqi"}) {
-            if (text.contains(ComponentPluginAliases.packageForId(id))) ids.add(id);
+        for (String id : ComponentPluginAliases.knownIds()) {
+            String name = ComponentPluginAliases.packageForId(id);
+            if (text.contains("'" + name + "'") || text.contains("\"" + name + "\"")
+                    || text.contains("`" + name + "`")) ids.add(id);
             if (text.matches("(?s).*(?:\\bplugins|\\$plugins)\\s*\\.\\s*load\\s*\\(\\s*['\"]" + id + "['\"]\\s*\\).*")) ids.add(id);
         }
         if (text.contains("$ocr") || text.matches("(?s).*require\\s*\\(\\s*['\"]ocr['\"]\\s*\\).*")) ids.add("ocr");
@@ -123,7 +143,10 @@ public final class FileComponentPackaging {
 
     /** Only declared hashed payload files are exported; READY and private registry markers stay private. */
     public static JSONObject stage(File componentRoot, File project, File workspace) throws IOException {
-        Selection selected = select(project);
+        return stage(componentRoot, select(project), workspace);
+    }
+
+    static JSONObject stage(File componentRoot, Selection selected, File workspace) throws IOException {
         Set<String> ids = selected.ids;
         File destination = new File(workspace, "assets/" + ASSETS_DIRECTORY);
         // A reusable template must never inject another project's component declaration.

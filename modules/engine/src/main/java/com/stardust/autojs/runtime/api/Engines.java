@@ -29,31 +29,57 @@ public class Engines {
         mScriptRuntime = scriptRuntime;
     }
 
+    private ExecutionConfig destination(ExecutionConfig config) {
+        if (mScriptRuntime.getScriptDisplay() == null) return config;
+        return (config == null ? new ExecutionConfig() : config).forChildDisplay(mScriptRuntime.getScriptDisplay());
+    }
+
     public ScriptExecution execScript(String name, String script, ExecutionConfig config) {
-        return mEngineService.execute(new StringScriptSource(name, script), config);
+        return mEngineService.execute(new StringScriptSource(name, script), destination(config));
     }
 
     public ScriptExecution execScript(String name, String script, ExecutionConfig config,
                                       ScriptExecutionListener listener) {
-        return mEngineService.execute(new StringScriptSource(name, script), listener, config);
+        return mEngineService.execute(new StringScriptSource(name, script), listener, destination(config));
     }
 
     public ScriptExecution execScriptFile(String path, ExecutionConfig config) {
-        return mEngineService.execute(new JavaScriptFileSource(mScriptRuntime.files.path(path)), config);
+        return mEngineService.execute(new JavaScriptFileSource(mScriptRuntime.files.path(path)), destination(config));
     }
 
     public ScriptExecution execScriptFile(String path, ExecutionConfig config,
                                           ScriptExecutionListener listener) {
         return mEngineService.execute(
-                new JavaScriptFileSource(mScriptRuntime.files.path(path)), listener, config);
+                new JavaScriptFileSource(mScriptRuntime.files.path(path)), listener, destination(config));
     }
 
     public ScriptExecution execAutoFile(String path, ExecutionConfig config) {
-        return mEngineService.execute(new AutoFileSource(mScriptRuntime.files.path(path)), config);
+        if (mScriptRuntime.getScriptDisplay() != null) throw new IllegalStateException("虚拟屏暂不支持 .auto 录制文件");
+        return mEngineService.execute(new AutoFileSource(mScriptRuntime.files.path(path)), destination(config));
+    }
+
+    public ScriptExecution execAutoFileAdb(String path, ExecutionConfig config) {
+        if (mScriptRuntime.getScriptDisplay() != null || (config != null && config.getUiDisplay() != null))
+            throw new IllegalStateException("虚拟屏不支持 .auto 录制文件");
+        if (config != null && config.getLoopTimes() != 1)
+            throw new IllegalArgumentException("ADB .auto 仅支持单次播放");
+        AutoFileSource source = AutoFileSource.forAdb(
+                new java.io.File(mScriptRuntime.files.path(path)), ScriptRuntime.getApplicationContext());
+        return mEngineService.execute(source, destination(config));
     }
 
     public Object all() {
-        return toScriptArray(mEngineService.getEngines(), mScriptRuntime.bridges);
+        if (mScriptRuntime.getScriptDisplay() == null) {
+            return toScriptArray(mEngineService.getEngines(), mScriptRuntime.bridges);
+        }
+        int displayId = mScriptRuntime.getScriptDisplay().getId();
+        Set<Object> engines = new java.util.LinkedHashSet<>();
+        for (ScriptExecution run : mEngineService.getScriptExecutions()) {
+            ExecutionConfig config = run.getConfig();
+            if (config != null && config.getUiDisplay() != null && config.getUiDisplay().getId() == displayId
+                    && run.getEngine() != null) engines.add(run.getEngine());
+        }
+        return toScriptArray(engines, mScriptRuntime.bridges);
     }
 
     static Object toScriptArray(Set<?> engines, ScriptBridges bridges) {
@@ -78,11 +104,24 @@ public class Engines {
                 config == null ? new ExecutionConfig() : config, runImmediately);
     }
 
+    public ExecutionConfig floatingArguments(ExecutionConfig config, String json) {
+        FloatingControllerConfig.readArguments(config, json);
+        return config;
+    }
+
     public int stopAll() {
+        if (mScriptRuntime.getScriptDisplay() != null) {
+            return mEngineService.stopOnDisplay(mScriptRuntime.getScriptDisplay().getId(), java.util.Collections.emptySet());
+        }
         return ScriptEngineService.stopAllAcrossProcesses();
     }
 
     public void stopAllAndToast() {
+        if (mScriptRuntime.getScriptDisplay() != null) {
+            int count = stopAll();
+            if (count > 0) mScriptRuntime.toast("已停止虚拟屏脚本 " + count + " 个");
+            return;
+        }
         ScriptEngineService.stopAllAcrossProcessesAndToast();
     }
 

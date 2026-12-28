@@ -87,8 +87,8 @@ public class AndroidClassIndices {
                         result.add(item);
                     }
                 }
-                Collections.sort(result);
             }
+            Collections.sort(result);
         }
         return result;
     }

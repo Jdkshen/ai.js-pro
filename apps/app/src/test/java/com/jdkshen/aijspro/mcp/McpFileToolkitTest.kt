@@ -42,6 +42,14 @@ class McpFileToolkitTest {
 
     private fun data(result: JsonObject): JsonObject = result.getAsJsonObject("data")
 
+    private fun editText(toolkit: McpFileToolkit, file: File, snapshot: JsonObject, vararg edits: JsonObject): JsonObject =
+        data(toolkit.call("file_edit_text", obj(
+            "path" to file.name,
+            "encoding" to snapshot.get("encoding"),
+            "targetVersion" to snapshot.get("targetVersion"),
+            "edits" to JsonArray().apply { edits.forEach { add(it) } },
+        )))
+
     private fun readText(
         toolkit: McpFileToolkit,
         path: String,
@@ -142,6 +150,111 @@ class McpFileToolkitTest {
         val raw = String(file.readBytes(), Charsets.UTF_8)
         assertTrue(raw.contains("\r\n"))
         assertFalse(raw.contains("\n\n"))
+    }
+
+    @Test
+    fun editSchemaExplainsOneBasedLineInsertionsAndAnchorModes() {
+        val (toolkit, _) = newToolkit()
+        val definition = toolkit.definitions().single { it.asJsonObject.get("name").asString == "file_edit_text" }.asJsonObject
+        val fields = definition.getAsJsonObject("inputSchema").getAsJsonObject("properties")
+            .getAsJsonObject("edits").getAsJsonObject("items").getAsJsonObject("properties")
+        assertEquals(1, fields.getAsJsonObject("startLine").get("minimum").asInt)
+        val modes = fields.getAsJsonObject("mode").getAsJsonArray("enum").map { it.asString }
+        assertTrue(modes.containsAll(listOf("prepend", "append", "insert_before_line", "insert_after_line",
+            "insert_before_match", "insert_after_match", "write_target", "replace_match")))
+    }
+
+    @Test
+    fun insertionsUseOriginalLinesAndPreserveBomCrlfAndMissingFinalNewline() {
+        val (toolkit, root) = newToolkit()
+        val file = File(root, "原文.js").apply {
+            writeBytes("\uFEFF第一行🔔\r\n第二行\r\n第三行".toByteArray())
+        }
+        val before = readText(toolkit, file.name)
+        val result = editText(toolkit, file, before,
+            obj("mode" to "insert_after_line", "startLine" to 3, "writeText" to "新增末行"),
+            obj("mode" to "insert_before_line", "startLine" to 2, "writeText" to "甲\n乙"),
+            obj("mode" to "replace_match", "matchText" to "第三行", "writeText" to "最后的原文"),
+            obj("mode" to "prepend", "writeText" to "头："),
+        )
+        assertEquals(4, result.get("editsApplied").asInt)
+        assertArrayEquals("\uFEFF头：第一行🔔\r\n甲\r\n乙\r\n第二行\r\n最后的原文\r\n新增末行".toByteArray(), file.readBytes())
+        val saved = file.readBytes()
+        val conflict = runCatching {
+            editText(toolkit, file, before, obj("mode" to "append", "writeText" to "过期写入"))
+        }.exceptionOrNull()
+        assertTrue("stale targetVersion must fail: $conflict", conflict is IOException)
+        assertArrayEquals(saved, file.readBytes())
+    }
+
+    @Test
+    fun twoSidesOfSameAnchorAndLiteralAppendKeepOriginalEncoding() {
+        val (toolkit, root) = newToolkit()
+        val file = File(root, "utf16.js").apply {
+            writeBytes("\uFEFF头\r\n锚点\r\n".toByteArray(Charsets.UTF_16LE))
+        }
+        editText(toolkit, file, readText(toolkit, file.name),
+            obj("mode" to "insert_after_match", "matchText" to "锚点", "writeText" to "]"),
+            obj("mode" to "insert_before_match", "matchText" to "锚点", "writeText" to "["),
+            obj("mode" to "append", "writeText" to "尾\n原样"),
+        )
+        assertArrayEquals("\uFEFF头\r\n[锚点]\r\n尾\n原样".toByteArray(Charsets.UTF_16LE), file.readBytes())
+    }
+
+    @Test
+    fun malformedAndCollidingInsertionsLeaveEntireOriginalUntouched() {
+        val (toolkit, root) = newToolkit()
+        val file = File(root, "main.js").apply { writeText("aaa\n中文\n") }
+        val snapshot = readText(toolkit, file.name)
+        val saved = file.readBytes()
+        val malformed = listOf(
+            obj("mode" to "insert_after_match", "matchText" to "aa", "writeText" to "!"),
+            obj("mode" to "insert_before_line", "writeText" to "缺行号"),
+            obj("mode" to "insert_before_line", "startLine" to 0, "writeText" to "零"),
+            obj("mode" to "insert_after_line", "startLine" to 3, "writeText" to "越界"),
+            obj("mode" to "insert_after_line", "startLine" to "1", "writeText" to "字符串"),
+            obj("mode" to "insert_after_line", "writeText" to "小数").apply { addProperty("startLine", 1.5) },
+            obj("mode" to "insert_after_line", "startLine" to 2, "writeText" to ""),
+            obj("mode" to "insert_after_line", "startLine" to 1, "endLine" to 2, "writeText" to "!"),
+            obj("mode" to "insert_after_line", "startLine" to 1, "matchText" to "aaa", "writeText" to "!"),
+            obj("mode" to "prepend", "startLine" to 1, "writeText" to "!"),
+            obj("mode" to "append", "writeText" to ""),
+            obj("mode" to "append", "matchText" to "aaa", "writeText" to "!"),
+        )
+        fun rejected(vararg edits: JsonObject) {
+            val error = runCatching { editText(toolkit, file, snapshot, *edits) }.exceptionOrNull()
+            assertTrue("must reject ${edits.toList()}, got $error", error is IllegalArgumentException)
+            assertArrayEquals(saved, file.readBytes())
+        }
+        malformed.forEach { rejected(it) }
+        rejected(
+            obj("mode" to "prepend", "writeText" to "合法但不能单独落盘"),
+            obj("mode" to "insert_after_line", "startLine" to 1, "writeText" to "甲"),
+            obj("mode" to "insert_before_line", "startLine" to 2, "writeText" to "乙"),
+        )
+        rejected(
+            obj("mode" to "insert_before_match", "matchText" to "中文", "writeText" to "["),
+            obj("mode" to "replace_match", "matchText" to "aaa\n中文", "writeText" to "新"),
+        )
+    }
+
+    @Test
+    fun emptyFileAndManyLinesResolveAgainstTheSameSnapshot() {
+        val (toolkit, root) = newToolkit()
+        val file = File(root, "lines.js").apply { writeText("") }
+        val empty = readText(toolkit, file.name)
+        assertTrue(runCatching {
+            editText(toolkit, file, empty, obj("mode" to "insert_after_line", "startLine" to 1, "writeText" to "!"))
+        }.exceptionOrNull() is IllegalArgumentException)
+        val lines = (1..200).joinToString("") { "原$it\n" }
+        editText(toolkit, file, empty, obj("mode" to "insert_before_line", "startLine" to 1, "writeText" to "原1"))
+        assertEquals("原1", file.readText())
+        file.writeText(lines)
+        val edits = (200 downTo 1).map {
+            obj("mode" to "insert_after_line", "startLine" to it, "writeText" to "新$it")
+        }
+        editText(toolkit, file, readText(toolkit, file.name), *edits.toTypedArray())
+        assertEquals((1..200).joinToString("") { "原$it\n新$it\n" }, file.readText())
     }
 
     @Test

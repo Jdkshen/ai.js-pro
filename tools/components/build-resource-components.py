@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -61,7 +62,14 @@ def build(key, out, update, version, code, minimum):
         if current and (code <= current['versionCode'] or version == current['version']):
             raise ValueError(f'{key}: archive changed. Increment version and version-code before publishing.')
         pin.parent.mkdir(parents=True, exist_ok=True)
-        pin.write_bytes(render(lock))
+        # A resource refresh must never expose a partially rewritten pin to concurrent builds.
+        with tempfile.NamedTemporaryFile(dir=pin.parent, prefix=pin.name + '.', delete=False) as pending:
+            tmp = Path(pending.name)
+        try:
+            tmp.write_bytes(render(lock))
+            tmp.replace(pin)
+        finally:
+            tmp.unlink(missing_ok=True)
     print(key, row['sizeBytes'], row['sha256'])
     return row
 

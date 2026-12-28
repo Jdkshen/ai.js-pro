@@ -30,7 +30,9 @@ function readFile(name) {
     return disk.get(name);
 }
 const host={
-    getCompilationSettings:()=>({allowJs:true,checkJs:true,noEmit:true,strict:false,
+    // Preserve Android layout literals, and let local script bindings shadow runtime globals.
+    getCompilationSettings:()=>({allowJs:true,checkJs:true,noEmit:true,strict:false,jsx:ts.JsxEmit.Preserve,
+        moduleDetection:ts.ModuleDetectionKind.Force,
         target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,
         moduleResolution:ts.ModuleResolutionKind.Node10,lib:['lib.es2022.d.ts'],skipLibCheck:true}),
     getScriptFileNames:()=>['/autojs.d.ts',...documents.keys()],

@@ -271,9 +271,8 @@ if ($NoServe) {
 $python = Get-Command python -ErrorAction SilentlyContinue
 Write-Host "Serving $Dir on port $Port (Ctrl+C to stop)..."
 if ($python) {
-    # python's http.server binds 0.0.0.0 without needing admin rights, unlike
-    # HttpListener which requires a URL ACL for non-loopback prefixes.
-    & $python.Source -m http.server $Port --bind 0.0.0.0 --directory $Dir
+    # Stock http.server ignores Range. The APK and component clients share this server.
+    & $python.Source (Join-Path $PSScriptRoot 'serve_update_ranges.py') $Port --bind 0.0.0.0 --directory $Dir
 } else {
     Write-Host "python not found; falling back to HttpListener (may need an elevated shell)."
     $listener = New-Object System.Net.HttpListener

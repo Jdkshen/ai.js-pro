@@ -1,10 +1,8 @@
 package com.jdkshen.aijspro.external.tile;
 
 import android.content.Intent;
-import android.os.Build;
 import android.service.quicksettings.Tile;
 import android.service.quicksettings.TileService;
-import androidx.annotation.RequiresApi;
 import android.util.Log;
 import android.widget.Toast;
 
@@ -20,10 +18,10 @@ import com.jdkshen.aijspro.ui.floating.FloatyWindowManger;
 import com.jdkshen.aijspro.ui.floating.FullScreenFloatyWindow;
 import com.jdkshen.aijspro.ui.floating.layoutinspector.LayoutInspectorDiagnostics;
 
-@RequiresApi(api = Build.VERSION_CODES.N)
 public abstract class LayoutInspectTileService extends TileService implements LayoutInspector.CaptureAvailableListener {
 
     private boolean mCapturing = false;
+    private com.stardust.autojs.core.accessibility.AccessibilityRequest.Session consent;
 
     @Override
     public void onCreate() {
@@ -41,6 +39,7 @@ public abstract class LayoutInspectTileService extends TileService implements La
 
     @Override
     public void onDestroy() {
+        if (consent != null) consent.cancel();
         super.onDestroy();
         Log.d(getClass().getName(), "onDestroy");
         AutoJs.getInstance().getLayoutInspector().removeCaptureAvailableListener(this);
@@ -58,12 +57,17 @@ public abstract class LayoutInspectTileService extends TileService implements La
         } catch (SecurityException error) {
             Log.w(getClass().getName(), "System did not allow collapsing quick settings", error);
         }
-        if (!com.jdkshen.aijspro.automation.AutomationConnectionState.isReady(this)) {
-            AutoJs.getInstance().getLayoutInspector().captureCurrentWindow();
-            LayoutInspectorDiagnostics.show(this, AutoJs.getInstance().getLayoutInspector());
-            inactive();
+        if (mCapturing || consent != null) return;
+        if (!AccessibilityServiceTool.isConnected(this)) {
+            consent = com.jdkshen.aijspro.tool.AccessibilityConsentHost.forTool(this, "快捷磁贴布局分析",
+                    () -> { consent = null; startCapture(); },
+                    () -> { consent = null; inactive(); });
             return;
         }
+        startCapture();
+    }
+
+    private void startCapture() {
         mCapturing = true;
         GlobalAppContext.postDelayed(() -> {
             if (!AutoJs.getInstance().getLayoutInspector().captureCurrentWindow()) {

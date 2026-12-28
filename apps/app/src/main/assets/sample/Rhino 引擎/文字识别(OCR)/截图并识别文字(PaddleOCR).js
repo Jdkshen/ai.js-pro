@@ -1,25 +1,36 @@
 "rhino";
-// 创建OCR对象；默认后端是内置 ML Kit，这里明确使用随包的 PP-OCRv6 tiny 后端（只随包 arm64-v8a）。
+// 请先在「组件」安装 OCR。本例使用 PP-OCRv6 tiny 后端（arm64-v8a）。
 // models 只接受包含固定模型文件的绝对目录；'slim' 这类档位名不会生效，故不传。
 let ocr = $ocr.create({
     backend: 'ppocr',
 });
 
-requestScreenCapture();
-
-for (let i = 0; i < 5; i++) {
-    let capture = captureScreen();
-
-    // 检测截图文字并计算检测时间，首次检测的耗时比较长
-    // 检测时间取决于图片大小、内容、文字数量
-    // 可通过调整$ocr.create()的线程、CPU模式等参数调整检测效率
-    let start = Date.now();
-    let result = ocr.detect(capture);
-    let end = Date.now();
-    console.log(result);
-
-    toastLog(`第${i + 1}次检测: ${end - start}ms`);
-    sleep(3000);
+let captureStarted = false;
+try {
+    captureStarted = requestScreenCapture();
+    if (!captureStarted) {
+        toastLog("未授予截图权限，已取消识别");
+    } else {
+        // 留出系统授权框退场的时间，避免第一轮识别到确认文字。
+        sleep(550);
+        for (let i = 0; i < 5; i++) {
+            let capture = images.captureScreen({ fresh: true, timeout: 200 });
+            if (!capture) throw new Error("未取得截图");
+            try {
+                // 首次检测包含初始化耗时。
+                let start = Date.now();
+                let result = ocr.detect(capture);
+                let elapsed = Date.now() - start;
+                console.log("第 " + (i + 1) + " 帧，识别到 " + result.length + " 块文字");
+                // 仅演示数量和耗时。若要读取内容，可查看 result 中各项的 text 属性。
+                toastLog(`第${i + 1}次检测: ${elapsed}ms`);
+            } finally {
+                capture.recycle();
+            }
+            if (i < 4) sleep(3000);
+        }
+    }
+} finally {
+    try { ocr.release(); }
+    finally { if (captureStarted) images.stopScreenCapture(); }
 }
-
-ocr.release();

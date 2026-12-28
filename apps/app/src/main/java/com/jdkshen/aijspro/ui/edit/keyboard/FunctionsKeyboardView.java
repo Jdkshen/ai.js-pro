@@ -4,10 +4,8 @@ import android.content.Context;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
-import android.os.Build;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
-import androidx.annotation.RequiresApi;
 import androidx.core.content.ContextCompat;
 import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.LinearLayoutManager;
@@ -21,6 +19,7 @@ import android.widget.FrameLayout;
 import android.widget.TextView;
 
 import com.jdkshen.aijspro.R;
+import com.jdkshen.aijspro.ui.widget.AdapterUpdates;
 import com.jdkshen.aijspro.theme.AppThemePalette;
 import com.jdkshen.aijspro.model.indices.Module;
 import com.jdkshen.aijspro.model.indices.Modules;
@@ -55,6 +54,7 @@ public class FunctionsKeyboardView extends FrameLayout {
     RecyclerView mPropertiesView;
 
     private List<Module> mModules;
+    private io.reactivex.disposables.Disposable mModuleLoad;
     private Map<Module, List<Integer>> mSpanSizes = new HashMap<>();
     private Module mSelectedModule;
     private View mSelectedModuleView;
@@ -77,7 +77,6 @@ public class FunctionsKeyboardView extends FrameLayout {
         init();
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.LOLLIPOP)
     public FunctionsKeyboardView(@NonNull Context context, @Nullable AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
         init();
@@ -92,8 +91,8 @@ public class FunctionsKeyboardView extends FrameLayout {
         setBackgroundColor(palette.surfaceSecondary);
         mPropertiesView.setBackgroundColor(palette.surfaceSecondary);
         mModulesView.setBackgroundColor(palette.surfaceElevated);
-        mModulesView.getAdapter().notifyDataSetChanged();
-        mPropertiesView.getAdapter().notifyDataSetChanged();
+        mModulesView.getAdapter().notifyItemRangeChanged(0, mModulesView.getAdapter().getItemCount());
+        mPropertiesView.getAdapter().notifyItemRangeChanged(0, mPropertiesView.getAdapter().getItemCount());
     }
 
     private void init() {
@@ -176,21 +175,36 @@ public class FunctionsKeyboardView extends FrameLayout {
         mModulesView.setAdapter(new ModulesAdapter());
     }
 
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        if (mModules == null) loadModules();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        if (mModuleLoad != null) mModuleLoad.dispose();
+        super.onDetachedFromWindow();
+    }
+
     private void loadModules() {
-        Modules.getInstance().getModules(getContext())
+        mModuleLoad = Modules.getInstance().getModules(getContext().getApplicationContext())
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(modules -> {
+                    if (mModules != null) return;
                     mModules = modules;
-                    if (modules.size() > 0) {
+                    if (!modules.isEmpty()) {
+                        mModulesView.getAdapter().notifyItemRangeInserted(0, modules.size());
                         setSelectedModule(modules.get(0), null);
                     }
-                    mModulesView.getAdapter().notifyDataSetChanged();
-                    mPropertiesView.getAdapter().notifyDataSetChanged();
-                });
+                }, com.jdkshen.aijspro.tool.Observers.toastMessage());
     }
 
 
     private void setSelectedModule(Module module, @Nullable View moduleView) {
+        if (module == mSelectedModule) return;
+        Module previous = mSelectedModule;
+        int oldProperties = mPropertiesView.getAdapter().getItemCount();
         mSelectedModule = module;
         if (mSelectedModuleView != null) {
             mSelectedModuleView.setSelected(false);
@@ -199,15 +213,13 @@ public class FunctionsKeyboardView extends FrameLayout {
         if (mSelectedModuleView != null)
             mSelectedModuleView.setSelected(true);
         initSpanSizes(mSelectedModule);
-        mPropertiesView.getAdapter().notifyDataSetChanged();
-        if (mEditorPalette != null) mModulesView.getAdapter().notifyDataSetChanged();
-    }
-
-    @Override
-    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-        super.onMeasure(widthMeasureSpec, heightMeasureSpec);
-        if (mModules == null)
-            loadModules();
+        AdapterUpdates.replace(mPropertiesView.getAdapter(), oldProperties);
+        if (previous != null) {
+            int oldIndex = mModules.indexOf(previous);
+            int index = mModules.indexOf(module);
+            if (oldIndex >= 0) mModulesView.getAdapter().notifyItemChanged(oldIndex);
+            if (index >= 0) mModulesView.getAdapter().notifyItemChanged(index);
+        }
     }
 
     private class ModuleViewHolder extends RecyclerView.ViewHolder {

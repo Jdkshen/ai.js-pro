@@ -135,7 +135,7 @@ internal object McpUiStudio {
                 addProperty("runtimeRules", runtimeRules())
             }
             // Keep the app build separate from the design format in regression reports.
-            if (request.optInt("offset", 0) == 0) addProperty("build", com.jdkshen.aijspro.BuildConfig.VERSION_NAME)
+            if (request.optInt("offset", 0) == 0) addProperty("build", McpServerMetadata.versionName())
         }
     }
 

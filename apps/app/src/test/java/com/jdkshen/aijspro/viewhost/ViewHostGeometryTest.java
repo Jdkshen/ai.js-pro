@@ -8,6 +8,16 @@ import static org.junit.Assert.*;
 
 /** Bounds accepted from MCP must remain valid Android measured dimensions. */
 public class ViewHostGeometryTest {
+    @Test public void classifiesHostedTreesBeforeReparenting() {
+        assertEquals("C:", ViewHostGeometry.riskPrefix("androidx.compose.ui.platform.AndroidComposeView"));
+        assertEquals("C:", ViewHostGeometry.riskPrefix("sample.CustomComposeView"));
+        assertEquals("A:", ViewHostGeometry.riskPrefix("androidx.recyclerview.widget.RecyclerView"));
+        assertEquals("A:", ViewHostGeometry.riskPrefix("androidx.viewpager2.widget.ViewPager2"));
+        assertEquals("A:", ViewHostGeometry.riskPrefix("com.google.android.material.appbar.MaterialToolbar"));
+        assertNull(ViewHostGeometry.riskPrefix("androidx.appcompat.widget.AppCompatTextView"));
+        assertNull(ViewHostGeometry.riskPrefix("android.widget.ImageView"));
+    }
+
     @Test public void scalingPreservesNaturalAspectAndSupportsIndependentStretch() {
         assertDimensions(720, 1600, ViewHostGeometry.scaledDimensions(1080, 2400, 2d / 3, 2d / 3));
         assertDimensions(720, 400, ViewHostGeometry.scaledDimensions(1080, 2400, 2d / 3, 1d / 6));

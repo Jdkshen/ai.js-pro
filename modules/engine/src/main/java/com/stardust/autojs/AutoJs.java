@@ -241,11 +241,13 @@ public abstract class AutoJs {
 
         @Override
         public void ensureServiceEnabled() {
+            if (requestAccessibilityIfNeeded()) return;
             AutoJs.this.ensureAccessibilityServiceEnabled();
         }
 
         @Override
         public void waitForServiceEnabled() {
+            if (requestAccessibilityIfNeeded()) return;
             AutoJs.this.waitForAccessibilityServiceEnabled();
         }
 

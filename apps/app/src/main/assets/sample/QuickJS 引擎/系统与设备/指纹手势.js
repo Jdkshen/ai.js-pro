@@ -1,6 +1,10 @@
 "quickjs";
 // Android 8+；手机必须支持在指纹传感器上滑动。指纹解锁不代表支持手势。
 // 运行后监听 30 秒；停止脚本也会自动释放监听。
+if ($plugins.getDisplayInfo()) {
+    toastLog("虚拟屏无法单独监听手机指纹手势，请使用界面内事件。");
+    exit();
+}
 auto.waitFor();
 events.on("fingerprint_gesture", function (direction) {
     log("指纹滑动：" + direction); // up / down / left / right

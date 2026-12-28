@@ -23,6 +23,10 @@ public class ViewHostTapTest {
         assertFalse(ViewHostTap.ownsSession("other", "7", "one"));
         assertFalse(ViewHostTap.ownsSession("abc", "8", "one"));
         assertFalse(ViewHostTap.ownsSession("abc", "7", "two"));
+        for (String phase : new String[] {"CLOSING", "CLEANUP_FAILED", "CLOSED"}) {
+            System.setProperty(KEY, READY.replace("{", "{\"lifecycle\":\"" + phase + "\","));
+            assertFalse(ViewHostTap.ownsSession("abc", "7", "one"));
+        }
         System.setProperty(KEY, READY.replace("ready", "cleanup_failed"));
         assertFalse(ViewHostTap.ownsSession("abc", "7", "one"));
         System.setProperty(KEY, READY.replace("true", "false"));

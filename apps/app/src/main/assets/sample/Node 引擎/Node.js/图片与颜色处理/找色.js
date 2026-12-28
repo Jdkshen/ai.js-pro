@@ -8,7 +8,7 @@ const { Color } = require('color');
 const { showToast } = require('toast');
 
 
-// Auto.js主题色
+// 查找指定青色及其附近两个白点。当前画面未出现目标时返回 null。
 const color = Color.parse('#009688');
 const multiColorTarget = {
     // 多点找色的第一个颜色
@@ -36,11 +36,14 @@ async function main() {
 
         // 获取下一帧截图图片，也可以通过capturer.latestImage()来获取最新图片，无需等待，但可能会返回重复的图片
         capture = await capturer.nextImage();
+        // 小尺寸虚拟屏或横屏裁剪区也要完整落在当前截图内。
+        const left = Math.min(100, Math.floor(capture.width / 4));
+        const top = Math.min(100, Math.floor(capture.height / 4));
         // 同步找色
         const p1 = findColorSync(capture, color, {
             threshold: 0,
-            // 指定区域从(100, 100)开始，[x, y] 表示到图片右下角
-            region: [100, 100],
+            // 指定区域从(left, top)开始，[x, y] 表示到图片右下角
+            region: [left, top],
         });
         console.log(p1);
         // 比色
@@ -52,7 +55,7 @@ async function main() {
         const p2 = findMultiColorsSync(capture, multiColorTarget, {
             threshold: 0,
             // 用数组指定区域 [x, y, width, height]
-            region: [100, 100, 500, 500]
+            region: [left, top, Math.min(500, capture.width - left), Math.min(500, capture.height - top)]
         });
         console.log(p2);
         // 多比色
@@ -67,12 +70,16 @@ async function main() {
         console.log(await findColor(capture, color, options));
         // 等待三个找色任务的结果
         console.time();
-        console.log(await Promise.all([
+        // 等所有任务完成后再释放同一帧，某一项失败时也不提前回收。
+        const results = await Promise.allSettled([
             findColor(capture, color, options),
             findMultiColors(capture, multiColorTarget, options),
             findColor(capture, Color.parse('#000000'), options)
-        ]));
+        ]);
         console.timeEnd();
+        const failed = results.find(item => item.status === 'rejected');
+        if (failed) throw failed.reason;
+        console.log(results.map(item => item.value));
     } finally {
         // 无论找色成功、抛错还是提前退出，都要回收图片句柄并停止截图。
         if (capture) {

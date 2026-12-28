@@ -161,7 +161,7 @@ final class NativePreviewPaint {
             String name=v.substring("@android:drawable/".length());
             if (name.matches("[a-z0-9_]{1,100}")) {
                 int id=ctx.getResources().getIdentifier(name,"drawable","android");
-                if (id!=0) try { return ctx.getDrawable(id); }
+                if (id!=0) try { return androidx.appcompat.content.res.AppCompatResources.getDrawable(ctx, id); }
                 catch (RuntimeException ignored) { /* Non-drawable or unavailable on this release. */ }
             }
             return null;

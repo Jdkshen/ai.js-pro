@@ -22,6 +22,13 @@ public final class FloatingRunState {
         return true;
     }
 
+    /** Share the button debounce, but let ViewHost own its asynchronous launch and close. */
+    public boolean beginHosted(long now) {
+        if (phase == Phase.STARTING || !enabled(now)) return false;
+        actionAfter = now + 500L;
+        return true;
+    }
+
     /** Launch routes register queued tasks before returning; false also covers an already finished task. */
     public void launchReturned(boolean tasksRegistered) {
         phase = tasksRegistered ? Phase.RUNNING : Phase.IDLE;

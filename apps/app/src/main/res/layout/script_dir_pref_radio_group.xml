@@ -9,19 +9,19 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:checked="true"
-        android:text="不执行任何操作"/>
+        android:text="@string/script_dir_keep_files"/>
 
 
     <RadioButton
         android:id="@+id/copy"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="复制原文件夹内容到新文件夹"/>
+        android:text="@string/script_dir_copy_files"/>
 
     <RadioButton
         android:id="@+id/move"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="移动原文件夹内容到新文件夹"/>
+        android:text="@string/script_dir_move_files"/>
 
 </RadioGroup>

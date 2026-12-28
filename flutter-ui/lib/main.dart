@@ -34,14 +34,20 @@ part 'mcp_workspace_review.dart';
 part 'mcp_skill_library.dart';
 part 'computer_connection.dart';
 part 'service_drawer.dart';
+part 'drawer_permissions.dart';
 part 'settings_page.dart';
 part 'device_page.dart';
 part 'privilege_page.dart';
 part 'permission_guide.dart';
 part 'project_page.dart';
+part 'project_build_log.dart';
 part 'apk_exports.dart';
 part 'toolkit_page.dart';
 part 'android_toolchain_page.dart';
+part 'virtual_display_page.dart';
+part 'virtual_display_compare.dart';
+part 'virtual_display_size.dart';
+part 'display_script_launch.dart';
 part 'android_guest_vm_page.dart';
 part 'android_guest_files.dart';
 part 'android_guest_cast.dart';
@@ -206,8 +212,7 @@ class _GlassAppState extends State<GlassApp> with WidgetsBindingObserver {
   bool savingTheme = false;
   final messenger = GlobalKey<ScaffoldMessengerState>();
 
-  /// 返回键协商通道（task-91 Java 侧）：Java 在 onBackPressed 里先问 Dart，
-  /// 我们返回 true=已内部返回（Java 不退出）、false=根页面（Java finish 回桌面）。
+  /// 兼容使用 MethodChannel 协商返回键的宿主，普通系统返回走 PopScope。
   static const MethodChannel backChannel =
       MethodChannel('com.jdkshen.aijspro/back');
 
@@ -255,14 +260,11 @@ class _GlassAppState extends State<GlassApp> with WidgetsBindingObserver {
   ///
   /// - 有子页面/抽屉打开/目录内/非首个标签 → [homeKey] 内部返回并回 true；
   /// - 已在根页面 → false，Java 走自己的 finish（回到桌面）；
-  /// - 未注册时 Java 会在 500ms 超时后走旧 fallback，不影响旧包。
   Future<dynamic> handleBackCall(MethodCall call) async {
     if (call.method != 'onBackPressed') return null;
     final handled = homeKey.currentState?.handleBackPressed() ?? false;
     if (!handled) {
-      // 根页面：主动让 Java finish Activity（回桌面）；立即退出，不等 fallback 的
-      // popRoute + 300ms。旧包没有 finish 方法时抛 MissingPluginException，回 false
-      // 让 Java 按「根页面」fallback 处理。
+      // 不支持 finish 的旧宿主自行处理根页面返回。
       try {
         await backChannel.invokeMethod('finish');
       } catch (_) {
@@ -302,7 +304,7 @@ class _GlassAppState extends State<GlassApp> with WidgetsBindingObserver {
       if (mounted) {
         messenger.currentState?.hideCurrentSnackBar();
         messenger.currentState
-            ?.showSnackBar(SnackBar(content: Text('主题未保存，保留原外观：$error')));
+            ?.showSnackBar(SnackBar(content: Text('主题未保存，保留原外观：${BridgeCall.readable(error)}')));
       }
     } finally {
       if (mounted) setState(() => savingTheme = false);
@@ -396,7 +398,8 @@ class Home extends StatefulWidget {
   State<Home> createState() => _HomeState();
 }
 
-class _HomeState extends State<Home> with WidgetsBindingObserver {
+class _HomeState extends State<Home>
+    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   Map<String, dynamic>? boot;
   String? failure;
   bool drawerOpen = false;
@@ -406,6 +409,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   };
   int tab = 0, activeTab = 0, revision = 0;
   final pages = PageController();
+  late final _arrival = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 160), value: 1);
+  final _offset = Tween<Offset>(begin: Offset.zero, end: Offset.zero);
+  late final _slide = _arrival.drive(CurveTween(curve: Curves.easeOutCubic))
+      .drive(_offset);
   final scaffold = GlobalKey<ScaffoldState>();
   final scriptBrowser = GlobalKey<_FileBrowserState>();
   final sampleBrowser = GlobalKey<_FileBrowserState>();
@@ -442,6 +450,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     if (identical(LocalBridge.onPendingAction, consumeFloatingAction)) {
       LocalBridge.onPendingAction = null;
     }
+    _arrival.dispose();
     pages.dispose();
     super.dispose();
   }
@@ -449,8 +458,29 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   void selectTab(int index) {
     if (!pages.hasClients) return;
     FocusScope.of(context).unfocus();
+    final delta = index - (pages.page ?? tab.toDouble());
+    if (delta == 0 && !pages.position.isScrollingNotifier.value) return;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _arrival.value = 1;
+      pages.jumpToPage(index);
+      return;
+    }
+    if (delta.abs() > 1) {
+      // Jump directly to the destination. Animating through every workspace
+      // mounts unrelated lists and flashes their loading states on screen.
+      _offset.begin = Offset(delta.sign * .035, 0);
+      _arrival.forward(from: 0).then((_) {
+        if (mounted && pages.hasClients &&
+            !pages.position.isScrollingNotifier.value) {
+          _activateSettledPage();
+        }
+      });
+      pages.jumpToPage(index);
+      return;
+    }
+    _arrival.value = 1;
     pages.animateToPage(index,
-        duration: const Duration(milliseconds: 280),
+        duration: const Duration(milliseconds: 220),
         curve: Curves.easeOutCubic);
   }
 
@@ -469,13 +499,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   /// → 侧栏抽屉 → 文件/示例目录内的搜索/新建面板与上一级目录
   /// → 非首个标签回到「脚本」页；都没有（根页面）返回 false，交给 Java finish 回桌面。
   ///
-  /// 只消费一次；调用方（MethodChannel / WillPopScope）负责决定是否退出 Activity。
+  /// 只消费一次，调用方负责决定是否退出 Activity。
   bool handleBackPressed() {
     if (!mounted) return false;
     final navigator = Navigator.of(context);
-    if (navigator.canPop()) {
-      // 子页面/对话框：直接 pop 一层（与 OnceRoutes 页面栈配合）。
-      navigator.pop();
+    if (ModalRoute.isCurrentOf(context) == false && navigator.canPop()) {
+      // 保留子页面的保存确认等返回逻辑。抽屉由当前路由自己处理，
+      // 避免在 Home 的 PopScope 里再调用同一路由的 maybePop。
+      unawaited(navigator.maybePop());
       return true;
     }
     final scaffoldState = scaffold.currentState;
@@ -541,11 +572,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       final value = await LocalBridge.call('scriptsRoot');
       if (!mounted || boot == null || value is! Map || value['path'] is! String)
         return;
-      if (boot!['scripts'] != value['path']) {
-        setState(() => boot = {...boot!, 'scripts': value['path']});
+      if (boot!['scripts'] != value['path'] ||
+          (boot!['privateWorkspace'] == true) != (value['privateWorkspace'] == true)) {
+        setState(() => boot = {...boot!, 'scripts': value['path'],
+          'privateWorkspace': value['privateWorkspace'] == true});
       }
     } catch (error) {
-      if (mounted) message(context, '脚本目录读取失败：$error');
+      if (mounted) message(context, '脚本目录读取失败：${BridgeCall.readable(error)}');
     }
   }
 
@@ -553,13 +586,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     if (event.depth != 0 || event.metrics.axis != Axis.horizontal) return false;
     // onPageChanged fires halfway through a transition. Start scans and polling
     // only once the PageView has settled, keeping them out of the animation.
-    if (event is ScrollStartNotification && activeTab != -1) {
-      setState(() => activeTab = -1);
-    } else if (event is ScrollEndNotification && pages.hasClients) {
-      final settled = pages.page!.round();
-      if (activeTab != settled) setState(() => activeTab = settled);
+    if (event is ScrollStartNotification) {
+      if (event.dragDetails != null && _arrival.isAnimating) _arrival.value = 1;
+      if (activeTab != -1) setState(() => activeTab = -1);
+    } else if (event is ScrollEndNotification) {
+      _activateSettledPage();
     }
     return false;
+  }
+
+  void _activateSettledPage() {
+    if (!mounted || !pages.hasClients || _arrival.isAnimating) return;
+    final settled = pages.page!.round();
+    if (activeTab != settled) setState(() => activeTab = settled);
   }
 
   @override
@@ -618,7 +657,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       schedulePermissionGuide();
       await consumeNativePackaging();
     } catch (error) {
-      if (mounted) setState(() => failure = error.toString());
+      if (mounted) setState(() => failure = BridgeCall.readable(error));
     }
   }
 
@@ -651,7 +690,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           builder: (_) => ProjectPage(path: prepared['path'] as String)));
       if (mounted) setState(() => revision++);
     } catch (error) {
-      if (mounted) message(context, '无法打开编译页：$error');
+      if (mounted) message(context, '无法打开编译页：${BridgeCall.readable(error)}');
     } finally {
       nativePackagingBusy = false;
     }
@@ -662,18 +701,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         state['granted'] != false ||
         state['prompted'] != false) return;
     try {
-      // task-49：原生方法名是 storagePermission（storageIntroduce 是历史名、原生从来没有这个 case，
-      // Dart 调它会拿到 ok=false → StateError）。这里改用现行名；动作与返回值语义完全一致
-      // （拉起存储/所有文件访问授权并回 true，随后由本方法弹自己的说明框）。
-      if (await LocalBridge.call('storagePermission') != true || !mounted)
-        return;
+      if (!mounted) return;
       final accepted = await showDialog<bool>(
           context: context,
           builder: (context) => AlertDialog(
-                  title: const Text('需要文件管理权限'),
-                  content: Text(state['allFiles'] == true
-                      ? '读取、保存脚本和管理文件需要访问存储。请在接下来的系统设置中开启“允许管理所有文件”。'
-                      : '读取、保存脚本和管理文件需要访问存储。请在接下来的系统弹窗中允许文件访问。'),
+                  title: const Text('访问共享脚本目录'),
+                  content: const Text('请在系统提示中允许文件访问。没有文件权限开关时，'
+                      '可在「设置 → 脚本目录」选择应用专属目录。'),
                   actions: [
                     TextButton(
                         onPressed: () => Navigator.pop(context, false),
@@ -686,7 +720,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       if (await LocalBridge.call('storagePermission') != true && mounted)
         message(context, '未能打开系统授权，请在设置中允许文件访问');
     } catch (error) {
-      if (mounted) message(context, '文件权限申请失败：$error');
+      if (mounted) message(context, '文件权限申请失败：${BridgeCall.readable(error)}');
     }
   }
 
@@ -696,7 +730,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     try {
       await LocalBridge.call('openEditor', {});
     } catch (error) {
-      if (mounted) message(context, error.toString());
+      if (mounted) message(context, BridgeCall.readable(error));
     }
     if (mounted) setState(() => revision++);
   }
@@ -830,16 +864,18 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           padding: MediaQuery.sizeOf(context).width < 360
               ? const EdgeInsets.fromLTRB(8, 0, 8, 8)
               : const EdgeInsets.fromLTRB(12, 0, 12, 8),
-          child: GlassNavigation(
-            // A covered page can keep its old GPU layer until the route returns.
-            // Start with a fresh boundary, while preserving the selected page.
-            key: ValueKey(dark),
-            controller: pages,
-            icons: icons,
-            labels: labels,
-            selected: tab,
-            enabled: boot != null,
-            onSelect: selectTab,
+          child: RepaintBoundary(
+            child: GlassNavigation(
+              // A covered page can keep its old GPU layer until the route returns.
+              // Start with a fresh boundary, while preserving the selected page.
+              key: ValueKey(dark),
+              controller: pages,
+              icons: icons,
+              labels: labels,
+              selected: tab,
+              enabled: boot != null,
+              onSelect: selectTab,
+            ),
           ),
         ),
       ]),
@@ -847,13 +883,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   @override
-  Widget build(BuildContext context) => WillPopScope(
-      // 兜底（旧原生仍走 navigationChannel.popRoute 时）：先做一次内部返回；
-      // 无论是否消费都返回 false —— 不 pop Home 路由（pop 掉根路由会黑屏），
-      // 是否退出 Activity 由 Java 返回键协商（task-91）或旧 fallback 的 finish 决定。
-      onWillPop: () async {
-        handleBackPressed();
-        return false;
+  Widget build(BuildContext context) {
+    final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && !handleBackPressed()) unawaited(SystemNavigator.pop());
       },
       child: GlassBackground(
           child: Scaffold(
@@ -861,8 +896,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               drawer: drawer(),
               onDrawerChanged: (value) => setState(() => drawerOpen = value),
               body: SafeArea(
-                  child: Column(children: [
-                homeHeader(context),
+                  child: LayoutBuilder(builder: (context, viewport) {
+                // Keep the active page and text focus mounted while the IME resizes it.
+                final short = viewport.maxHeight < (keyboardOpen ? 340 : 205);
+                return Column(children: [
+                if (!short) homeHeader(context),
                 Expanded(
                     child: boot == null
                         ? Center(
@@ -891,22 +929,29 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                                             ]))))
                         : NotificationListener<ScrollNotification>(
                           onNotification: onWorkspaceScroll,
-                          child: PageView(
-                            controller: pages,
-                            onPageChanged: (index) {
-                              FocusScope.of(context).unfocus();
-                              setState(() => tab = index);
-                            },
-                            children: [
+                          child: SlideTransition(
+                            position: _slide,
+                            textDirection: Directionality.of(context),
+                            child: PageView(
+                              controller: pages,
+                              onPageChanged: (index) {
+                                FocusScope.of(context).unfocus();
+                                setState(() => tab = index);
+                              },
+                              children: [
                                 _WorkspacePage(
                                     active: tab == 0,
                                     child: FileBrowser(
                                         key: scriptBrowser,
                                         root: boot!['scripts'],
-                                        title: scriptDirectoryTitle(boot!['scripts']),
-                                        onRootChanged: (path) => setState(() {
-                                          boot = {...boot!, 'scripts': path};
-                                        }),
+                                        privateWorkspace: boot!['privateWorkspace'] == true,
+                                        title: boot!['privateWorkspace'] == true
+                                            ? '应用专属目录'
+                                            : scriptDirectoryTitle(boot!['scripts']),
+                                        onRootChanged: (path) {
+                                          setState(() => boot = {...boot!, 'scripts': path, 'privateWorkspace': false});
+                                          unawaited(refreshScriptRoot());
+                                        },
                                         active: activeTab == 0 && !drawerOpen,
                                         revision: revision)),
                                 _WorkspacePage(
@@ -922,7 +967,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                                     active: tab == 2,
                                     child: Column(
                                       children: [
-                                        resourceModeBar(context),
+                                        if (!short) resourceModeBar(context),
                                         Expanded(
                                           child: IndexedStack(
                                             index: resourceMcpSelected ? 1 : 0,
@@ -963,8 +1008,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                                         active: activeTab == 4 && !drawerOpen,
                                         openDevice: () => openUtility(
                                             const DeviceSettingsPage())))
-                              ])))
-              ])))));
+                              ]))))
+              ]);
+              })))));
+  }
 }
 
 // Keep each workspace's directory, scroll position and service state while
@@ -994,6 +1041,8 @@ class ActionIcon extends StatelessWidget {
   final String tooltip;
   final Widget icon;
   final VoidCallback? onPressed;
+  final VoidCallback? onLongPress;
+  final String? onLongPressHint;
   final double width;
   final double height;
   const ActionIcon(
@@ -1001,6 +1050,8 @@ class ActionIcon extends StatelessWidget {
       required this.tooltip,
       required this.icon,
       required this.onPressed,
+      this.onLongPress,
+      this.onLongPressHint,
       this.width = 48,
       this.height = 56})
       : super(key: key);
@@ -1010,6 +1061,8 @@ class ActionIcon extends StatelessWidget {
       button: true,
       enabled: onPressed != null,
       onTap: onPressed,
+      onLongPress: onPressed == null ? null : onLongPress,
+      onLongPressHint: onLongPress == null ? null : onLongPressHint,
       child: ExcludeSemantics(
           child: IconButton(
               tooltip: tooltip,
@@ -1017,6 +1070,7 @@ class ActionIcon extends StatelessWidget {
               padding: EdgeInsets.zero,
               constraints:
                   BoxConstraints.tightFor(width: width, height: height),
+              onLongPress: onPressed == null ? null : onLongPress,
               onPressed: onPressed)));
 }
 

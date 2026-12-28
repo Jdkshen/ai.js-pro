@@ -1,5 +1,8 @@
 package com.jdkshen.aijspro.mcp
 
+import com.jdkshen.runtime.contract.RunRequest
+import com.jdkshen.runtime.contract.RunState
+
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -24,18 +27,24 @@ internal class McpExecutionIdentity(val instance: UUID = UUID.randomUUID()) {
 }
 
 /** Result data is published before the terminal state, which wakes all current waiters. */
-internal class McpExecutionSignal {
+internal class McpExecutionSignal(
+    val request: RunRequest = RunRequest("", RunRequest.Origin.MCP, "")
+) {
     private val finished = CountDownLatch(1)
 
-    @Volatile
-    var state = "QUEUED"
-        private set
+    // The host owns process totals. This projection orders the MCP listener and waiters only.
+    private val events = RunState(request, false).apply { queue("") }
+    val snapshot: RunState.Snapshot get() = events.snapshot()
+    val state: String get() = snapshot.phase.legacy()
+
+    @Synchronized
+    fun starting(): Boolean = events.advance(RunState.Phase.STARTING)
 
     @Synchronized
     fun start(onStart: () -> Unit): Boolean {
         if (state != "QUEUED") return false
         onStart()
-        state = "RUNNING"
+        events.advance(RunState.Phase.RUNNING)
         return true
     }
 
@@ -43,16 +52,23 @@ internal class McpExecutionSignal {
     fun requestStop(onStop: () -> Unit): Boolean {
         if (state != "QUEUED" && state != "RUNNING") return false
         onStop()
-        state = "STOPPING"
+        events.advance(RunState.Phase.STOPPING)
         return true
+    }
+
+    /** A phone-side stop is already in flight. Mirror it once, never infer a terminal result. */
+    fun observeHostStop(hostRunId: String?, stopRequested: Boolean): RunState.Snapshot {
+        if (stopRequested && hostRunId == request.runId) requestStop {}
+        return snapshot
     }
 
     @Synchronized
     fun finish(stateIfUninterrupted: String, publish: (String) -> Unit): String? {
         if (state !in ACTIVE_STATES) return null
-        val terminal = if (state == "STOPPING") "STOPPED" else stateIfUninterrupted
+        // A stop request can race a terminal reply already in flight.
+        val terminal = stateIfUninterrupted
         publish(terminal)
-        state = terminal
+        events.advance(if (terminal == "STOPPED") RunState.Phase.CANCELLED else RunState.Phase.valueOf(terminal))
         finished.countDown()
         return terminal
     }

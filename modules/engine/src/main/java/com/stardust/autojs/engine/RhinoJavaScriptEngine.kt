@@ -6,6 +6,7 @@ import com.stardust.autojs.core.ui.ViewExtras
 import com.stardust.autojs.engine.module.AssetAndUrlModuleSourceProvider
 import com.stardust.autojs.engine.module.PathAwareRequire
 import com.stardust.autojs.engine.module.RhinoModuleScriptProvider
+import com.stardust.autojs.engine.module.RhinoStartupModules
 import com.stardust.autojs.execution.ExecutionConfig
 import com.stardust.autojs.project.ScriptConfig
 import com.stardust.autojs.rhino.AijsNativeJavaClass
@@ -229,7 +230,7 @@ open class RhinoJavaScriptEngine(private val mAndroidContext: android.content.Co
             com.stardust.autojs.rhino.RhinoJavaCallbacks.associateUiDebugEngine(mScriptable, this)
         }
         ScriptableObject.putProperty(mScriptable, "__engine__", this)
-        initRequireBuilder(context, mScriptable)
+        val startup = initRequireBuilder(context, mScriptable)
         try {
             context.executeScriptWithContinuations(initScript, mScriptable)
         } catch (e: IllegalArgumentException) {
@@ -238,17 +239,21 @@ open class RhinoJavaScriptEngine(private val mAndroidContext: android.content.Co
             } else {
                 throw e
             }
+        } finally {
+            startup.finishStartup()
         }
     }
 
-    internal fun initRequireBuilder(context: Context, scope: Scriptable) {
+    private fun initRequireBuilder(context: Context, scope: Scriptable): RhinoStartupModules {
         val provider = RhinoModuleScriptProvider(
                 AssetAndUrlModuleSourceProvider(mAndroidContext, MODULES_PATH,
                         listOf<URI>(File("/").toURI())), mAndroidContext)
         // 留住实例：作用域不是 ModuleScope 时 Rhino 原生 require 不解析相对 ID，
         // 需要我们在每次执行前把「脚本自身目录」写进去（`.4` 报错的最后一层兜底）。
-        installedRequire = PathAwareRequire(context, scope, provider)
+        val startup = RhinoStartupModules(provider, mAndroidContext.assets)
+        installedRequire = PathAwareRequire(context, scope, startup)
                 .also { it.install(scope) }
+        return startup
     }
 
     /** initRequireBuilder 安装的原生 require；用于刷新相对 ID 的 baseDir。 */

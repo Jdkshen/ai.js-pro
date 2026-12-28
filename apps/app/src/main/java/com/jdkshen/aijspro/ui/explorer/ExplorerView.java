@@ -41,6 +41,8 @@ import android.text.TextUtils;
 import com.stardust.pio.PFiles;
 
 import com.jdkshen.aijspro.R;
+import com.jdkshen.aijspro.mcp.ManualViewHost;
+import com.jdkshen.runtime.contract.RunRequest;
 import com.jdkshen.aijspro.theme.AppThemePalette;
 import com.jdkshen.aijspro.theme.AppThemeRepository;
 import com.jdkshen.aijspro.ui.floating.FloatingUiStyle;
@@ -94,6 +96,8 @@ import io.reactivex.disposables.Disposable;
 public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeRefreshLayout.OnRefreshListener, PopupMenu.OnMenuItemClickListener {
 
     private static final String LOG_TAG = "ExplorerView";
+    private static final int HOSTED_RUN = View.generateViewId();
+    private static final String HOSTED_RUN_LABEL = "托管运行";
 
     public interface OnItemClickListener {
         void onItemClick(View view, ExplorerItem item);
@@ -122,6 +126,7 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
     private ExplorerPage mRootPage;
     private String mPendingHighlightPath;
     private Disposable mLoadDisposable;
+    private Disposable mSampleReset;
     private int mLoadGeneration;
     private boolean mReloadOnAttach;
     // 页面栈搬到 ExplorerNavigationState（纯状态、可单测）：这里是它唯一的“View 侧”调用方。
@@ -135,7 +140,7 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
     private String mPreparedProjectPath;
     private Map<String, FloatingRow> mFloatingRows = Collections.emptyMap();
     private ExplorerItemList mFloatingDirectoryItems;
-    private String mFloatingQuery = "";
+    private final FloatingSearch mFloatingSearch = new FloatingSearch();
     private final Runnable mFloatingReload = this::reload;
     private LinearLayout mFloatingStatus;
     private TextView mFloatingStatusTitle, mFloatingStatusDetail;
@@ -154,11 +159,32 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
         mFloatingFileManager = manageFiles;
     }
 
+    public void setOnFloatingSearchReset(Runnable reset) {
+        mFloatingSearch.onReset = reset;
+    }
+
+    /** A search belongs to one directory, even while its contents are being reloaded. */
+    static final class FloatingSearch {
+        String query = "";
+        Runnable onReset;
+
+        boolean update(String text) {
+            String normalized = text.trim().toLowerCase(Locale.ROOT);
+            if (query.equals(normalized)) return false;
+            query = normalized;
+            return true;
+        }
+
+        void changeDirectory(String previous, String next) {
+            if (previous.equals(next)) return;
+            query = ""; // Clearing the EditText must not refilter the old snapshot.
+            if (onReset != null) onReset.run();
+        }
+    }
+
     /** Filter the current floating directory snapshot without reading from disk again. */
     public void setFloatingQuery(String query) {
-        String normalized = query.trim().toLowerCase(Locale.ROOT);
-        if (!mFloatingFileManager || mFloatingQuery.equals(normalized)) return;
-        mFloatingQuery = normalized;
+        if (!mFloatingFileManager || !mFloatingSearch.update(query)) return;
         if (mFloatingDirectoryItems == null || mDisplayedPageState != mCurrentPageState || isRefreshing()) return;
         mExplorerItemList = filterFloatingDirectory(mFloatingDirectoryItems);
         mExplorerAdapter.notifyDataSetChanged();
@@ -218,9 +244,13 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
     }
 
     private void setCurrentPageState(ExplorerPageState currentPageState) {
+        ExplorerPage previous = mCurrentPageState.page;
         // 状态栈与实际显示保持一致：否则后续 push 会把过期的“上一页”压进历史。
         mPageStateHistory.replaceCurrent(currentPageState);
         mCurrentPageState = currentPageState;
+        if (mFloatingFileManager && previous != null) {
+            mFloatingSearch.changeDirectory(previous.getPath(), currentPageState.page.getPath());
+        }
         mPreparedProjectPath = null;
         if (!mFloatingPresentation && mCurrentPageState.page instanceof ExplorerProjectPage) {
             mProjectToolbar.setProject(currentPageState.page.toScriptFile());
@@ -475,17 +505,18 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
     }
 
     private ExplorerItemList filterFloatingDirectory(ExplorerItemList directory) {
-        if (mFloatingQuery.isEmpty()) return directory;
+        String query = mFloatingSearch.query;
+        if (query.isEmpty()) return directory;
         ExplorerItemList matching = directory.cloneConfig();
         for (int i = 0; i < directory.groupCount(); i++) {
             ExplorerItem item = directory.getItemGroup(i);
             FloatingRow row = mFloatingRows.get(item.getPath());
-            if (row != null && row.searchName.contains(mFloatingQuery)) matching.add(item);
+            if (row != null && row.searchName.contains(query)) matching.add(item);
         }
         for (int i = 0; i < directory.itemCount(); i++) {
             ExplorerItem item = directory.getItem(i);
             FloatingRow row = mFloatingRows.get(item.getPath());
-            if (row != null && row.searchName.contains(mFloatingQuery)) matching.add(item);
+            if (row != null && row.searchName.contains(query)) matching.add(item);
         }
         return matching;
     }
@@ -794,80 +825,65 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
     }
 
     public boolean performExplorerAction(int itemId) {
-        switch (itemId) {
-            case R.id.preview_markdown:
-                if (FileOpenRouter.previewMarkdown(getContext(), mSelectedItem)) notifyOperated();
-                break;
-            case R.id.edit_markdown:
-                if (FileOpenRouter.editMarkdown(getContext(), mSelectedItem)) notifyOperated();
-                break;
-            case R.id.floating_file_edit:
-                openFloatingEditor(mSelectedItem);
-                break;
-            case R.id.rename:
-                new ScriptOperations(getContext(), this, getCurrentPage())
-                        .rename((ExplorerFileItem) mSelectedItem)
-                        .subscribe(Observers.emptyObserver());
-                break;
-            case R.id.delete:
-                new ScriptOperations(getContext(), this, getCurrentPage())
-                        .delete(mSelectedItem.toScriptFile());
-                break;
-            case R.id.run_repeatedly:
-                new ScriptLoopDialog(getContext(), mSelectedItem.toScriptFile())
-                        .show();
-                notifyOperated();
-                break;
-            case R.id.create_shortcut:
-                new ScriptOperations(getContext(), this, getCurrentPage())
-                        .createShortcut(mSelectedItem.toScriptFile());
-                break;
-            case R.id.open_by_other_apps:
-                Scripts.INSTANCE.openByOtherApps(mSelectedItem.toScriptFile());
-                notifyOperated();
-                break;
-            case R.id.send:
-                shareItem(mSelectedItem.toScriptFile());
-                notifyOperated();
-                break;
-            case R.id.timed_task:
-                new ScriptOperations(getContext(), this, getCurrentPage())
-                        .timedTask(mSelectedItem.toScriptFile());
-                notifyOperated();
-                break;
-            case R.id.action_build_apk:
-                Intent intent = new Intent(getContext(), BuildActivity.class);
-                intent.putExtra(BuildActivity.EXTRA_SOURCE, mSelectedItem.getPath());
-                if (!(getContext() instanceof Activity)) {
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                }
-                getContext().startActivity(intent);
-                notifyOperated();
-                break;
-            case R.id.action_sort_by_date:
-                sort(ExplorerItemList.SORT_TYPE_DATE);
-                break;
-            case R.id.action_sort_by_type:
-                sort(ExplorerItemList.SORT_TYPE_TYPE);
-                break;
-            case R.id.action_sort_by_name:
-                sort(ExplorerItemList.SORT_TYPE_NAME);
-                break;
-            case R.id.action_sort_by_size:
-                sort(ExplorerItemList.SORT_TYPE_SIZE);
-                break;
-            case R.id.reset:
-                Explorers.Providers.workspace().resetSample(mSelectedItem.toScriptFile())
-                        .observeOn(AndroidSchedulers.mainThread())
-                        .subscribe(ignored -> {
-                            Snackbar.make(this, R.string.text_reset_succeed, Snackbar.LENGTH_SHORT).show();
-                        }, Observers.toastMessage());
-                break;
-            case R.id.reset_all:
-                confirmResetAllSamples();
-                break;
-            default:
-                return false;
+        if (itemId == HOSTED_RUN) return launchHosted(mSelectedItem);
+        if (itemId == R.id.preview_markdown) {
+            if (FileOpenRouter.previewMarkdown(getContext(), mSelectedItem)) notifyOperated();
+        } else if (itemId == R.id.edit_markdown) {
+            if (FileOpenRouter.editMarkdown(getContext(), mSelectedItem)) notifyOperated();
+        } else if (itemId == R.id.floating_file_edit) {
+            openFloatingEditor(mSelectedItem);
+        } else if (itemId == R.id.rename) {
+            new ScriptOperations(getContext(), this, getCurrentPage())
+                    .rename((ExplorerFileItem) mSelectedItem)
+                    .subscribe(Observers.emptyObserver());
+        } else if (itemId == R.id.delete) {
+            new ScriptOperations(getContext(), this, getCurrentPage())
+                    .delete(mSelectedItem.toScriptFile());
+        } else if (itemId == R.id.run_repeatedly) {
+            new ScriptLoopDialog(getContext(), mSelectedItem.toScriptFile())
+                    .show();
+            notifyOperated();
+        } else if (itemId == R.id.create_shortcut) {
+            new ScriptOperations(getContext(), this, getCurrentPage())
+                    .createShortcut(mSelectedItem.toScriptFile());
+        } else if (itemId == R.id.open_by_other_apps) {
+            Scripts.INSTANCE.openByOtherApps(mSelectedItem.toScriptFile());
+            notifyOperated();
+        } else if (itemId == R.id.send) {
+            shareItem(mSelectedItem.toScriptFile());
+            notifyOperated();
+        } else if (itemId == R.id.timed_task) {
+            new ScriptOperations(getContext(), this, getCurrentPage())
+                    .timedTask(mSelectedItem.toScriptFile());
+            notifyOperated();
+        } else if (itemId == R.id.action_build_apk) {
+            Intent intent = new Intent(getContext(), BuildActivity.class);
+            intent.putExtra(BuildActivity.EXTRA_SOURCE, mSelectedItem.getPath());
+            if (!(getContext() instanceof Activity)) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            }
+            getContext().startActivity(intent);
+            notifyOperated();
+        } else if (itemId == R.id.action_sort_by_date) {
+            sort(ExplorerItemList.SORT_TYPE_DATE);
+        } else if (itemId == R.id.action_sort_by_type) {
+            sort(ExplorerItemList.SORT_TYPE_TYPE);
+        } else if (itemId == R.id.action_sort_by_name) {
+            sort(ExplorerItemList.SORT_TYPE_NAME);
+        } else if (itemId == R.id.action_sort_by_size) {
+            sort(ExplorerItemList.SORT_TYPE_SIZE);
+        } else if (itemId == R.id.reset) {
+            // Serialize single-item restores with "reset all" and cancel UI delivery on detach.
+            if (mSampleReset != null && !mSampleReset.isDisposed()) return true;
+            mSampleReset = Explorers.Providers.workspace().resetSample(mSelectedItem.toScriptFile())
+                    .observeOn(AndroidSchedulers.mainThread())
+                    .subscribe(ignored -> {
+                        Snackbar.make(this, R.string.text_reset_succeed, Snackbar.LENGTH_SHORT).show();
+                    }, Observers.toastMessage());
+        } else if (itemId == R.id.reset_all) {
+            confirmResetAllSamples();
+        } else {
+            return false;
         }
         return true;
     }
@@ -883,8 +899,9 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
     }
 
     private void resetAllSamples() {
+        if (mSampleReset != null && !mSampleReset.isDisposed()) return;
         Snackbar.make(this, R.string.text_reset_all_samples_running, Snackbar.LENGTH_SHORT).show();
-        Explorers.Providers.workspace().resetAllSamples()
+        mSampleReset = Explorers.Providers.workspace().resetAllSamples()
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(count -> {
                     Snackbar.make(this,
@@ -968,6 +985,7 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
         saveScrollPosition();
         AppThemeRepository.get(getContext()).removeListener(mFloatingThemeListener);
         removeCallbacks(mFloatingReload);
+        if (mSampleReset != null) mSampleReset.dispose();
         super.onDetachedFromWindow();
         mLoadGeneration++;
         // A real reattach must also catch changes made while this view had no listener.
@@ -1127,6 +1145,24 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
         }
     }
 
+    private static boolean canHost(ExplorerItem item) {
+        return item != null && FloatingExplorerFilePolicy.hostable(
+                item.getName(), item instanceof ExplorerPage, item instanceof ExplorerProjectPage);
+    }
+
+    private boolean launchHosted(ExplorerItem item) {
+        if (!canHost(item)) return false;
+        mSelectedItem = item;
+        File file = new File(item.getPath());
+        if (mFloatingPresentation) {
+            ManualViewHost.launch(getContext(), file, RunRequest.Origin.FLOATING);
+        } else {
+            ManualViewHost.launch(getContext(), file);
+        }
+        notifyOperated();
+        return true;
+    }
+
     private void runFloatingItem(ExplorerItem item) {
         mSelectedItem = item;
         if (item instanceof ExplorerProjectPage) {
@@ -1161,6 +1197,10 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
                     && FloatingExplorerFilePolicy.editable(item.getName())) {
                 actions.add(R.id.floating_file_edit);
                 labels.add(getResources().getString(R.string.text_edit));
+            }
+            if (canHost(item)) {
+                actions.add(HOSTED_RUN);
+                labels.add(HOSTED_RUN_LABEL);
             }
             if (!directory && FloatingExplorerFilePolicy.runnable(item.getName())) {
                 // These two legacy operations still create ScriptFile sources directly.
@@ -1255,6 +1295,7 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
             view.setOnClickListener(ignored -> open());
             edit.setOnClickListener(ignored -> edit());
             run.setOnClickListener(ignored -> runFloatingItem(item));
+            run.setOnLongClickListener(ignored -> launchHosted(item));
             more.setOnClickListener(ignored -> showFloatingItemOptions(item, more));
         }
 
@@ -1371,6 +1412,7 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
             mFirstCharBackground = (GradientDrawable) mFirstChar.getBackground().mutate();
             itemView.setOnClickListener(v -> onItemClick());
             mRun.setOnClickListener(v -> run());
+            mRun.setOnLongClickListener(v -> launchHosted(mExplorerItem));
             mOptions.setOnClickListener(v -> showOptionMenu());
         }
 
@@ -1418,6 +1460,10 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
             boolean markdown = mExplorer == Explorers.workspace()
                     && MarkdownPreviewActivity.supports(mExplorerItem.getName());
             if (markdown) addMarkdownActions(actionIds, labels);
+            if (canHost(mExplorerItem)) {
+                actionIds.add(HOSTED_RUN);
+                labels.add(HOSTED_RUN_LABEL);
+            }
             if (mExplorerItem.isExecutable()) {
                 addAction(actionIds, labels, R.id.run_repeatedly, R.string.text_run_repeatedly);
                 addAction(actionIds, labels, R.id.timed_task, R.string.text_timed_task);
@@ -1442,6 +1488,7 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
             PopupMenu popupMenu = new PopupMenu(getContext(), mOptions);
             popupMenu.inflate(R.menu.menu_script_options);
             Menu menu = popupMenu.getMenu();
+            if (canHost(mExplorerItem)) menu.add(0, HOSTED_RUN, 0, HOSTED_RUN_LABEL);
             if (!mExplorerItem.isExecutable()) {
                 menu.removeItem(R.id.run_repeatedly);
                 menu.removeItem(R.id.more);
@@ -1537,18 +1584,19 @@ public class ExplorerView extends ThemeColorSwipeRefreshLayout implements SwipeR
                 return;
             }
             boolean project = mExplorerPage instanceof ExplorerProjectPage;
-            int[] ids = project ? new int[]{R.id.rename, R.id.delete, R.id.send}
+            int[] ids = project ? new int[]{HOSTED_RUN, R.id.rename, R.id.delete, R.id.send}
                     : new int[]{R.id.rename, R.id.delete};
             String rename = getResources().getString(R.string.text_rename);
             String delete = getResources().getString(R.string.text_delete);
             String[] labels = project
-                    ? new String[]{rename, delete, getResources().getString(R.string.text_share_project)}
+                    ? new String[]{HOSTED_RUN_LABEL, rename, delete, getResources().getString(R.string.text_share_project)}
                     : new String[]{rename, delete};
             if (showFloatingActionMenu(ids, labels,
                     ExplorerViewHelper.getDisplayName(mExplorerPage).toString())) return;
             PopupMenu popupMenu = new PopupMenu(getContext(), mOptions);
             popupMenu.inflate(R.menu.menu_dir_options);
             if (!project) popupMenu.getMenu().removeItem(R.id.send);
+            else popupMenu.getMenu().add(0, HOSTED_RUN, 0, HOSTED_RUN_LABEL);
             popupMenu.setOnMenuItemClickListener(ExplorerView.this);
             popupMenu.show();
         }

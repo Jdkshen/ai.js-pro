@@ -27,7 +27,7 @@ ui.layout(
     </frame>
 );
 
-var materialColors = ["#e91e63", "#ab47bc", "#5c6bc0", "#7e57c2", "##2196f3", "#00bcd4",
+var materialColors = ["#e91e63", "#ab47bc", "#5c6bc0", "#7e57c2", "#2196f3", "#00bcd4",
     "#26a69a", "#4caf50", "#8bc34a", "#ffeb3b", "#ffa726", "#78909c", "#8d6e63"
 ];
 
@@ -57,13 +57,21 @@ var todoList = storage.get("items", [{
         color: "#2196f3",
         done: false
     }
-]);;
+]);
 
+// 历史示例可能已经保存了双井号色值。只修正内存里的显示值，直到用户实际编辑再写回。
+todoList.forEach(item => {
+    if (item.color === "##2196f3") item.color = "#2196f3";
+});
+let dirty = false;
 ui.todoList.setDataSource(todoList);
 
 ui.selectAll.on("click", function() {
     todoList.forEach(item => {
-        item.done = true;
+        if (!item.done) {
+            item.done = true;
+            dirty = true;
+        }
     });
     // 通知数据全部更新
     ui.todoList.adapter.notifyDataSetChanged();
@@ -73,7 +81,12 @@ ui.todoList.on("item_bind", function(itemView, itemHolder) {
     //绑定勾选框事件
     itemView.done.on("check", function(checked) {
         let item = itemHolder.item;
-        item.done = checked;
+        if (!item) return;
+        // 列表复用时回填勾选状态也会触发 check，不能当成一次用户编辑。
+        if (!!item.done !== !!checked) {
+            item.done = !!checked;
+            dirty = true;
+        }
         let paint = itemView.title.paint;
         //设置或取消中划线效果
         if (checked) {
@@ -93,7 +106,10 @@ ui.todoList.on("item_long_click", function(e, item, i, itemView, listView) {
     confirm("确定要删除" + item.title + "吗？")
         .then(ok => {
             if (ok) {
-                todoList.splice(i, 1);
+                const current = todoList.indexOf(item);
+                if (current < 0) return;
+                todoList.splice(current, 1);
+                dirty = true;
             }
         });
     e.consumed = true;
@@ -101,22 +117,27 @@ ui.todoList.on("item_long_click", function(e, item, i, itemView, listView) {
 
 //当离开本界面时保存todoList
 ui.emitter.on("pause", () => {
+    if (!dirty) return;
     storage.put("items", todoList);
+    dirty = false;
 });
 
 ui.add.on("click", () => {
     dialogs.rawInput("请输入标题")
         .then(title => {
-            if (!title) {
+            if (title == null || !String(title).trim()) {
                 return;
             }
             dialogs.rawInput("请输入期限", "明天")
                 .then(summary => {
+                    if (summary == null) return;
                     todoList.push({
-                        title: title,
+                        title: String(title).trim(),
                         summary: summary,
+                        done: false,
                         color: materialColors[random(0, materialColors.length - 1)]
                     });
+                    dirty = true;
                 });
         })
 });

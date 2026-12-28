@@ -65,7 +65,8 @@ public final class ShizukuRemoteProcesses {
         }
     }
     public static Process start(String command, File directory, Map<String, String> env, boolean merge) throws IOException {
-        return start(command, directory, env, merge, 8000);
+        boolean internal = ShizukuShell.isInternalSelected();
+        return start(command, directory, env, merge, internal ? InternalAdbPolicy.MAX_START_MILLIS : 8000, internal);
     }
     public static Process start(String command, File directory, Map<String, String> env, boolean merge, long timeoutMillis) throws IOException {
         return start(command, directory, env, merge, timeoutMillis, ShizukuShell.isInternalSelected());
@@ -77,7 +78,7 @@ public final class ShizukuRemoteProcesses {
         return start(command, directory, env, merge, timeoutMillis, false);
     }
     public static Process startInternal(String command, File directory, Map<String, String> env, boolean merge) throws IOException {
-        return startInternal(command, directory, env, merge, 8000);
+        return startInternal(command, directory, env, merge, InternalAdbPolicy.MAX_START_MILLIS);
     }
     public static Process startInternal(String command, File directory, Map<String, String> env, boolean merge, long timeoutMillis) throws IOException {
         return start(command, directory, env, merge, timeoutMillis, true);
@@ -116,7 +117,8 @@ public final class ShizukuRemoteProcesses {
                 sizes[i] = files[i].length(); handles[i] = ParcelFileDescriptor.open(files[i], ParcelFileDescriptor.MODE_READ_ONLY);
             }
             IBinder owner = new Binder();
-            return new RemoteProcess(service(8000, ShizukuShell.isInternalSelected()).install(handles, sizes, options == null ? new String[0] : options, owner), owner);
+            boolean internal = ShizukuShell.isInternalSelected();
+            return new RemoteProcess(service(internal ? InternalAdbPolicy.MAX_START_MILLIS : 8000, internal).install(handles, sizes, options == null ? new String[0] : options, owner), owner);
         } catch (RemoteException error) { throw new IOException("Shizuku安装服务已断开", error); }
         finally { for (ParcelFileDescriptor handle : handles) if (handle != null) try { handle.close(); } catch (IOException ignored) { } }
     }

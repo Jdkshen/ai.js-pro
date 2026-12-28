@@ -95,6 +95,31 @@ test('watchdog retires the ID and releases only dead content, not a same-name si
     fails('TARGET_GONE', () => c.vhTarget({targetId},true));
     fails('TARGET_NOT_FOUND', () => c.vhTarget({targetId:'13:1:another-session'},true));
 });
+test('first reveal remains usable without animation frames and can retry visibility', () => {
+    const {c} = setup();
+    const root = c.win.root;
+    const show = root.setVisibility.bind(root);
+    show(4);
+    c._revealed = false;
+    let alpha = 1, scale = 1, outline = 0, redraw = 0, layouts = 0;
+    root.requestLayout = () => { assert.equal(root.getVisibility(), 0); layouts++; };
+    root.invalidateOutline = () => { outline++; };
+    root.postInvalidateOnAnimation = () => { redraw++; };
+    root.setAlpha = value => { alpha = value; };
+    root.setScaleX = value => { scale = value; };
+    root.setVisibility = () => { throw new Error('window not attached yet'); };
+    c.revealNow();
+    assert.strictEqual(c._revealed, false);
+    root.setVisibility = show;
+    c.revealNow();
+    assert.equal(root.getVisibility(), 0);
+    assert.equal(alpha, 1);
+    assert.equal(scale, 1);
+    assert.equal(outline, 1);
+    assert.equal(redraw, 1);
+    c.revealNow();
+    assert.equal(layouts, 1);
+});
 test('last hosted script death hides the idle toolbar until the next host', () => {
     const {h,c,scan,activity,host} = setup();
     const a = activity();

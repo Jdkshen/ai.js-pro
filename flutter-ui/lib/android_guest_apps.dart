@@ -171,80 +171,89 @@ class _GuestAppsState extends State<_GuestAppsPage> {
         ],
       ),
       body: SafeArea(
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-              child: Text(
-                '当前虚拟机内安装的应用。点开包名查看明细，在客体系统中确认授权。相机、蓝牙等还需要对应硬件支持。',
-                style: TextStyle(color: colors.onSurfaceVariant),
-              ),
-            ),
-            if (apps.length > 6 || filter.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                child: TextField(
-                  onChanged: (v) =>
-                      setState(() => filter = v.trim().toLowerCase()),
-                  decoration: const InputDecoration(
-                    hintText: '搜索包名',
-                    prefixIcon: Icon(Icons.search),
+        child: CustomScrollView(
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          slivers: [
+            SliverList.list(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                  child: Text(
+                    '当前虚拟机内安装的应用。点开包名查看明细，在客体系统中确认授权。相机、蓝牙等还需要对应硬件支持。',
+                    style: TextStyle(color: colors.onSurfaceVariant),
                   ),
                 ),
-              ),
-            if (busy) const LinearProgressIndicator(minHeight: 2),
-            if (error != null)
-              Padding(
-                padding: const EdgeInsets.all(12),
-                child: Text(error!, style: TextStyle(color: colors.error)),
-              ),
-            Expanded(
-              child: !busy && rows.isEmpty && error == null
-                  ? Center(
-                      child: Text(filter.isEmpty ? '尚未安装第三方应用' : '未找到匹配的应用'),
-                    )
-                  : ListView.builder(
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      itemCount: rows.length,
-                      itemBuilder: (context, i) {
-                        final pkg = rows[i]['packageName'] as String;
-                        final open = expanded == pkg;
-                        return Card(
-                          elevation: 0,
-                          clipBehavior: Clip.antiAlias,
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              ListTile(
-                                title: Text(pkg),
-                                subtitle: Text('版本号 ${rows[i]['versionCode']}'),
-                                leading: Icon(
-                                  Icons.apps_rounded,
-                                  color: colors.primary,
-                                ),
-                                trailing: Icon(
-                                  open ? Icons.expand_less : Icons.expand_more,
-                                ),
-                                onTap: busy
-                                    ? null
-                                    : () {
-                                        if (open) {
-                                          setState(() {
-                                            expanded = null;
-                                            inspection = null;
-                                          });
-                                        } else {
-                                          unawaited(_action('inspect', pkg));
-                                        }
-                                      },
-                              ),
-                              if (open) _detail(pkg, colors),
-                            ],
-                          ),
-                        );
-                      },
+                if (apps.length > 6 || filter.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                    child: TextField(
+                      onChanged: (v) =>
+                          setState(() => filter = v.trim().toLowerCase()),
+                      decoration: const InputDecoration(
+                        hintText: '搜索包名',
+                        prefixIcon: Icon(Icons.search),
+                      ),
                     ),
+                  ),
+                if (busy) const LinearProgressIndicator(minHeight: 2),
+                if (error != null)
+                  Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Text(error!, style: TextStyle(color: colors.error)),
+                  ),
+              ],
             ),
+            if (!busy && rows.isEmpty && error == null)
+              SliverFillRemaining(
+                hasScrollBody: false,
+                child: Center(
+                  child: Text(filter.isEmpty ? '尚未安装第三方应用' : '未找到匹配的应用'),
+                ),
+              )
+            else
+              SliverPadding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                sliver: SliverList.builder(
+                  itemCount: rows.length,
+                  itemBuilder: (context, i) {
+                    final pkg = rows[i]['packageName'] as String;
+                    final open = expanded == pkg;
+                    return Card(
+                      elevation: 0,
+                      clipBehavior: Clip.antiAlias,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          ListTile(
+                            title: Text(pkg),
+                            subtitle: Text('版本号 ${rows[i]['versionCode']}'),
+                            leading: Icon(
+                              Icons.apps_rounded,
+                              color: colors.primary,
+                            ),
+                            trailing: Icon(
+                              open ? Icons.expand_less : Icons.expand_more,
+                            ),
+                            onTap: busy
+                                ? null
+                                : () {
+                                    if (open) {
+                                      setState(() {
+                                        expanded = null;
+                                        inspection = null;
+                                      });
+                                    } else {
+                                      unawaited(_action('inspect', pkg));
+                                    }
+                                  },
+                          ),
+                          if (open) _detail(pkg, colors),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
           ],
         ),
       ),

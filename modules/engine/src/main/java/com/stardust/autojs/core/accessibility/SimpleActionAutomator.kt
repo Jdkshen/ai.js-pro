@@ -46,12 +46,14 @@ class SimpleActionAutomator(private val mAccessibilityBridge: AccessibilityBridg
     private lateinit var mGlobalActionAutomator: GlobalActionAutomator
 
     private var mScreenMetrics: ScreenMetrics? = null
+    private val displayContext get() = mScriptRuntime.uiHandler.context
+    private val display get() = mScriptRuntime.scriptDisplay
 
     init {
-        // PDF §2.1.3.1：UiObject.clickCenter() 需要坐标点击，而 automator 模块拿不到本类。
-        // 必须在这里（构造时）就注入：如果放在 prepareForGesture() 里，
-        // 第一次直接调 clickCenter()（没先调过 click）会因 clicker 为 null 而返回 false。
-        UiObject.coordinateClicker = { x, y -> click(x, y) }
+        // Bounds are already display pixels. Do not apply setScreenMetrics again for VD nodes.
+        mAccessibilityBridge.setCoordinateClicker { x, y ->
+            display?.tap(displayContext, x, y) ?: click(x, y)
+        }
     }
 
     private val isRunningPackageSelf: Boolean
@@ -178,13 +180,19 @@ class SimpleActionAutomator(private val mAccessibilityBridge: AccessibilityBridg
     @ScriptInterface
     @RequiresApi(api = Build.VERSION_CODES.N)
     fun splitScreen(): Boolean {
-        return performGlobalAction(AccessibilityService.GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN)
+        return performGlobalAction(AccessibilityService.GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN) ||
+                (display == null && com.stardust.autojs.runtime.api.AdbSplitScreen.toggle())
     }
 
     @ScriptInterface
     @RequiresApi(api = Build.VERSION_CODES.N)
     fun gesture(start: Long, duration: Long, vararg points: IntArray): Boolean {
+        display?.let {
+            val json = VirtualDisplayGestures.single(start, duration, points, mScreenMetrics)
+            return dispatchDisplayGesture(json, false)
+        }
         if (RemoteAutomationBridge.isActive()) {
+            mAccessibilityBridge.ensureServiceEnabled()
             return RemoteAutomationBridge.gesture(strokesJson(start, duration, points))
         }
         prepareForGesture()
@@ -193,6 +201,10 @@ class SimpleActionAutomator(private val mAccessibilityBridge: AccessibilityBridg
 
     @RequiresApi(api = Build.VERSION_CODES.N)
     fun gestureAsync(start: Long, duration: Long, vararg points: IntArray) {
+        if (display != null) {
+            dispatchDisplayGesture(VirtualDisplayGestures.single(start, duration, points, mScreenMetrics), true)
+            return
+        }
         if (RemoteAutomationBridge.isActive()) {
             throw ScriptException("隔离进程暂不支持 automator.gestureAsync()，请改用 gesture()")
         }
@@ -221,7 +233,50 @@ class SimpleActionAutomator(private val mAccessibilityBridge: AccessibilityBridg
         mGlobalActionAutomator.gesturesAsync(*strokes as Array<GestureDescription.StrokeDescription>)
     }
 
+    /** Preserve timing before the Android StrokeDescription constructor discards point information. */
+    @ScriptInterface
+    fun displayGestures(strokes: String, async: Boolean): Boolean {
+        val wire = VirtualDisplayGestures.fromAutoJs(JSONArray(strokes), mScreenMetrics)
+        return dispatchDisplayGesture(wire, async)
+    }
+
+    // One bounded queue per script. TimerThread is Rhino-only, so QuickJS must not use threads.start.
+    private val gestureWorker by lazy {
+        java.util.concurrent.ThreadPoolExecutor(
+            1, 1, 10L, java.util.concurrent.TimeUnit.SECONDS,
+            java.util.concurrent.ArrayBlockingQueue<Runnable>(4),
+            java.util.concurrent.ThreadFactory { job -> Thread(job, "vd-script-gesture") }
+        ).also { worker ->
+            worker.allowCoreThreadTimeOut(true)
+            mScriptRuntime.addCleanable { worker.shutdownNow() }
+        }
+    }
+
+    private fun dispatchDisplayGesture(wire: String, async: Boolean): Boolean {
+        val target = display ?: throw ScriptException("脚本没有虚拟屏目标")
+        val context = displayContext
+        if (!async) return target.gesture(context, wire)
+        target.checkAvailable(context)
+        val worker = gestureWorker
+        try {
+            worker.execute {
+                if (worker.isShutdown || mScriptRuntime.isStopped) return@execute
+                try {
+                    if (!target.gesture(context, wire)) throw ScriptException("虚拟屏手势未执行")
+                } catch (error: Exception) {
+                    if (!worker.isShutdown && !Thread.currentThread().isInterrupted) {
+                        mScriptRuntime.console.error("异步虚拟屏手势失败", error)
+                    }
+                }
+            }
+        } catch (busy: java.util.concurrent.RejectedExecutionException) {
+            throw ScriptException("虚拟屏手势队列已满或脚本已停止", busy)
+        }
+        return true
+    }
+
     private fun prepareForGesture() {
+        if (display != null) throw ScriptException("虚拟屏手势需通过 gesture 或 gestures 传点数组，未发送到主屏")
         ScriptRuntime.requiresApi(24)
         if (!::mGlobalActionAutomator.isInitialized) {
             mGlobalActionAutomator = GlobalActionAutomator(Handler(mScriptRuntime.loopers.servantLooper)) {
@@ -235,8 +290,10 @@ class SimpleActionAutomator(private val mAccessibilityBridge: AccessibilityBridg
     @ScriptInterface
     @RequiresApi(api = Build.VERSION_CODES.N)
     fun click(x: Int, y: Int): Boolean {
+        display?.let { return it.tap(displayContext, scaleRemoteX(x), scaleRemoteY(y)) }
         if (RemoteAutomationBridge.isActive()) {
             // AIDL 坐标约定=设备像素；脚本坐标先按 ScreenMetrics 换算（与本地 GlobalActionAutomator 一致）。
+            mAccessibilityBridge.ensureServiceEnabled()
             return RemoteAutomationBridge.click(scaleRemoteX(x), scaleRemoteY(y))
         }
         prepareForGesture()
@@ -246,8 +303,10 @@ class SimpleActionAutomator(private val mAccessibilityBridge: AccessibilityBridg
     @ScriptInterface
     @RequiresApi(api = Build.VERSION_CODES.N)
     fun press(x: Int, y: Int, delay: Int): Boolean {
+        if (display != null) return swipe(x, y, x, y, delay)
         if (RemoteAutomationBridge.isActive()) {
             // AIDL 契约只有 longClick；按下时长差异（delay）批一不透传，统一按长按处理。
+            mAccessibilityBridge.ensureServiceEnabled()
             return RemoteAutomationBridge.longClick(scaleRemoteX(x), scaleRemoteY(y))
         }
         prepareForGesture()
@@ -257,7 +316,9 @@ class SimpleActionAutomator(private val mAccessibilityBridge: AccessibilityBridg
     @ScriptInterface
     @RequiresApi(api = Build.VERSION_CODES.N)
     fun longClick(x: Int, y: Int): Boolean {
+        if (display != null) return press(x, y, android.view.ViewConfiguration.getLongPressTimeout() + 100)
         if (RemoteAutomationBridge.isActive()) {
+            mAccessibilityBridge.ensureServiceEnabled()
             return RemoteAutomationBridge.longClick(scaleRemoteX(x), scaleRemoteY(y))
         }
         prepareForGesture()
@@ -267,7 +328,12 @@ class SimpleActionAutomator(private val mAccessibilityBridge: AccessibilityBridg
     @ScriptInterface
     @RequiresApi(api = Build.VERSION_CODES.N)
     fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, delay: Int): Boolean {
+        display?.let {
+            return it.swipe(displayContext, scaleRemoteX(x1), scaleRemoteY(y1),
+                scaleRemoteX(x2), scaleRemoteY(y2), delay.toLong())
+        }
         if (RemoteAutomationBridge.isActive()) {
+            mAccessibilityBridge.ensureServiceEnabled()
             return RemoteAutomationBridge.swipe(
                     scaleRemoteX(x1), scaleRemoteY(y1),
                     scaleRemoteX(x2), scaleRemoteY(y2), delay.toLong())
@@ -277,16 +343,27 @@ class SimpleActionAutomator(private val mAccessibilityBridge: AccessibilityBridg
     }
 
     private fun performGlobalAction(action: Int): Boolean {
+        display?.let {
+            val key = when (action) {
+                AccessibilityService.GLOBAL_ACTION_BACK -> "back"
+                AccessibilityService.GLOBAL_ACTION_HOME -> "home"
+                else -> throw ScriptException("虚拟屏不支持该全局操作，未发送到主屏")
+            }
+            return it.key(displayContext, key)
+        }
         if (RemoteAutomationBridge.isActive()) {
-            return when (action) {
-                AccessibilityService.GLOBAL_ACTION_BACK -> RemoteAutomationBridge.back()
-                AccessibilityService.GLOBAL_ACTION_HOME -> RemoteAutomationBridge.home()
-                AccessibilityService.GLOBAL_ACTION_RECENTS -> RemoteAutomationBridge.recents()
-                AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS -> RemoteAutomationBridge.notifications()
+            val operation = when (action) {
+                AccessibilityService.GLOBAL_ACTION_BACK -> RemoteAutomationBridge::back
+                AccessibilityService.GLOBAL_ACTION_HOME -> RemoteAutomationBridge::home
+                AccessibilityService.GLOBAL_ACTION_RECENTS -> RemoteAutomationBridge::recents
+                AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS -> RemoteAutomationBridge::notifications
+                AccessibilityService.GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN -> RemoteAutomationBridge::splitScreen
                 else -> throw ScriptException(
                         "隔离进程暂不支持该全局动作（action=" + action
                                 + "），批一只代理 back/home/recents/notifications")
             }
+            mAccessibilityBridge.ensureServiceEnabled()
+            return operation()
         }
         ensureAccessibilityServiceEnabled()
         val service = mAccessibilityBridge.service ?: return false
@@ -301,10 +378,11 @@ class SimpleActionAutomator(private val mAccessibilityBridge: AccessibilityBridg
     @ScriptInterface
     @RequiresApi(api = Build.VERSION_CODES.R)
     fun takeScreenshot(): ImageWrapper {
+        display?.let { return ImageWrapper.ofBitmap(it.capture(displayContext)) }
+        ensureAccessibilityServiceEnabled()
         if (RemoteAutomationBridge.isActive()) {
             return captureRemoteScreenshot()
         }
-        ensureAccessibilityServiceEnabled()
         return ImageWrapper.ofBitmap(AccessibilityScreenCapturer().capture(SCREENSHOT_TIMEOUT_MILLIS))
     }
 
@@ -314,6 +392,7 @@ class SimpleActionAutomator(private val mAccessibilityBridge: AccessibilityBridg
      */
     @ScriptInterface
     fun switchToInputMethod(packageName: String): Boolean {
+        if (display != null) throw ScriptException("虚拟屏不能更改手机的系统输入法")
         if (packageName.isEmpty()) return false
         val context = GlobalAppContext.get() ?: return false
         val inputMethodManager = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
@@ -324,6 +403,7 @@ class SimpleActionAutomator(private val mAccessibilityBridge: AccessibilityBridg
 
     @ScriptInterface
     fun switchToInputMethodWithId(inputMethodId: String): Boolean {
+        if (display != null) throw ScriptException("虚拟屏不能更改手机的系统输入法")
         if (inputMethodId.isEmpty()) return false
         val context = GlobalAppContext.get() ?: return false
         val manager = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return false
@@ -352,6 +432,7 @@ class SimpleActionAutomator(private val mAccessibilityBridge: AccessibilityBridg
      */
     @ScriptInterface
     fun headsetHook(): Boolean {
+        if (display != null) throw ScriptException("虚拟屏不能发送手机耳机按键")
         if (injectKeyEventViaShizuku(HEADSET_HOOK_KEYCODE)) return true
         if (injectKeyEventViaRoot(HEADSET_HOOK_KEYCODE)) return true
         return dispatchMediaKeyEvent(HEADSET_HOOK_KEYCODE)
@@ -425,11 +506,6 @@ class SimpleActionAutomator(private val mAccessibilityBridge: AccessibilityBridg
     }
 
     private fun ensureAccessibilityServiceEnabled() {
-        if (RemoteAutomationBridge.isActive()) {
-            // Phase1 P1：:script 进程里无障碍服务在主进程，走远程可用性检查（中文错误同主进程版语义）。
-            RemoteAutomationBridge.ensureAccessibility()
-            return
-        }
         mAccessibilityBridge.ensureServiceEnabled()
     }
 
@@ -448,7 +524,7 @@ class SimpleActionAutomator(private val mAccessibilityBridge: AccessibilityBridg
             return false
         var succeed = true
         for (root in roots) {
-            succeed = succeed and simpleAction.perform(UiObject.createRoot(root))
+            succeed = succeed and simpleAction.perform(mAccessibilityBridge.bindNode(UiObject.createRoot(root)))
         }
         return succeed
     }

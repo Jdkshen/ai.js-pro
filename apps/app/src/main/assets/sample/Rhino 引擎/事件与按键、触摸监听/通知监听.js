@@ -1,4 +1,8 @@
 "rhino";
+if ($plugins.getDisplayInfo()) {
+    toastLog("虚拟屏无法单独监听手机通知，请使用界面内事件。");
+    exit();
+}
 auto();
 events.observeNotification();
 events.onNotification(function(notification) {

@@ -26,16 +26,16 @@ ui.layout(
                     <checkbox text="其他" marginLeft="16"/>
                     <input w="*" margin="0 16"/>
                 </linear>
-                <text textSize="16sp" margin="8">4. 您更喜欢以下哪个图标?</text>
+                <text textSize="16sp" margin="8">4. 您更喜欢哪种图标尺寸?</text>
                 <radiogroup margin="0 16">
                     <radio/>
-                    <img w="100" h="100" margin="0 16" src="https://pro.autojs.org/images/logo.png"/>
+                    <img id="icon100" w="100" h="100" margin="0 16"/>
                     <radio/>
-                    <img w="50" h="50" margin="0 16" src="https://pro.autojs.org/images/logo.png"/>
+                    <img id="icon50" w="50" h="50" margin="0 16"/>
                 </radiogroup>
                 <text textSize="16sp" margin="8">5. 您是什么时候开始使用 AI.js Pro 的呢?</text>
                 <datepicker margin="4 16" datePickerMode="spinner"/>
-                <text textSize="16sp" margin="8">6. 您用过下面这个 AI.js Pro 的论坛吗?</text>
+                <text textSize="16sp" margin="8">6. 您用过 AI.js Pro 的示例吗?</text>
                 <webview id="webview" h="300" margin="0 16"/>
                 <radiogroup marginLeft="16" marginTop="16">
                     <radio text="没有用过"/>
@@ -51,4 +51,10 @@ ui.layout(
     </vertical>
 )
 
-ui.webview.loadUrl("http://www.autojs.org");
+// 使用本机资源，演示离线 WebView，不发送表单内容。
+ui.icon100.setImageDrawable(context.getApplicationInfo().loadIcon(context.getPackageManager()));
+ui.icon50.setImageDrawable(context.getApplicationInfo().loadIcon(context.getPackageManager()));
+ui.webview.loadDataWithBaseURL(null,
+    '<meta name="viewport" content="width=device-width"><body style="padding:12px;color:#174a48;background:#e5f4f2">' +
+    '<h2>AI.js Pro 示例</h2><p>从首页的示例页选择引擎，打开脚本查看源码。长按运行按钮，在小窗里试用界面。</p>' +
+    '<p>这是一份本地演示问卷，填写的内容不会上传。</p></body>', 'text/html', 'UTF-8', null);

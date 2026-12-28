@@ -30,6 +30,7 @@ String fileComponentNameForId(String id, {String fallback = ''}) {
     case 'apk-template': return 'APK 运行时模板';
     case 'yolo-sample': return 'YOLO 示例模型';
     case 'xiangqi': return '象棋组件';
+    case 'ffmpeg': return 'FFmpeg 音视频组件';
     case 'privilege-adb': return '内置 ADB 组件';
     default: return fallback.isEmpty ? id : fallback;
   }
@@ -47,6 +48,7 @@ String fileComponentSearchAliases(String id) {
     case 'apk-template': return '打包模板 独立 APK 编译 template.apk Rhino QuickJS Node.js';
     case 'yolo-sample': return 'QuickJS 目标检测 图像识别 ONNX yolo26_160.onnx DNN';
     case 'xiangqi': return r'$pikafish com.jdkshen.xiangqi.plugin 象棋识别';
+    case 'ffmpeg': return 'org.autojs.plugin.ffmpeg 音频 视频 转码 处理';
     default: return '';
   }
 }
@@ -95,6 +97,10 @@ String fileComponentSummaryHint(FileComponentEntry item, AutoProvisionStatus? st
       return item.installed
           ? 'QuickJS 目标检测示例可离线读取此模型。'
           : '首次运行 QuickJS 目标检测示例时自动下载。';
+    case 'ffmpeg':
+      return item.installed
+          ? '脚本可通过 org.autojs.plugin.ffmpeg 调用音视频处理功能。'
+          : '按需下载音视频处理组件，无需另装插件 APK。';
     case 'apkbuilder':
       return '提供打包 SDK。仅需生成独立 APK 时，可用「APK 运行时模板」。';
   }

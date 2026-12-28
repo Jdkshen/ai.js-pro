@@ -2,7 +2,7 @@
 // Web 页面注入
 // 用途：newInjectableWebView 加载页面后注入脚本，页面侧 rhino.call/eval 回调到脚本
 // 前置：需要悬浮窗权限；页面使用内联 HTML，不需要网络。
-// 覆盖：—
+// 覆盖：newInjectableWebView / loadData / 页面回调
 
 var view = newInjectableWebView();
 view.loadData(

@@ -17,7 +17,7 @@ import com.stardust.view.accessibility.LayoutInspector;
 
 /** Displays the last capture report without collecting node text. */
 public final class LayoutInspectorDiagnostics {
-    private static MaterialDialog sDialog;
+    private static java.lang.ref.WeakReference<MaterialDialog> sDialog = new java.lang.ref.WeakReference<>(null);
 
     private LayoutInspectorDiagnostics() {}
 
@@ -38,7 +38,8 @@ public final class LayoutInspectorDiagnostics {
             new Handler(Looper.getMainLooper()).post(() -> show(context, inspector, onDismiss, captureFailed));
             return;
         }
-        if (sDialog != null) sDialog.dismiss();
+        MaterialDialog previous = sDialog.get();
+        if (previous != null) previous.dismiss();
         final String report = inspector.getCaptureLog();
         Context themed = FloatingUiStyle.context(context);
         boolean needsPermission = captureFailed && !AccessibilityServiceTool.isAccessibilityServiceEnabled(context);
@@ -58,7 +59,7 @@ public final class LayoutInspectorDiagnostics {
                     Toast.makeText(themed, R.string.text_already_copy_to_clip, Toast.LENGTH_SHORT).show();
                 })
                 .dismissListener(d -> {
-                    if (sDialog == d) sDialog = null;
+                    if (sDialog.get() == d) sDialog.clear();
                     if (onDismiss != null) onDismiss.run();
                 });
         if (needsPermission) {
@@ -76,7 +77,7 @@ public final class LayoutInspectorDiagnostics {
             dialog.getContentView().setTextIsSelectable(true);
             dialog.getContentView().setTextSize(FloatingUiStyle.BODY_SP);
         }
-        sDialog = dialog;
+        sDialog = new java.lang.ref.WeakReference<>(dialog);
         FloatingUiStyle.prepareDialog(dialog);
         FloatingUiStyle.applyDialog(dialog);
         DialogUtils.showDialog(dialog);

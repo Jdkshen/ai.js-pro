@@ -102,6 +102,24 @@ module.exports = function (runtime, scope) {
     }
     if (android.os.Build.VERSION.SDK_INT >= 21) {
         util.__assignFunctions__(runtime.images, images, ['captureScreen', 'read', 'copy', 'load', 'clip', 'pixel'])
+        // Dispatch an options object explicitly: Rhino otherwise coerces it to
+        // the String path overload. Keep the existing path and (boolean,long) APIs.
+        var capture = images.captureScreen;
+        images.captureScreen = function (options) {
+            if (arguments.length !== 1 || !options || typeof options !== 'object'
+                    || Object.prototype.toString.call(options) !== '[object Object]') {
+                return capture.apply(images, arguments);
+            }
+            if (options.fresh != null && typeof options.fresh !== 'boolean') throw new TypeError('fresh 必须是布尔值');
+            var timeout = options.timeout == null ? options.timeoutMillis : options.timeout;
+            if (timeout == null) {
+                if (options.fresh !== true) return capture();
+                timeout = 2000;
+            }
+            timeout = Number(timeout);
+            if (!isFinite(timeout) || timeout < 0 || timeout > 5000) throw new RangeError('timeout 必须在 0..5000 ms 之间');
+            return capture(options.fresh === true, Math.round(timeout));
+        };
     }
     images.opencvImporter = JavaImporter(
         org.opencv.core.Point,
@@ -154,6 +172,35 @@ module.exports = function (runtime, scope) {
         }
 
         var javaImages = runtime.getImages();
+        images.openFrameStream = function (options) {
+            var id = options && options.displayId != null ? options.displayId : 0;
+            if (typeof id !== 'number' || id < 0 || id > 2147483647 || Math.floor(id) !== id)
+                throw new RangeError('VD_INVALID_DISPLAY');
+            var stream = javaImages.openFrameStream(id);
+            var closed = false;
+            return {
+                read: function (opts) {
+                    var result = stream.read(new org.json.JSONObject(JSON.stringify(opts || {})));
+                    var answer = JSON.parse(String(result.json));
+                    if (result.bitmap != null) {
+                        try {
+                            answer.image = com.stardust.autojs.core.image.ImageWrapper.ofBitmap(result.bitmap);
+                        } catch (e) {
+                            result.bitmap.recycle();
+                            throw e;
+                        }
+                    }
+                    return answer;
+                },
+                stats: function () { return JSON.parse(String(stream.stats())); },
+                close: function () {
+                    if (closed) return false;
+                    closed = true;
+                    javaImages.closeFrameStream(stream);
+                    return true;
+                }
+            };
+        };
 
         var colorFinder = javaImages.colorFinder;
 
@@ -191,6 +238,10 @@ module.exports = function (runtime, scope) {
                 options.orientation = -1;
                 options.width = arguments[0];
                 options.height = arguments[1];
+            }
+            if (runtime.scriptDisplay != null) {
+                // No MediaProjection consent or pending result for the existing virtual display.
+                return javaImages.requestScreenCaptureBlocking(options.orientation, options.width, options.height, !!options.async);
             }
             if (options.mode === 'accessibility') {
                 return javaImages.requestAccessibilityScreenCapture();
@@ -391,31 +442,36 @@ module.exports = function (runtime, scope) {
         images.findCircles = function (grayImg, options) {
             initIfNeeded();
             options = options || {};
-            var mat = options.region == undefined ? grayImg.mat : new Mat(grayImg.mat, buildRegion(options.region, grayImg));
-            var resultMat = new Mat()
             var dp = options.dp == undefined ? 1 : options.dp;
             var minDst = options.minDst == undefined ? grayImg.height / 8 : options.minDst;
             var param1 = options.param1 == undefined ? 100 : options.param1;
             var param2 = options.param2 == undefined ? 100 : options.param2;
             var minRadius = options.minRadius == undefined ? 0 : options.minRadius;
             var maxRadius = options.maxRadius == undefined ? 0 : options.maxRadius;
-            Imgproc.HoughCircles(mat, resultMat, Imgproc.CV_HOUGH_GRADIENT, dp, minDst, param1, param2, minRadius, maxRadius);
-            var result = [];
-            for (var i = 0; i < resultMat.rows(); i++) {
-                for (var j = 0; j < resultMat.cols(); j++) {
-                    var d = resultMat.get(i, j);
-                    result.push({
-                        x: d[0],
-                        y: d[1],
-                        radius: d[2]
-                    });
+            var regionMat = null;
+            var resultMat = new Mat();
+            try {
+                if (options.region != undefined) {
+                    regionMat = new Mat(grayImg.mat, buildRegion(options.region, grayImg));
                 }
+                Imgproc.HoughCircles(regionMat || grayImg.mat, resultMat, Imgproc.HOUGH_GRADIENT,
+                    dp, minDst, param1, param2, minRadius, maxRadius);
+                var result = [];
+                for (var i = 0; i < resultMat.rows(); i++) {
+                    for (var j = 0; j < resultMat.cols(); j++) {
+                        var d = resultMat.get(i, j);
+                        result.push({
+                            x: d[0],
+                            y: d[1],
+                            radius: d[2]
+                        });
+                    }
+                }
+                return result;
+            } finally {
+                if (regionMat) regionMat.release();
+                resultMat.release();
             }
-            if (options.region != undefined) {
-                mat.release();
-            }
-            resultMat.release();
-            return result;
         }
 
         images.resize = function (img, size, interpolation) {
@@ -455,7 +511,7 @@ module.exports = function (runtime, scope) {
             initIfNeeded();
             color = parseColor(color);
             algorithm = algorithm || "diff";
-            threshold = threshold || defaultColorThreshold;
+            threshold = threshold == undefined ? defaultColorThreshold : threshold;
             return compareColors(color, images.pixel(img, x, y), threshold, algorithm);
         }
 

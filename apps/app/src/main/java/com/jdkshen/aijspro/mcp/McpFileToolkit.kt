@@ -203,17 +203,15 @@ internal class McpFileToolkit(private val root: File, private val store: File? =
         private fun props(vararg pairs: Pair<String, JsonObject>): JsonObject =
             JsonObject().apply { pairs.forEach { add(it.first, it.second) } }
 
+        private val matchModes = setOf("replace_match", "insert_before_match", "insert_after_match")
+
         private fun editItemSchema(): JsonObject = objectField(
-            "一次编辑：write_target 整体写；其余模式要求 matchText 在原文中恰好出现一次。",
+            "所有编辑以同一份原文为准。write_target 单独整写，prepend/append 原样插入开头或末尾。整行插入自动补换行。",
             props(
-                "mode" to stringField(
-                    "编辑模式。",
-                    enumValues = listOf(
-                        "write_target", "replace_match", "insert_before_match", "insert_after_match"
-                    ),
-                ),
-                "matchText" to stringField("精确匹配文本；write_target 时可省略/必须为空串，其它模式必填且必须唯一匹配。", default = ""),
-                "writeText" to stringField("写入文本；不自动添加换行，可为空。"),
+                "mode" to stringField("编辑模式。", enumValues = listOf("write_target") + matchModes + McpCodeInsertion.modes),
+                "matchText" to stringField("仅 *_match 模式必填，含换行在内须精确且唯一匹配。其他模式省略或传空串。", default = ""),
+                "startLine" to intField("仅 insert_before_line / insert_after_line 必填。原文从 1 计行，等同搜索结果 lineNumber，读取分页 startLine 要加 1。", 1, Int.MAX_VALUE.toLong()),
+                "writeText" to stringField("prepend、append 和整行插入均须非空。整行插入沿用文件换行风格，其余模式按原样写入。"),
             ),
             listOf("mode", "writeText"),
         )
@@ -318,8 +316,8 @@ internal class McpFileToolkit(private val root: File, private val store: File? =
 
             add(
                 "file_edit_text", "编辑或创建文本",
-                "严格解码、编辑、严格编码，不转码、不改换行、不自动加 BOM。" +
-                    "已有文件必须携带 read_text 的 encoding 与 targetVersion；创建时 targetVersion=missing，" +
+                "按唯一文本或行号插入代码、首尾追加、替换或整写。保留原编码、BOM 和未改动的换行。" +
+                    "已有文件必须携带 file_read_text 的 encoding 与 targetVersion。创建时用 targetVersion=missing，" +
                     "且 edits 必须只含一个 write_target。",
                 schema(
                     listOf("path", "targetVersion", "encoding", "edits"),
@@ -820,6 +818,9 @@ internal class McpFileToolkit(private val root: File, private val store: File? =
     // ------------------------------------------------------------------
     // 路径与版本
     // ------------------------------------------------------------------
+
+    /** The HTTP byte channel has exactly the same path and symlink policy as file_* tools. */
+    internal fun resolveTransferPath(raw: String): File = resolvePath(raw, allowEmpty = false)
 
     private fun resolvePath(raw: String, allowEmpty: Boolean): File {
         if (raw.length > 4096) throw IllegalArgumentException("路径过长")
@@ -2074,7 +2075,7 @@ internal class McpFileToolkit(private val root: File, private val store: File? =
         values.forEach { add(it) }
     }
 
-    private data class EditSpec(val mode: String, val matchText: String, val writeText: String)
+    private data class EditSpec(val mode: String, val matchText: String, val writeText: String, val startLine: Int?)
 
     private fun parseEdits(array: JsonArray): List<EditSpec> {
         if (array.size() < 1 || array.size() > MAX_EDIT_ITEMS) {
@@ -2086,15 +2087,29 @@ internal class McpFileToolkit(private val root: File, private val store: File? =
             if (!element.isJsonObject) throw IllegalArgumentException("edits 的每一项必须是对象")
             val item = element.asJsonObject
             val mode = item.objString("mode")
-            if (mode !in setOf("write_target", "replace_match", "insert_before_match", "insert_after_match")) {
+            if (mode != "write_target" && mode !in matchModes && mode !in McpCodeInsertion.modes) {
                 throw IllegalArgumentException("不支持的编辑模式：$mode")
             }
-            val matchText = if (mode == "write_target") item.optionalString("matchText", "") else item.objString("matchText")
-            val writeText = item.objString("writeText")
-            if (mode == "write_target" && matchText.isNotEmpty()) {
-                throw IllegalArgumentException("write_target 的 matchText 必须为空")
+            if (mode in McpCodeInsertion.modes) {
+                for (key in item.keySet()) {
+                    require(key == "mode" || key == "startLine" || key == "writeText" || key == "matchText") {
+                        "$mode 不接受字段 $key"
+                    }
+                }
             }
-            if (mode != "write_target" && matchText.isEmpty()) {
+            val startLine = if (mode in McpCodeInsertion.lineModes) {
+                require(item.has("startLine")) { "$mode 需要从 1 开始的 startLine" }
+                item.tInt("startLine", 1, 1)
+            } else {
+                require(!item.has("startLine")) { "$mode 不接受 startLine" }
+                null
+            }
+            val matchText = if (mode in matchModes) item.objString("matchText") else item.optionalString("matchText")
+            val writeText = item.objString("writeText")
+            if (mode !in matchModes && matchText.isNotEmpty()) {
+                throw IllegalArgumentException("$mode 的 matchText 必须为空")
+            }
+            if (mode in matchModes && matchText.isEmpty()) {
                 throw IllegalArgumentException("$mode 的 matchText 不能为空")
             }
             totalCodePoints += textCodePoints(matchText).toLong()
@@ -2102,7 +2117,7 @@ internal class McpFileToolkit(private val root: File, private val store: File? =
             if (totalCodePoints > MAX_EDIT_TEXT_CODE_POINTS) {
                 throw IllegalArgumentException("edits 的 matchText + writeText 超过 $MAX_EDIT_TEXT_CODE_POINTS 码点")
             }
-            result.add(EditSpec(mode, matchText, writeText))
+            result.add(EditSpec(mode, matchText, writeText, startLine))
         }
         return result
     }
@@ -2117,44 +2132,53 @@ internal class McpFileToolkit(private val root: File, private val store: File? =
         if (edits.any { it.mode == "write_target" }) {
             throw IllegalArgumentException("write_target 必须是 edits 中唯一的编辑")
         }
-        data class LocatedEdit(val start: Int, val end: Int, val edit: EditSpec)
+        data class LocatedEdit(val start: Int, val end: Int, val text: String)
 
         val located = ArrayList<LocatedEdit>(edits.size)
+        val insertions = ArrayList<McpCodeInsertion.Request>()
         for (edit in edits) {
-            if (edit.matchText.isEmpty()) throw IllegalArgumentException("匹配编辑的 matchText 不能为空")
-            var found = -1
-            var count = 0
-            var searchFrom = 0
-            while (searchFrom <= original.length) {
-                val index = original.indexOf(edit.matchText, searchFrom)
-                if (index < 0) break
-                count++
-                if (count > 1) break
-                found = index
-                searchFrom = index + edit.matchText.length
+            if (edit.mode in McpCodeInsertion.modes) {
+                insertions.add(McpCodeInsertion.Request(edit.mode, edit.startLine, edit.writeText))
+                continue
             }
-            if (count != 1) {
-                throw IllegalArgumentException("matchText 必须原文中恰好出现一次，实际 $count 次：${edit.matchText.take(40)}")
+            val found = original.indexOf(edit.matchText)
+            require(found >= 0) { "matchText 在原文中不存在" }
+            // Overlapping occurrences (e.g. "aa" in "aaa") also make an anchor ambiguous.
+            require(original.indexOf(edit.matchText, found + 1) < 0) {
+                "matchText 在原文中不唯一，请增加上下文"
             }
-            if (edit.mode == "write_target") throw IllegalArgumentException("write_target 只能单独使用")
-            located.add(LocatedEdit(found, found + edit.matchText.length, edit))
+            val end = found + edit.matchText.length
+            located.add(when (edit.mode) {
+                "insert_before_match" -> LocatedEdit(found, found, edit.writeText)
+                "insert_after_match" -> LocatedEdit(end, end, edit.writeText)
+                "replace_match" -> LocatedEdit(found, end, edit.writeText)
+                else -> throw IllegalArgumentException("不支持的编辑模式：${edit.mode}")
+            })
+        }
+        if (insertions.isNotEmpty()) {
+            for (insert in McpCodeInsertion.resolveAll(original, insertions)) {
+                located.add(LocatedEdit(insert.offset, insert.offset, insert.text))
+            }
         }
         located.sortBy { it.start }
         for (index in 1 until located.size) {
-            if (located[index].start < located[index - 1].end) {
-                throw IllegalArgumentException("编辑匹配范围不能重叠")
+            val previous = located[index - 1]
+            val next = located[index]
+            require(next.start >= previous.end && next.start != previous.start) {
+                "编辑范围重叠或插入位置冲突"
             }
         }
-        val builder = StringBuilder(original)
-        for (item in located.asReversed()) {
-            when (item.edit.mode) {
-                "replace_match" -> builder.replace(item.start, item.end, item.edit.writeText)
-                "insert_before_match" -> builder.insert(item.start, item.edit.writeText)
-                "insert_after_match" -> builder.insert(item.end, item.edit.writeText)
-                else -> throw IllegalArgumentException("不支持的编辑模式：${item.edit.mode}")
+        // Copy each unchanged span just once even when inserting many rows near the top.
+        val outputLength = original.length + located.sumOf { it.text.length - (it.end - it.start) }
+        return buildString(outputLength) {
+            var cursor = 0
+            for (item in located) {
+                append(original, cursor, item.start)
+                append(item.text)
+                cursor = item.end
             }
+            append(original, cursor, original.length)
         }
-        return builder.toString()
     }
 
     private fun editText(args: JsonObject): ToolResult {

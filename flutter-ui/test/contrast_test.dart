@@ -105,7 +105,8 @@ void main() {
         final badge = find.bySemanticsLabel(entry.key);
         final avatar = tester.widget<CircleAvatar>(
             find.descendant(of: badge, matching: find.byType(CircleAvatar)));
-        expect((avatar.child! as Text).data, entry.value);
+        expect(find.descendant(of: badge, matching: find.text(entry.value)),
+            findsOneWidget);
         final fg = avatar.foregroundColor!.computeLuminance();
         final bg = avatar.backgroundColor!.computeLuminance();
         expect((math.max(fg, bg) + .05) / (math.min(fg, bg) + .05),

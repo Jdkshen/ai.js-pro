@@ -1,18 +1,20 @@
 # 自建更新源测试 SOP（改代码 → 手机收到更新）
 
-适用场景：改完一版代码，想通过 app 自己的「检查更新」链路把新版本推到手机上自测。
-全程只用自建更新源（`update.json` + 本机 HTTP 服务），不碰 GitHub。
-> **2026-10-19 现状（dev-1112）**：Flutter dev 通道构建用 `output/flutter-poc/publish-poc-build.ps1 -VersionCode N -VersionName "dev-N"`，发布用 `tools/publish.ps1 -ReleaseNotes "..." -SkipBuild -PcHost 192.168.10.7 -AllowMultiDevice -DeviceId cccc62c7`。不要裸跑 `tools/dev-update.ps1`（`-NoServe` 仍会发布），验证参数用 `-DryRun`。
+本页介绍用本机 HTTP 服务和 `update.json` 测试开发包更新。App 会同时检查自定义源和默认公网源，优先选择兼容的较高版本，版本相同优先自定义源。发布到自建源不会向 GitHub 上传文件。
+
+先按[编译指南](编译指南.md)准备 Flutter AOT 产物。修改 Dart 源码后重新生成 AOT。只验证参数时用 `.\tools\dev-update.ps1 -DryRun`。`-NoServe` 仍会写入真实更新源。
+
 ---
 
 ## 零、只想快速装机（不测更新链路，最快）
 
 ```powershell
-# 覆盖安装最近一次构建的包（adb 在本机路径较深，PATH 里没有）
-C:\Android\platform-tools\adb.exe install -r apps\app\build\outputs\apk\miuixCompat\debug\app-miuix-compat-arm64-v8a-debug.apk
+# 选择实际构建产物。先确认包名、版本和签名与目标设备匹配。
+$apk = Read-Host '已验证的 APK 完整路径'
+adb install -r $apk
 ```
 
-需要先构建过该包；日常"改代码 + 一键构建 + 发布更新源"用下面的 `dev-update.ps1`。
+如 `adb` 未加入 PATH，使用 Android SDK 下的 `platform-tools\adb.exe` 完整路径。
 
 ---
 
@@ -22,20 +24,19 @@ C:\Android\platform-tools\adb.exe install -r apps\app\build\outputs\apk\miuixCom
 flowchart LR
     A["改代码"] --> B["电脑: .\\tools\\dev-update.ps1"]
     B --> C["自动: 版本号+1 → 构建 → 发布 update.json → 起 HTTP 服务 + adb reverse"]
-    C --> D["手机: 抽屉 → 检查更新"]
+    C --> D["手机: 设置 → 关于 → 检查更新"]
     D --> E["发现新版本 dev-N → 直接下载 → 安装"]
 ```
 
-1. **改代码**（Java / Kotlin / JS / 资源都行；没动 native 就不用重建 QuickJS）
-2. **电脑上跑一条命令**：
+1. **检查版本码**。用 `python tools/components/check_release.py` 核对默认构建版本码，再用 `.\tools\dev-update.ps1 -DryRun` 预览开发包版本。自动计算的版本低于按需组件要求时，用 `-VersionCode` 指定满足下限且高于已安装和已分发版本的值。
+2. **发布到自建源**。确认版本和目标设备后，运行以下命令。
 
    ```powershell
    .\tools\dev-update.ps1 -ReleaseNotes "fix: xxx"
    ```
 
-   脚本自动完成：
-   - 计算新版本号 = max(**仓库** `project-versions.json`、**上次已发布**的 `update.json`、**手机上已装**的 versionCode) + 1
-     → 保证一定比手机上的新（版本号相等是不会提示更新的！）
+   脚本依次执行以下操作。
+   - 未指定版本码时，取仓库、上次发布和目标设备的最大版本码加 1。只有成功读取设备版本时才会计入该值。
    - 临时把新版本号写进 `project-versions.json`，构建完**自动还原**（仓库保持干净）
    - 构建 `arm64-v8a` 的 `miuixCompat` debug 包
    - 手机连着 USB 时自动 `adb reverse tcp:8080 tcp:8080`
@@ -43,18 +44,18 @@ flowchart LR
 
    > 服务是**前台阻塞**的：测试期间别关这个终端窗口；测完 `Ctrl+C` 停掉即可。
 
-3. **手机**：打开 AI.js Pro → **抽屉 → 检查更新** → 弹「发现新版本 dev-xxx」→ 直接下载 → 安装
-   - 设置页路径同样可用：**设置 → 关于 → 检查更新**
+3. **在手机上核对并安装**。打开「设置」，在「关于」分组点「检查更新」。确认版本与预期一致后下载，按系统提示确认安装。
    - 弹窗里除了本次更新说明，还有一行**「更新历史（N 个版本）」**（点一下展开/收起，逐条列出历次版本号 · 日期 · 改动）；发过几版之后这一行才会出现
 
 ---
 
-## 一、五、更新历史是怎么来的
+### 更新历史的来源
 
 | 源 | 数据来源 | 说明 |
 |---|---|---|
-| 自建源 | `update.json` 的 `oldVersions[].{versionCode, versionName, date, issues}` | `serve-updates.ps1` / `dev-update.ps1` 每次发布都会把「本次版本 + 日期 + 更新说明」追加进同目录的 `update-history.json`（新到旧、按 versionCode 去重、默认保留全部；仅显式指定正数 `-HistoryLimit` 才截断）并同步写回 `oldVersions`，自动生成完整 `release-history.html` |
-| GitHub 内置源 | 发布列表（`releases?per_page=30`） | 取第一个非草稿/非预发布为「最新版本」，其余比它旧的发布组成历史；日期取 `published_at` 前 10 位 |
+| 自建源 | `update.json` 的 `oldVersions[].{versionCode, versionName, date, issues}` | `serve-updates.ps1` / `dev-update.ps1` 每次发布都会把「本次版本 + 日期 + 更新说明」追加进同目录的 `update-history.json`（新到旧、按 versionCode 去重、默认保留全部；仅显式指定正数 `-HistoryLimit` 才截断）。`oldVersions` 默认只含最近 30 条，由 `serve-updates.ps1` 的 `-ManifestHistoryLimit` 控制。完整记录可查看 `release-history.html` |
+| GitHub 加速源 | `update-gh-proxy.json` | 从加速清单读取版本与历史记录 |
+| GitHub 直连 | 发布列表（`releases?per_page=30`） | 取第一个非草稿/非预发布为「最新版本」，其余比它旧的发布组成历史；日期取 `published_at` 前 10 位 |
 
 > 历史里不会重复显示「正在安装的那个版本」（它就是弹窗上半部的「本次更新」），
 > 对应实现：`VersionInfo.historyForDialog()`；界面侧 Miuix 弹窗与旧版 Material 弹窗都已支持。
@@ -63,13 +64,15 @@ flowchart LR
 
 ---
 
-## 二、手机上的「检查更新」入口（共 3 个，都会读自建更新源）
+## 二、手机上的「检查更新」入口
 
-| 入口 | 代码路径 | 行为 |
-|---|---|---|
-| 主界面抽屉「检查更新」 | `DrawerFragment.checkForUpdatesFromDrawer()` → `UpdateCheckDialog` | 进度框 → 有新版本弹「发现新版本」；否则 Toast「已经是最新版本」；失败时带具体原因 |
-| 设置页「检查更新」（Miuix / 普通版都有） | `MiuixSettingsActivity` / `SettingsActivity` → `UpdateCheckDialog` | 同上 |
-| 启动自动检查（仅 WiFi） | `VersionGuard.checkForDeprecatesAndUpdates()` → `checkForUpdatesIfNeededAndUsingWifi()` | 有新版本时弹「发现新版本」 |
+| 界面 | 代码路径 |
+| --- | --- |
+| Flutter 主界面「设置 → 关于 → 检查更新」 | [settings_page.dart](../../flutter-ui/lib/settings_page.dart) → `checkUpdate` → [PocAppInfo](../../apps/app/src/flutterpoc/java/com/jdkshen/aijspro/flutterpoc/PocAppInfo.java) → `UpdateCheckDialog` |
+| 原生主界面抽屉 | `DrawerFragment.checkForUpdatesFromDrawer()` → `UpdateCheckDialog` |
+| 原生主界面自动检查 | `VersionGuard.checkForDeprecatesAndUpdates()` → `checkForUpdatesIfNeededAndUsingWifi()` |
+
+[VersionService](../../apps/app/src/main/java/com/jdkshen/aijspro/network/VersionService.java) 负责合并自定义源、GitHub 加速源和直连源的结果。
 
 > **2026-09-11 修复**：抽屉入口以前直接调**无参** `checkForUpdates()`——它**永远只查 GitHub，不读「更新源」设置**，配了自建源也不会生效。
 > 现在抽屉已统一走 `UpdateCheckDialog`（含错误详情），与设置页完全一致。
@@ -86,33 +89,23 @@ flowchart LR
 | 提示「检查更新失败：…（自建更新源可在设置里修改）」 | 服务没起 / 地址写错 / 手机连不上电脑 | 看详情里的具体原因；确认终端里服务在跑；`adb reverse` 或改走局域网 IP |
 | 下载完装不上 | APK 与手机上的**签名不一致**（app 会自动拦截） | 自测统一用 debug 包（同一台电脑的 debug keystore） |
 | 服务在跑，手机却报网络错误 | 更新源填的是 `127.0.0.1`，但没做 `adb reverse`（拔了 USB / 换 WiFi 场景） | 重新插 USB（脚本自动 reverse）；或把更新源改成 `http://<电脑局域网IP>:8080/update.json` |
-| GitHub 检查更新常年失败 | 本机网络到 GitHub 不稳 | 用自建源；发布后检查更新不碰 GitHub |
+| GitHub 检查更新常年失败 | 本机网络到 GitHub 不稳 | 核对自定义源的清单与下载地址。默认公网源仍会参与检查 |
 | `serve-updates.ps1` 报成功但更新源没变 | 脚本把文件写到了**仓库外**（旧版默认 `$Dir` 用 `$PSScriptRoot\..` 解析，`powershell -File` 调用时会算成 `C:\.artifacts\updates`） | 已修：改用 `$MyInvocation.MyCommand.Path` 推断仓库根并校验 `project-versions.json`；如再遇到，检查脚本打印的 `Update folder` 是否真的是仓库内路径 |
 
 ### 更新源被污染后怎么恢复
 
-症状：`update.json` 的 `versionCode` 是个明显不合理的值（9999、99999…），或历史里出现垃圾记录。
+症状为 `update.json` 出现异常版本号，或历史里混入测试记录。
 
-```powershell
-# 1. 看清现状
-(Get-Content .artifacts\updates\update.json -Raw -Encoding UTF8 | ConvertFrom-Json) |
-    Select-Object versionCode, versionName, apkSha256
+1. 查看当前清单。
 
-# 2. 重建目标版本的 APK（版本号来自仓库 project-versions.json 的临时补丁）
-#    注意 dev-update.ps1 构建完会把 project-versions.json 还原成 465，
-#    所以单独跑 assemble 出来的包是 465，必须自己临时打补丁：
-#    改 project-versions.json 的 appVersionCode/Name -> 构建 -> 还原
+   ```powershell
+   (Get-Content -LiteralPath .artifacts\updates\update.json -Raw -Encoding UTF8 | ConvertFrom-Json) |
+       Select-Object versionCode, versionName, apkSha256
+   ```
 
-# 3. 用底层发布器把正确版本写回（serve-updates 会按 versionCode 去重）
-.\tools\serve-updates.ps1 -Apk <apk路径> -VersionCode <正确版本号> -VersionName "dev-<正确版本号>" `
-    -ReleaseNotes "..." -HardLink -NoServe
-
-# 4. 手动清掉历史里的垃圾记录（serve-updates 只按同名 versionCode 去重，去不掉别的）
-#    .artifacts\updates\update-history.json 与 update.json 的 oldVersions
-
-# 5. 校验：重建出来的 APK SHA-256 应与被覆盖前的原包一致（构建可复现）
-#    并确认手机读取的 versionCode 恢复正常
-```
+2. 找到上一次验收通过的 APK 和对应清单，先对照原始 SHA-256。缺少原件时按[编译指南](编译指南.md)重建，重新验证签名、版本和内容。
+3. 修复前备份现有清单与历史文件。用已验证的包恢复清单，核对 `update-history.json` 和 `update.json` 中的 `oldVersions`，保留正常版本记录。
+4. 从设备使用的地址重新读取清单并下载，核对版本码和实际文件的 SHA-256。
 
 ---
 
@@ -120,37 +113,25 @@ flowchart LR
 
 > ⚠️ **先读这条：`-NoServe` 不等于「只试不发」。**
 > 它**只**跳过起 HTTP 服务；**写 `update.json` + 拷贝 APK 的发布动作照常执行**。
-> 任何一次 `dev-update.ps1` 调用都会改写真实更新源（`.artifacts/updates/`）。
+> 加 `-DryRun` 可预览版本和设备信息，跳过构建与发布。
 >
 > 真实事故：用 `-VersionCode 9999` 试 `-DeviceId` 参数，结果：
 > 更新源 `versionCode` 变成 9999 → 手机「检查更新」永远提示发现新版本（已装 535 < 9999）；
 > 历史里多出一条 `9999 dev-9999`；原来那个 535 的 APK 被覆盖，只能重建。
->
-> **只想验证参数解析或报错路径时**，必须同时满足：加 `-SkipBuild`、**且**给一个临时 `-Dir`，
-> 或者干脆别调用本脚本（直接读脚本 / 用 `-WhatIf` 式的方式检查）。
 
 ```powershell
-# 一键：升版本 + 构建 + 发布 + 起服务（阻塞，Ctrl+C 停）
-.\tools\dev-update.ps1 -ReleaseNotes "fix: xxx"
+# 仅检查参数和版本计算
+.\tools\dev-update.ps1 -DryRun
 
-# 只重发最近一次构建的包（不重新构建）
-.\tools\dev-update.ps1 -SkipBuild
+# 多设备在线时显式指定目标机，先预览
+$deviceId = Read-Host '目标机序列号'
+.\tools\dev-update.ps1 -DeviceId $deviceId -DryRun
 
-# 指定版本号 / 名字 / ABI / 端口
-.\tools\dev-update.ps1 -VersionCode 500 -VersionName "1.0.4-test"
-.\tools\dev-update.ps1 -Abi armeabi-v7a
-.\tools\dev-update.ps1 -Port 8090
-
-# 多设备在线时必须指定目标机（否则手机版本读成 0，版本号会算小）
-.\tools\dev-update.ps1 -DeviceId cccc62c7
-
-# 只生成 update.json 不起服务（拷贝/scp 到别的机器的场景）
-# 注意：仍然会发布到真实更新源！
-.\tools\dev-update.ps1 -NoServe
-
-# 底层发布器（已有 APK 时直接用）
-.\tools\serve-updates.ps1 -Apk <apk路径或通配> -ReleaseNotes "..." -HardLink
+# 确认要发布到自建源时，执行构建、发布和启动服务
+.\tools\dev-update.ps1 -DeviceId $deviceId -ReleaseNotes "本次更新说明"
 ```
+
+`dev-update.ps1` 构建 `arm64-v8a` 的 Flutter 开发包。`-Port` 可指定 HTTP 服务端口。已有服务正在提供 `.artifacts/updates/` 时可加 `-NoServe`，此时仍会发布新包。
 
 ---
 
@@ -158,32 +139,22 @@ flowchart LR
 
 > **`update.json` 的 versionCode 必须严格大于手机上已装的 versionCode，才会提示更新。**
 
-- `dev-update.ps1` 已自动处理（含"手机上已装"这个最容易被忽略的基准）
-- 手机不认识"版本名字"，只比 versionCode；`dev-467` 这类名字只是显示用
-- 安装前提：包名相同 + 签名一致（debug 对 debug）
+- 比较版本时看 `versionCode`。`dev-<版本码>` 是开发包的显示名称。
+- 覆盖安装时，新旧 APK 的包名和签名必须一致。
 
 ---
 
-## 六、手动流程（应急，不用脚本）
+## 六、复用已验收的 Flutter 开发包
 
-```powershell
-# 1. 改 project-versions.json：appVersionCode +1（appVersionName 随意）
-# 2. 构建
-. .\tools\jdk17.ps1
-.\gradlew.bat :app:assembleMiuixCompatDebug --no-daemon
-# 3. 发布（版本号从 APK 自动读取；手机连着的话先 adb reverse）
-adb reverse tcp:8080 tcp:8080
-.\tools\serve-updates.ps1 -Apk .\apps\app\build\outputs\apk\miuixCompat\debug\*.apk -ReleaseNotes "手动发布" -HardLink
-# 4. 手机 → 抽屉 → 检查更新
-```
+已有常驻 HTTP 服务时，可按[编译指南](编译指南.md)使用 `tools/publish.ps1` 的 `-SkipBuild -ApkPath` 指定已验收的 APK。显式指定设备序列号、电脑地址和版本码，先加 `-DryRun` 核对版本计算。实际发布时工具还会检查包名、版本名 `dev-<版本码>`、USB 自动发现 Provider 和现有通道的签名。
 
 ---
 
 ## 七、首次使用前的两个前提（一次性）
 
-1. 手机上「设置 → 关于 → 更新源」填：
+1. 在手机「设置」的「关于」分组中打开「更新源」，按连接方式填写地址。
    - USB 场景：`http://127.0.0.1:8080/update.json`（配合 `adb reverse`）
    - 局域网场景：`http://<电脑IP>:8080/update.json`
 2. 手机上装的必须是与构建产物**同签名的包**（本机 debug 包用本机 debug 签名，直接覆盖装）
 
-无更新源地址时，检查更新仍走内置 GitHub Releases（内网/国内容易失败，属预期）。
+清空自定义地址后，App 仅检查默认公网源。

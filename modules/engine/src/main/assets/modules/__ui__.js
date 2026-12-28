@@ -9,7 +9,7 @@ module.exports = function (runtime, global) {
 
     ui.__widgets__ = {};
 
-    ui.__defineGetter__("emitter", ()=>  activity ? activity.getEventEmitter() : null);
+    ui.__defineGetter__("emitter", () => typeof activity !== "undefined" && activity ? activity.getEventEmitter() : null);
 
     function ensureProjectResources() {
         if (!_projectR || !_projectR.drawable || Object.keys(_projectR.drawable).length === 0) {
@@ -448,8 +448,10 @@ module.exports = function (runtime, global) {
             return null;
         },
         afterCreateView: function (context, view, node, viewName, parent, attrs) {
-            if (view.getClass().getName() == "com.stardust.autojs.core.ui.widget.JsListView" ||
-                view.getClass().getName() == "com.stardust.autojs.core.ui.widget.JsGridView") {
+            // JsGridView extends JsListView. Skip Class wrappers and reflection for ordinary
+            // views, but leave custom list subclasses in charge of their own data adapter.
+            if (view instanceof com.stardust.autojs.core.ui.widget.JsListView &&
+                isBuiltinList(view)) {
                 initListView(view);
             }
             var widget = context.get("widget");
@@ -536,6 +538,12 @@ module.exports = function (runtime, global) {
                 }).call(ctx);
             }
         });
+    }
+
+    function isBuiltinList(view) {
+        var name = view.getClass().getName();
+        return name == "com.stardust.autojs.core.ui.widget.JsListView" ||
+            name == "com.stardust.autojs.core.ui.widget.JsGridView";
     }
 
     function initListView(list) {

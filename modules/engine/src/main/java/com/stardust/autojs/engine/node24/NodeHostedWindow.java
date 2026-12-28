@@ -1,6 +1,7 @@
 package com.stardust.autojs.engine.node24;
 
 import android.app.Activity;
+import com.stardust.autojs.execution.HostedPageBackground;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
@@ -81,6 +82,18 @@ public final class NodeHostedWindow {
     static String ticket() {
         Session s = active;
         return s == null ? null : s.ticket;
+    }
+
+    public static android.widget.FrameLayout alertPlane(Activity owner) {
+        Session s = active;
+        return s != null && s.owner == owner && s.ready && s.panel != null && !s.restored
+                && s.restoreError == null && NodeUiLocalSession.ownsHostedActivity(owner, s.ticket)
+                ? s.panel.plane : null;
+    }
+
+    public static void alertChanged(Activity owner) {
+        Session s = active;
+        if (s != null && s.owner == owner) s.dialogs.syncFocus();
     }
 
     public static boolean showSpinner(Activity owner, android.widget.Spinner spinner) {
@@ -343,8 +356,8 @@ public final class NodeHostedWindow {
                 }
                 if (call.host != null) result.put("mounted", true);
                 // A click listener can close its own activity before Binder sends the acknowledgement.
-                if ("tap".equals(action) || "setText".equals(action)) {
-                    if (result.has("code")) return fail(result.getString("code"), result.getString("message"));
+                if ("tap".equals(action) || "setText".equals(action) || "scroll".equals(action)) {
+                    if (result.has("code")) return new JSONObject().put("ok", false).put("error", result).toString();
                 } else if (active != s) return fail("TARGET_GONE", "Node 托管任务已失效");
                 if (call.bitmap != null) {
                     Bitmap captured = call.bitmap;
@@ -422,7 +435,9 @@ public final class NodeHostedWindow {
                     dialog = snapshot != s.root;
                     // The parent renders its own chrome around this plane. Plain
                     // snap stays in the natural pixels of the interaction target.
-                    bitmap = NodeHostedActions.capture(params.optBoolean("whole") ? s.panel.plane : snapshot);
+                    boolean whole = params.optBoolean("whole");
+                    bitmap = NodeHostedActions.capture(whole ? s.panel.plane : snapshot,
+                            whole || dialog ? Color.TRANSPARENT : s.panel.pageColor);
                     return null;
                 case "tap":
                     Panel panel = s.panel;
@@ -433,7 +448,7 @@ public final class NodeHostedWindow {
                                     && s.dialogs.current(s.root, target)
                                     && NodeUiLocalSession.ownsHostedActivity(panel.owner, s.ticket))
                             .put("dialog", target != s.root);
-                case "query": case "setText":
+                case "query": case "setText": case "scroll":
                     View surface = s.dialogs.surface(s.root);
                     return NodeHostedActions.perform(surface, action, params).put("dialog", surface != s.root);
                 default: throw new IllegalArgumentException("未知 Node 托管操作");
@@ -478,6 +493,7 @@ public final class NodeHostedWindow {
         final ViewGroup.LayoutParams originalParams;
         final int index, nw, nh;
         final FrameLayout plane;
+        final int pageColor;
         final DisplayMetrics metrics;
         final CountDownLatch signal = new CountDownLatch(1);
         volatile boolean mounted;
@@ -497,6 +513,11 @@ public final class NodeHostedWindow {
             nw = original.getWidth() > 0 ? original.getWidth() : metrics.widthPixels;
             nh = original.getHeight() > 0 ? original.getHeight() : metrics.heightPixels;
             plane = new FrameLayout(owner);
+            if (Build.VERSION.SDK_INT >= 26 && owner.getParent() instanceof ViewHostActivityOwner) {
+                plane.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+            }
+            pageColor = HostedPageBackground.color(owner);
+            plane.setBackgroundColor(pageColor);
         }
 
         void copyViewTreeOwners(View container) {
@@ -669,6 +690,7 @@ public final class NodeHostedWindow {
                 if (event.arg1 == 0) {
                     paused = true;
                     cancelIme();
+                    com.stardust.autojs.runtime.api.HostedPopup.closeAll(plane);
                     EditText old = editor;
                     editor = null;
                     if (old != null && old.isAttachedToWindow()) {
@@ -765,7 +787,8 @@ public final class NodeHostedWindow {
     }
 
     private static boolean isModalLayer(View view) {
-        return view instanceof NodeHostedDialogLayer || view instanceof HostedSpinnerDialog;
+        return view instanceof NodeHostedDialogLayer || view instanceof HostedSpinnerDialog
+                || view instanceof com.stardust.autojs.runtime.api.HostedAlertDialog;
     }
 
     static void parkEditor(FrameLayout plane) {
@@ -811,7 +834,7 @@ public final class NodeHostedWindow {
             copyViewTreeOwners(frame);
             frame.addView(toolbar(), new LinearLayout.LayoutParams(-1, bar));
             FrameLayout clip = new FrameLayout(owner);
-            clip.setBackgroundColor(Color.WHITE);
+            clip.setBackgroundColor(pageColor);
             plane.setPivotX(0);
             plane.setPivotY(0);
             clip.addView(plane, new FrameLayout.LayoutParams(nw, nh, Gravity.LEFT | Gravity.TOP));

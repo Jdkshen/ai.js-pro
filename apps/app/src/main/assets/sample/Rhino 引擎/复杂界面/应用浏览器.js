@@ -27,8 +27,6 @@ let IconView = (function () {
     return IconView;
 })();
 
-let apps = [];
-
 ui.layout(
     <vertical bg="#ffffff">
         <list id="apps" layout_weight="1">
@@ -44,30 +42,42 @@ ui.layout(
     </vertical>
 );
 
-$ui.apps.setDataSource(apps);
-
 $ui.apps.on("item_click", function (item, pos) {
     toast($util.inspect(item));
 });
 
 // 启动线程来扫描app
 $threads.start(function () {
-    listApps(apps);
-    // 切换回UI线程隐藏进度条
+    // 不在工作线程逐条修改 RecyclerView 正在读取的数组。图标就绪后一次提交快照。
+    const apps = [];
+    const icons = {};
+    listApps(apps, icons);
     $ui.run(() => {
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        iconCache = icons;
+        ui.apps.setDataSource(apps, false);
         ui.progressbar.attr("visibility", "gone");
     });
 });
 
-function listApps(apps) {
-    let list = $app.getInstalledPackages();
+function listApps(apps, icons) {
+    const list = $app.getInstalledPackages(0);
     list.forEach(pkgInfo => {
+        if (!pkgInfo || !pkgInfo.applicationInfo) return;
+        const info = pkgInfo.applicationInfo;
+        let name;
+        try {
+            name = String(info.label || pkgInfo.packageName);
+            icons[pkgInfo.packageName] = info.loadIcon(pm);
+        } catch (error) {
+            // 扫描时应用可能已移除，继续显示其余应用。
+            return;
+        }
         apps.push({
-            appName: pkgInfo.applicationInfo.label,
+            appName: name,
             packageName: pkgInfo.packageName,
             versionName: pkgInfo.versionName,
             versionCode: pkgInfo.versionCode,
         });
-        iconCache[pkgInfo.packageName] = pkgInfo.applicationInfo.loadIcon(pm)
     });
 }

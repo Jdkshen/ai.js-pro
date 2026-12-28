@@ -1,5 +1,6 @@
 package com.jdkshen.aijspro.external.foreground;
 
+import com.jdkshen.aijspro.R;
 import android.app.Activity;
 import android.app.Dialog;
 import android.app.NotificationChannel;
@@ -63,7 +64,8 @@ public final class ScriptStatusActivity extends Activity {
         text(content,"脚本运行状态",24,palette.textPrimary);
         status=text(content,"正在检测实况通知与系统展示能力…",14,palette.textSecondary);
         button(content,"打开系统通知设置",()->{
-            Intent intent=Build.VERSION.SDK_INT>=26?new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE,getPackageName()):new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,android.net.Uri.parse("package:"+getPackageName()));
+            Intent intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
             try{startActivity(intent);}catch(Exception e){Toast.makeText(this,"无法打开通知设置",Toast.LENGTH_SHORT).show();}
         });
         if(Build.VERSION.SDK_INT>=36)button(content,"打开实况通知设置",()->{
@@ -74,7 +76,7 @@ public final class ScriptStatusActivity extends Activity {
                 catch(Exception unavailable){Toast.makeText(this,"此系统未提供通知设置入口",Toast.LENGTH_LONG).show();}
             }
         });
-        if(Build.VERSION.SDK_INT>=36)styleButton=button(content,"实况样式："+NotificationPresentation.styleLabel(LiveUpdateSupport.stylePreference(this)),this::chooseStyle);
+        if(Build.VERSION.SDK_INT>=36)styleButton=button(content,getString(R.string.host_notification_style, NotificationPresentation.styleLabel(LiveUpdateSupport.stylePreference(this))),this::chooseStyle);
         button(content,"复制诊断信息",()->{((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("脚本运行与实况通知诊断",copied));Toast.makeText(this,"诊断已复制",Toast.LENGTH_SHORT).show();});
         stopAll=button(content,"停止全部脚本",()->submit(()->{HostScripts.stopAllScripts(getApplicationContext());RunningScriptNotifications.refresh();}));
         count=text(content,"正在读取任务…",18,palette.textPrimary);
@@ -90,7 +92,7 @@ public final class ScriptStatusActivity extends Activity {
         String[] modes={"auto","text","progress"};
         for(String mode:modes)button(choices,NotificationPresentation.styleLabel(mode),()->{
             LiveUpdateSupport.setStylePreference(this,mode);cachedSupport=null;
-            styleButton.setText("实况样式："+NotificationPresentation.styleLabel(mode));
+            styleButton.setText(getString(R.string.host_notification_style, NotificationPresentation.styleLabel(mode)));
             RunningScriptNotifications.refresh();dialog.dismiss();
         });
         dialog.setContentView(choices);dialog.show();
@@ -105,8 +107,10 @@ public final class ScriptStatusActivity extends Activity {
             XiaomiFocusSupport support=cachedSupport;
             JSONArray raw=HostScripts.runningNotificationTasks();List<RunningTaskState.Task> tasks=state.update(raw,System.currentTimeMillis());
             JSONObject diagnostic=support.toJson().put("runningCount",tasks.size()).put("tasks",raw);
-            Boolean channelAllowed=null;boolean channelExists=false;
-            if(Build.VERSION.SDK_INT>=26){NotificationChannel c=((NotificationManager)getSystemService(NOTIFICATION_SERVICE)).getNotificationChannel(ForegroundService.CHANEL_ID);channelExists=c!=null;if(c!=null)channelAllowed=c.getImportance()!=NotificationManager.IMPORTANCE_NONE;}
+            NotificationChannel channel = ((NotificationManager) getSystemService(NOTIFICATION_SERVICE))
+                    .getNotificationChannel(ForegroundService.CHANEL_ID);
+            boolean channelExists = channel != null;
+            Boolean channelAllowed = channel == null ? null : channel.getImportance() != NotificationManager.IMPORTANCE_NONE;
             JSONObject actual=LiveUpdateSupport.activeNotification(getApplicationContext());
             JSONObject delivery=RunningScriptNotifications.deliveryDiagnostics();
             diagnostic.put("runningChannelExists",channelExists).put("runningChannelAllowed",channelAllowed==null?JSONObject.NULL:channelAllowed)
@@ -121,7 +125,7 @@ public final class ScriptStatusActivity extends Activity {
                 count.setText(tasks.isEmpty()?"没有正在运行的脚本":tasks.size()+" 个脚本运行中");stopAll.setEnabled(!tasks.isEmpty());
                 if(!key.equals(rowsKey)){rowsKey=key;rows.removeAllViews();for(RunningTaskState.Task task:tasks){text(rows,task.engine+" · "+task.name,16,palette.textPrimary);button(rows,"停止 "+task.name,()->submit(()->{HostScripts.stopNotificationTask(task.token);RunningScriptNotifications.refresh();}));}}
             });
-        }catch(Exception failure){main.post(()->{if(visible&&session==generation)status.setText("读取失败："+failure.getClass().getSimpleName());});}
+        }catch(Exception failure){main.post(()->{if(visible&&session==generation)status.setText(getString(R.string.host_read_failed, failure.getClass().getSimpleName()));});}
     }
     private int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
     private TextView text(LinearLayout parent,String value,int size,int color){TextView view=new TextView(this);view.setText(value);view.setTextSize(size);view.setTextColor(color);view.setPadding(0,dp(10),0,dp(10));view.setTextIsSelectable(true);parent.addView(view,new LinearLayout.LayoutParams(-1,-2));return view;}

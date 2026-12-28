@@ -101,6 +101,8 @@ class ToolkitBackendRoutingTest {
         val description = ToolkitBackendRouting.capabilityMatrix().getAsJsonObject("backends").getAsJsonObject("adb")
         assertEquals("internal-adb", description.get("provider").asString)
         assertFalse(description.get("fallback").asBoolean)
+        assertTrue(description.get("onDemand").asString.contains("backendOnDemand"))
+        assertTrue(ToolkitBackendRouting.capabilitySummary().contains("按需连接"))
     }
 
     @Test fun autoRouteOnlyAllowsReadOnlyWhitelist() {

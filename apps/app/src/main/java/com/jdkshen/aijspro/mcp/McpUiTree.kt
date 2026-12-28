@@ -13,7 +13,8 @@ internal object McpUiTree {
 
     fun capture(root: Node, maxNodes: Int = 3000, maxDepth: Int = 64,
                 timeoutMillis: Int = 3000, now: () -> Long = { System.nanoTime() / 1_000_000 },
-                includeXml: Boolean = true, snapshotByteLimit: Int? = null): JsonObject {
+                includeXml: Boolean = true, snapshotByteLimit: Int? = null,
+                captureAttrs: Set<String>? = null): JsonObject {
         require(maxNodes in 1..10000 && maxDepth in 0..128 && timeoutMillis in 100..15000)
         val started = now()
         val nodes = JsonArray()
@@ -38,7 +39,13 @@ internal object McpUiTree {
                     addProperty("nodeId", id); addProperty("parentId", parent)
                     addProperty("index", index); addProperty("depth", depth)
                     addProperty("childCount", children)
-                    add("attributes", JsonObject().apply { attributes.forEach { (k, v) -> addProperty(k, v) } })
+                    // A paged projection should only charge the fields kept in the snapshot.
+                    // Readability above and XML below still use the original attributes.
+                    add("attributes", JsonObject().apply {
+                        for ((key, value) in attributes) {
+                            if (captureAttrs == null || key in captureAttrs) addProperty(key, value)
+                        }
+                    })
                 }
                 remainingSnapshotBytes?.let { remaining ->
                     val rowBytes = row.toString().toByteArray(Charsets.UTF_8).size + if (nodes.size() == 0) 0 else 1

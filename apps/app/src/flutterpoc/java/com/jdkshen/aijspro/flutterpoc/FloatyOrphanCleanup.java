@@ -50,7 +50,7 @@ final class FloatyOrphanCleanup {
                 if (!java.lang.reflect.Modifier.isStatic(field.getModifiers())) continue;
                 Class<?> type = field.getType();
                 if (!Map.class.isAssignableFrom(type) && !Collection.class.isAssignableFrom(type)) continue;
-                String name = field.getName().toLowerCase();
+            String name = field.getName().toLowerCase(java.util.Locale.ROOT);
                 if (!name.contains("floaty") && !name.contains("window") && !name.contains("overlay")) continue;
                 field.setAccessible(true);
                 Object value = field.get(null);

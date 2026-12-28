@@ -38,7 +38,7 @@
     <string name="text_floating_window">Floating Window</string>
     <string name="text_error_report">Bug Report</string>
     <string name="text_press_again_to_exit">Press again to exit</string>
-    <string name="text_already_stop_n_scripts">%d script(s) is(are) stopped</string>
+    <string name="text_already_stop_n_scripts">Scripts stopped: %d</string>
     <string name="text_start_running">Running</string>
     <string name="text_open_by_other_apps">Open by other apps</string>
     <string name="text_rename">Rename</string>
@@ -52,7 +52,6 @@
     <string name="text_already_delete">Deleted</string>
     <string name="text_error">Error</string>
     <string name="text_copy_debug_info">Copy debugging log</string>
-    <string name="text_it_is_the_developer_of_app">This is a software developer(。・・)ノ</string>
     <string name="text_please_choose">Please choose </string>
     <string name="text_crash">Crash~ o(≧口≦)o</string>
     <string name="crash_feedback">(ಥ _ ಥ)Exit or submit a bug report or copy debugging log to the developer(≧∇≦)ﾉ</string>
@@ -67,14 +66,10 @@
     <string name="text_recorded">Recording stopped</string>
     <string name="text_copy_to_clip">Copy</string>
     <string name="text_file_write_fail">File writing failed</string>
-    <string name="text_use_volume_control_record">Use the volume keys to control</string>
-    <string name="summary_use_volume_control_record">Stop or start recording when volume changes</string>
     <string name="key_use_volume_control_record">key_use_volume_control_record</string>
-    <string name="text_mobile_qq_not_installed">Not installed mobile QQ</string>
     <string name="text_edit">Edit</string>
     <string name="text_preview_markdown">Preview Markdown</string>
     <string name="key_max_length_for_code_completion">key_max_length_for_code_completion</string>
-    <string name="text_max_length_for_code_completion">Maximum file length of code complements</string>
     <string name="text_file_exists">The file exists</string>
     <string name="text_accessibility_service">Accessibility Service</string>
     <string name="text_enable_accessibility_service_by_root">Enable service automatically with root</string>
@@ -101,7 +96,6 @@
     <string name="text_script_running">Script</string>
     <string name="key_use_volume_control_running">key_use_volume_control_running</string>
     <string name="text_use_volume_to_stop_running">Stop all scripts when volume changes</string>
-    <string name="summary_use_volume_to_stop_running">Requires the accessibility service or root to listen for volume keys</string>
     <string name="text_need_to_enable_accessibility_service">Need to enable Accessibility Service</string>
     <string name="text_refresh">Refresh</string>
     <string name="notice_no_running_script"><![CDATA[No running script φ(>ω<*)]]></string>
@@ -111,7 +105,7 @@
     <string name="text_version_too_old">Version too old</string>
     <string name="warning_version_too_old">This version is deprecated</string>
     <string name="text_release_notes">Release Notes</string>
-    <string name="text_update_history_count">Update history (%1$d versions)</string>
+    <string name="text_update_history_count">Update history (%1$d)</string>
     <string name="text_expand">Expand</string>
     <string name="text_collapse">Collapse</string>
 
@@ -153,10 +147,6 @@
     <string name="summary_pre_execute_script">Executed before the script file is executed</string>
     <string name="text_check_update_error">Check for updates failed</string>
     <string name="text_check_update_error_detail">Update check failed: %1$s (the custom update source can be changed in settings)</string>
-    <string name="text_update_source">Update source</string>
-    <string name="text_update_source_default">Default (GitHub)</string>
-    <string name="text_update_source_hint">Leave empty to use the built-in GitHub Releases, or enter your own URL (e.g. http://192.168.1.5:8080/update.json) — LAN and self-hosted both work</string>
-    <string name="text_update_source_invalid">The address must start with http:// or https://</string>
     <string name="key_update_source_url">key_update_source_url</string>
     <string name="text_download_url">Download</string>
     <string name="text_directly_download">Download now</string>
@@ -164,12 +154,9 @@
     <string name="text_update_package_rejected">Update package rejected: %1$s</string>
     <string name="text_do_not_ask_again_for_this_version">Do not ask again for this version</string>
     <string name="text_code_beautify">Beautify code</string>
-    <string name="text_guard_mode">Protection mode</string>
-    <string name="summary_guard_mode">Prevent automation of scripts when AI.js Pro in the front</string>
-    <string name="text_layout_inspector_is_dumping">Inspecting layout...</string>
+    <string name="text_layout_inspector_is_dumping">Inspecting layout…</string>
     <string name="text_force_stop">Force stop</string>
     <string name="text_execution_finished">\n------------\n[%1$s] Finished, spent %2$.6f seconds.</string>
-    <string name="text_about_me_and_repo">About app and developer</string>
     <string name="text_attribute">Attribute</string>
     <string name="text_value">Value</string>
     <string name="text_show_widget_infomation">View info</string>
@@ -177,8 +164,8 @@
     <string name="default_value_script_dir_path">/Scripts/</string>
 
     <string name="text_permissions">Permissions</string>
-    <string name="format_permission_count">%1$d permissions</string>
-    <string name="format_permission_summary">%1$d declared · %2$d requested</string>
+    <string name="format_permission_count">Permissions: %1$d</string>
+    <string name="format_permission_summary">Declared: %1$d · Requested: %2$d</string>
     <string name="text_permission_search">Search permissions</string>
     <string name="text_permission_tab_declare">Declared</string>
     <string name="text_permission_tab_request">Request on start</string>
@@ -189,7 +176,7 @@
     <string name="text_select_all">Select all</string>
     <string name="text_select_all_confirm">Confirm all 208?</string>
     <string name="text_restore_default">Restore default</string>
-    <string name="format_dangerous_permission_warning">%1$d dangerous permissions selected; security software may flag the app, keep only what the script needs</string>
+    <string name="format_dangerous_permission_warning">Dangerous permissions selected: %1$d. Security software may flag the app. Keep only the permissions your script needs.</string>
     <string name="text_clear_selection">Clear</string>
     <string name="summary_permission_template_hint">Removing template permissions may break script features</string>
     <string name="text_hide_logs">Hide log screen</string>
@@ -248,11 +235,39 @@
     <string name="format_build_signer">Signature: %1$s</string>
     <string name="format_signing_recovered">The old keystore %1$s could not be opened (its password is not on this device), so it was renamed as a backup and a new identity was created; apps installed with the old identity must be uninstalled first</string>
     <string name="summary_signing_switch_hint">Note: packages signed with the old certificate can no longer be upgraded in place, uninstall them first</string>
-    <!-- The packaging runtime template ships with this app (assets/template.apk, slim build ~19.8MB); templateStatus only reports availability and source. -->
+    <!-- The runtime template can be downloaded in advance or fetched on demand. -->
     <string name="text_packaging_plugin_missing">Packaging runtime template missing</string>
-    <string name="text_packaging_plugin_missing_detail">Packaging needs a runtime template, which the app already ships (assets/template.apk, slim build ~19.8MB). If it is reported missing, the local copy was probably cleared or corrupted: 1) reinstall or update the app; 2) clear files/apk-builder/ and retry; 3) or place template.apk at /sdcard/template.apk manually. No plugin is needed.</string>
+    <string name="text_packaging_plugin_missing_detail">The first script build downloads the runtime template. You can also download it in Components (apk-template) before building offline.</string>
     <string name="text_install_packaging_plugin">Get the packaging template again</string>
-    <string name="text_packaging_plugin_download_failed">Failed to get the packaging template. Check the update source or network and retry; you can also reinstall/update the app, clear files/apk-builder/ and retry, or place template.apk at /sdcard/template.apk manually.</string>
+    <string name="text_packaging_plugin_download_failed">Could not fetch the template. Check the network and update source, then retry the download in Components (apk-template).</string>
     <string name="text_recheck">Check again</string>
     <string name="splash_tagline">Multi-engine · Automation · AI</string>
+
+    <string name="a11y_functions_keyboard">Toggle function keyboard</string>
+    <string name="a11y_run_project">Run project</string>
+    <string name="a11y_sync_project">Sync project</string>
+    <string name="a11y_minimize_console">Minimize console</string>
+    <string name="a11y_toggle_console_handles">Toggle move and resize handles</string>
+    <string name="a11y_resize_console">Resize console</string>
+    <string name="a11y_move_console">Move console</string>
+    <string name="a11y_pin_manual_left">Pin documentation to the left</string>
+    <string name="a11y_open_manual_fullscreen">Open documentation in full screen</string>
+    <string name="a11y_remove_watch">Remove watch</string>
+    <string name="a11y_toggle_children">Expand or collapse child nodes</string>
+    <string name="a11y_parent_directory">Go to parent folder</string>
+    <string name="a11y_project_settings">Project settings</string>
+    <string name="a11y_change_sort_order">Toggle ascending or descending order</string>
+    <string name="a11y_select_node_property">Select a property to locate the node</string>
+    <string name="script_dir_keep_files">Leave files in the original folder</string>
+    <string name="script_dir_copy_files">Copy contents to the new folder</string>
+    <string name="script_dir_move_files">Move contents to the new folder</string>
+    <string name="text_select_icon">Select icon</string>
+    <string name="text_execute_code">Execute code</string>
+    <string name="text_new_watching_variable">Watch a variable or expression</string>
+    <string name="text_build_apk">Build APK</string>
+    <string name="text_more">More</string>
+    <string name="text_close">Close</string>
+    <string name="text_sort">Sort by</string>
+    <string name="text_project">Project</string>
+    <string name="text_stop">Stop</string>
 </resources>

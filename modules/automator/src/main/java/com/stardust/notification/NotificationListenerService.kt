@@ -1,6 +1,8 @@
 package com.stardust.notification
 
 import android.app.Notification
+import android.app.NotificationManager
+import android.content.ComponentName
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -78,7 +80,6 @@ class NotificationListenerService : android.service.notification.NotificationLis
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
-        android.util.Log.i(TAG, "onNotificationPosted pkg=" + sbn.packageName + " id=" + sbn.id + " nodeSubscribed=" + nodeSubscribed)
         for (listener in mNotificationListeners) {
             listener.onNotification(com.stardust.notification.Notification.create(
                     sbn.notification, sbn.packageName))
@@ -95,7 +96,6 @@ class NotificationListenerService : android.service.notification.NotificationLis
                     .put("text", extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: "")
                     .put("ticker", sbn.notification.tickerText?.toString() ?: "")
                     .put("postTime", sbn.postTime)
-            android.util.Log.i(TAG, "forward notification to node: " + payload)
             sendBroadcast(Intent(ACTION_NODE_EVENT)
                     .setPackage(packageName)
                     .putExtra("json", payload.toString()))
@@ -127,6 +127,20 @@ class NotificationListenerService : android.service.notification.NotificationLis
     }
 
     companion object {
+        // The drawer and the listener live in different processes. A local instance
+        // only tells the script process about binding, never the user's permission.
+        @JvmStatic
+        fun hasAccess(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT >= 27) {
+                val manager = context.getSystemService(NotificationManager::class.java)
+                return manager?.isNotificationListenerAccessGranted(
+                    ComponentName(context, NotificationListenerService::class.java)
+                ) == true
+            }
+            return androidx.core.app.NotificationManagerCompat
+                .getEnabledListenerPackages(context).contains(context.packageName)
+        }
+
         private const val TAG = "NotificationListenerService"
         const val ACTION_NODE_SUBSCRIBE = "com.jdkshen.aijspro.NODE_NOTIFICATION_LISTENER_SUBSCRIBE"
         const val ACTION_NODE_UNSUBSCRIBE = "com.jdkshen.aijspro.NODE_NOTIFICATION_LISTENER_UNSUBSCRIBE"

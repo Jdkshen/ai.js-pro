@@ -49,9 +49,8 @@ object EncryptedScriptFileHeader {
             ((baseFlags.toInt() and 0xFF) or ((payloadType and 0xFF) shl PAYLOAD_TYPE_SHIFT)).toShort()
 
     fun getHeaderFlags(file: File): Short {
-        val fis = FileInputStream(file)
         val bytes = ByteArray(BLOCK_SIZE)
-        if (fis.read(bytes) < BLOCK_SIZE) {
+        if (FileInputStream(file).use { it.read(bytes) } < BLOCK_SIZE) {
             return FLAG_INVALID_FILE
         }
         if (!isValidFile(bytes)) {

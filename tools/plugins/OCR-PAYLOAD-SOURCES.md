@@ -4,7 +4,7 @@
 
 | 目标 | 来源 | 字节 | sha256(前16) | ABI |
 | --- | --- | --- | --- | --- |
-| jniLibs/arm64-v8a/libppocr.so | plugins/ocr-plugin/payload/lib/arm64-v8a/libppocr.so | 3959048 | f49908886443a140 | 0xb7 (AArch64) |
+| jniLibs/arm64-v8a/libppocr.so | plugins/ocr-plugin/payload/lib/arm64-v8a/libppocr.so | 3958184 | ba88c15b0b181971 | 0xb7 (AArch64) |
 | jniLibs/arm64-v8a/libc++_shared.so | modules/engine/libs/opencv-5.0.0-16kb-page-fix.aar!/jni/arm64-v8a/libc++_shared.so | 1292904 | 4397241b4bd20a8e | 0xb7 (AArch64) |
 | assets/ocr/models/PP_OCRv6_tiny_det.ncnn.param | plugins/ocr-plugin/payload/models/PP_OCRv6_tiny_det.ncnn.param | 19306 | 1e4d9fcbdddaf0ef | - |
 | assets/ocr/models/PP_OCRv6_tiny_det.ncnn.bin | plugins/ocr-plugin/payload/models/PP_OCRv6_tiny_det.ncnn.bin | 4929604 | 7ec068ccdcb60a99 | - |

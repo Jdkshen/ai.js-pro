@@ -101,13 +101,22 @@ public final class ComponentRegistry {
     /** 当前生效的组件描述；未安装抛 {@code COMPONENT_NOT_INSTALLED}（消息里带期望的 active 绝对路径）。 */
     public static ComponentDescriptor active(Context host, String id) {
         ComponentBundledInstaller.ensureDeclared(host, id);
-        return ComponentStore.requireActive(root(host), id);
+        File dir = root(host);
+        ComponentDescriptor active = ComponentStore.requireActive(dir, id);
+        ComponentTransaction.checkPublisher(dir, id, active.version());
+        return active;
     }
 
     /** 当前生效的组件描述；未安装返回 null（「优先文件形态、否则回落 APK」的判定入口）。 */
     public static ComponentDescriptor activeOrNull(Context host, String id) {
         ComponentBundledInstaller.ensureDeclared(host, id);
-        return ComponentStore.activeOrNull(root(host), id);
+        File dir = root(host);
+        ComponentDescriptor active = ComponentStore.activeOrNull(dir, id);
+        if (active != null) {
+            try { ComponentTransaction.checkPublisher(dir, id, active.version()); }
+            catch (ComponentException bad) { ComponentLog.w(TAG, bad.getMessage()); return null; }
+        }
+        return active;
     }
 
     /** 「新版本已下载，重启 App 生效」：磁盘最新版本 ≠ 本进程已加载版本时返回磁盘最新版本。 */
@@ -149,6 +158,24 @@ public final class ComponentRegistry {
         return ComponentInstaller.install(new ComponentInstaller.InstallRequest(root(host), zipFile)
                 .expectedId(expectedId).replaceExisting(replaceExisting).deviceAbi(deviceAbi())
                 .appVersionCode(hostAppVersionCode(host)));
+    }
+
+    /** Preview both complete snapshots before approving a rollback, including dependency-only updates. */
+    public static ComponentTransaction.RollbackPlan rollbackPlan(Context host, String id) {
+        return ComponentTransaction.rollbackPlan(root(host), id);
+    }
+
+    public static ComponentDescriptor rollback(Context host, ComponentTransaction.RollbackPlan plan) {
+        return ComponentTransaction.rollback(root(host), plan, deviceAbi(),
+                hostAppVersionCode(host), ComponentRelease.Trust.HOST);
+    }
+
+    /** Compatibility entry point for a change of root version only. */
+    public static ComponentDescriptor rollback(Context host, String id, String currentVersion, String targetVersion) {
+        File dir = root(host);
+        ComponentTransaction.rollback(dir, id, currentVersion, targetVersion, deviceAbi(),
+                hostAppVersionCode(host), ComponentRelease.Trust.HOST);
+        return ComponentStore.requireActive(dir, id);
     }
 
     /** 卸载 = 删 active 标记（立刻不可见）；目录由 {@link #gcOnStartup} 回收。 */

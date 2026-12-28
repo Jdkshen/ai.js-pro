@@ -81,6 +81,31 @@ public class VersionServiceTest {
                 "  \"apkUrl\": \"https://example.com/a.apk\""),
                 "http://192.168.1.5:8080/update.json", true, ARM64_DEVICE);
         assertEquals("https://example.com/a.apk", info.downloadUrl);
+        assertEquals(0L, info.downloadSize);
+    }
+
+    @Test
+    public void manifestApkSizeAndAssetSizeFollowTheSelectedUrl() throws Exception {
+        String source = "http://lan/update.json";
+        assertEquals(3145728L, VersionService.fromManifest(manifest(
+                "\"apkUrl\":\"app.apk\",\"apkSize\":3145728"), source, true, ARM64_DEVICE).downloadSize);
+        VersionInfo selected = VersionService.fromManifest(manifest(
+                "\"apkUrl\":\"other.apk\",\"apkSize\":3145728,\"assets\":["
+                        + "{\"url\":\"app.apk\",\"size\":123456789}]"), source, true, ARM64_DEVICE);
+        assertEquals("http://lan/app.apk", selected.downloadUrl);
+        assertEquals(123456789L, selected.downloadSize);
+        assertEquals(123456789L, selected.downloads.get(0).size);
+    }
+
+    @Test
+    public void githubApiCarriesApkSizeThroughReleaseSelection() {
+        GitHubRelease release = release("dev-1876", "new build", "2026-12-26");
+        GitHubRelease.Asset asset = new GitHubRelease.Asset();
+        asset.name = "AI-js-Pro-Flutter-dev-1876.apk";
+        asset.size = 111614289L;
+        asset.browserDownloadUrl = "https://example.com/app.apk";
+        release.assets = Collections.singletonList(asset);
+        assertEquals(asset.size, VersionService.fromGitHubRelease(release).downloadSize);
     }
 
     @Test
@@ -228,5 +253,11 @@ public class VersionServiceTest {
         release.body = body;
         release.publishedAt = publishedAt;
         return release;
+    }
+    @Test public void componentsReleaseDoesNotMaskRealDevVersion() {
+        VersionInfo info = VersionService.fromGitHubReleases(Arrays.asList(
+                release("components", "dev-1951", "2026-12-01"),
+                release("dev-1950", "new build", "2026-11-30")));
+        assertEquals(1950, info.versionCode);
     }
 }

@@ -24,7 +24,7 @@
                 android:id="@+id/toolbar_menu"
                 android:layout_width="wrap_content"
                 android:layout_height="match_parent"
-                android:layout_gravity="right"/>
+                android:layout_gravity="end"/>
 
         </com.google.android.material.appbar.MaterialToolbar>
 
@@ -62,10 +62,11 @@
                     android:layout_alignParentBottom="true"/>
 
                 <ImageView
+                    android:contentDescription="@string/a11y_functions_keyboard"
                     android:id="@+id/functions"
                     android:layout_width="40dp"
                     android:layout_height="35dp"
-                    android:layout_alignParentLeft="true"
+                    android:layout_alignParentStart="true"
                     android:layout_alignParentTop="true"
                     android:background="?selectableItemBackgroundBorderless"
                     android:padding="6dp"
@@ -77,9 +78,9 @@
                     android:layout_width="match_parent"
                     android:layout_height="35dp"
                     android:layout_above="@+id/symbol_bar"
-                    android:layout_alignParentRight="true"
+                    android:layout_alignParentEnd="true"
                     android:layout_alignParentTop="true"
-                    android:layout_toRightOf="@+id/functions"/>
+                    android:layout_toEndOf="@+id/functions"/>
 
             </RelativeLayout>
 

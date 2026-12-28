@@ -14,7 +14,7 @@
 
 - `terminal_*` 现在有结构化错误码：`JOB_NOT_FOUND`（registry 无记录）/`JOB_EVICTED`（结果被保留窗口淘汰，清单见 `terminal_list.evicted[]`）/`SERVICE_RESTARTED`（服务换过实例）；`terminal_list` 另给 `retention/tombstoneCount/ownershipEnforced:false`。
 - terminal 只保留最近一段：`terminal_exec` 拿 `jobId` → `terminal_read(offset=上次 nextOffset, maxChars≤65536, waitMillis≤10000)` 轮询到 `running=false` 且 `nextOffset==outputEnd`。
-- `workspace_open/write/request_apply` 只支持部分文本类型（`.mjs`/`.so` 会被拒）；二进制或 `.mjs` 用 `terminal_exec` + base64（分块 8KB echo 追加后 `base64 -d`）。
+- `workspace_edit_file` 可暂存 `.js`、`.mjs` 和 `.cjs` 源码的局部改动。写代码或插入示例读 `skill_read {"source":"builtin","name":"aijs-code-edit"}`。大文件先查 `file_transfer_guide`，让客户端直传并校验，不把二进制内容转成对话文本。
 - 设备端之间优先 `cp`，不要经 PC 中转；中文文件名交给设备端 shell，别在 JS 里逐字符拼（会乱码）。
 - 写文件先 `mkdirs` 建目录；app UID 可直接读写 `/storage/emulated/0`。
 
@@ -165,7 +165,7 @@ preloadMode 有三个取值：provider（默认）、dt_needed、clinit（**dev-
 | 4 | 同脚本两次结果不同 | 进程复用 + native 全局状态残留 | 每次 `nativeReset()` + 冷进程；一次只验一个变量 |
 | 5 | 读 `/proc/self/mem` 失败 | 应用域 SELinux 拒绝 | 改用行为差分（喂错误输入看返回值变化） |
 | 6 | terminal 输出丢尾巴 | 只保留最近一段缓冲 | 按 `offset=nextOffset` 轮询到结束 |
-| 7 | `workspace_write` 报「只能新建支持的文本文…」 | workspace 限文本类型 | 文本走 workspace，二进制/`.mjs` 走 base64 |
+| 7 | `workspace_open` 报「只能新建支持的文本文件」 | 工作区限制扩展名 | js、mjs、cjs 可在工作区暂存，二进制文件按 `file_transfer_guide` 指引传输 |
 | 8 | `apk_*` 返回 INVALID_ARGUMENT（缺 maxInstructions/maxBlocks/limit） | 需显式分页/预算参数 | 先看 schema；用 `apk_continue` 续页 |
 | 9 | dex locator 被拒 | 本地 DEX 定位符需要 JVM 描述符 | `dex_class:Lcom/example/Foo;` |
 | 10 | 中文文件名变乱码 | JS 里逐字符拼 UTF-8 | `new java.lang.String(bytes,'UTF-8')` 或设备端 `cp` 改名 |

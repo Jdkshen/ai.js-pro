@@ -1,5 +1,6 @@
 package com.jdkshen.aijspro.ui.explorer;
 
+import com.jdkshen.aijspro.R;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
@@ -210,12 +211,12 @@ public final class MarkdownPreviewActivity extends AppCompatActivity {
         error.setVisibility(View.GONE);
         if (previousFile == null) showLoading();
         if (!isMarkdownFile(file)) {
-            title.setText("Markdown");
+            title.setText(R.string.host_markdown_title);
             showMessage("Markdown 文件路径无效");
             return;
         }
         title.setText(file.getName());
-        if (android.os.Build.VERSION.SDK_INT >= 26) title.setTooltipText(file.getName());
+        title.setTooltipText(file.getName());
         pendingLoad = loader.submit(() -> {
             File source = null;
             String markdown = null;

@@ -98,7 +98,6 @@ object AndroidGuestVm {
             .put("runtimeLatestVersion", RUNTIME_VERSION)
             .put("runtimeUpdateAvailable", false)
             .put("preview", available && result.opt("preview") == true)
-            .put("controlTransport", "internal_provider")
             .put("legacyCount", LegacyGuestInventory.count(File(context.noBackupFilesDir, "andvm")))
             .put("phoneResolution", phone ?: JSONObject.NULL)
             .put("active", state in setOf("STARTING", "RUNNING", "PAUSED", "STOPPING"))
@@ -106,7 +105,7 @@ object AndroidGuestVm {
             .put("displayWidth", result.optInt("width"))
             .put("displayHeight", result.optInt("height"))
         LiteDownloads.decorate(result)
-        return fields(result)
+        return GuestCapabilities.status("internal", fields(result))
     }
 
     @JvmStatic

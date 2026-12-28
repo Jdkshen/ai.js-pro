@@ -8,6 +8,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import android.util.AttributeSet;
 import android.util.TypedValue;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ArrayAdapter;
@@ -55,12 +56,32 @@ public class JsSpinner extends androidx.appcompat.widget.AppCompatSpinner {
         dialogMode = mode == android.widget.Spinner.MODE_DIALOG;
     }
 
+    public boolean usesDialogMode() { return dialogMode; }
+
     @Override public boolean performClick() {
-        if (dialogMode) {
-            Boolean handled = HostedSpinnerDialog.performClick(this);
-            if (handled != null) return handled;
+        Boolean handled = HostedSpinnerDialog.performClick(this);
+        return handled != null ? handled : super.performClick();
+    }
+
+    @Override public boolean onTouchEvent(MotionEvent event) {
+        // AppCompat's forwarding listener can open an independent PopupWindow
+        // on a drag outside the spinner, without ever calling performClick().
+        // Cancel just that gesture. Normal click, long press and parent scroll
+        // handling still belong to the original widget and script listeners.
+        if (!dialogMode && event.getActionMasked() == MotionEvent.ACTION_MOVE
+                && (event.getPointerCount() > 1 || event.getX() < 0 || event.getX() >= getWidth()
+                || event.getY() < 0 || event.getY() >= getHeight())
+                && HostedSpinnerDialog.hasHost(this)) {
+            MotionEvent cancel = MotionEvent.obtain(event);
+            try {
+                cancel.setAction(MotionEvent.ACTION_CANCEL);
+                super.onTouchEvent(cancel);
+            } finally {
+                cancel.recycle();
+            }
+            return true;
         }
-        return super.performClick();
+        return super.onTouchEvent(event);
     }
 
 

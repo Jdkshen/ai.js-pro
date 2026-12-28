@@ -68,6 +68,7 @@ public class RemoteUiObjectParityTest {
     private boolean matches(JSONObject n, JSONObject q) throws Exception {
         for(Iterator<String> it=q.keys();it.hasNext();) {
             String key=it.next();
+            if(key.equals("_displaySnapshot")) continue;
             if(key.equals("textContains")) {if(!n.optString("text").contains(q.getString(key)))return false;}
             else if(key.equals("algorithm")) {if(!q.optString(key).equals("BFS")&&!q.optString(key).equals("DFS"))return false;}
             else if(!Objects.equals(n.opt(key)==null?null:n.opt(key).toString(),q.opt(key).toString()))return false;
@@ -75,6 +76,40 @@ public class RemoteUiObjectParityTest {
         return true;
     }
     @After public void cleanup() throws Exception {java.lang.reflect.Field f=RemoteAutomationBridge.class.getDeclaredField("sBackend");f.setAccessible(true);f.set(null,null);java.lang.reflect.Field isolated=RemoteAutomationBridge.class.getDeclaredField("sIsolationProcess");isolated.setAccessible(true);isolated.setBoolean(null,false);}
+    @Test public void displaySelectorPinsSnapshotsAndActionsToOneWindow() throws Exception {
+        setup();
+        for (int i = 0; i < tree.length(); i++) {
+            tree.getJSONObject(i).put("displayId", 37).put("windowId", 42);
+        }
+        RemoteUiObject panel = new RemoteUiSelector(37).id("panel").find().get(0);
+        assertEquals(37, lastFindQuery.getInt("displayId"));
+        assertTrue(panel.click());
+        assertEquals(37, queries.get(0).getInt("displayId"));
+        assertEquals(42, queries.get(0).getInt("windowId"));
+        assertEquals("root", panel.parent().id());
+        assertEquals(42, lastFindQuery.getInt("windowId"));
+        assertEquals(1, panel.findByText("Alpha").size());
+        assertEquals("root", new RemoteUiSelector(37).root().id());
+        assertTrue(lastFindQuery.getBoolean("_displaySnapshot"));
+        assertFalse(calls.contains("getLatestNodeDump"));
+        tree.getJSONObject(1).put("windowId", 43);
+        assertFalse(panel.click());
+        assertFalse(panel.exists());
+        assertFalse(calls.contains("click"));
+    }
+
+    @Test public void displaySelectorRejectsLegacyAndMixedReplies() throws Exception {
+        for (String raw : Arrays.asList("[{}]", "[{displayId:1,windowId:7}]",
+                "[{displayId:37,windowId:7},{displayId:37,windowId:9}]")) {
+            try {
+                RemoteUiSelector.checkedNodes(raw, 37, -1);
+                fail("unverified node source");
+            } catch (ScriptException expected) {
+                assertTrue(expected.getMessage().contains("虚拟屏"));
+            }
+        }
+    }
+
     @Test public void genericActionsForwardIdentityAndRealFailure() throws Exception {
         RemoteUiObject n=setup();
         for(String name:Arrays.asList("copy","cut","paste","select","collapse","expand","dismiss","show","scrollForward","scrollBackward","scrollUp","scrollDown","scrollLeft","scrollRight","contextClick","focus","clearFocus","accessibilityFocus","clearAccessibilityFocus")) {

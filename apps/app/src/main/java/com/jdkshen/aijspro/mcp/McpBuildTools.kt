@@ -61,7 +61,7 @@ internal object McpBuildTools {
             }
         } finally { process.terminate() }
 
-        val d8BuiltIn = Build.VERSION.SDK_INT >= 26
+        val d8BuiltIn = true
         val readiness = readiness(result, d8BuiltIn, true)
         lastReadiness = readiness.deepCopy()
         lastCommandResults = result.toMap()
@@ -324,8 +324,8 @@ internal object McpBuildTools {
     private fun componentRecovery(missing: List<String>): JsonObject {
         val apkComponent = ToolkitIo.json(
             "tool" to "apk_component_install",
-            "hint" to "先 apk_component_status 查可安装组件；apk_component_install 只支持清单内 APK 组件（jadx/apk-resources/apktool/frida-gadget），python3/aidl 通常不在其中，不要盲试",
-            "supportedComponents" to listOf("jadx", "apk-resources", "apktool", "frida-gadget"),
+            "hint" to "先用 apk_component_status 查询可安装的工具。python3 和 aidl 不是独立组件 ID，请查看本机依赖。",
+            "supportedComponents" to ToolkitComponentSources.ENTRIES.keys.toList(),
         )
         val localDeps = ToolkitIo.json(
             "hint" to "本机依赖树在终端 HOME（应用 files 目录，即 \${HOME}）；按 \${HOME}/<x>-deps.json 解包对应 deb，把 bin 加入 PATH 后重试。不要从 /sdcard 直接执行 ELF。",

@@ -1,5 +1,6 @@
 package com.stardust.autojs.execution;
 
+import com.jdkshen.runtime.contract.RunRequest;
 import com.stardust.autojs.engine.LoopBasedJavaScriptEngine;
 import com.stardust.autojs.engine.ScriptEngine;
 import com.stardust.autojs.engine.ScriptEngineManager;
@@ -24,6 +25,9 @@ public class LoopedBasedJavaScriptExecution extends RunnableScriptExecution {
         sleep(delay);
         final LoopBasedJavaScriptEngine javaScriptEngine = (LoopBasedJavaScriptEngine) engine;
         final long interval = getConfig().getInterval();
+        if (getConfig().getLaunchOrigin() == RunRequest.Origin.STANDALONE) {
+            javaScriptEngine.getRuntime().loopers.keepAliveForWindows();
+        }
         javaScriptEngine.getRuntime().loopers.setMainLooperQuitHandler(new Loopers.LooperQuitHandler() {
             long times = getConfig().getLoopTimes() == 0 ? Integer.MAX_VALUE : getConfig().getLoopTimes();
 

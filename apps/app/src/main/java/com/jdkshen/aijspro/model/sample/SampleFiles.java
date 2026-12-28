@@ -7,10 +7,8 @@ import android.util.Log;
 import com.jdkshen.aijspro.Pref;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 
 /**
  * 内置示例的「落盘 / 导入」工具。
@@ -74,7 +72,7 @@ public final class SampleFiles {
     /** 去掉 {@code .js} 的名字，用作导入目录名。 */
     public static String baseNameOf(String assetPath) {
         String name = nameOf(assetPath);
-        return name.toLowerCase().endsWith(".js") ? name.substring(0, name.length() - 3) : name;
+        return name.toLowerCase(java.util.Locale.ROOT).endsWith(".js") ? name.substring(0, name.length() - 3) : name;
     }
 
     /** 上一级目录的 asset 路径（{@code sample/a/b.js} → {@code sample/a}）。 */
@@ -86,6 +84,45 @@ public final class SampleFiles {
     /** 磁盘上的示例根目录：{@code files/sample}。 */
     public static File sampleRoot(Context context) {
         return new File(context.getFilesDir(), ASSET_ROOT);
+    }
+
+    /** 只还原安装包列出的文件。目录内的用户文件和历史下载副本不参与清理。 */
+    public static void restore(Context context, File selected) throws IOException {
+        AssetManager assets = context.getAssets();
+        // 与升级同步使用同一把锁，避免手动还原与备份、清理交错。
+        synchronized (BundledSampleSync.class) {
+            restore(sampleRoot(context), selected, assets::list, assets::open);
+        }
+    }
+
+    static void restore(File root, File selected, BundledSampleSync.AssetLister list,
+                        SampleRepository.AssetOpener open) throws IOException {
+        File base = root.getCanonicalFile();
+        File target = selected.getCanonicalFile();
+        if (!target.equals(base) && !target.getPath().startsWith(base.getPath() + File.separator)) {
+            throw new IOException("只能重置内置示例");
+        }
+        String relative = target.getPath().substring(base.getPath().length()).replace(File.separatorChar, '/');
+        restoreEntry(ASSET_ROOT + relative, target, list, open);
+    }
+
+    private static void restoreEntry(String path, File target, BundledSampleSync.AssetLister list,
+                                     SampleRepository.AssetOpener open) throws IOException {
+        String[] children = list.list(path);
+        if (children == null) throw new IOException("无法读取内置示例目录：" + path);
+        if (children.length == 0) {
+            try (InputStream input = open.open(path)) {
+                SampleFileWriter.write(target, input, true);
+            }
+            return;
+        }
+        for (String child : children) {
+            File file = new File(target, child);
+            if (!file.equals(file.getCanonicalFile())) {
+                throw new IOException("示例目录中存在链接，未重置：" + file);
+            }
+            restoreEntry(path + "/" + child, file, list, open);
+        }
     }
 
     /** 某个示例在磁盘上的目标文件：{@code files/sample/<相对路径>}。 */
@@ -199,17 +236,8 @@ public final class SampleFiles {
         if (!overwrite && target.isFile()) {
             return;
         }
-        File parent = target.getParentFile();
-        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
-            throw new IOException("无法创建目录 " + parent);
-        }
-        try (InputStream input = assets.open(assetPath);
-             OutputStream output = new FileOutputStream(target)) {
-            byte[] buffer = new byte[32 * 1024];
-            int count;
-            while ((count = input.read(buffer)) != -1) {
-                output.write(buffer, 0, count);
-            }
+        try (InputStream input = assets.open(assetPath)) {
+            SampleFileWriter.write(target, input, overwrite);
         }
     }
 

@@ -503,8 +503,8 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
   void accept(Map result) {
     state = Map<String, dynamic>.from(result);
     error = null;
-    if (!hostEdited && hostInput.text.isEmpty) {
-      hostInput.text = state?['lastHost']?.toString() ?? '';
+    if (!hostEdited && hostInput.text.isEmpty && lastHostAddress.isNotEmpty) {
+      hostInput.text = lastHostAddress;
     }
     final isConnected =
         stateKnown && clientState == ComputerClientState.connected;
@@ -561,10 +561,21 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
           value.containsKey('clientState');
       if (!recognized) throw StateError('电脑连接状态暂时不可用');
       if (!mounted) return false;
+      // A repeated connecting/disconnected snapshot can still resolve a
+      // timeout. Always run accept during a pending connection or recovery.
+      if (!awaitingConnection &&
+          error == null &&
+          !(operationError != null && connected) &&
+          _sameBridgeSnapshot(state, value)) {
+        return true;
+      }
       setState(() => accept(value));
       return true;
     } catch (failure) {
-      if (mounted) setState(() => error = failure.toString());
+      final detail = BridgeCall.readable(failure);
+      if (mounted && error != detail) {
+        setState(() => error = detail);
+      }
       return false;
     }
   }
@@ -599,7 +610,7 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
           accept(result);
         });
     } catch (failure) {
-      if (mounted) setState(() => operationError = failure.toString());
+      if (mounted) setState(() => operationError = BridgeCall.readable(failure));
       await refresh();
     } finally {
       if (mounted)
@@ -660,7 +671,7 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
     } catch (failure) {
       if (mounted)
         setState(() {
-          operationError = failure.toString();
+          operationError = BridgeCall.readable(failure);
           connectionHint = null;
         });
     } finally {
@@ -686,7 +697,7 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
           accept(result);
         });
     } catch (failure) {
-      if (mounted) setState(() => operationError = failure.toString());
+      if (mounted) setState(() => operationError = BridgeCall.readable(failure));
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -799,7 +810,7 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
     return '在电脑的 VS Code 中启用 AI.js Pro 扩展后，用下方地址连接本机。';
   }
 
-  /// “安装/连接教程 + 打开组件页”入口：只在还没连上电脑时出现。
+  /// 未连接或版本不匹配时，将教程入口放在插件状态下方。
   bool get showInstallEntry =>
       error == null &&
       state != null &&
@@ -945,12 +956,17 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
         : '电脑连手机 · 端口 $computerLegacyPort';
     return AlertDialog(
       key: const ValueKey('computer-plugin-sheet'),
-      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+      scrollable: true,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
       title: Row(children: [
-        Icon(Icons.desktop_windows_outlined,
-            color: Theme.of(context).colorScheme.primary),
-        const SizedBox(width: 10),
+        if (!widget.activeConnectOnly ||
+            MediaQuery.sizeOf(context).width >=
+                180 + MediaQuery.textScalerOf(context).scale(20) * 7) ...[
+          Icon(Icons.desktop_windows_outlined,
+              color: Theme.of(context).colorScheme.primary),
+          const SizedBox(width: 10),
+        ],
         Expanded(
             child: Text(widget.activeConnectOnly ? '主动连接电脑' : '电脑连接',
                 style: const TextStyle(fontSize: 20))),
@@ -961,13 +977,12 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
       ]),
       content: SizedBox(
           width: 440,
-          child: SingleChildScrollView(
-              child: Column(
+          child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
               if (widget.activeConnectOnly) ...[
-                Text('请输入用于调试的 VSCode 所在电脑的 IP 地址。手机和电脑需要连接同一局域网。',
+                Text('请输入运行 VS Code 的电脑 IP，手机和电脑需在同一局域网。',
                     style: muted),
                 const SizedBox(height: 16),
                 TextField(
@@ -982,7 +997,9 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
                     decoration: InputDecoration(
                         labelText: '电脑 IP 地址',
                         hintText: '例如 192.168.1.100',
-                        helperText: 'VS Code 扩展端口 $clientPortValue，可填写 IP:端口',
+                        helperText: '默认端口 $clientPortValue，可填写 IP:端口',
+                        helperMaxLines: 3,
+                        errorMaxLines: 3,
                         errorText: hostEdited ? hostError : null,
                         border: const OutlineInputBorder())),
                 const SizedBox(height: 16),
@@ -1027,11 +1044,11 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
                 Text(
                     listening
                         ? '在 AI.js Pro VS Code 扩展中输入以下手机地址：'
-                        : '手机 IP 地址（开启服务器模式后显示完整连接地址）：',
+                        : '手机 IP · 开启服务后显示完整地址',
                     style: muted),
                 const SizedBox(height: 6),
                 if (addresses.isEmpty)
-                  Text('没有任何连接信息，请先连接 WiFi 或开启手机热点。', style: muted),
+                  Text('未找到本机地址，请连接 Wi-Fi 或开启热点。', style: muted),
                 for (final address in addresses)
                   Row(children: [
                     Expanded(
@@ -1067,9 +1084,10 @@ class _ComputerPluginSheetState extends State<ComputerPluginSheet>
                             fontSize: 13,
                             color: Theme.of(context).colorScheme.error))),
             ],
-          ))),
+          )),
       actions: [
-        TextButton(onPressed: openTutorial, child: const Text('连接教程')),
+        if (!showInstallEntry)
+          TextButton(onPressed: openTutorial, child: const Text('连接教程')),
         if (widget.activeConnectOnly && state?['outboundEnabled'] == true)
           TextButton(
               onPressed: busy ? null : disconnectComputer,

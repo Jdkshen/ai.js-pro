@@ -32,6 +32,8 @@ import io.reactivex.android.schedulers.AndroidSchedulers;
 
 public class CommunityWebView extends EWebView implements OperationItemClickListener {
 
+    private final io.reactivex.disposables.CompositeDisposable mTransfers =
+            new io.reactivex.disposables.CompositeDisposable();
     private String mUrl;
     private BottomSheetDialog mBottomSheetDialog;
 
@@ -65,7 +67,7 @@ public class CommunityWebView extends EWebView implements OperationItemClickList
 
     void save() {
         dismissBottomSheetDialog();
-        new ScriptOperations(getContext(), CommunityWebView.this)
+        mTransfers.add(new ScriptOperations(getContext(), CommunityWebView.this)
                 .download(mUrl)
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(file ->
@@ -76,12 +78,12 @@ public class CommunityWebView extends EWebView implements OperationItemClickList
                         error -> {
                             error.printStackTrace();
                             Snackbar.make(CommunityWebView.this, R.string.text_download_failed, Snackbar.LENGTH_SHORT).show();
-                        });
+                        }));
     }
 
     void run() {
         dismissBottomSheetDialog();
-        new ScriptOperations(getContext(), CommunityWebView.this)
+        mTransfers.add(new ScriptOperations(getContext(), CommunityWebView.this)
                 .temporarilyDownload(mUrl)
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(file -> {
@@ -90,7 +92,7 @@ public class CommunityWebView extends EWebView implements OperationItemClickList
                 }, error -> {
                     error.printStackTrace();
                     Snackbar.make(CommunityWebView.this, R.string.text_download_failed, Toast.LENGTH_SHORT).show();
-                });
+                }));
     }
 
     @Override
@@ -100,6 +102,13 @@ public class CommunityWebView extends EWebView implements OperationItemClickList
         } else if (id == R.id.run) {
             run();
         }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        mTransfers.clear();
+        if (mBottomSheetDialog != null) dismissBottomSheetDialog();
+        super.onDetachedFromWindow();
     }
 
     private void dismissBottomSheetDialog() {

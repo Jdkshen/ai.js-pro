@@ -5,10 +5,13 @@ import android.app.Activity;
 import android.app.LocalActivityManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.Configuration;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.view.autofill.AutofillManager;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -28,6 +31,7 @@ public final class ViewHostActivityOwner extends Activity {
     private final LocalActivityManager children = new LocalActivityManager(this, true);
     private final AtomicBoolean closing = new AtomicBoolean();
     private final Failure failure;
+    private final Context autofillContext;
     private boolean started;
     private boolean resumed;
     private boolean destroyed;
@@ -39,6 +43,25 @@ public final class ViewHostActivityOwner extends Activity {
     private ViewHostActivityOwner(Context app, Failure failure) {
         attachBaseContext(app);
         this.failure = failure;
+        // A separate non-Activity context has no AutofillClient. Do not use the
+        // Application directly: it can delegate to a foreground Activity.
+        autofillContext = Build.VERSION.SDK_INT >= 26
+                ? app.createConfigurationContext(new Configuration()) : null;
+    }
+
+    /**
+     * The local Activity token is unknown to system_server. Starting an autofill
+     * session with it can block ACTION_UP for 5s on Xiaomi, even for a view
+     * marked unimportant. Keep a real manager for framework lifecycle calls,
+     * but one without a client, from first inflation through teardown. Never
+     * change the services of a regular Activity moved into an overlay later.
+     */
+    public static Context autofillContextFor(Activity child, String service) {
+        Activity parent = child.getParent();
+        if (!(parent instanceof ViewHostActivityOwner) || Build.VERSION.SDK_INT < 26
+                || service == null) return null;
+        Context context = ((ViewHostActivityOwner) parent).autofillContext;
+        return service.equals(context.getSystemServiceName(AutofillManager.class)) ? context : null;
     }
 
     /** Always enqueue. ScriptEngineService registers the execution before onCreate reads it. */

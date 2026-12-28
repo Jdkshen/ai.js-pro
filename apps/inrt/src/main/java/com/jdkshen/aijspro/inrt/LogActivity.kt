@@ -1,6 +1,11 @@
 package com.jdkshen.aijspro.inrt
 
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Typeface
+import android.util.SparseIntArray
+import android.widget.TextView
+import androidx.recyclerview.widget.RecyclerView
 import android.os.Bundle
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
@@ -64,8 +69,36 @@ class LogActivity : AppCompatActivity() {
         val toolbar = findViewById<Toolbar>(R.id.toolbar)
         setSupportActionBar(toolbar)
         val consoleView = findViewById<ConsoleView>(R.id.console)
+        styleLog(consoleView)
         consoleView.setConsole(AutoJs.instance.globalConsole as ConsoleImpl)
         consoleView.findViewById<View>(R.id.input_container).visibility = View.GONE
+    }
+
+    // Keep this styling local to the standalone log page. Script-created
+    // consoles retain their own fonts, spacing and level colors.
+    private fun styleLog(console: ConsoleView) {
+        val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val colors = SparseIntArray(6)
+        for (level in android.util.Log.VERBOSE..android.util.Log.ASSERT) {
+            colors.append(level, RuntimeLogPalette.ink(level, night))
+        }
+        console.setBackgroundColor(RuntimeLogPalette.surface(night))
+        console.setLevelColors(colors)
+        val rows = console.contentView as? RecyclerView ?: return
+        val gap = (resources.displayMetrics.density * 3 + 0.5f).toInt()
+        rows.addOnChildAttachStateChangeListener(object : RecyclerView.OnChildAttachStateChangeListener {
+            override fun onChildViewAttachedToWindow(view: View) {
+                val text = view as? TextView ?: return
+                text.typeface = Typeface.SANS_SERIF
+                text.fontFeatureSettings = "tnum"
+                text.textSize = 14f
+                text.setLineSpacing(0f, 1.16f)
+                text.setPadding(0, gap, 0, gap)
+            }
+
+            override fun onChildViewDetachedFromWindow(view: View) = Unit
+        })
     }
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean {

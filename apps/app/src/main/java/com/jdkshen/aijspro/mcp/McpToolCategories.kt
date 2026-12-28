@@ -11,7 +11,7 @@ internal data class McpToolCategory(
 internal object McpToolCategories {
     val all = listOf(
         McpToolCategory("status", "状态与诊断", "MCP/设备/日志/运行状态", 1),
-        McpToolCategory("script", "脚本与执行", "脚本读写、运行、任务与语法检查", 2),
+        McpToolCategory("script", "脚本与执行", "脚本读写、运行、临时测试与任务管理", 2),
         McpToolCategory("workspace", "工作区", "脚本工作区编辑、Diff 与落盘", 3),
         McpToolCategory("engine", "引擎与 API", "三引擎 API 枚举、探测与调用", 4),
         McpToolCategory("device", "设备与无障碍", "UI 读取/点击/输入、应用与安装入口", 5),
@@ -26,13 +26,14 @@ internal object McpToolCategories {
 
     private val toolToCategory: Map<String, String> = buildMap {
         McpToolkitCatalog.names.forEach { put(it, "toolkit") }
+        listOf("file_transfer_guide", "file_upload", "file_download", "file_resume").forEach { put(it, "toolkit") }
         ToolkitReverseTools.names.forEach { put(it,"reverse") }
         listOf(
             "get_status", "get_baseline", "read_apk_logs", "get_mcp_log", "tool_schema",
         ).forEach { put(it, "status") }
         listOf(
             "list_scripts", "read_script", "search_scripts", "continue_result",
-            "run_script", "check_syntax", "ui_studio", "list_executions", "get_execution", "wait_execution",
+            "run_test", "run_script", "check_syntax", "ui_studio", "list_executions", "get_execution", "wait_execution",
             "stop_script", "execution_archive", "execution_artifacts", "execution_artifact_read", "stop_all_scripts",
         ).forEach { put(it, "script") }
         listOf(
@@ -67,9 +68,10 @@ internal object McpToolCategories {
      */
     val coreToolNames: Set<String> = setOf(
         "get_status", "learn_aijspro_skill", "reverse_guide",
-        "list_scripts", "read_script", "search_scripts", "run_script", "check_syntax", "ui_studio", "stop_script",
+        "list_scripts", "read_script", "search_scripts", "run_test", "run_script", "check_syntax", "ui_studio", "stop_script",
         "file_list", "file_read_text", "file_write_bytes", "file_edit_text", "file_move", "file_stat",
-        "project_folder", "capture_screen", "android_vm",
+        "file_transfer_guide", "file_upload", "file_download", "file_resume",
+        "project_folder", "capture_screen", "vd_control", "android_vm",
         "terminal_exec", "terminal_read", "get_build_tools",
         "apk_workspace_open", "apk_session_create", "apk_search",
         "apk_decompile_class", "apk_decompile_method",

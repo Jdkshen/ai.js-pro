@@ -85,7 +85,7 @@ class SplashActivity : AppCompatActivity() {
         // "启动时自动申请权限" 由打包页配置；未配置时沿用旧行为（存储 + 手机状态）。
         val configured = launchConfig?.requestPermissions
         android.util.Log.d(TAG, "launchConfig=" + launchConfig + " request=" + configured)
-        if (configured.isNullOrEmpty()) {
+        if (configured == null) {
             checkPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE,
                     Manifest.permission.READ_PHONE_STATE)
         } else {

@@ -123,4 +123,40 @@ public class DownloadManagerTest {
             fixture.shutdownNow();
         }
     }
+    @Test public void updaterSwitchesAfterSingleFailedHttpRequest() throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))) {
+            server.setSoTimeout(5000);
+            ExecutorService fixture = Executors.newSingleThreadExecutor();
+            try {
+                Future<?> responses = fixture.submit(() -> {
+                    for (String route : new String[]{"down", "live"}) {
+                        try (Socket socket = server.accept()) {
+                            socket.setSoTimeout(5000);
+                            BufferedReader reader = new BufferedReader(new InputStreamReader(
+                                    socket.getInputStream(), StandardCharsets.US_ASCII));
+                            assertTrue(reader.readLine().startsWith("GET /" + route + " "));
+                            String line;
+                            while ((line = reader.readLine()) != null && !line.isEmpty()) { }
+                            String status = route.equals("down") ? "503 Offline" : "200 OK";
+                            socket.getOutputStream().write(("HTTP/1.1 " + status
+                                    + "\r\nContent-Length: 3\r\nConnection: close\r\n\r\napk")
+                                    .getBytes(StandardCharsets.US_ASCII));
+                        }
+                    }
+                    return null;
+                });
+                String base = "http://127.0.0.1:" + server.getLocalPort();
+                File target = new File(temporary.getRoot(), "main.apk");
+                DownloadManager manager = DownloadManager.forUpdates();
+                com.jdkshen.aijspro.network.GitHubUpdateProxy.downloadFromSources(
+                        java.util.Arrays.asList(base + "/down", base + "/live"),
+                        url -> manager.download(url, target.getPath()))
+                        .test().awaitDone(8, TimeUnit.SECONDS).assertComplete().assertNoErrors();
+                responses.get(5, TimeUnit.SECONDS);
+                assertArrayEquals("apk".getBytes(StandardCharsets.US_ASCII), Files.readAllBytes(target.toPath()));
+            } finally {
+                fixture.shutdownNow();
+            }
+        }
+    }
 }

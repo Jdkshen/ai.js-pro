@@ -29,9 +29,10 @@ object GuestDiagnostics {
     private val vmosWorker = worker("vmos")
 
     @JvmStatic
-    fun probe(context: Context, backend: String): Map<String, Any?> {
+    @JvmOverloads
+    fun probe(context: Context, backend: String, connectionId: String? = null): Map<String, Any?> {
         val start = System.nanoTime()
-        val connection = GuestTransfer.bind(context.applicationContext, backend)
+        val connection = GuestTransfer.bind(context.applicationContext, backend, connectionId)
         val connected = AtomicBoolean(false)
         val future = try {
             vmosWorker.submit<GuestAdb.ShellResult> {

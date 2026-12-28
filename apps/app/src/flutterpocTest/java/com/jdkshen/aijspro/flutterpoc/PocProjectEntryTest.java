@@ -1,5 +1,10 @@
 package com.jdkshen.aijspro.flutterpoc;
 
+import com.stardust.autojs.execution.ExecutionConfig;
+import com.stardust.autojs.script.JavaScriptFileSource;
+import com.stardust.autojs.script.JavaScriptSource;
+import com.stardust.autojs.script.SequenceScriptSource;
+import com.stardust.autojs.script.StringScriptSource;
 import org.json.JSONObject;
 import org.junit.Rule;
 import org.junit.Test;
@@ -62,6 +67,38 @@ public class PocProjectEntryTest {
         assertEquals(ordinary, PocProjectEntry.resolve(temp.getRoot(), new JSONObject()));
         File nested = file("src/start.js");
         assertEquals(nested, PocProjectEntry.resolve(temp.getRoot(), new JSONObject().put("main", "src/start.js")));
+    }
+
+    @Test public void timedAndIntentSourcesKeepProjectPreferenceAndExecutionArguments() throws Exception {
+        File main = file("src/entry.js");
+        File sibling = file("src/other.js");
+        writeProject(temp.getRoot(), new JSONObject().put("main", "./src/entry.js").put("engine", "node")
+                .put("scripts", new JSONObject().put("src/entry.js", new JSONObject().put("engine", "quickjs"))));
+        ExecutionConfig config = new ExecutionConfig();
+        config.setWorkingDirectory(main.getParent());
+        config.setLoopTimes(0);
+        config.setDelay(55L);
+        config.setArgument("intent", "marker");
+        JavaScriptFileSource loose = new JavaScriptFileSource(sibling);
+        PocProjectEntry.configure(sibling, loose, config);
+        assertEquals(main.getParent(), config.getWorkingDirectory());
+        assertEquals(JavaScriptSource.ENGINE_RHINO, loose.getEngineName());
+
+        for (JavaScriptSource source : new JavaScriptSource[] {new JavaScriptFileSource(main),
+                new SequenceScriptSource("prelude", new StringScriptSource("var x = 1;\n"),
+                        new JavaScriptFileSource(main))}) {
+            PocProjectEntry.configure(main, source, config);
+            assertEquals(JavaScriptSource.ENGINE_QUICKJS, source.getEngineName());
+            assertEquals(temp.getRoot().getCanonicalPath(), config.getWorkingDirectory());
+            assertEquals(0, config.getLoopTimes());
+            assertEquals(55L, config.getDelay());
+            assertEquals("marker", config.getArguments().get("intent"));
+        }
+
+        Files.write(main.toPath(), "\"rhino\";\n".getBytes(StandardCharsets.UTF_8));
+        JavaScriptFileSource explicit = new JavaScriptFileSource(main);
+        PocProjectEntry.configure(main, explicit, config);
+        assertEquals(JavaScriptSource.ENGINE_RHINO, explicit.getEngineName());
     }
 
     @Test public void doesNotGuessMainJsForMissingNodeSource() throws Exception {

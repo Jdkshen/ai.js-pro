@@ -58,6 +58,14 @@ class McpRequestWaitsTest {
         ))
     }
 
+    @Test fun testRunDefaultsToWaitingButCanSubmitAsynchronously() {
+        for (name in listOf("run_test", "runTest")) {
+            assertWaits(listOf(Call("default", name, """{"source":"1"}"""),
+                Call("explicit", name, """{"source":"1","wait":true}""")))
+            assertOrdinary(listOf(Call("async", name, """{"code":"1","wait":false}""")))
+        }
+    }
+
     /** 既有 always / 参数规则的 8 项判定逐项固化（含反例）。 */
     @Test fun existingWaitSlotClassificationsStayUnchanged() {
         assertWaits(listOf(

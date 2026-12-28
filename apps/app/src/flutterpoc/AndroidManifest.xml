@@ -4,6 +4,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
           xmlns:tools="http://schemas.android.com/tools">
     <application>
+        <provider android:name="com.jdkshen.aijspro.flutterpoc.FloatingControllerProvider"
+            android:authorities="${applicationId}.floating.controller"
+            android:exported="false" />
         <!-- One private control endpoint, never exposed across application UIDs. -->
         <provider android:name="com.jdkshen.aijspro.lite.LiteProvider"
             android:authorities="${applicationId}.lite.internal"
@@ -31,7 +34,7 @@
             android:launchMode="singleTop"
             android:theme="@style/Theme.AiJsPro.GlassFlutter"
             android:windowSoftInputMode="adjustResize"/>
-        <activity android:name=".ui.splash.SplashActivity">
+        <activity android:name=".ui.splash.SplashActivity" android:exported="true">
             <intent-filter android:priority="10">
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>

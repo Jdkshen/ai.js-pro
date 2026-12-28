@@ -157,13 +157,15 @@ def main():
     if not repository.get('permissions', {}).get('push'):
         raise RuntimeError('Authenticated GitHub account lacks repository push permission')
     tag = plan['tag']
+    # A component refresh must never replace the application at releases/latest.
+    make_latest = 'false' if tag == 'components' or plan.get('prerelease', True) else 'true'
     release = publisher.api('/releases/tags/' + urllib.parse.quote(tag, safe=''), missing=True)
     if release is None:
         release = publisher.api('/releases', {'tag_name': tag, 'target_commitish': repository['default_branch'],
                                 'name': plan['name'], 'body': plan['body'],
                                 'draft': not plan.get('prerelease', True),
                                 'prerelease': plan.get('prerelease', True),
-                                'make_latest': 'false' if plan.get('prerelease', True) else 'true'})
+                                'make_latest': make_latest})
     reports = []
     archives = [a for a in assets if not a.get('metadata')]
     metadata = [a for a in assets if a.get('metadata')]
@@ -175,7 +177,7 @@ def main():
         reports.append(publisher.upload(release, asset))
     release = publisher.api('/releases/' + str(release['id']), {'name': plan['name'], 'body': plan['body'],
                   'draft': False, 'prerelease': plan.get('prerelease', True),
-                  'make_latest': 'false' if plan.get('prerelease', True) else 'true'}, 'PATCH')
+                  'make_latest': make_latest}, 'PATCH')
     # Draft release/asset URLs can use an untagged temporary route. Read the
     # published URLs before returning a receipt that another client can use.
     published_assets = publisher.api('/releases/' + str(release['id']) + '/assets?per_page=100')

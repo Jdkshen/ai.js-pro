@@ -8,6 +8,7 @@ import android.content.res.Configuration;
 import android.graphics.Insets;
 import android.graphics.PixelFormat;
 import android.graphics.Point;
+import android.graphics.Rect;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -27,6 +28,7 @@ import com.jdkshen.aijspro.engine.NodeUiRenderService;
 import com.stardust.enhancedfloaty.FloatyService;
 import com.stardust.enhancedfloaty.FloatyWindow;
 
+import java.util.Collections;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class CircularMenuWindow extends FloatyWindow {
@@ -34,15 +36,19 @@ public class CircularMenuWindow extends FloatyWindow {
     private static final String KEY_POSITION_X = CircularMenuWindow.class.getName() + ".position.x";
     private static final String KEY_POSITION_Y = CircularMenuWindow.class.getName() + ".position.y";
     private static final String KEY_DOCK_RIGHT = CircularMenuWindow.class.getName() + ".dockRight";
+    private static final long RELEASE_SNAP_MS = 180L;
     private static final long HIDE_DELAY_MS = 2000L;
     private static final long HIDE_DURATION_MS = 300L;
     private static final float HIDDEN_ALPHA = 0.55f;
-    private static volatile CircularMenuWindow nodeOverlayMenuOwner;
+    private static volatile java.lang.ref.WeakReference<CircularMenuWindow> nodeOverlayMenuOwner =
+            new java.lang.ref.WeakReference<>(null);
 
     private final Context context;
     private final CircularMenuFloaty floaty;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final Runnable hideWhenIdle = this::animateHide;
+    private final Runnable hideWhenIdle = () -> {
+        if (canHide()) animateDock(true, HIDE_DURATION_MS);
+    };
     private final ComponentCallbacks displayChanges = new ComponentCallbacks() {
         @Override public void onConfigurationChanged(Configuration configuration) {
             main.post(CircularMenuWindow.this::repositionForDisplay);
@@ -110,13 +116,16 @@ public class CircularMenuWindow extends FloatyWindow {
             setNodeOverlayMenuExpanded(false);
             scheduleIdleHide();
         });
-        menu.setOnTouchListener((view, event) -> {
-            if (event.getActionMasked() == MotionEvent.ACTION_OUTSIDE) collapse();
-            return false;
-        });
+        menu.setOnOutsideTouch(this::collapse);
 
         manager.addView(menu, menuParams);
         manager.addView(ball, ballParams);
+        if (Build.VERSION.SDK_INT >= 29) {
+            // The exposed half of the ball can lie entirely inside Android's back
+            // gesture strip. Reserve just the handle, not the rest of the edge.
+            ball.setSystemGestureExclusionRects(Collections.singletonList(
+                    new Rect(0, 0, ballWidth, ballHeight)));
+        }
         context.getApplicationContext().registerComponentCallbacks(displayChanges);
         callbacksRegistered = true;
         scheduleIdleHide();
@@ -205,43 +214,52 @@ public class CircularMenuWindow extends FloatyWindow {
                 rawStartY = event.getRawY();
                 return true;
             case MotionEvent.ACTION_MOVE:
-                if (!pressed || multiTouch) return true;
-                float dx = event.getRawX() - rawStartX;
-                float dy = event.getRawY() - rawStartY;
-                if (!dragging && (Math.abs(dx) > touchSlop || Math.abs(dy) > touchSlop)) {
-                    dragging = true;
-                    view.setPressed(false);
-                    closeFanImmediately();
-                }
-                if (dragging) {
-                    int x = visibleBallX(touchStartX + Math.round(dx));
-                    updateBallPosition(x, clampBallY(touchStartY + Math.round(dy)));
-                }
+                updateDrag(view, event);
                 return true;
             case MotionEvent.ACTION_UP:
+                // A fast drag can end beyond the last MOVE, or even deliver only DOWN/UP.
+                updateDrag(view, event);
                 boolean tap = pressed && !dragging && !multiTouch
                         && event.getEventTime() - event.getDownTime() < ViewConfiguration.getLongPressTimeout();
-                finishTouch(view);
-                if (tap) view.performClick();
-                scheduleIdleHide();
+                finishTouch(view, tap);
                 return true;
             case MotionEvent.ACTION_POINTER_DOWN:
                 multiTouch = true;
                 view.setPressed(false);
                 return true;
             case MotionEvent.ACTION_CANCEL:
-                finishTouch(view);
-                scheduleIdleHide();
+                finishTouch(view, false);
                 return true;
             default:
                 return true;
         }
     }
 
-    private void finishTouch(View view) {
-        if (dragging) dockRight = ballParams.x + ballWidth / 2 >= screenWidth / 2;
+    private void updateDrag(View view, MotionEvent event) {
+        if (!pressed || multiTouch) return;
+        float dx = event.getRawX() - rawStartX;
+        float dy = event.getRawY() - rawStartY;
+        if (!dragging) {
+            if (Math.abs(dx) <= touchSlop && Math.abs(dy) <= touchSlop) return;
+            dragging = true;
+            view.setPressed(false);
+            closeFanImmediately();
+        }
+        updateBallPosition(visibleBallX(touchStartX + Math.round(dx)),
+                clampBallY(touchStartY + Math.round(dy)));
+    }
+
+    private void finishTouch(View view, boolean tap) {
+        if (!pressed) return;
         pressed = dragging = false;
         view.setPressed(false);
+        if (tap) {
+            view.performClick();
+        } else if (!menu.isShowingFan()) {
+            // A tool can require a fully visible ball, but must not delay edge docking.
+            dockRight = RadialMenuGeometry.nearestEdgeIsRight(screenWidth, ballWidth, ballParams.x);
+            animateDock(canHide(), RELEASE_SNAP_MS);
+        }
     }
 
     public void expand() {
@@ -268,15 +286,15 @@ public class CircularMenuWindow extends FloatyWindow {
 
     public boolean isExpanded() { return menu != null && menu.isExpanded(); }
 
-    public static boolean isNodeOverlayMenuExpanded() { return nodeOverlayMenuOwner != null; }
+    public static boolean isNodeOverlayMenuExpanded() { return nodeOverlayMenuOwner.get() != null; }
 
     private void setNodeOverlayMenuExpanded(boolean expanded) {
         if (expanded) {
-            boolean wasOpen = nodeOverlayMenuOwner != null;
-            nodeOverlayMenuOwner = this;
+            boolean wasOpen = nodeOverlayMenuOwner.get() != null;
+            nodeOverlayMenuOwner = new java.lang.ref.WeakReference<>(this);
             if (!wasOpen) setNodeOverlaysTouchable(false);
-        } else if (nodeOverlayMenuOwner == this) {
-            nodeOverlayMenuOwner = null;
+        } else if (nodeOverlayMenuOwner.get() == this) {
+            nodeOverlayMenuOwner.clear();
             setNodeOverlaysTouchable(true);
         }
     }
@@ -333,19 +351,25 @@ public class CircularMenuWindow extends FloatyWindow {
         ball.setAlpha(1f);
     }
 
-    private void animateHide() {
-        if (!canHide()) return;
+    private void animateDock(boolean hidden, long duration) {
         cancelBallAnimation();
         int start = ballParams.x;
-        int target = dockX(true);
+        int target = dockX(hidden);
         float startAlpha = ball.getAlpha();
+        float targetAlpha = hidden ? HIDDEN_ALPHA : 1f;
+        if (start == target && startAlpha == targetAlpha) return;
+        if (!ValueAnimator.areAnimatorsEnabled()) {
+            updateBallPosition(target, ballParams.y);
+            ball.setAlpha(targetAlpha);
+            return;
+        }
         ballAnimator = ValueAnimator.ofFloat(0f, 1f);
-        ballAnimator.setDuration(HIDE_DURATION_MS);
+        ballAnimator.setDuration(duration);
         ballAnimator.setInterpolator(new DecelerateInterpolator());
         ballAnimator.addUpdateListener(animation -> {
             float fraction = (float) animation.getAnimatedValue();
             updateBallPosition(Math.round(start + (target - start) * fraction), ballParams.y);
-            ball.setAlpha(startAlpha + (HIDDEN_ALPHA - startAlpha) * fraction);
+            ball.setAlpha(startAlpha + (targetAlpha - startAlpha) * fraction);
         });
         ballAnimator.start();
     }

@@ -19,6 +19,8 @@ import java.io.InputStream;
  */
 public class SelectImageActivity extends Activity {
 
+    public static final class Script extends SelectImageActivity { }
+
     private static final int REQUEST_PICK_IMAGE = 19621;
 
     private SelectImageRequests.Handler mHandler;
@@ -26,6 +28,10 @@ public class SelectImageActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (getLastNonConfigurationInstance() instanceof SelectImageRequests.Handler) {
+            mHandler = (SelectImageRequests.Handler) getLastNonConfigurationInstance();
+            return;
+        }
         int requestId = getIntent() == null
                 ? 0
                 : getIntent().getIntExtra(SelectImageRequests.EXTRA_REQUEST_ID, 0);
@@ -35,8 +41,19 @@ public class SelectImageActivity extends Activity {
             return;
         }
         Intent pick = new Intent(Intent.ACTION_GET_CONTENT).setType("image/*");
-        startActivityForResult(Intent.createChooser(pick, getString(R.string.text_select_image)),
-                REQUEST_PICK_IMAGE);
+        try {
+            startActivityForResult(Intent.createChooser(pick, getString(R.string.text_select_image)),
+                    REQUEST_PICK_IMAGE);
+        } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+            finish();
+        }
+    }
+
+    @Override
+    public Object onRetainNonConfigurationInstance() {
+        SelectImageRequests.Handler handler = mHandler;
+        mHandler = null;
+        return handler;
     }
 
     @Override
@@ -48,21 +65,29 @@ public class SelectImageActivity extends Activity {
             return;
         }
         mHandler = null;
-        ImageWrapper image = null;
         Uri uri = (requestCode == REQUEST_PICK_IMAGE && resultCode == RESULT_OK && data != null)
                 ? data.getData()
                 : null;
-        if (uri != null) {
+        if (uri == null) {
+            handler.onPicked(null, null);
+            finish();
+            return;
+        }
+        // Hold the transient URI permission until decoding has finished.
+        new Thread(() -> {
+            ImageWrapper image = null;
             try (InputStream input = getContentResolver().openInputStream(uri)) {
                 Bitmap bitmap = BitmapFactory.decodeStream(input);
-                if (bitmap != null) {
-                    image = ImageWrapper.ofBitmap(bitmap);
-                }
-            } catch (Throwable ignored) {
+                if (bitmap != null) image = ImageWrapper.ofBitmap(bitmap);
+            } catch (Exception | OutOfMemoryError ignored) {
+                // Returning null preserves the documented failure callback.
             }
-        }
-        handler.onPicked(image, uri);
-        finish();
+            try {
+                handler.onPicked(image, uri);
+            } finally {
+                runOnUiThread(this::finish);
+            }
+        }, "image-picker-decode").start();
     }
 
     @Override

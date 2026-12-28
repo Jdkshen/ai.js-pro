@@ -29,6 +29,12 @@
     g.images = g.$images = Object.freeze(Object.assign({}, originalImages, {
         shareScreenCapture: share, useSharedScreenCapture: use,
         captureScreen: function(options) {
+            if (options && typeof options === 'object') {
+                if (options.fresh != null && typeof options.fresh !== 'boolean') throw new TypeError('fresh 必须是布尔值');
+                if (options.timeout == null && options.timeoutMillis != null) {
+                    options = Object.assign({}, options, {timeout: options.timeoutMillis});
+                }
+            }
             // A child has no local permission request to set the native accessibility timeout.
             if (shared) {
                 if (options === undefined) options = {timeout: 2000};
@@ -47,6 +53,9 @@
     if (g.__aiModernModules && g.__aiModernModules.images) {
         g.__aiModernModules.images.shareScreenCapture = share;
         g.__aiModernModules.images.useSharedScreenCapture = use;
+        if (typeof originalImages.openFrameStream === 'function') {
+            g.__aiModernModules.images.openFrameStream = originalImages.openFrameStream;
+        }
     }
     g.touch = g.$touch = {
         create: function(options) {

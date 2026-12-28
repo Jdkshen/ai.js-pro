@@ -32,6 +32,7 @@ public final class NodeEngineBridgeProtocol {
     public static final String OP_MY = "my";
     public static final String OP_LIST = "list";
     public static final String OP_EXEC = "exec";
+    public static final String OP_FLOATING_CONTROLLER = "floatingController";
     public static final String OP_EXECUTION = "execution";
     public static final String OP_EMIT = "emit";
     public static final String OP_STOP = "stop";

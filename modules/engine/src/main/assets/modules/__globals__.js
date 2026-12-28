@@ -41,11 +41,15 @@ module.exports = function(runtime, global){
     }
 
     global.currentPackage = function(){
+        var target = runtime.getScriptDisplay();
+        if (target) return String(target.foreground(runtime.getUiHandler().getContext(), false));
         global.auto();
         return runtime.info.getLatestPackage();
     }
 
     global.currentActivity = function(){
+        var target = runtime.getScriptDisplay();
+        if (target) return String(target.foreground(runtime.getUiHandler().getContext(), true));
         global.auto();
         return runtime.info.getLatestActivity();
     }

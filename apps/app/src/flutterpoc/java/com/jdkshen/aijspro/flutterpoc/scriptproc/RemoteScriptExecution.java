@@ -26,7 +26,6 @@ final class RemoteScriptExecution implements ScriptExecution {
     private final ArrayDeque<Map<String,Object>> logs=new ArrayDeque<>();
     private int logChars; private long nextLog;
     private boolean callbackScheduled;
-    private volatile boolean stopRequested;
     private volatile int id=NO_ID;
 
     RemoteScriptExecution(String token,File request,ScriptSource original,ExecutionConfig originalConfig,ScriptExecutionListener listener) {
@@ -38,9 +37,10 @@ final class RemoteScriptExecution implements ScriptExecution {
         ((JavaScriptSource)source).setPreferredEngine(kind);
         config=ExecutionConfig.getDefault(); config.setWorkingDirectory(originalConfig.getWorkingDirectory());
         engine.setTag(ScriptEngine.TAG_SOURCE,source);
+        engine.setTag("host.taskToken", PocScriptHost.TOKEN_PREFIX + token);
     }
 
-    void markStopRequested() { stopRequested=true; engine.executionLifecycle().requestStop(); }
+    void markStopRequested() { engine.executionLifecycle().requestStop(); }
 
     void started(Bundle data) {
         if (ended.get()) return;
@@ -56,9 +56,11 @@ final class RemoteScriptExecution implements ScriptExecution {
         });
     }
 
-    void finished(Bundle data) { complete(data,null); }
+    void finished(Bundle data) {
+        complete(data, data != null && data.getBoolean("interrupted") ? new ScriptInterruptedException() : null);
+    }
     void failed(Bundle data,String message) {
-        Throwable error=stopRequested || "已停止".equals(message) || (data!=null && data.getBoolean("interrupted"))
+        Throwable error=(data==null && "脚本已停止".equals(message)) || (data!=null && data.getBoolean("interrupted"))
                 ? new ScriptInterruptedException() : new IllegalStateException(message==null ? "Script process exited" : message);
         if (data!=null) {
             engine.setTag("host.errorType",data.getString("errorType"));
@@ -74,8 +76,8 @@ final class RemoteScriptExecution implements ScriptExecution {
                 engine.destroy();
                 ScriptExecutionListener target=listener;
                 if (target!=null) {
-                    if (error==null && !stopRequested) target.onSuccess(this,data==null ? null : data.getString("result"));
-                    else target.onException(this,error==null ? new ScriptInterruptedException() : error);
+                    if (error==null) target.onSuccess(this,data==null ? null : data.getString("result"));
+                    else target.onException(this,error);
                 }
             } finally { listener=null; ScriptHostRequest.discard(request); }
         });

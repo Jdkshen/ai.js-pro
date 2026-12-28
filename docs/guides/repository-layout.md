@@ -1,6 +1,6 @@
 # AI.js Pro 仓库目录导览
 
-在仓库根目录保留现有模块路径。按开发任务查目录用下表，查当前版本和构建命令看 [AGENTS.md](../../AGENTS.md)，首次接手项目看 [HANDOFF_AI.md](../HANDOFF_AI.md)。本页依据 **2026-11-22** 的目录快照整理。
+按开发任务查目录用下表。首次接手项目看 [HANDOFF_AI.md](../HANDOFF_AI.md)，开发约定见 [AGENTS.md](../../AGENTS.md)，构建命令和版本码计算见[编译指南](编译指南.md)。本页后半部分保留 2026-11-22 的整理记录。
 
 ## 做一项改动，从哪里开始
 
@@ -8,21 +8,24 @@
 | --- | --- | --- |
 | 主程序页面、设备页、组件列表 | `flutter-ui/lib/` | 页面布局与交互在 Dart 侧。设备调用、组件安装或 Android 权限问题，再查 `apps/app/src/main/` 的宿主实现。 |
 | 原生悬浮面板、MCP、Android 服务 | `apps/app/` | 若问题只在某个脚本引擎中出现，再检查 `modules/engine/` 对应实现。 |
+| 脚本运行 ID、任务状态、进程内统计 | [modules/runtime-contract/](../../modules/runtime-contract/src/main/java/com/jdkshen/runtime/contract/) | RunRequest、RunState、RunMetrics 由主程序与独立 APK 共用，模块不依赖 Android。具体进程回执见 `apps/app/src/flutterpoc/`，MCP 仍用 executionId 查询和停止。 |
+| Flutter 与 Android 请求协议 | [Flutter 本地桥 API](Flutter本地桥API.md) | Flutter 调用见 `flutter-ui/lib/bridge.dart`，宿主协商和回执见 `FlutterBridgeProtocol.java`、`FlutterBridgeReply.java`。 |
 | QuickJS、Node.js 24、脚本 API 与原生图像算法 | `modules/engine/src/main/` | JS 模块看 `assets/modules/` 和 `assets/node24/`。JNI、图色、帧缓存、棋盘检测看 `cpp/`。Rhino 实现看 `modules/engine-rhino/`、`modules/rhino-language/`，无障碍操作看 `modules/automator/`，共享代码看 `modules/common/`。 |
 | 象棋组件、引擎与走棋示例 | `plugins/xiangqi-plugin/` | 走棋示例在 `samples/象棋自动走棋/`，插件构建会从这里取脚本。棋盘检测在运行时的 `cpp/`，Pikafish 源码在 `third-party/`。详见 [象棋插件源码导读](象棋插件源码导读.md)。 |
 | 打包出的独立 APK | `apps/inrt/`、`plugins/apkbuilder-plugin/` | 前者提供独立 APK 的运行时模板，后者提供打包组件。制作模板看 `tools/build-slim-template.ps1`，制作和分发组件 ZIP 看 `tools/components/`。 |
 | OCR 组件 | `plugins/ocr-plugin/` | 构建工程可以产出 APK。排查用户下载或升级时，检查分发的组件 ZIP、清单和宿主安装器。 |
-| 主程序候选构建与发布 | `tools/flutter-poc/`、`tools/` | Flutter embedding 与原生库基座位于 `flutter-payload-base/`。候选构建、新鲜度检查和发布脚本的用法见根目录 `AGENTS.md`。 |
+| 主程序候选构建与发布 | `tools/flutter-poc/`、`tools/` | Flutter embedding 与原生库基座位于 `flutter-payload-base/`。候选构建和发布流程见[编译指南](编译指南.md)。 |
+| App 内置示例 | [apps/app/src/main/assets/sample/](../../apps/app/src/main/assets/sample/) | 分为 Rhino、QuickJS 和 Node 三个目录。点文件行、运行和托管的操作见[脚本与大文件预览](分页预览与网页打包.md)。 |
 | 训练与示例 | `chess-aistudio/`、`samples/` | 前者放象棋训练脚本，后者放用户可运行的示例。排查训练问题时先看脚本使用的模型、数据和输出路径。 |
 
 ## 根目录里容易混淆的文件
 
 | 文件或目录 | 用途与整理方式 |
 | --- | --- |
-| `project-versions.json`、`version.json`、`plugin-release/plugins.json` | 工程版本以 `project-versions.json` 为入口。改动其他清单前查其读写脚本。本快照的组件版本为象棋 `1.3.1/VC16`、打包 `1.0.11/VC12`、OCR `1.0.2/VC3`。填写「已发布版本」时另核对对应渠道清单。 |
+| `project-versions.json`、`version.json`、`plugin-release/plugins.json` | 工程版本以 [project-versions.json](../../project-versions.json) 为入口，主程序默认版本码还受模板和模型最低宿主版本约束。填写「已发布版本」时另核对对应渠道清单。 |
 | `settings.gradle`、`build.gradle`、`gradlew`、`gradlew.bat` | 留在根目录，便于 Gradle 定位工程并保持现有调用方式。 |
 | `build-miuix-debug.ps1`、`release.ps1` | 保留现有入口。只做本地编译时，使用 `.\build-miuix-debug.ps1 -NoPublish`。 |
-| `Readme.md`、`AGENTS.md`、`LICENSE.md`、`requirements-build.txt` | 分别用于项目介绍、开发约定、许可证和构建依赖。仓库目录导航由 `AGENTS.md`「项目结构」一节与 [文档索引](../README.md) 各引一行。 |
+| `Readme.md`、`AGENTS.md`、`LICENSE.md`、`requirements-build.txt` | 分别用于项目介绍、开发约定、许可证和构建依赖。本页可从 `AGENTS.md` 和[文档索引](../README.md) 进入。 |
 | `local.properties` | 用于本机 Gradle 环境。保留构建所需的位置，可用 `git ls-files -- local.properties` 核实是否受 Git 跟踪。 |
 
 ## 三件事的处理状态（2026-11-22，均已收口）

@@ -1,5 +1,6 @@
 package com.jdkshen.aijspro.ui.editor;
 
+import com.jdkshen.aijspro.R;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.Dialog;
@@ -20,7 +21,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.Switch;
+import androidx.appcompat.widget.SwitchCompat;
 import android.widget.TextView;
 
 import com.jdkshen.aijspro.theme.AppThemePalette;
@@ -302,7 +303,8 @@ final class StudioInspector {
     }
 
     private void toggle(LinearLayout parent, String key, String caption) {
-        Switch toggle = new Switch(context);
+        SwitchCompat toggle = new SwitchCompat(new android.view.ContextThemeWrapper(context,
+                colors.isDark ? androidx.appcompat.R.style.Theme_AppCompat : androidx.appcompat.R.style.Theme_AppCompat_Light));
         toggle.setText(caption);
         toggle.setTextColor(colors.textPrimary);
         toggle.setTextSize(15);
@@ -357,7 +359,7 @@ final class StudioInspector {
         if (background) {
             parent.addView(chip("线性渐变", colors.surfaceSecondary, colors.textPrimary, v -> {
                 if (!LinearGradientSpec.matches(edit.getText().toString().trim()))
-                    edit.setText("linear-gradient(180deg,#7C5CFF,#22D3A6)");
+                    edit.setText(R.string.host_gradient_default);
                 edit.requestFocus();
                 edit.setSelection(edit.length());
             }), gap(4));
@@ -456,7 +458,7 @@ final class StudioInspector {
         panel.addView(result);
         EditText value = input(result, "点击后显示", original.equals("setText") ? oldValue : "已点击控件", true);
         Runnable showMode = () -> {
-            event.setText(names[mode[0]] + "  ﹀");
+            event.setText(context.getString(R.string.host_event_mode, names[mode[0]]));
             boolean needsTarget = mode[0] == 1 || mode[0] == 2;
             target.setVisibility(needsTarget ? View.VISIBLE : View.GONE);
             result.setVisibility(mode[0] == 2 ? View.VISIBLE : View.GONE);

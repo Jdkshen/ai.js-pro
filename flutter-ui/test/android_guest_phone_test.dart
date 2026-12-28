@@ -39,7 +39,7 @@ void main() {
           const style = {'night': 'no', 'clock': '24', 'font': '1.0'};
           return ok({
             'phone': style,
-            'guest': style,
+            'guest': {...style, 'font': null},
             'canRestore': op == 'sync',
           });
         }
@@ -74,6 +74,8 @@ void main() {
       } else {
         expect(find.text('网络与移动数据'), findsOneWidget);
         expect(find.text('移动数据'), findsOneWidget);
+        expect(find.textContaining('默认字号'), findsOneWidget);
+        expect(find.textContaining('null×'), findsNothing);
         await tap('同步手机显示');
         expect(ops, ['inspect', 'sync']);
         expect(find.text('恢复显示原值'), findsOneWidget);

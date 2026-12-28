@@ -1,6 +1,7 @@
 #include <jni.h>
 #include "sift_matcher.h"
 #include <android/log.h>
+#include <android/bitmap.h>
 #include <android/hardware_buffer.h>
 #include <dlfcn.h>
 
@@ -25,6 +26,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include "native_frame_store.h"
+#include "quickjs_rejections.h"
 #include "xiangqi_board_detector.h"
 
 extern "C" {
@@ -48,6 +50,7 @@ struct TimerEntry {
     int64_t intervalMs = 0;
     int64_t deadlineMs = 0;
     bool canceled = false;
+    bool dispatching = false;
 };
 
 struct EngineState {
@@ -56,11 +59,15 @@ struct EngineState {
     jlong handle = 0;
     JSRuntime *runtime = nullptr;
     JSContext *context = nullptr;
+    QuickJsRejections rejections;
     std::atomic<bool> interrupted{false};
+    // A late request alone must not turn an already thrown JS error into cancellation.
+    std::atomic<bool> interruptionObserved{false};
     std::atomic<bool> exitRequested{false};
     std::atomic<bool> closing{false};
     std::recursive_mutex jsMutex;
     std::atomic<int> mainHandoffs{0};
+    unsigned waitDepth = 0; // accessed only by the JS owner
     NativeFrameStore frames;
     std::mutex timersMutex;
     std::condition_variable timersCv;
@@ -72,6 +79,8 @@ struct EngineState {
 };
 
 std::string jsString(JSContext *context, JSValueConst value);
+std::string quickJsException(JSContext *context);
+void reportUnhandledRejections(EngineState *state);
 
 std::string scriptDirectory(const std::string &filename) {
     const size_t separator = filename.find_last_of("/\\");
@@ -195,13 +204,13 @@ void freeTimerCallback(JSContext *context, EngineState *state,
 
 // Dispatches all due timers on the current (JS) thread. Returns false when a
 // timer callback throws, filling *error with the exception text.
-bool dispatchDueTimers(JSContext *context, EngineState *state, std::string *error) {
+bool dispatchDueTimers(JSContext *context, EngineState *state, std::string *error, bool outerTurn) {
     std::vector<std::shared_ptr<TimerEntry>> due;
     {
         std::lock_guard<std::mutex> lock(state->timersMutex);
         const int64_t now = nowMillis();
         for (const auto &entry : state->timers) {
-            if (!entry.second->canceled && entry.second->deadlineMs <= now) {
+            if (!entry.second->canceled && !entry.second->dispatching && entry.second->deadlineMs <= now) {
                 due.push_back(entry.second);
             }
         }
@@ -210,10 +219,12 @@ bool dispatchDueTimers(JSContext *context, EngineState *state, std::string *erro
     for (const auto &timer : due) {
         {
             std::lock_guard<std::mutex> lock(state->timersMutex);
-            if (timer->canceled) {
+            // A nested await may have already dispatched another timer from this batch.
+            if (timer->canceled || timer->dispatching || timer->deadlineMs > nowMillis()) {
                 continue;
             }
             if (timer->repeat) {
+                timer->dispatching = true;
                 timer->deadlineMs = nowMillis() + timer->intervalMs;
             } else {
                 timer->canceled = true;
@@ -230,9 +241,7 @@ bool dispatchDueTimers(JSContext *context, EngineState *state, std::string *erro
         }
         JSValue result = JS_Call(context, callback, JS_UNDEFINED, 0, nullptr);
         if (JS_IsException(result)) {
-            JSValue exception = JS_GetException(context);
-            *error = jsString(context, exception);
-            JS_FreeValue(context, exception);
+            *error = quickJsException(context);
             JS_FreeValue(context, result);
             if (timer->repeat) {
                 std::lock_guard<std::mutex> lock(state->timersMutex);
@@ -250,9 +259,7 @@ bool dispatchDueTimers(JSContext *context, EngineState *state, std::string *erro
         }
         if (pendingResult < 0) {
             JSContext *errorContext = pendingContext == nullptr ? context : pendingContext;
-            JSValue exception = JS_GetException(errorContext);
-            *error = jsString(errorContext, exception);
-            JS_FreeValue(errorContext, exception);
+            *error = quickJsException(errorContext);
             if (timer->repeat) {
                 std::lock_guard<std::mutex> lock(state->timersMutex);
                 timer->canceled = true;
@@ -262,9 +269,13 @@ bool dispatchDueTimers(JSContext *context, EngineState *state, std::string *erro
             freeTimerCallback(context, state, timer);
             return false;
         }
+        if (outerTurn) reportUnhandledRejections(state);
         JS_FreeValue(context, callback);
         if (!timer->repeat) {
             freeTimerCallback(context, state, timer);
+        } else {
+            std::lock_guard<std::mutex> lock(state->timersMutex);
+            timer->dispatching = false;
         }
     }
     return true;
@@ -272,13 +283,13 @@ bool dispatchDueTimers(JSContext *context, EngineState *state, std::string *erro
 
 // A posted host callback is work in its own right. Do not wait until the next
 // JS timer (which could itself unregister the callback) to dispatch it.
-void waitForNextTimer(EngineState *state) {
+void waitForNextTimer(EngineState *state, int64_t deadline = 0) {
     std::unique_lock<std::mutex> lock(state->timersMutex);
     while (!state->hostTasksReady && !state->interrupted.load(std::memory_order_relaxed)) {
         const int64_t now = nowMillis();
-        int64_t next = std::numeric_limits<int64_t>::max();
+        int64_t next = deadline ? deadline - now : std::numeric_limits<int64_t>::max();
         for (const auto &entry : state->timers) {
-            if (!entry.second->canceled) {
+            if (!entry.second->canceled && !entry.second->dispatching) {
                 next = std::min(next, entry.second->deadlineMs - now);
             }
         }
@@ -375,6 +386,7 @@ JNIEnv *currentEnv(EngineState *state) {
 void releaseEngineState(EngineState *state) {
     state->frames.clear();
     if (state->context != nullptr) {
+        state->rejections.close(state->context);
         for (const auto &entry : state->timers) {
             JS_FreeValue(state->context, entry.second->callback);
             entry.second->callback = JS_UNDEFINED;
@@ -453,8 +465,8 @@ std::string exceptionValueText(JSContext *context, JSValueConst exception) {
     if (JS_IsError(exception)) {   // 2026-09 quickjs-ng：JS_IsError 不再要 context
         JSValue nameValue = JS_GetPropertyStr(context, exception, "name");
         JSValue messageValue = JS_GetPropertyStr(context, exception, "message");
-        const std::string name = jsString(context, nameValue);
-        const std::string text = jsString(context, messageValue);
+        const std::string name = JS_IsException(nameValue) ? "" : jsString(context, nameValue);
+        const std::string text = JS_IsException(messageValue) ? "" : jsString(context, messageValue);
         JS_FreeValue(context, nameValue);
         JS_FreeValue(context, messageValue);
         if (!name.empty() && !text.empty()) {
@@ -484,13 +496,12 @@ std::string exceptionValueText(JSContext *context, JSValueConst exception) {
     return jsString(context, exception);
 }
 
-std::string quickJsException(JSContext *context) {
-    JSValue exception = JS_GetException(context);
+std::string quickJsErrorText(JSContext *context, JSValueConst exception) {
     std::string message = exceptionValueText(context, exception);
     if (JS_IsObject(exception)) {
         // stack 只对对象有意义：对 null/undefined 取属性会再产生一个次生异常。
         JSValue stack = JS_GetPropertyStr(context, exception, "stack");
-        if (!JS_IsUndefined(stack) && !JS_IsNull(stack)) {
+        if (!JS_IsException(stack) && !JS_IsUndefined(stack) && !JS_IsNull(stack)) {
             const std::string stackText = jsString(context, stack);
             if (!stackText.empty() && stackText != message) {
                 message += "\n" + stackText;
@@ -498,8 +509,40 @@ std::string quickJsException(JSContext *context) {
         }
         JS_FreeValue(context, stack);
     }
-    JS_FreeValue(context, exception);
+    // A user-provided stack getter or toString must not poison the next job.
+    if (JS_HasException(context)) JS_FreeValue(context, JS_GetException(context));
     return message.empty() ? "QuickJS execution failed" : message;
+}
+
+std::string quickJsException(JSContext *context) {
+    JSValue exception = JS_GetException(context);
+    std::string message = quickJsErrorText(context, exception);
+    JS_FreeValue(context, exception);
+    return message;
+}
+
+void reportJsError(EngineState *state, const std::string &message) {
+    JNIEnv *env = currentEnv(state);
+    if (env == nullptr || env->ExceptionCheck()) return;
+    jclass hostClass = env->GetObjectClass(state->host);
+    jmethodID method = env->GetMethodID(hostClass, "reportJsTaskResult", "(Ljava/lang/String;)V");
+    env->DeleteLocalRef(hostClass);
+    if (method != nullptr) {
+        jstring text = toJavaString(env, message);
+        if (text != nullptr) env->CallVoidMethod(state->host, method, text);
+        env->DeleteLocalRef(text);
+    }
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        __android_log_print(ANDROID_LOG_ERROR, "QuickJsEngine", "%s", message.c_str());
+    }
+}
+
+void reportUnhandledRejections(EngineState *state) {
+    if (state->exitRequested.load() || state->interrupted.load() || state->closing.load()) return;
+    state->rejections.checkpoint(state->context, [state](JSValueConst reason) {
+        reportJsError(state, "Unhandled promise rejection: " + quickJsErrorText(state->context, reason));
+    });
 }
 
 void throwQuickJs(JNIEnv *env, const std::string &message) {
@@ -512,7 +555,9 @@ void throwQuickJs(JNIEnv *env, const std::string &message) {
 
 int interruptHandler(JSRuntime *, void *opaque) {
     auto *state = static_cast<EngineState *>(opaque);
-    return state->interrupted.load(std::memory_order_relaxed) ? 1 : 0;
+    if (!state->interrupted.load(std::memory_order_relaxed)) return 0;
+    state->interruptionObserved.store(true, std::memory_order_relaxed);
+    return 1;
 }
 
 // 前向声明：native 参数读取工具在文件后面定义（nativeSleep 之后）。
@@ -545,7 +590,7 @@ JSValue nativeLog(JSContext *context, JSValueConst, int argc, JSValueConst *argv
  * `__aiRunJsTask(taskJson)` 执行，避免多线程同时进 QuickJS 上下文。
  * 在定时器循环与 sleep 的切片里调用，所以脚本跑在事件循环或 sleep 时都能收到回调。
  */
-void pumpJavaJsTasks(const std::shared_ptr<EngineState> &state, JSContext *context) {
+void pumpJavaJsTasks(const std::shared_ptr<EngineState> &state, JSContext *context, bool outerTurn) {
     if (state == nullptr || state->host == nullptr || context == nullptr) {
         return;
     }
@@ -556,7 +601,6 @@ void pumpJavaJsTasks(const std::shared_ptr<EngineState> &state, JSContext *conte
     jclass hostClass = env->GetObjectClass(state->host);
     jmethodID countMethod = env->GetMethodID(hostClass, "pendingJsTaskCount", "()I");
     jmethodID takeMethod = env->GetMethodID(hostClass, "takePendingJsTask", "()Ljava/lang/String;");
-    jmethodID reportMethod = env->GetMethodID(hostClass, "reportJsTaskResult", "(Ljava/lang/String;)V");
     env->DeleteLocalRef(hostClass);
     if (countMethod == nullptr || takeMethod == nullptr) {
         env->ExceptionClear();
@@ -604,18 +648,21 @@ void pumpJavaJsTasks(const std::shared_ptr<EngineState> &state, JSContext *conte
         // runJsCallback encodes thrown errors as JSON. An exit request must
         // still end this batch, rather than being logged and running more JS.
         if (state->exitRequested.load(std::memory_order_relaxed)) break;
-        if (!report.empty() && reportMethod != nullptr) {
-            jstring javaReport = toJavaString(env, report);
-            env->CallVoidMethod(state->host, reportMethod, javaReport);
-            env->DeleteLocalRef(javaReport);
-        }
+        if (!report.empty()) reportJsError(state.get(), report);
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
             break;
         }
         JSContext *pendingContext = nullptr;
-        while (JS_ExecutePendingJob(state->runtime, &pendingContext) > 0) {
+        int pendingResult;
+        while ((pendingResult = JS_ExecutePendingJob(state->runtime, &pendingContext)) > 0) {
         }
+        if (pendingResult < 0) {
+            const auto error = quickJsException(pendingContext == nullptr ? context : pendingContext);
+            if (state->exitRequested.load() || state->interrupted.load()) break;
+            reportJsError(state.get(), error);
+        }
+        if (outerTurn) reportUnhandledRejections(state.get());
     }
     // Keep timer fairness under load, but never sleep on a partially drained queue.
     if (processed == 64) {
@@ -1461,6 +1508,60 @@ JSValue nativeToast(JSContext *context, JSValueConst, int argc, JSValueConst *ar
     return env->ExceptionCheck() ? throwJavaException(context, env) : JS_UNDEFINED;
 }
 
+// Legacy synchronous wait. Only this engine's owner may re-enter its job queue.
+// Never pump an Android Looper or sleep on the main thread.
+JSValue nativeAwaitPromise(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1 || !JS_IsPromise(argv[0]))
+        return JS_ThrowTypeError(ctx, "continuation.await requires a Promise");
+    auto *state = static_cast<EngineState *>(JS_GetContextOpaque(ctx));
+    int64_t timeout = 30000;
+    if (argc > 1 && !JS_IsUndefined(argv[1]) && JS_ToInt64(ctx, &timeout, argv[1]) < 0)
+        return JS_EXCEPTION;
+    if (timeout <= 0 || timeout > 2147483647)
+        return JS_ThrowRangeError(ctx, "timeout must be 1..2147483647 ms");
+    if (JS_PromiseState(ctx, argv[0]) == JS_PROMISE_PENDING) {
+        JSValue main = nativeIsMainThread(ctx, JS_UNDEFINED, 0, nullptr);
+        if (JS_IsException(main)) return JS_EXCEPTION;
+        if (JS_ToBool(ctx, main)) return JS_ThrowTypeError(ctx, "cannot wait on Android main thread");
+    }
+    if (state->waitDepth >= 8) return JS_ThrowRangeError(ctx, "too many nested waits");
+    struct Depth {
+        unsigned &value;
+        explicit Depth(unsigned &depth) : value(depth) { ++value; }
+        ~Depth() { --value; }
+    } depth(state->waitDepth);
+    JS_PromiseMarkAsHandled(ctx, argv[0]);
+    const auto engine = findEngine(state->handle);
+    const int64_t deadline = nowMillis() + timeout;
+    for (;;) {
+        if (state->exitRequested.load()) return JS_ThrowInternalError(ctx, "__AIJS_EXIT__");
+        if (state->interrupted.load()) {
+            state->interruptionObserved.store(true);
+            return JS_ThrowInternalError(ctx, "Script execution interrupted");
+        }
+        switch (JS_PromiseState(ctx, argv[0])) {
+            case JS_PROMISE_REJECTED: return JS_Throw(ctx, JS_PromiseResult(ctx, argv[0]));
+            case JS_PROMISE_FULFILLED: return JS_PromiseResult(ctx, argv[0]);
+            default: break;
+        }
+        if (nowMillis() >= deadline) return JS_ThrowInternalError(ctx, "continuation.await timed out");
+        if (JS_IsJobPending(state->runtime)) {
+            JSContext *pending = nullptr;
+            if (JS_ExecutePendingJob(state->runtime, &pending) < 0)
+                return pending && pending != ctx ? JS_Throw(ctx, JS_GetException(pending)) : JS_EXCEPTION;
+            continue;
+        }
+        std::string error;
+        if (!dispatchDueTimers(ctx, state, &error, false))
+            return JS_ThrowInternalError(ctx, "%s", error.c_str());
+        if (JS_PromiseState(ctx, argv[0]) != JS_PROMISE_PENDING) continue;
+        pumpJavaJsTasks(engine, ctx, false);
+        if (!state->exitRequested.load() && !JS_IsJobPending(state->runtime) &&
+            JS_PromiseState(ctx, argv[0]) == JS_PROMISE_PENDING)
+            waitForNextTimer(state, deadline);
+    }
+}
+
 JSValue nativeSleep(JSContext *context, JSValueConst, int argc, JSValueConst *argv) {
     auto *state = static_cast<EngineState *>(JS_GetContextOpaque(context));
     int64_t millis = 0;
@@ -1473,12 +1574,13 @@ JSValue nativeSleep(JSContext *context, JSValueConst, int argc, JSValueConst *ar
         // sensors polling loop) keep firing during synchronous sleep() calls.
         const int64_t slice = std::min<int64_t>(millis, 25);
         std::string timerError;
-        if (!dispatchDueTimers(context, state, &timerError)) {
+        // sleep() re-enters JS while the enclosing turn may still attach a catch.
+        if (!dispatchDueTimers(context, state, &timerError, false)) {
             const std::string message = timerError.empty() ? "Timer callback failed" : timerError;
             return JS_ThrowInternalError(context, "%s", message.c_str());
         }
         // 跨线程回调（如 WebView 注入完成）也在 sleep 期间落地。
-        pumpJavaJsTasks(findEngine(state->handle), context);
+        pumpJavaJsTasks(findEngine(state->handle), context, false);
         if (state->exitRequested.load(std::memory_order_relaxed)) {
             // Unwind the JS that called sleep(), too. evaluate() owns consuming
             // this signal as normal completion after the entire stack unwinds.
@@ -1488,6 +1590,7 @@ JSValue nativeSleep(JSContext *context, JSValueConst, int argc, JSValueConst *ar
         millis -= slice;
     }
     if (state->interrupted.load(std::memory_order_relaxed)) {
+        state->interruptionObserved.store(true, std::memory_order_relaxed);
         return JS_ThrowInternalError(context, "Script execution interrupted");
     }
     return JS_UNDEFINED;
@@ -1740,7 +1843,7 @@ JSValue callHostBoolStringFloatBool(JSContext *context, const char *methodName,
     JNIEnv *env = currentEnv(state);
     jclass hostClass = env->GetObjectClass(state->host);
     jmethodID method = env->GetMethodID(hostClass, methodName,
-            "(Ljava/lang/String;FFZ)Z");
+            "(Ljava/lang/String;FZ)Z");
     if (method == nullptr) {
         env->DeleteLocalRef(hostClass);
         return throwJavaException(context, env);
@@ -3428,6 +3531,11 @@ JSValue nativeCaptureFrame(JSContext *context, JSValueConst, int argc, JSValueCo
         return throwJavaException(context, env);
     }
     return frameInfo(context, state, handle);
+}
+
+JSValue nativeFrameStream(JSContext *context, JSValueConst, int argc, JSValueConst *argv) {
+    const std::string json = requireStringArg(context, argc, argv, 0);
+    return callStringHost(context, "frameStreamNative", json.c_str());
 }
 
 JSValue nativeWindowCaptureAvailable(JSContext *context, JSValueConst, int, JSValueConst *) {
@@ -5908,6 +6016,37 @@ const char kBootstrapScript[] = R"JS(
             return wrapFrame(__aiNativeCaptureFrame(
                 Math.round(targetShortEdge), fresh, Math.round(timeout)));
         },
+        openFrameStream: function (options) {
+            const displayId = options && options.displayId !== undefined ? options.displayId : 0;
+            if (!Number.isInteger(displayId) || displayId < 0 || displayId > 2147483647)
+                throw new RangeError('Invalid virtual displayId');
+            const id = JSON.parse(__aiNativeFrameStream(JSON.stringify({ op: 'open', displayId }))).id;
+            let closed = false;
+            function call(op, opts) {
+                if (closed) throw new Error('VD_FRAME_STREAM_CLOSED');
+                return JSON.parse(__aiNativeFrameStream(JSON.stringify({ op, id, options: opts })));
+            }
+            return Object.freeze({
+                read: function (opts) {
+                    if (opts != null && (typeof opts !== 'object' || Array.isArray(opts)))
+                        throw new TypeError('Expected frame read options');
+                    const result = call('read', opts || {});
+                    if (result.status === 'frame') {
+                        const info = result.image;
+                        try { result.image = wrapFrame(info); }
+                        catch (e) { __aiNativeReleaseFrame(info.id); throw e; }
+                    }
+                    return result;
+                },
+                stats: function () { return call('stats'); },
+                close: function () {
+                    if (closed) return false;
+                    call('close');
+                    closed = true;
+                    return true;
+                }
+            });
+        },
         isWindowCaptureAvailable: function () { return __aiNativeWindowCaptureAvailable(); },
         listCaptureWindows: function () { return __aiNativeListCaptureWindows(); },
         captureWindow: function (options) {
@@ -6344,10 +6483,17 @@ const char kBootstrapScript[] = R"JS(
     };
     images.adaptiveThreshold = function (frame, maxValue, adaptiveMethod, thresholdType, blockSize, c) {
         return openCvOp(frame, function (source, target, opencv) {
-            opencv.Imgproc.adaptiveThreshold(source, target, maxValue,
-                opencv.Imgproc['ADAPTIVE_THRESH_' + (adaptiveMethod || 'MEAN_C')],
-                opencv.Imgproc['THRESH_' + (thresholdType || 'BINARY')],
-                blockSize, c);
+            // Even a grayscale frame is exposed as CV_8UC4 by images.toMat().
+            var gray = new opencv.Mat();
+            try {
+                opencv.Imgproc.cvtColor(source, gray, opencv.Imgproc.COLOR_RGBA2GRAY);
+                opencv.Imgproc.adaptiveThreshold(gray, target, maxValue,
+                    opencv.Imgproc['ADAPTIVE_THRESH_' + (adaptiveMethod || 'MEAN_C')],
+                    opencv.Imgproc['THRESH_' + (thresholdType || 'BINARY')],
+                    blockSize, c);
+            } finally {
+                gray.release();
+            }
         });
     };
     images.gaussianBlur = function (frame, size, sigmaX, sigmaY, type) {
@@ -6990,13 +7136,7 @@ const char kBootstrapScript[] = R"JS(
                     bag.watching = false;
                     var active = false;
                     __aiFileWatcherBags.forEach(function (entry) { if (entry.watching) active = true; });
-                    if (!active) {
-                        systemEventConsumers.delete('files');
-                        if (systemEventConsumers.size === 0 && systemEventTimer !== null) {
-                            clearInterval(systemEventTimer);
-                            systemEventTimer = null;
-                        }
-                    }
+                    if (!active) releaseSystemEventTimer('files');
                 }
                 return watcher;
             },
@@ -7494,20 +7634,26 @@ const char kBootstrapScript[] = R"JS(
         }
         return result;
     }
-    function stopSystemEvent(kind) {
-        __aiNativeEventsStopObserving(kind);
+    function releaseSystemEventTimer(kind) {
         systemEventConsumers.delete(kind);
         if (systemEventConsumers.size === 0 && systemEventTimer !== null) {
             clearInterval(systemEventTimer);
             systemEventTimer = null;
         }
     }
+    function stopSystemEvent(kind) {
+        __aiNativeEventsStopObserving(kind);
+        releaseSystemEventTimer(kind);
+    }
     // 与 Rhino/Pro 一致：订阅 clip_changed 才开始监听剪贴板，取消订阅即停止。
     function maybeObserveClipOnSubscribe(name) {
         if (String(name) === 'clip_changed') observeSystemEvent('clip');
     }
-    function maybeStopClipOnUnsubscribe(name) {
-        if (String(name) !== 'clip_changed') return;
+    function maybeStopOnUnsubscribe(name) {
+        if ((name === undefined || String(name) === 'gesture') && events.listenerCount('gesture') === 0) {
+            stopSystemEvent('gesture');
+        }
+        if (name !== undefined && String(name) !== 'clip_changed') return;
         if (events.listenerCount('clip_changed') === 0) stopSystemEvent('clip');
     }
     function listenersFor(name, create) {
@@ -7549,13 +7695,13 @@ const char kBootstrapScript[] = R"JS(
                 if (listeners[i] === listener || listeners[i].listener === listener) listeners.splice(i, 1);
             }
             if (listeners.length === 0) eventListeners.delete(String(name));
-            maybeStopClipOnUnsubscribe(name);
+            maybeStopOnUnsubscribe(name);
             return events;
         },
         removeAllListeners: function (name) {
             if (name === undefined) eventListeners.clear();
             else eventListeners.delete(String(name));
-            maybeStopClipOnUnsubscribe('clip_changed');
+            maybeStopOnUnsubscribe(name);
             return events;
         },
         listenerCount: function (name) {
@@ -7745,7 +7891,12 @@ const char kBootstrapScript[] = R"JS(
         getVolume: function () { return Number(__aiNativeMediaGetVolume()); },
         getMaxVolume: function () { return Number(__aiNativeMediaGetMaxVolume()); },
         setVolume: function (volume) {
-            return Number(__aiNativeMediaSetVolume(Math.max(0, Math.floor(Number(volume) || 0))));
+            var value = Number(volume);
+            if ((typeof volume !== 'number' && typeof volume !== 'string') ||
+                    !String(volume).trim() || !Number.isFinite(value)) {
+                throw new TypeError('media.setVolume 需要有效音量');
+            }
+            return Number(__aiNativeMediaSetVolume(Math.max(0, Math.floor(value))));
         },
         playMusic: function (path, volume, looping) {
             return !!__aiNativeMediaPlayMusic(String(path),
@@ -7758,15 +7909,27 @@ const char kBootstrapScript[] = R"JS(
         musicSeekTo: function (positionMs) { __aiNativeMediaMusicSeekTo(Math.max(0, Number(positionMs) || 0)); },
         getMusicDuration: function () { return Number(__aiNativeMediaGetMusicDuration()); },
         getMusicCurrentPosition: function () { return Number(__aiNativeMediaGetMusicCurrentPosition()); },
-        scanFile: function (path) { __aiNativeMediaScanFile(String(path)); }
+        scanFile: function (path) {
+            if (path == null || !String(path).trim()) throw new TypeError('media.scanFile 需要文件路径');
+            __aiNativeMediaScanFile(String(path));
+        }
     };
     global.media = Object.freeze(media);
 
     // ---- sensors module (poll-based event emitter) ----
+    // Android listeners and JS intervals have separate lifetimes. An orphaned
+    // interval keeps this engine alive even when native reads return no data.
+    var activeSensorPolls = new Set();
     function makeSensor(handle, delayMicros) {
         var listeners = { change: [], accuracy: [], accuracy_change: [] };
         var pollMs = delayMicros === 0 ? 10 : Math.max(10, Math.round(delayMicros / 1000));
         var pollTimerId = null;
+        function stopPolling() {
+            if (pollTimerId === null) return;
+            clearInterval(pollTimerId);
+            pollTimerId = null;
+            activeSensorPolls.delete(stopPolling);
+        }
         var sensor = {
             handle: handle,
             read: function () {
@@ -7796,10 +7959,8 @@ const char kBootstrapScript[] = R"JS(
                 return sensor;
             },
             unregister: function () {
-                if (pollTimerId !== null) {
-                    clearInterval(pollTimerId);
-                    pollTimerId = null;
-                }
+                if (pollTimerId === null) return false;
+                stopPolling();
                 return __aiNativeSensorsUnregister(handle);
             }
         };
@@ -7807,13 +7968,14 @@ const char kBootstrapScript[] = R"JS(
             var data = sensor.read();
             if (!data) return;
             (listeners.change || []).slice().forEach(function (listener) {
-                listener(data);
+                if (pollTimerId !== null) listener(data);
             });
             var accuracyListeners = (listeners.accuracy || []).concat(listeners.accuracy_change || []);
             accuracyListeners.slice().forEach(function (listener) {
-                listener(data.accuracy, data);
+                if (pollTimerId !== null) listener(data.accuracy, data);
             });
         }, pollMs);
+        activeSensorPolls.add(stopPolling);
         return Object.freeze(sensor);
     }
     var noopSensor = Object.freeze({
@@ -7836,13 +7998,21 @@ const char kBootstrapScript[] = R"JS(
                 if (global.sensors.ignoresUnsupportedSensor) return noopSensor;
                 return null;
             }
-            return makeSensor(handle, micros);
+            try {
+                return makeSensor(handle, micros);
+            } catch (error) {
+                __aiNativeSensorsUnregister(handle);
+                throw error;
+            }
         },
         unregister: function (sensor) {
             if (sensor && typeof sensor.unregister === 'function') return sensor.unregister();
             return false;
         },
-        unregisterAll: function () { __aiNativeSensorsUnregisterAll(); },
+        unregisterAll: function () {
+            activeSensorPolls.forEach(function (stop) { stop(); });
+            __aiNativeSensorsUnregisterAll();
+        },
         list: function () { return JSON.parse(__aiNativeSensorsList()); },
         Delay: Object.freeze({ normal: 200000, ui: 66667, game: 20000, fastest: 0 })
     });
@@ -9978,12 +10148,27 @@ const char kBootstrapScript[] = R"JS(
     // but the Auto.js 4.x documented meaning is the dialog, which is what QuickJS exposes.
     ['find', 'findOnce', 'findOne', 'untilFind', 'untilFindOne', 'exists', 'waitFor', 'findOf',
         'findOneOf', 'accessibilityFocus', 'clearAccessibilityFocus', 'focus', 'clearFocus', 'copy',
-        'cut', 'paste', 'collapse', 'expand', 'dismiss', 'show', 'contextClick', 'scrollForward',
-        'scrollBackward', 'scrollUp', 'scrollDown', 'scrollLeft', 'scrollRight', 'scrollTo',
-        'setText', 'setSelection', 'setProgress', 'filter', 'addFilter'].forEach(function (name) {
+        'cut', 'paste', 'collapse', 'expand', 'dismiss', 'show', 'contextClick',
+        'setSelection', 'setProgress', 'filter', 'addFilter'].forEach(function (name) {
         global[name] = function () {
             var selector = global.selector();
             return selector[name].apply(selector, arguments);
+        };
+    });
+    // A bare selector would scroll every matching container and report
+    // failure for each unrelated non-scrollable node. Send one action only.
+    ['scrollForward', 'scrollBackward', 'scrollUp', 'scrollDown', 'scrollLeft',
+        'scrollRight', 'scrollTo'].forEach(function (method) {
+        global[method] = function (first, column) {
+            var byPosition = method === 'scrollTo';
+            var index = byPosition || first === undefined ? 0 : first;
+            if (typeof index !== 'number' || index < 0 || index >= 2147483647 ||
+                index !== Math.floor(index)) {
+                throw new RangeError('scroll index must be a non-negative integer');
+            }
+            var node = global.selector().scrollable(true).enabled(true).findOnce(index);
+            if (!node) return false;
+            return byPosition ? node.scrollTo(first, column) : node[method]();
         };
     });
     // findAndReturnList(node, max)：Rhino 的全局形式基于一个空选择器，返回 node 下符合条件的控件列表。
@@ -10006,6 +10191,18 @@ const char kBootstrapScript[] = R"JS(
     };
     global.gesturesAsync = function () {
         return __aiNativeGestures(JSON.stringify(Array.prototype.slice.call(arguments)), true);
+    };
+    // setText(text) targets only editable fields. A bare selector also calls
+    // ACTION_SET_TEXT on labels and containers, causing a false failure even
+    // after the editor accepted the change. Use one snapshot for both overloads.
+    global.setText = function (indexOrText, text) {
+        var indexed = arguments.length > 1;
+        var index = indexed ? Number(indexOrText) : -1;
+        if (!Number.isInteger(index) || index < -1) throw new RangeError('setText: invalid editor index');
+        var value = String(indexed ? text : indexOrText);
+        var fields = global.selector().editable(true).find();
+        if (fields.empty() || index >= fields.size()) return false;
+        return index === -1 ? fields.setText(value) : fields.get(index).setText(value);
     };
     global.input = function (text) {
         return __aiNativeInputText(String(text == null ? '' : text));
@@ -10174,28 +10371,36 @@ const char kBootstrapScript[] = R"JS(
     }
 
     global.__aiDispatchWebSocketEvent = function (event) {
-        var bag = __aiWebSocketBags.get(event.id);
-        if (!bag) return;
-        var list = bag[String(event.event)];
+        var entry = __aiWebSocketBags.get(event.id);
+        if (!entry) return;
+        var name = String(event.event);
+        var list = entry.listeners[name];
+        // Release the terminal subscription even with no listener, a throwing
+        // callback, or a callback that immediately opens another socket.
+        if (name === 'closed' || name === 'failure') {
+            __aiWebSocketBags.delete(event.id);
+            entry.listeners = Object.create(null);
+            if (!__aiWebSocketBags.size) releaseSystemEventTimer('websocket');
+        }
         if (!list || list.length === 0) return;
         var args = (event.args || []).slice();
         if (event.event === 'binary' && typeof args[0] === 'string') {
             args[0] = __aiMakeBytes(__aiBase64ToBytes(args[0]));
         }
+        args.push(entry.socket);
         list.slice().forEach(function (listener) { listener.apply(undefined, args); });
     };
 
     function __aiNewWebSocket(url) {
         var id = Number(__aiNativeWebSocketNew(String(url)));
         if (!(id > 0)) throw new Error('无法创建 WebSocket: ' + url);
-        __aiWebSocketBags.set(id, {});
-        ensureSystemEventTimer();
+        var entry = {listeners: Object.create(null)};
         var ws = {
             __id: id,
             on: function (event, listener) {
                 if (typeof listener !== 'function') throw new TypeError('listener must be a function');
-                var bag = __aiWebSocketBags.get(id);
-                if (!bag) return ws;
+                if (!__aiWebSocketBags.has(id)) return ws;
+                var bag = entry.listeners;
                 var name = String(event);
                 (bag[name] = bag[name] || []).push(listener);
                 return ws;
@@ -10209,8 +10414,7 @@ const char kBootstrapScript[] = R"JS(
                 return ws.on(event, onceListener);
             },
             removeListener: function (event, listener) {
-                var bag = __aiWebSocketBags.get(id);
-                var list = bag && bag[String(event)];
+                var list = entry.listeners[String(event)];
                 if (!list) return ws;
                 for (var i = list.length - 1; i >= 0; i--) {
                     if (list[i] === listener || list[i].listener === listener) list.splice(i, 1);
@@ -10218,11 +10422,8 @@ const char kBootstrapScript[] = R"JS(
                 return ws;
             },
             removeAllListeners: function (event) {
-                var bag = __aiWebSocketBags.get(id);
-                if (bag) {
-                    if (event === undefined) __aiWebSocketBags.set(id, {});
-                    else delete bag[String(event)];
-                }
+                if (event === undefined) entry.listeners = Object.create(null);
+                else delete entry.listeners[String(event)];
                 return ws;
             },
             send: function (data) {
@@ -10242,6 +10443,9 @@ const char kBootstrapScript[] = R"JS(
             queueSize: function () { return Number(__aiNativeWebSocketQueueSize(id)); },
             toString: function () { return 'WebSocket(' + url + ')'; }
         };
+        entry.socket = ws;
+        __aiWebSocketBags.set(id, entry);
+        ensureSystemEventTimer('websocket');
         return ws;
     }
 
@@ -10264,28 +10468,28 @@ const char kBootstrapScript[] = R"JS(
     });
 
     // ---- continuation 模块 ----
-    // Rhino 用 Continuation 实现阻塞式等待；QuickJS 是单线程执行模型，没有可挂起的 continuation，
-    // 所以 delay 退化为阻塞 sleep，await/create 明确报错引导到 await 语法，enabled 报告 false。
+    // Script-side compatibility. The engine services jobs on its own thread.
     var continuation = {
         delay: function (millis) { sleep(Number(millis) || 0); },
-        await: function () {
-            throw new Error('QuickJS 不支持 continuation.await（无 continuation 特性）；请使用 await 语法或 .then() 回调');
-        },
+        await: function (promise, timeout) { return __aiNativeAwaitPromise(promise, timeout); },
         create: function () {
-            throw new Error('QuickJS 不支持 continuation.create（无 continuation 特性）；请使用 await 语法或 .then() 回调');
-        }
+            var resume, reject;
+            var pending = new Promise(function (resolve, fail) { resume = resolve; reject = fail; });
+            return {
+                resume: resume,
+                resumeError: function (error) {
+                    if (error == null) throw new TypeError('error is null or undefined');
+                    reject(error);
+                },
+                await: function (timeout) { return __aiNativeAwaitPromise(pending, timeout); }
+            };
+        },
+        get enabled() { return !__aiNativeIsMainThread(); }
     };
-    Object.defineProperty(continuation, 'enabled', {
-        get: function () { return false; },
-        enumerable: true,
-        configurable: false
-    });
     global.continuation = Object.freeze(continuation);
     if (global.Promise && global.Promise.prototype.await === undefined) {
         Object.defineProperty(global.Promise.prototype, 'await', {
-            value: function () {
-                throw new Error('QuickJS 不支持 Promise.await；请使用 await 语法');
-            },
+            value: function (timeout) { return __aiNativeAwaitPromise(this, timeout); },
             enumerable: false,
             configurable: true,
             writable: true
@@ -11043,12 +11247,14 @@ Java_com_stardust_autojs_engine_QuickJsNativeBridge_create(
         return 0;
     }
     JS_SetContextOpaque(state->context, state.get());
+    state->rejections.install(state->context);
 
     JSValue global = JS_GetGlobalObject(state->context);
     installNativeFunction(state->context, global, "__aiNativeLog", nativeLog, 2);
     installNativeFunction(state->context, global, "__aiNativePerformanceNow", nativePerformanceNow, 0);
     installNativeFunction(state->context, global, "__aiNativeToast", nativeToast, 1);
     installNativeFunction(state->context, global, "__aiNativeSleep", nativeSleep, 1);
+    installNativeFunction(state->context, global, "__aiNativeAwaitPromise", nativeAwaitPromise, 2);
     installNativeFunction(state->context, global, "__aiNativeClick", nativeClick, 2);
     installNativeFunction(state->context, global, "__aiNativePress", nativePress, 3);
     installNativeFunction(state->context, global, "__aiNativeLongClick", nativeLongClick, 2);
@@ -11087,6 +11293,7 @@ Java_com_stardust_autojs_engine_QuickJsNativeBridge_create(
     installNativeFunction(state->context, global, "__aiNativeWindowCaptureAvailable", nativeWindowCaptureAvailable, 0);
     installNativeFunction(state->context, global, "__aiNativeListCaptureWindows", nativeListCaptureWindows, 0);
     installNativeFunction(state->context, global, "__aiNativeCaptureWindow", nativeCaptureWindow, 1);
+    installNativeFunction(state->context, global, "__aiNativeFrameStream", nativeFrameStream, 1);
     installNativeFunction(state->context, global, "__aiNativeReadFrame", nativeReadFrame, 1);
     installNativeFunction(state->context, global, "__aiNativeReadRawFrame", nativeReadFrameRaw, 3);
     installNativeFunction(state->context, global, "__aiNativeFrameFromBase64", nativeFrameFromBase64, 1);
@@ -11432,6 +11639,35 @@ Java_com_stardust_autojs_engine_QuickJsNativeBridge_clearNativeProjectionFrame(
     }
 }
 
+// Stream bitmaps are software RGBA_8888. Copy straight to the recycled NativeFrame pool,
+// avoiding the intermediate Java direct-buffer copy used by legacy captureWindow().
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_stardust_autojs_engine_QuickJsNativeBridge_createNativeFrameFromBitmap(
+        JNIEnv *env, jclass, jlong engineHandle, jobject bitmap) {
+    const auto state = findEngine(engineHandle);
+    if (!state || !bitmap || state->closing.load(std::memory_order_acquire)) return 0;
+    AndroidBitmapInfo info{};
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || !info.width || !info.height ||
+        info.width > info.stride / 4 || info.stride > std::numeric_limits<int>::max() ||
+        info.height > std::numeric_limits<int>::max()) return 0;
+    void *pixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) return 0;
+    struct UnlockOnExit {
+        JNIEnv *env;
+        jobject bitmap;
+        ~UnlockOnExit() { AndroidBitmap_unlockPixels(env, bitmap); }
+    } unlockOnExit{env, bitmap};
+    try {
+        return state->frames.createFromRgba(static_cast<const uint8_t *>(pixels),
+                static_cast<int>(info.width), static_cast<int>(info.height),
+                static_cast<int>(info.stride), 4);
+    } catch (const std::exception &error) {
+        throwQuickJs(env, error.what());
+        return 0;
+    }
+}
+
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_stardust_autojs_engine_QuickJsNativeBridge_createNativeFrameFromHardwareBuffer(
         JNIEnv *env, jclass, jlong engineHandle, jobject javaBuffer, jint targetShortEdge) {
@@ -11554,15 +11790,17 @@ static jobject finishExecution(JNIEnv *env, const std::shared_ptr<EngineState> &
         return nullptr;
     }
 
+    reportUnhandledRejections(state.get());
     // Native timer event loop: keeps the engine thread alive while timers are pending.
     while (pendingTimerCount(state.get()) > 0) {
         if (state->interrupted.load(std::memory_order_relaxed)) {
             JS_FreeValue(state->context, result);
+            state->interruptionObserved.store(true, std::memory_order_relaxed);
             throwQuickJs(env, "Script execution interrupted");
             return nullptr;
         }
         std::string timerError;
-        if (!dispatchDueTimers(state->context, state.get(), &timerError)) {
+        if (!dispatchDueTimers(state->context, state.get(), &timerError, true)) {
             if (state->exitRequested.load(std::memory_order_relaxed)) {
                 state->exitRequested.store(false, std::memory_order_relaxed);
                 JS_FreeValue(state->context, result);
@@ -11572,7 +11810,7 @@ static jobject finishExecution(JNIEnv *env, const std::shared_ptr<EngineState> &
             throwQuickJs(env, timerError.empty() ? "Timer callback failed" : timerError);
             return nullptr;
         }
-        pumpJavaJsTasks(state, state->context);
+        pumpJavaJsTasks(state, state->context, true);
         if (finishRequestedExit()) return nullptr;
         waitForNextTimer(state.get());
     }
@@ -11890,6 +12128,14 @@ static void interruptAndWake(EngineState *state) {
         state->interrupted.store(true, std::memory_order_relaxed);
     }
     state->timersCv.notify_all();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_stardust_autojs_engine_QuickJsNativeBridge_consumeInterruption(
+        JNIEnv *, jclass, jlong handle) {
+    const auto state = findEngine(handle);
+    return state && state->interruptionObserved.exchange(false, std::memory_order_relaxed)
+           ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL

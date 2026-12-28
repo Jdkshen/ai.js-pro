@@ -11,7 +11,10 @@ import android.widget.CompoundButton;
 import com.stardust.autojs.core.eventloop.EventEmitter;
 import com.stardust.autojs.core.looper.MainThreadCallback;
 import com.stardust.autojs.core.ui.BaseEvent;
+import com.stardust.autojs.core.ui.ViewExtras;
 import com.stardust.autojs.core.ui.attribute.ViewAttributes;
+import com.stardust.autojs.core.ui.inflater.util.Ids;
+import com.stardust.autojs.core.ui.widget.JsLinearLayout;
 import com.stardust.autojs.core.ui.widget.JsListView;
 import com.stardust.autojs.rhino.debug.RhinoUiDebugPause;
 import com.stardust.autojs.runtime.ScriptRuntime;
@@ -32,6 +35,8 @@ public class ViewPrototype {
     private final ViewAttributes mViewAttributes;
     private final ScriptRuntime mRuntime;
     private Object mWidget;
+    private java.lang.ref.WeakReference<CompoundButton> mObservedToggle;
+    private boolean mLastChecked;
 
     public ViewPrototype(View view, ViewAttributes viewAttributes, Scriptable scope, ScriptRuntime runtime) {
         mView = view;
@@ -46,6 +51,10 @@ public class ViewPrototype {
     }
 
     public Object attr(String name) {
+        if ("checked".equals(name)) {
+            CompoundButton toggle = rowToggle();
+            if (toggle != null) return Boolean.toString(toggle.isChecked());
+        }
         ViewAttributes.Attribute attribute = mViewAttributes.get(name);
         if (attribute != null) {
             return attribute.get();
@@ -54,6 +63,13 @@ public class ViewPrototype {
     }
 
     public void attr(String name, Object value) {
+        if ("checked".equals(name)) {
+            CompoundButton toggle = rowToggle();
+            if (toggle != null) {
+                toggle.setChecked(Boolean.parseBoolean(org.mozilla.javascript.ScriptRuntime.toString(value)));
+                return;
+            }
+        }
         ViewAttributes.Attribute attribute = mViewAttributes.get(name);
         if (attribute != null) {
             attribute.set(org.mozilla.javascript.ScriptRuntime.toString(value));
@@ -118,6 +134,33 @@ public class ViewPrototype {
             });
         }
 
+    }
+
+    // Only an explicitly named script row containing one unlabelled direct
+    // toggle can stand in for that control. Never search unrelated subtrees.
+    CompoundButton rowToggle() {
+        if (!(mView instanceof JsLinearLayout) || Ids.scriptIdName(mView.getId()) == null) return null;
+        JsLinearLayout row = (JsLinearLayout) mView;
+        CompoundButton candidate = null;
+        for (int i = 0; i < row.getChildCount(); i++) {
+            View child = row.getChildAt(i);
+            if (!(child instanceof CompoundButton)) continue;
+            if (candidate != null || child.getId() != View.NO_ID || child instanceof android.widget.RadioButton) {
+                return null;
+            }
+            candidate = (CompoundButton) child;
+        }
+        return candidate;
+    }
+
+    void childCheckedStateChanged(CompoundButton child) {
+        if (mObservedToggle == null || mObservedToggle.get() != child) return;
+        boolean checked = child.isChecked();
+        if (checked == mLastChecked) return;
+        mLastChecked = checked;
+        if (child == rowToggle() && listenerCount("check") > 0) {
+            dispatch(() -> emit("check", checked, child));
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -185,9 +228,22 @@ public class ViewPrototype {
             break;
             case "check": {
                 if (mView instanceof CompoundButton) {
-                    ((CompoundButton) mView).setOnCheckedChangeListener((buttonView, isChecked) ->
-                            dispatch(() -> emit("check", isChecked, buttonView)));
+                    ((CompoundButton) mView).setOnCheckedChangeListener((buttonView, isChecked) -> {
+                        dispatch(() -> {
+                            if (ViewExtras.get(buttonView).acceptListCheck(buttonView, isChecked)) {
+                                emit("check", isChecked, buttonView);
+                            }
+                        });
+                    });
+                    return true;
                 }
+                CompoundButton child = rowToggle();
+                if (child != null) {
+                    mObservedToggle = new java.lang.ref.WeakReference<>(child);
+                    mLastChecked = child.isChecked();
+                }
+                // Re-evaluate on subsequent registrations in case the row was rebuilt.
+                return false;
             }
             case "item_click":
             case "item_long_click": {
@@ -240,10 +296,12 @@ public class ViewPrototype {
     }
 
     public EventEmitter prependListener(String eventName, Object listener) {
+        registerEventIfNeeded(eventName);
         return mEventEmitter.prependListener(eventName, listener);
     }
 
     public EventEmitter prependOnceListener(String eventName, Object listener) {
+        registerEventIfNeeded(eventName);
         return mEventEmitter.prependOnceListener(eventName, listener);
     }
 

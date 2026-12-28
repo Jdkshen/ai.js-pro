@@ -7,7 +7,6 @@ import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
-import android.os.Build;
 import android.os.Bundle;
 import android.text.TextPaint;
 import android.text.TextUtils;
@@ -116,7 +115,7 @@ final class InspectorNodeGraphView extends View {
             }
         });
         scaleDetector.setQuickScaleEnabled(false);
-        if (Build.VERSION.SDK_INT >= 23) scaleDetector.setStylusScaleEnabled(false);
+        scaleDetector.setStylusScaleEnabled(false);
     }
 
     void setSnapshot(NodeInfo root, NodeInfo selected) {

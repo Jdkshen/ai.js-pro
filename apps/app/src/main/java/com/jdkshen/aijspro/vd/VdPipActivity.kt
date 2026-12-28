@@ -2,9 +2,12 @@ package com.jdkshen.aijspro.vd
 
 import android.app.Activity
 import android.app.PictureInPictureParams
+import android.content.Context
 import android.content.Intent
+import com.google.gson.JsonObject
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.Bundle
@@ -19,7 +22,6 @@ import android.view.Surface
 import android.view.TextureView
 import android.widget.FrameLayout
 import android.widget.TextView
-import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -51,19 +53,26 @@ class VdPipActivity : Activity() {
     private var buttonPadV = -1
     private var buttonSp = 0f
     private var buttonLabel = ""
-    @Volatile private var virtualWidth = 1200
-    @Volatile private var virtualHeight = 2652
-    @Volatile private var virtualDpi = 520
-    private var downX = 0
-    private var downY = 0
-    private var touchPointer = -1
+    @Volatile private var virtualWidth = VdSize.DEFAULT_W
+    @Volatile private var virtualHeight = VdSize.DEFAULT_H
+    @Volatile private var virtualDpi = VdSize.DEFAULT_DPI
+    private lateinit var connecting: TextView
+    @Volatile private var targetDisplayId = 0
+    private var initialFrame = false
+    // One automatic publication per surface lease; PiP never schedules a periodic capture.
+    private var initialCopyIssued = false
+    private var initialCopyError: String? = null
+    private var externalStart = 0L
+    @Volatile private var inBackground = false
+    private val touchFrames = VdTouchFrames()
     @Volatile private var attached = false
     @Volatile private var closed = false
     @Volatile private var surfaceGeneration = 0L
     private var attachInFlight = false
-    private var resumed = false
-    private var captureInFlight = false
-    private var idleCaptureBitmap: Bitmap? = null
+    @Volatile private var resumed = false
+    @Volatile private var streamFrames: VdSurfaceFrames? = null
+    private val captureGate = VdCaptureGate()
+    private val jpeg = VdJpegEncoder()
     private var textureFrame = 0L
     private var capturedFrame = -1L
     private var grabScheduled = false
@@ -85,8 +94,9 @@ class VdPipActivity : Activity() {
     private val controlWorker get() = surfaceWorker
     private val frameWorker = Executors.newSingleThreadExecutor { r -> Thread(r,"vd-encode").apply { isDaemon=true } }
     private val inputWorker = Executors.newSingleThreadExecutor { r -> Thread(r,"vd-input").apply { isDaemon=true } }
-    private val inputQueue = VdTouchQueue(inputWorker) { lease, action, display, x, y, time ->
-        VdHost.touchOwned(lease,action,display,x,y,time)
+    private val inputQueue = VdTouchQueue(inputWorker) { lease, event ->
+        VdHost.touchOwnedPointers(lease, event.action, event.display, event.actionIndex,
+            event.pointerIds, event.xs, event.ys, event.time)
     }
     private var attachedSurface: Surface? = null
     private var attachedDisplayId = 0
@@ -221,19 +231,14 @@ class VdPipActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val width = intent.getIntExtra(EXTRA_W, virtualWidth)
-        val height = intent.getIntExtra(EXTRA_H, virtualHeight)
-        val dpi = intent.getIntExtra(EXTRA_DPI, virtualDpi)
-        if (!validDimensions(width, height, dpi)) {
-            L("Invalid initial display dimensions")
+        // Only an outstanding host request (token delivered via Intent from open()) may
+        // open a preview. A direct shell/third-party start carries no token and must not
+        // create a display or attach to the running slot-1 surface.
+        if (!matchesPending(intent)) {
             finish()
             return
         }
-        virtualWidth = width
-        virtualHeight = height
-        virtualDpi = dpi
-        // 脚本/MCP 传 enterPip=true 表示「拉起后直接进小窗」；默认 false = 全屏（可点可滑）。
-        pipArmed = intent.getBooleanExtra(EXTRA_ENTER_PIP, false)
+        current?.takeIf { it !== this }?.closeWindow()
         current = this
         textureView = TextureView(this)
         textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -245,7 +250,7 @@ class VdPipActivity : Activity() {
                     L("sTextureAvailable " + width + "x" + height + " " + surfaceInfo())
                     attach()
                 } catch (error: Throwable) {
-                    android.util.Log.e(TAG, "onSurfaceTextureAvailable failed: " + error, error)
+                    failPreview("VD_PIP_SURFACE_FAILED", error)
                 }
             }
 
@@ -264,12 +269,16 @@ class VdPipActivity : Activity() {
                     // 注意：这里**不调 setTransform**。TextureView 默认就把 buffer 拉满 view；
                     // 调了会变成「以左上角为基准再变换一次」，把画面缩成一小块（§4.14 黑屏根因）。
                 } catch (error: Throwable) {
-                    android.util.Log.e(TAG, "onSurfaceTextureSizeChanged failed: " + error, error)
+                    failPreview("VD_PIP_SURFACE_FAILED", error)
                 }
             }
 
             override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                if (closed || st !== textureView.surfaceTexture || attachedSurface == null) return
                 textureFrame++
+                if (!initialFrame) initialFrame = true
+                // TextureView can report an update before the producer has queued any buffer.
+                // Keep the placeholder until PixelCopy actually observes the first buffer.
                 scheduleGrab()
             }
         }
@@ -288,7 +297,24 @@ class VdPipActivity : Activity() {
         textureView.clipToOutline = true
 
         rootLayout = FrameLayout(this)
+        rootLayout.setBackgroundColor(android.graphics.Color.BLACK)
+        // A transparent launch frame keeps the existing task on screen. Keep the
+        // TextureView attached (not GONE) so it can establish the display lease.
+        if (intent.hasExtra(EXTRA_REQUEST) && intent.getBooleanExtra(EXTRA_ENTER_PIP, false) &&
+            !isInPictureInPictureMode) {
+            rootLayout.alpha = 0f
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+        }
         rootLayout.addView(textureView, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        connecting = TextView(this).apply {
+            gravity = Gravity.CENTER
+            text = "连接中…"
+            setTextColor(android.graphics.Color.WHITE)
+            setBackgroundColor(android.graphics.Color.BLACK)
+            isClickable = true // Never pass a tap through the placeholder to an unseen app.
+        }
+        rootLayout.addView(connecting, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         val button = TextView(this)
         button.text = BUTTON_LABEL_FULL
@@ -315,7 +341,9 @@ class VdPipActivity : Activity() {
             setMargins(0, 0, dp(BUTTON_MARGIN_END_DP), dp(BUTTON_MARGIN_BOTTOM_DP))
         })
         pipButton = button
+        button.visibility = android.view.View.GONE
         setContentView(rootLayout)
+        acceptIntent(intent)
         // 首次布局 + 任何根布局尺寸变化（进/出 PiP、分屏、旋转）都重算：PiP 会改窗口尺寸，
         // 只在 onCreate 里算一次就是这次的 bug 本身。
         rootLayout.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
@@ -328,40 +356,136 @@ class VdPipActivity : Activity() {
         rootLayout.post { fitPreview(); if (!isInPictureInPictureMode) applyAdaptiveButtonSize("first-post") }
     }
 
-    /** Bind/create off main; surface jobs remain ordered across destroy/recreate. */
-    private fun attach() = attachWithRetry(ATTACH_ATTEMPTS)
+    private fun acceptIntent(incoming: Intent) {
+        if (closed || isFinishing) return
+        // A pending request is the only way in: no EXTRA_REQUEST => no token => no preview.
+        // There is deliberately no direct-launch path that could start a display without
+        // the host's confirmation (it used to be reachable through exported=true).
+        val request = pending ?: return
+        if (!matchesPending(incoming)) return
+        request.activity = this
+        externalStart++
+        applyTarget(request.displayId, request.size,
+            incoming.getBooleanExtra(EXTRA_ENTER_PIP, false))
+    }
 
-    private fun attachWithRetry(attemptsLeft: Int) {
-        if (closed || isFinishing || isDestroyed || attached || attachInFlight) return
+    private fun applyTarget(displayId: Int, size: VdSize, enter: Boolean) {
+        if (displayId <= 0) { failPreview("VD_DISPLAY_CHANGED"); return }
+        pipArmed = enter && !isInPictureInPictureMode
+        if (!pipArmed) showWindowContent()
+        if (targetDisplayId != displayId || virtualWidth != size.width ||
+            virtualHeight != size.height || virtualDpi != size.dpi) {
+            if (targetDisplayId != 0) detach()
+            targetDisplayId = displayId
+            virtualWidth = size.width
+            virtualHeight = size.height
+            virtualDpi = size.dpi
+            try {
+                textureView.surfaceTexture?.setDefaultBufferSize(virtualWidth, virtualHeight)
+                fitPreview()
+            } catch (error: Exception) {
+                failPreview("VD_PIP_SURFACE_FAILED", error)
+                return
+            }
+        }
+        attach()
+        if (pipArmed) enterPipIfPossible()
+        acknowledgePreview()
+    }
+
+    private fun failPreview(error: String, cause: Throwable? = null) {
+        if (closed) return
+        android.util.Log.e(TAG, error, cause)
+        pending?.takeIf { it.activity === this }?.finish(failure(error))
+        if (!attached) {
+            android.widget.Toast.makeText(this, "虚拟屏连接失败：$error", android.widget.Toast.LENGTH_SHORT).show()
+            closeWindow()
+        }
+    }
+
+    private fun revealPreview() {
+        connecting.visibility = android.view.View.GONE
+        pipButton?.visibility = if (isInPictureInPictureMode) android.view.View.GONE else android.view.View.VISIBLE
+        acknowledgePreview()
+    }
+
+    private fun acknowledgePreview() {
+        val request = pending?.takeIf { it.activity === this } ?: return
+        if (!attached || closed || attachedDisplayId != request.displayId) return
+        // isInPictureInPictureMode can flip before the full-screen window has shrunk.
+        // Wait for onPictureInPictureModeChanged before acknowledging the new window.
+        if (rootLayout.alpha == 0f) return
+        val pip = isInPictureInPictureMode
+        if (pip != request.enterPip || (!pip && !resumed)) return
+        if (capturedFrame < 0L && initialCopyError == null && !request.frameWaitExpired) {
+            if (!request.waitingForFrame) {
+                request.waitingForFrame = true
+                ui.postDelayed({
+                    if (pending === request) {
+                        request.frameWaitExpired = true
+                        acknowledgePreview()
+                    }
+                }, FIRST_FRAME_WAIT_MS)
+            }
+            return
+        }
+        request.finish(JsonObject().apply {
+            addProperty("ok", true)
+            addProperty("displayId", attachedDisplayId)
+            addProperty("width", virtualWidth)
+            addProperty("height", virtualHeight)
+            addProperty("dpi", virtualDpi)
+            addProperty("enteredPip", pip)
+            addProperty("alreadyInPip", request.alreadyInPip)
+            addProperty("reusedPreview", request.reused)
+            addProperty("firstFramePending", connecting.visibility == android.view.View.VISIBLE)
+            addProperty("firstFramePublished", capturedFrame >= 0L)
+            initialCopyError?.let { addProperty("framePublishError", it) }
+        })
+    }
+
+    /** One serial queue for owner handoffs, including late results after Activity destruction. */
+    private fun attach() {
+        if (closed || isFinishing || isDestroyed || attached || attachInFlight || inBackground ||
+            targetDisplayId <= 0 || current !== this || !::textureView.isInitialized) return
         val st = textureView.surfaceTexture ?: return
         if (!textureView.isAvailable) return
         val generation = surfaceGeneration
-        val lease=owner+":"+generation; surfaceLease=lease
-        val surface = Surface(st)
+        val lease = "$targetDisplayId:$owner:$generation"
+        surfaceLease = lease
+        val surface = try { Surface(st) } catch (error: Exception) {
+            failPreview("VD_PIP_SURFACE_FAILED", error); return
+        }
         val width = virtualWidth; val height = virtualHeight; val dpi = virtualDpi
+        val expectedId = targetDisplayId
         attachedSurface = surface
         attachInFlight = true
-        val startedAt = SystemClock.uptimeMillis()
         controlWorker.execute {
-            val result = VdHost.attachOwnedSurface(surface,width,height,dpi,lease)
+            if (closed || generation != surfaceGeneration) return@execute
+            val result = runCatching {
+                VdHost.attachOwnedSurfaceOnDisplay(surface, width, height, dpi, lease, expectedId)
+            }.getOrElse { failure("VD_ATTACH_FAILED") }
             val text = result.get("result")?.takeIf { it.isJsonPrimitive }?.asString
-            val displayId = parseDisplayId(text)
-            val success = result.get("ok")?.asBoolean == true && text?.startsWith("OK ") == true && displayId > 0
-            if (!success) runCatching { surface.release() }
+            val success = result.get("ok")?.asBoolean == true && text?.startsWith("OK ") == true &&
+                parseDisplayId(text) == expectedId
+            if (success) {
+                boundLease = lease
+                lastDetachFailure = null
+            }
             ui.post {
-                // detach() already queued cleanup for an obsolete surface, before any new attach.
+                // detach() queues a release even if the binder call hasn't returned yet.
                 if (generation != surfaceGeneration || closed || attachedSurface !== surface) return@post
                 attachInFlight = false
-                L("attach done in ${SystemClock.uptimeMillis()-startedAt}ms => $result ${surfaceInfo()}")
                 if (success) {
-                    attached = true; attachedDisplayId = displayId
+                    streamFrames = VdSurfaceFrames(surface, width, height, "PIXEL_COPY_PIP", expectedId)
+                    attached = true
+                    attachedDisplayId = expectedId
+                    if (capturedFrame >= 0L) revealPreview()
                     if (pipArmed) enterPipIfPossible()
+                    acknowledgePreview()
                     scheduleGrab()
                 } else {
-                    attachedSurface = null
-                    if (attemptsLeft > 1) ui.postDelayed({
-                        if (generation == surfaceGeneration) attachWithRetry(attemptsLeft-1)
-                    },ATTACH_RETRY_MS)
+                    failPreview(result.get("error")?.asString ?: "VD_ATTACH_FAILED")
                 }
             }
         }
@@ -370,9 +494,21 @@ class VdPipActivity : Activity() {
     private fun parseDisplayId(text: String?): Int = text?.trim()?.split(" ")?.getOrNull(1)?.toIntOrNull() ?: 0
 
     private fun detach(texture: SurfaceTexture? = null) {
+        streamFrames?.close()
+        streamFrames = null
         cancelScheduledGrab()
+        // FLT-03: loseSnapshots() also invalidates the in-flight PixelCopy token, so attach()
+        // can grab again and a late callback from this generation cannot touch the next one.
         loseSnapshots()
         capturedFrame = -1L
+        textureFrame = 0L
+        initialFrame = false
+        initialCopyIssued = false
+        initialCopyError = null
+        if (!closed && ::connecting.isInitialized) {
+            connecting.visibility = android.view.View.VISIBLE
+            pipButton?.visibility = android.view.View.GONE
+        }
         val lease=surfaceLease
         surfaceGeneration++
         attachInFlight = false
@@ -381,7 +517,10 @@ class VdPipActivity : Activity() {
         attached = false; attachedDisplayId = 0; attachedSurface = null
         // Queue even while attach is in flight; never let late attach resurrect a destroyed Activity.
         if (surface != null || texture != null) controlWorker.execute {
-            if (surface != null) VdHost.detachOwnedSurface(lease)
+            if (surface != null && boundLease == lease) {
+                // Do not detach another Activity's lease after a configuration change.
+                releaseLease(lease)
+            }
             runCatching { surface?.release() }
             runCatching { texture?.release() }
         }
@@ -390,42 +529,35 @@ class VdPipActivity : Activity() {
     /** Copy primitives before MotionEvent is recycled; inject edges in one ordered stream. */
     private fun handleTouch(event: MotionEvent): Boolean {
         val displayId = attachedDisplayId
-        if (!attached || displayId <= 0 || closed || isInPictureInPictureMode) return true
-        if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+        if (!attached || !initialFrame || displayId <= 0 || closed || isInPictureInPictureMode) return true
+        // FLT-04: forward every active pointer (ACTION_POINTER_DOWN/UP included), not only the
+        // first one. Android includes the pointer being lifted, so each frame is a full snapshot.
+        val count = event.pointerCount
+        if (count < 1 || count > VdTouchQueue.MAX_POINTERS) {
             cancelTouch()
             return true
         }
-        val index = if (event.actionMasked == MotionEvent.ACTION_DOWN) event.actionIndex
-            else event.findPointerIndex(touchPointer)
-        if (index < 0) {
-            cancelTouch()
-            return true
+        val ids = IntArray(count) { event.getPointerId(it) }
+        val xs = IntArray(count) {
+            (event.getX(it) / textureView.width.coerceAtLeast(1) * virtualWidth)
+                .roundToInt().coerceIn(0, virtualWidth - 1)
         }
-        val x = (event.getX(index) / textureView.width.coerceAtLeast(1) * virtualWidth).roundToInt().coerceIn(0,virtualWidth-1)
-        val y = (event.getY(index) / textureView.height.coerceAtLeast(1) * virtualHeight).roundToInt().coerceIn(0,virtualHeight-1)
-        val time = event.eventTime
-        when(event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                cancelTouch()
-                downX = x; downY = y; touchPointer = event.getPointerId(index)
-                inputQueue.offer(surfaceLease,VdTouchQueue.DOWN,displayId,x,y,event.downTime)
-            }
-            MotionEvent.ACTION_MOVE -> {
-                downX=x; downY=y
-                inputQueue.offer(surfaceLease,VdTouchQueue.MOVE,displayId,x,y,time)
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> if (event.actionIndex == index) {
-                touchPointer = -1
-                inputQueue.offer(surfaceLease,VdTouchQueue.UP,displayId,x,y,time)
-            }
+        val ys = IntArray(count) {
+            (event.getY(it) / textureView.height.coerceAtLeast(1) * virtualHeight)
+                .roundToInt().coerceIn(0, virtualHeight - 1)
+        }
+        val time = if (event.actionMasked == MotionEvent.ACTION_DOWN) event.downTime else event.eventTime
+        for (frame in touchFrames.accept(event.actionMasked, event.actionIndex, ids, xs, ys, time)) {
+            inputQueue.offer(surfaceLease, frame.action, displayId, frame.actionIndex,
+                frame.pointerIds, frame.xs, frame.ys, frame.time)
         }
         return true
     }
 
     private fun cancelTouch() {
-        if (touchPointer < 0) return
-        touchPointer = -1
-        inputQueue.offer(surfaceLease,VdTouchQueue.CANCEL,attachedDisplayId,downX,downY,SystemClock.uptimeMillis())
+        val frame = touchFrames.cancel(SystemClock.uptimeMillis()) ?: return
+        inputQueue.offer(surfaceLease, frame.action, attachedDisplayId, frame.actionIndex,
+            frame.pointerIds, frame.xs, frame.ys, frame.time)
     }
 
     private fun cancelScheduledGrab() {
@@ -434,8 +566,15 @@ class VdPipActivity : Activity() {
     }
 
     private fun scheduleGrab() {
-        if (closed || !resumed || !attached || isInPictureInPictureMode ||
-            captureInFlight || grabScheduled || capturedFrame == textureFrame) return
+        if (closed || !initialFrame || !attached || captureGate.inFlight || grabScheduled ||
+            capturedFrame == textureFrame) return
+        if (!initialCopyIssued && capturedFrame < 0L) {
+            // Texture delivery, attach completion and the PiP transition can arrive in
+            // any order. Share PixelCopy with explicit requests and start only once.
+            if (resumed || isInPictureInPictureMode) grabOnce()
+            return
+        }
+        if (!resumed || isInPictureInPictureMode) return
         grabScheduled = ui.postDelayed(grabTick, GRAB_INTERVAL_MS)
     }
 
@@ -447,10 +586,14 @@ class VdPipActivity : Activity() {
     private fun loseSnapshots() {
         completeSnapshots("VD_FRAME_SURFACE_LOST")
         inFlightSnapshots.forEach { it.finish("VD_FRAME_SURFACE_LOST") }
+        inFlightSnapshots = emptyList()
+        // FLT-03: detach() retires the PixelCopy too. Without this the next attach saw
+        // captureInFlight/snapshot capacity from the old generation and could never grab.
+        captureGate.invalidate()
     }
 
     private fun enqueueSnapshot(request: SnapshotRequest) {
-        if (!isInPictureInPictureMode && (!resumed || !attached)) {
+        if (closed || !attached || (!isInPictureInPictureMode && !resumed)) {
             request.finish("VD_FRAME_PREVIEW_NOT_READY")
             return
         }
@@ -466,15 +609,21 @@ class VdPipActivity : Activity() {
 
     /** Asynchronous GPU copy; JPEG compression and Binder push never execute on main. */
     private fun grabOnce() {
-        if (captureInFlight) return
+        if (captureGate.inFlight) return
         val explicit = snapshotRequests.isNotEmpty()
         val inPip = isInPictureInPictureMode
         if (closed || !attached || (!resumed && !inPip) || !textureView.isAvailable) {
             completeSnapshots("VD_FRAME_PREVIEW_NOT_READY")
             return
         }
-        if (!explicit && (inPip || capturedFrame == textureFrame)) return
+        val initialCopy = !initialCopyIssued && initialFrame && capturedFrame < 0L
+        if (!explicit && !initialCopy && (inPip || capturedFrame == textureFrame)) return
+        if (initialCopy) initialCopyIssued = true
         val surface = attachedSurface?.takeIf { it.isValid } ?: run {
+            if (initialCopy) {
+                initialCopyError = "VD_FRAME_SURFACE_LOST"
+                acknowledgePreview()
+            }
             completeSnapshots("VD_FRAME_SURFACE_LOST")
             return
         }
@@ -484,45 +633,90 @@ class VdPipActivity : Activity() {
         // Keep requests that arrive after the copy began for the next frame.
         val batch = snapshotRequests.toList()
         snapshotRequests.clear()
-        val idle = idleCaptureBitmap; idleCaptureBitmap=null
+        val lane = streamFrames?.independent
+        val idle = lane?.takeScratch()
         val bitmap = if(idle!=null && !idle.isRecycled && idle.width==virtualWidth && idle.height==virtualHeight) idle
             else {
                 idle?.recycle()
                 runCatching { Bitmap.createBitmap(virtualWidth,virtualHeight,Bitmap.Config.ARGB_8888) }.getOrNull()
             } ?: run {
+                if (initialCopy) {
+                    initialCopyError = "VD_FRAME_ALLOCATION_FAILED"
+                    acknowledgePreview()
+                }
                 batch.forEach { it.finish("VD_FRAME_ALLOCATION_FAILED") }
                 return
             }
-        captureInFlight=true
+        if (!captureGate.begin(generation)) {
+            bitmap.recycle()
+            batch.forEach { it.finish("VD_FRAME_SURFACE_LOST") }
+            return
+        }
         inFlightSnapshots = batch
+        var completed = false
         fun complete(error: String?, published: VdHost.PublishedFrame? = null) {
-            captureInFlight=false
-            inFlightSnapshots = emptyList()
+            if (completed) return
+            completed = true
             val stillCurrent = !closed && attached && generation == surfaceGeneration
-            if (stillCurrent && (resumed || isInPictureInPictureMode)) idleCaptureBitmap=bitmap
-            else bitmap.recycle()
-            if (stillCurrent && error == null) capturedFrame = frame
+            if (!captureGate.complete(generation)) {
+                // FLT-03: detach() invalidated this copy. A late callback from the old
+                // generation must not clear the new capture's in-flight state, idle bitmap
+                // or scheduling; loseSnapshots() already finished this batch.
+                batch.forEach { it.finish("VD_FRAME_SURFACE_LOST") }
+                bitmap.recycle()
+                return
+            }
+            inFlightSnapshots = emptyList()
+            if (stillCurrent && error == null && (resumed || isInPictureInPictureMode) &&
+                lane != null && lane === streamFrames?.independent && surfaceLease == lease) {
+                lane.releaseScratch(bitmap, ui)
+            } else bitmap.recycle()
+            if (stillCurrent) {
+                if (error == null) {
+                    capturedFrame = frame
+                    initialCopyError = null
+                } else if (initialCopy && error == "VD_FRAME_NO_FRAME") {
+                    // Empty displays have no producer. Re-arm only on a new texture update,
+                    // including an update that arrived during this copy. No timer or polling.
+                    initialCopyIssued = false
+                    initialFrame = textureFrame != frame
+                } else if (initialCopy) {
+                    revealPreview() // Don't obscure a rendered preview if capture is unsupported.
+                    initialCopyError = error
+                    L("Initial preview frame publication failed: $error")
+                }
+                acknowledgePreview()
+            }
             batch.forEach { request ->
                 if (stillCurrent) request.finish(error, published)
                 else request.finish("VD_FRAME_SURFACE_LOST")
             }
-            if (snapshotRequests.isNotEmpty()) grabOnce() else scheduleGrab()
+            if (stillCurrent) {
+                if (snapshotRequests.isNotEmpty()) grabOnce() else scheduleGrab()
+            }
         }
         try {
+            val started = SystemClock.elapsedRealtimeNanos()
             PixelCopy.request(surface,bitmap,{ result ->
-                if (closed || generation != surfaceGeneration || result != PixelCopy.SUCCESS) {
+                if (closed || generation != surfaceGeneration) {
+                    complete("VD_FRAME_SURFACE_LOST")
+                } else if (result == PixelCopy.ERROR_SOURCE_NO_DATA) {
+                    complete("VD_FRAME_NO_FRAME")
+                } else if (result != PixelCopy.SUCCESS) {
                     complete("VD_FRAME_COPY_FAILED_$result")
                 } else try {
+                    initialFrame = true
+                    if (connecting.visibility == android.view.View.VISIBLE) revealPreview()
                     // PixelCopy gives no producer timestamp. This observes its successful callback.
                     val observedUptimeMs = SystemClock.uptimeMillis()
+                    val copied = SystemClock.elapsedRealtimeNanos()
                     frameWorker.execute {
                         var published: VdHost.PublishedFrame? = null
                         try {
                             if (!closed && generation == surfaceGeneration && attached) {
-                                val buffer = ByteArrayOutputStream()
-                                if (bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, buffer) &&
-                                    !closed && generation == surfaceGeneration && attached) {
-                                    published = VdHost.pushOwnedJpegFrame(lease, buffer.toByteArray(), observedUptimeMs)
+                                published = VdHost.encodeAndPublish(jpeg, bitmap, lease, "PIXEL_COPY_PIP",
+                                    observedUptimeMs, started, copied) {
+                                    !closed && generation == surfaceGeneration && attached && surfaceLease == lease
                                 }
                             }
                         } catch (failure: Throwable) { L("frame encode/push failed: $failure") }
@@ -540,68 +734,62 @@ class VdPipActivity : Activity() {
 
     /** 进小窗。已在 PiP 时不重复调用（会 toggle 退出）。 */
     private fun enterPipIfPossible() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        if (isInPictureInPictureMode || !attached || !resumed) return
+        if (closed || isInPictureInPictureMode || !resumed || targetDisplayId <= 0) return
+        // On initial launch the texture is drawn only after Android has sized the PiP.
+        // The request itself still waits for surface attachment and the first frame.
+        if (!attached && rootLayout.alpha != 0f) return
         pipArmed = false
         try {
-            val rational = when {
-                virtualWidth * 239 < virtualHeight * 100 -> Rational(100, 239)
-                virtualWidth * 100 > virtualHeight * 239 -> Rational(239, 100)
-                else -> Rational(virtualWidth, virtualHeight)
-            }
-            // Android provides the expand and close actions. An app broadcast cannot expand PiP.
-            val builder = PictureInPictureParams.Builder().setAspectRatio(rational)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) builder.setSeamlessResizeEnabled(false)
-            val entered = enterPictureInPictureMode(builder.build())
+            val entered = enterPictureInPictureMode(pipParams(virtualWidth, virtualHeight))
             if (!entered) {
-                android.widget.Toast.makeText(this, "系统暂时无法进入画中画", android.widget.Toast.LENGTH_SHORT).show()
+                pipRejected()
             }
             L("enterPip accepted=$entered")
         } catch (error: Throwable) {
             android.util.Log.e(TAG, "enterPip fail: " + error, error)
+            pipRejected()
+        }
+    }
+
+    private fun showWindowContent() {
+        if (rootLayout.alpha == 0f) {
+            rootLayout.alpha = 1f
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+        }
+    }
+
+    private fun pipRejected() {
+        val request = pending?.takeIf { it.activity === this && it.enterPip }
+        request?.finish(failure("VD_PIP_REJECTED"))
+        if (request != null && !request.reused) closeWindow()
+        else {
+            showWindowContent()
+            android.widget.Toast.makeText(this, "系统暂时无法进入画中画", android.widget.Toast.LENGTH_SHORT).show()
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (closed || !matchesPending(intent)) return
         setIntent(intent)
-        L("onNewIntent pip=" + isInPictureInPictureMode)
-        val w=intent.getIntExtra(EXTRA_W,virtualWidth)
-        val h=intent.getIntExtra(EXTRA_H,virtualHeight)
-        val dpi=intent.getIntExtra(EXTRA_DPI,virtualDpi)
-        if (!validDimensions(w, h, dpi)) {
-            L("onNewIntent ignored invalid display dimensions"); return
-        }
-        pipArmed = intent.getBooleanExtra(EXTRA_ENTER_PIP, false)
-        if(w!=virtualWidth || h!=virtualHeight || dpi!=virtualDpi) {
-            cancelTouch(); surfaceGeneration++
-            cancelScheduledGrab()
-            loseSnapshots()
-            capturedFrame = -1L
-            attached=false; attachedDisplayId=0; attachInFlight=false
-            val previous=attachedSurface; attachedSurface=null
-            virtualWidth=w; virtualHeight=h; virtualDpi=dpi
-            idleCaptureBitmap?.recycle(); idleCaptureBitmap=null
-            // Only release the client wrapper; the service keeps its VD and resizes it on attach.
-            if(previous!=null) controlWorker.execute { runCatching { previous.release() } }
-            textureView.surfaceTexture?.setDefaultBufferSize(w,h)
-            fitPreview()
-            attach()
-        } else if (!isInPictureInPictureMode && pipArmed && attached) enterPipIfPossible()
+        acceptIntent(intent)
     }
 
     override fun onPictureInPictureModeChanged(isInPip: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPip, newConfig)
-        if (!::rootLayout.isInitialized) return
+        if (closed || !::rootLayout.isInitialized) return
+        streamFrames?.independent?.invalidate()
         // §4.18.2：用户从 PiP 点「全屏」时 isInPip=false ⇒ 关掉自动进小窗，否则会立刻弹回去。
+        showWindowContent()
         if (!isInPip) pipArmed = false
         // §4.44.3：进/出 PiP 会改窗口尺寸 ⇒ 立刻重算按钮，并在下一次布局后再兜一次
         // （onPictureInPictureModeChanged 时新 bounds 常常还没套到 View 上）。
-        pipButton?.visibility = if (isInPip) android.view.View.GONE else android.view.View.VISIBLE
+        pipButton?.visibility = if (isInPip || connecting.visibility == android.view.View.VISIBLE) android.view.View.GONE else android.view.View.VISIBLE
         rootLayout.post { fitPreview(); if (!isInPip) applyAdaptiveButtonSize("pipChanged") }
-        // 小窗保留 Surface 直通，只有显式抓帧请求才编码 JPEG。
+        // The small window publishes its initial frame, then only explicit reads.
         if (isInPip) { cancelTouch(); cancelScheduledGrab() }
-        else scheduleGrab()
+        scheduleGrab()
+        acknowledgePreview()
         L("pipChanged => " + isInPip + " " + surfaceInfo())
     }
 
@@ -617,29 +805,70 @@ class VdPipActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (closed || !::textureView.isInitialized) return
+        inBackground = false
         resumed=true
         L("onResume pip=" + isInPictureInPictureMode + " armed=" + pipArmed + " " + surfaceInfo())
         attach()
         if (pipArmed) enterPipIfPossible()
+        acknowledgePreview()
         scheduleGrab()
     }
 
     override fun onPause() {
         resumed=false; cancelTouch(); cancelScheduledGrab()
-        idleCaptureBitmap?.recycle(); idleCaptureBitmap=null
+        streamFrames?.independent?.invalidate()
         L("onPause pip=" + isInPictureInPictureMode); super.onPause()
     }
 
-    override fun onStop() { L("onStop pip=" + isInPictureInPictureMode); super.onStop() }
+    override fun onStop() {
+        super.onStop()
+        // A hidden/stopped preview has no reliable TextureView producer. Give
+        // screenshots back to the reader even if Android keeps this Activity.
+        inBackground = true
+        if (!closed) detach()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        inBackground = false
+        if (!closed) attach()
+    }
+
+    private fun closeWindow() {
+        retirePreview()
+        if (!isFinishing && !isDestroyed) finish()
+    }
+
+    private fun retirePreview() {
+        if (closed) return
+        closed = true
+        pipArmed = false
+        externalStart++
+        pending?.takeIf { it.activity === this }?.finish(failure("VD_PIP_CLOSED"))
+        if (current === this) current = null
+        detach()
+    }
 
     override fun onDestroy() {
-        closed=true
-        idleCaptureBitmap?.recycle(); idleCaptureBitmap=null
-        detach()
+        retirePreview()
         inputQueue.close(); inputWorker.shutdown(); frameWorker.shutdown()
-        // The process-wide surface worker drains old releases without closing a newer Activity lease.
-        if (current === this) current = null
         super.onDestroy()
+    }
+
+    private class OpenRequest(val displayId: Int, val size: VdSize, val enterPip: Boolean) {
+        val token = java.util.UUID.randomUUID().toString()
+        val completion = VdPipResult<JsonObject>()
+        var activity: VdPipActivity? = null
+        var reused = false
+        var alreadyInPip = false
+        var waitingForFrame = false
+        var frameWaitExpired = false
+
+        fun finish(result: JsonObject) {
+            // Timeout ownership stays with open() until its cleanup is run on the UI thread.
+            if (completion.complete(result) && pending === this) pending = null
+        }
     }
 
     companion object {
@@ -650,7 +879,6 @@ class VdPipActivity : Activity() {
         const val EXTRA_DPI = "dpi"
         const val EXTRA_ENTER_PIP = "enterPip"
         private const val GRAB_INTERVAL_MS = 700L
-        private const val JPEG_QUALITY = VdImageSnapshotter.Options.DEFAULT_JPEG_QUALITY
         // §4.44.3 / §4.45：▣ 回小窗按钮的自适应上限（取 dp 上限与窗口百分比的较小值）。
         private const val BUTTON_MAX_W_DP = 48
         private const val BUTTON_MAX_H_DP = 32
@@ -667,21 +895,98 @@ class VdPipActivity : Activity() {
         private const val BUTTON_MARGIN_BOTTOM_DP = 64
         private const val BUTTON_LABEL_FULL = "▣ 小窗"
         private const val BUTTON_LABEL_ICON = "▣"
-        private const val ATTACH_ATTEMPTS = 3
-        private const val ATTACH_RETRY_MS = 3000L
+        private const val EXTRA_REQUEST = "vdPreviewRequest"
+        private const val FIRST_FRAME_WAIT_MS = VdSize.HANDOFF_TIMEOUT_MS
+        private const val PREVIEW_TIMEOUT_MS = 5000L
         private const val ROUND_RADIUS_DP = 12
 
         @Volatile private var current: VdPipActivity? = null
 
-        private fun validDimensions(w: Int, h: Int, dpi: Int): Boolean =
-            w in 1..8192 && h in 1..8192 && w.toLong() * h <= 16777216L && dpi in 1..1600
+        // pending is UI-thread confined. Lease state is confined to surfaceWorker.
+        @Volatile private var pending: OpenRequest? = null
+        private var boundLease: String? = null
+        private var lastDetachFailure: String? = null
+
+        private fun matchesPending(intent: Intent): Boolean {
+            val request = pending ?: return false
+            if (request.completion.done) return false
+            return VdPreviewLaunchPolicy.accepts(
+                intent.hasExtra(EXTRA_REQUEST), intent.getStringExtra(EXTRA_REQUEST), request.token)
+        }
+
+        private fun failure(reason: String): JsonObject = JsonObject().apply {
+            val code = reason.removePrefix("ERR ").substringBefore(' ').substringBefore(':')
+            addProperty("ok", false)
+            addProperty("code", code)
+            addProperty("error", reason)
+            addProperty("err", reason)
+        }
+
+        private fun releaseLease(lease: String) {
+            val result = runCatching { VdHost.detachOwnedSurface(lease) }
+                .getOrElse { failure("VD_DETACH_FAILED") }
+            if (result.get("ok")?.asBoolean == true && result.get("result")?.asString == "OK") {
+                boundLease = null
+                lastDetachFailure = null
+            } else {
+                lastDetachFailure = result.get("error")?.asString ?: "VD_DETACH_FAILED"
+                android.util.Log.w(TAG, "后台画面恢复失败: $lastDetachFailure")
+            }
+        }
+
+        private fun VdPipActivity.canCapture(displayId: Int) =
+            current === this && targetDisplayId == displayId && !closed && !inBackground &&
+                attached && (resumed || isInPictureInPictureMode)
+
+        internal fun independentEpoch(displayId: Int): String? =
+            current?.takeIf { it.canCapture(displayId) }?.streamFrames?.independent?.epoch(displayId)
+
+        internal fun independentOwner(displayId: Int): String? =
+            current?.takeIf { it.canCapture(displayId) && it.streamFrames != null }?.surfaceLease
+
+        internal fun captureIndependent(
+            displayId: Int, requestId: String, deadlineNs: Long, trace: Boolean
+        ): Bundle? {
+            val activity = current?.takeIf { it.targetDisplayId == displayId } ?: return null
+            val lease = activity.surfaceLease
+            val generation = activity.surfaceGeneration
+            val frames = activity.streamFrames ?: return VdStreamResult.error("VD_FRAME_PREVIEW_NOT_READY")
+            return frames.independent.capture(displayId, requestId, deadlineNs, trace) {
+                activity.canCapture(displayId) && activity.surfaceGeneration == generation &&
+                    activity.surfaceLease == lease && activity.streamFrames === frames
+            }
+        }
+
+        internal fun readStreamFrame(
+            displayId: Int, region: Rect?, timeoutMs: Int, knownSequence: Long, compare: Boolean, knownEpoch: String
+        ): Bundle? {
+            val activity = current?.takeUnless { it.closed || it.inBackground } ?: return null
+            if (activity.targetDisplayId != displayId) return null
+            val lease = activity.surfaceLease
+            val generation = activity.surfaceGeneration
+            val frames = activity.streamFrames ?: return VdStreamResult.error("VD_FRAME_PREVIEW_NOT_READY")
+            if (!activity.attached || (!activity.resumed && !activity.isInPictureInPictureMode))
+                return VdStreamResult.error("VD_FRAME_PREVIEW_NOT_READY")
+            return frames.read(region, timeoutMs, knownSequence, compare, knownEpoch) {
+                current === activity && !activity.closed && !activity.inBackground && activity.attached &&
+                    activity.targetDisplayId == displayId && activity.surfaceGeneration == generation &&
+                    activity.surfaceLease == lease && activity.streamFrames === frames
+            }
+        }
 
         /** Explicit captures also work in PiP, where periodic JPEG encoding stays paused. */
-        internal fun refreshSnapshot(timeoutMs: Long = VdImageSnapshotter.Options.DEFAULT_READ_TIMEOUT_MILLIS): SnapshotRefresh? {
-            val activity = current ?: return null
+        internal fun refreshSnapshot(timeoutMs: Long = VdImageSnapshotter.Options.DEFAULT_READ_TIMEOUT_MILLIS,
+            expectedId: Int? = null, trace: android.os.Bundle? = null): SnapshotRefresh? {
+            val activity = current?.takeUnless { it.closed || it.inBackground } ?: return null
+            if (expectedId != null && activity.targetDisplayId != expectedId) return null
             if (Looper.myLooper() == Looper.getMainLooper()) return SnapshotRefresh(error = "VD_FRAME_MAIN_THREAD_WAIT")
             val request = SnapshotRequest()
-            if (!activity.ui.post { activity.enqueueSnapshot(request) }) {
+            val queued = if (trace != null) SystemClock.elapsedRealtimeNanos() else 0
+            if (!activity.ui.post {
+                    trace?.putLong("uiQueueNs", SystemClock.elapsedRealtimeNanos() - queued)
+                    if (expectedId != null && activity.targetDisplayId != expectedId) request.finish("VD_DISPLAY_CHANGED")
+                    else activity.enqueueSnapshot(request)
+                }) {
                 return SnapshotRefresh(error = "VD_FRAME_PREVIEW_NOT_READY")
             }
             return try {
@@ -697,23 +1002,108 @@ class VdPipActivity : Activity() {
             }
         }
 
+        fun previewDisplayId(): Int? = pending?.displayId ?: current?.targetDisplayId?.takeIf { it > 0 }
+
         fun isRunningInPip(): Boolean = current?.isInPictureInPictureMode == true
+
+        fun isPreviewActive(): Boolean = current?.let { !it.closed && !it.inBackground } == true
 
         fun isRunning(): Boolean = current != null
 
-        fun closeAndQueueDisplayStop(stop: Runnable): Boolean = Handler(Looper.getMainLooper()).post {
-            current?.let { activity ->
-                // Discard queued attach retries before serializing stop behind any in-flight attach.
-                activity.closed = true
-                activity.detach()
-                activity.finish()
+        private fun pipParams(width: Int, height: Int): PictureInPictureParams {
+            val rational = when {
+                width * 239 < height * 100 -> Rational(100, 239)
+                width * 100 > height * 239 -> Rational(239, 100)
+                else -> Rational(width, height)
             }
-            surfaceWorker.execute(stop)
+            val builder = PictureInPictureParams.Builder().setAspectRatio(rational)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) builder.setSeamlessResizeEnabled(false)
+            return builder.build()
+        }
+
+        /** Call from a worker after startSized has returned actual geometry and ID. */
+        fun open(context: Context, intent: Intent, displayId: Int): JsonObject {
+            if (Looper.myLooper() == Looper.getMainLooper()) return failure("VD_PIP_MAIN_THREAD_WAIT")
+            if (displayId <= 0) return failure("VD_DISPLAY_CHANGED")
+            val size = try {
+                VdSize.resolve(intent.getIntExtra(EXTRA_W, -1), intent.getIntExtra(EXTRA_H, -1),
+                    intent.getIntExtra(EXTRA_DPI, -1), -1, -1, -1)
+            } catch (_: IllegalArgumentException) { return failure("VD_INVALID_SIZE") }
+            val request = OpenRequest(displayId, size, intent.getBooleanExtra(EXTRA_ENTER_PIP, false))
+            val main = Handler(Looper.getMainLooper())
+            if (!main.post {
+                if (request.completion.done) return@post
+                if (pending != null) {
+                    request.finish(failure("VD_PIP_BUSY"))
+                    return@post
+                }
+                pending = request
+                val active = current?.takeUnless { it.closed || it.isFinishing || it.isDestroyed }
+                request.reused = active != null && active.targetDisplayId == displayId
+                request.alreadyInPip = request.reused && active?.isInPictureInPictureMode == true
+                try {
+                    if (active != null && !active.inBackground &&
+                        (if (active.isInPictureInPictureMode) request.enterPip else active.resumed)) {
+                        // singleTask startActivity would first maximize a live PiP.
+                        request.activity = active
+                        active.externalStart++
+                        active.applyTarget(displayId, size, request.enterPip)
+                    } else {
+                        val launch = Intent(intent).putExtra(EXTRA_REQUEST, request.token)
+                        if (request.enterPip) launch.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                        context.startActivity(launch)
+                    }
+                } catch (error: Exception) {
+                    android.util.Log.e(TAG, "PiP launch failed", error)
+                    request.finish(failure("VD_PIP_LAUNCH_FAILED"))
+                }
+            }) return failure("VD_PIP_QUEUE_UNAVAILABLE")
+            val result = request.completion.await(PREVIEW_TIMEOUT_MS, failure("VD_PIP_TIMEOUT"),
+                failure("VD_PIP_INTERRUPTED"))
+            if (result.get("ok")?.asBoolean != true) main.post {
+                if (pending === request) {
+                    pending = null
+                    if (!request.reused) request.activity?.closeWindow()
+                }
+            }
+            return result
+        }
+
+        /** An ordered barrier observes the detach result, including attach/close races. */
+        fun closePreview(): JsonObject {
+            if (Looper.myLooper() == Looper.getMainLooper()) return failure("VD_PIP_MAIN_THREAD_WAIT")
+            val result = VdPipResult<JsonObject>()
+            if (!Handler(Looper.getMainLooper()).post {
+                if (result.done) return@post
+                val activity = current
+                val expectedId = activity?.targetDisplayId?.takeIf { it > 0 } ?: pending?.displayId
+                val wasOpen = activity != null || pending != null
+                pending?.finish(failure("VD_PIP_CLOSED"))
+                activity?.closeWindow()
+                surfaceWorker.execute {
+                    if (!wasOpen) boundLease?.let { releaseLease(it) }
+                    val error = lastDetachFailure
+                    // A no-op close never binds or creates a virtual display.
+                    val status = if (expectedId != null && error == null) VdHost.statusForDisplay(expectedId) else null
+                    result.complete(VdPipCloseResult.build(wasOpen, expectedId, error, status))
+                }
+            }) return failure("VD_PIP_QUEUE_UNAVAILABLE")
+            return result.await(PREVIEW_TIMEOUT_MS, failure("VD_PIP_CLOSE_TIMEOUT"), failure("VD_PIP_INTERRUPTED"))
+        }
+
+        fun closeAndQueueDisplayStop(stop: Runnable): Boolean = Handler(Looper.getMainLooper()).post {
+            pending?.finish(failure("VD_PIP_CLOSED"))
+            current?.closeWindow()
+            surfaceWorker.execute {
+                stop.run()
+                boundLease = null
+                lastDetachFailure = null
+            }
         }
 
         fun requestFinish(): Boolean {
             val activity = current ?: return false
-            activity.runOnUiThread { activity.finish() }
+            activity.runOnUiThread { activity.closeWindow() }
             return true
         }
     }

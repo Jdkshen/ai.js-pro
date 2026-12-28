@@ -1,5 +1,58 @@
 part of 'main.dart';
 
+// A lost reply does not authorize a second build. The latest job can be an
+// older APK from the same project, so only adopt an exact request match.
+Future<Map> _submitApkBuild(Map<String, dynamic> args) async {
+  try {
+    return await LocalBridge.call('projectBuild', args) as Map;
+  } on BridgeRequestError catch (error) {
+    if (!error.unknownOutcome) rethrow;
+    final path = args['path'] as String;
+    final status = await BridgeCall.run('projectBuildStatus', {'path': path});
+    final job = status.data;
+    if (error.requestId != null &&
+        job['buildRequestId'] == error.requestId &&
+        job['projectPath'] == path.replaceFirst(RegExp(r'/+$'), '') &&
+        job['id'] is String &&
+        const {'running', 'success', 'failed'}.contains(job['status'])) {
+      return job;
+    }
+    throw BridgeRequestError(
+      '编译提交未确认，请先核对构建记录，避免重复提交。\n${error.message}',
+      errorCode: error.errorCode,
+      requestId: error.requestId,
+      unknownOutcome: true,
+    );
+  }
+}
+
+// The installation history belongs to an APK and can include older attempts.
+// Show its latest record separately from the outcome of this particular call.
+Future<({Map? row, String? warning})> _submitApkInstall(Map job) async {
+  final id = job['id'];
+  try {
+    final result = await LocalBridge.call('projectBuildInstall', {'id': id});
+    return (row: result is Map ? result : null, warning: null);
+  } on BridgeRequestError catch (error) {
+    if (!error.unknownOutcome) rethrow;
+    final status = await BridgeCall.run('projectBuildStatus', {
+      'path': job['projectPath'],
+      'id': id,
+    });
+    final current = status.data;
+    final row = current['installation'];
+    final matches =
+        current['id'] == id &&
+        current['projectPath'] == job['projectPath'] &&
+        current['sha256'] == job['sha256'] &&
+        job['sha256'] is String;
+    return (
+      row: matches && row is Map ? row : null,
+      warning: '本次安装结果未确认，请先核对安装记录和系统状态，避免重复提交。\n${error.message}',
+    );
+  }
+}
+
 String _installStatus(Map row) => switch (row['status']) {
   'waiting_foreground' => '等待回到前台',
   'waiting_permission' => '等待安装来源授权',
@@ -111,10 +164,7 @@ class _ApkExportsPageState extends State<ApkExportsPage>
     );
     if (options == null || !mounted) return;
     await run(() async {
-      var job = await LocalBridge.call('projectBuild', {
-        'path': widget.path,
-        ...options,
-      }) as Map;
+      var job = await _submitApkBuild({'path': widget.path, ...options});
       final id = job['id'] as String;
       while (mounted && job['status'] == 'running') {
         final events = job['events'];
@@ -166,11 +216,14 @@ class _ApkExportsPageState extends State<ApkExportsPage>
     }
     if (!mounted) return;
     if (install) {
-      final response = await LocalBridge.call('projectBuildInstall', {
-        'id': id,
-      });
-      if (mounted && response is Map)
-        message(context, _installStatus(response));
+      final response = await _submitApkInstall(job);
+      if (!mounted) return;
+      if (response.warning != null) {
+        if (response.row != null) item['installation'] = response.row;
+        failure = response.warning;
+        return;
+      }
+      if (response.row != null) message(context, _installStatus(response.row!));
       await refresh();
     } else {
       await LocalBridge.call('projectBuildShare', {'id': id});

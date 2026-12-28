@@ -3,6 +3,8 @@ package com.jdkshen.aijspro.ui.update;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
 import android.preference.PreferenceManager;
 import androidx.annotation.NonNull;
 import android.text.TextUtils;
@@ -29,6 +31,7 @@ import com.jdkshen.aijspro.ui.widget.CommonMarkdownView;
 
 import java.io.File;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 
 import io.reactivex.android.schedulers.AndroidSchedulers;
 import io.reactivex.Observable;
@@ -45,6 +48,7 @@ public class UpdateInfoDialogBuilder extends MaterialDialog.Builder {
     private SharedPreferences mSharedPreferences;
     private VersionInfo mVersionInfo;
     private boolean mShowDoNotAskAgain;
+    private io.reactivex.disposables.Disposable update;
 
     public UpdateInfoDialogBuilder(@NonNull Context context, VersionInfo info) {
         super(context);
@@ -141,36 +145,107 @@ public class UpdateInfoDialogBuilder extends MaterialDialog.Builder {
         }
         Button button = (Button) View.inflate(getContext(), R.layout.dialog_update_info_btn, null);
         button.setText(R.string.text_directly_download);
-        button.setOnClickListener(v -> directlyDownload(info));
+        button.setOnClickListener(v -> directlyDownload(info, button));
         container.addView(button);
     }
 
     @SuppressLint("CheckResult")
-    private void directlyDownload(VersionInfo info) {
-        final File updateDirectory = new File(getContext().getCacheDir(), "updates");
-        final String path = new File(updateDirectory, "AI-js-Pro.apk").getPath();
-        GitHubUpdateProxy.downloadFromSources(info.downloadCandidates(),
-                        url -> Observable.defer(() -> DownloadManager.getInstance()
-                                .downloadWithProgress(getContext(), url, path))
-                .subscribeOn(AndroidSchedulers.mainThread())
-                .flatMap(file -> Observable.fromCallable(() -> UpdatePackageVerifier.verify(
-                                getContext().getApplicationContext(), file, info.versionCode,
-                                info.downloadDigest))
-                        .subscribeOn(Schedulers.io())))
-                .subscribeOn(AndroidSchedulers.mainThread())
-                .observeOn(AndroidSchedulers.mainThread())
-                .subscribe(file -> IntentUtil.installApkOrToast(getContext(), file.getPath(), AppFileProvider.AUTHORITY),
-                        error -> {
-                            error.printStackTrace();
-                            String detail = TextUtils.isEmpty(error.getMessage())
-                                    ? getContext().getString(R.string.text_download_failed)
-                                    : error.getMessage();
-                            Toast.makeText(getContext(), getContext().getString(
-                                    R.string.text_update_package_rejected, detail), Toast.LENGTH_LONG).show();
-                        });
-
+    private void directlyDownload(VersionInfo info, Button button) {
+        if (update != null && !update.isDisposed()) return;
+        File directory = new File(getContext().getCacheDir(), "updates");
+        boolean resumable = UpdatePackageDownload.resumable(info);
+        MaterialDialog dialog = new MaterialDialog.Builder(getContext())
+                .title("正在下载更新")
+                .progress(false, 100)
+                .cancelable(false)
+                .positiveText(resumable ? "暂停" : getContext().getString(R.string.text_cancel_download))
+                .onPositive((d, which) -> {
+                    if (update != null) update.dispose();
+                    if (resumable) button.setText("继续下载");
+                })
+                .show();
+        Observable<File> download = resumable
+                ? segmented(info, directory, dialog) : legacy(info, directory, dialog);
+        update = download.observeOn(AndroidSchedulers.mainThread())
+                .doFinally(dialog::dismiss)
+                .subscribe(file -> {
+                    button.setText(R.string.text_directly_download);
+                    IntentUtil.installApkOrToast(getContext(), file.getPath(), AppFileProvider.AUTHORITY);
+                }, error -> {
+                    if (error instanceof CancellationException) return;
+                    if (resumable) button.setText("重试下载");
+                    String detail = TextUtils.isEmpty(error.getMessage())
+                            ? getContext().getString(R.string.text_download_failed) : error.getMessage();
+                    Toast.makeText(getContext(), getContext().getString(
+                            R.string.text_update_package_rejected, detail), Toast.LENGTH_LONG).show();
+                });
     }
 
+    private Observable<File> segmented(VersionInfo info, File directory, MaterialDialog dialog) {
+        Context app = getContext().getApplicationContext();
+        Handler main = new Handler(Looper.getMainLooper());
+        return Observable.<File>create(emitter -> {
+            try {
+                File ready = UpdatePackageDownload.download(app, directory, info,
+                        new UpdatePackageDownload.Progress() {
+                            int lastRoute;
+                            int lastPercent = -1;
+
+                            @Override public void report(int route, int routes, long bytes, long total) {
+                                if (emitter.isDisposed()) throw new CancellationException("下载已暂停");
+                                int percent = (int) (100L * bytes / total);
+                                boolean switched = route != lastRoute;
+                                if (!switched && lastPercent == percent) return;
+                                lastRoute = route;
+                                lastPercent = percent;
+                                main.post(() -> {
+                                    if (!dialog.isShowing()) return;
+                                    if (percent == 100) dialog.setTitle("正在校验更新包");
+                                    else if (switched) {
+                                        String title = route > 1 ? "已自动切换" :
+                                                bytes > 0 ? "继续下载" : "正在下载";
+                                        dialog.setTitle(title + " · 线路 " + route + "/" + routes);
+                                    }
+                                    dialog.setProgress(percent);
+                                });
+                            }
+                        });
+                emitter.onNext(ready);
+                emitter.onComplete();
+            } catch (Exception e) {
+                // Disposing while a worker is blocked is an intentional pause.
+                emitter.tryOnError(e);
+            }
+        }).subscribeOn(Schedulers.io());
+    }
+
+    /** Legacy manifests without a reliable length and digest cannot share a checkpoint. */
+    private Observable<File> legacy(VersionInfo info, File directory, MaterialDialog dialog) {
+        File pending = new File(directory, java.util.UUID.randomUUID() + ".part.apk");
+        File ready = new File(directory, "AI-js-Pro-" + info.versionCode + ".apk");
+        List<String> routes = GitHubUpdateProxy.routes(info.downloadCandidates());
+        DownloadManager manager = DownloadManager.forUpdates();
+        return GitHubUpdateProxy.downloadFromSources(routes, url -> Observable.defer(() -> {
+                    int attempt = routes.indexOf(url) + 1;
+                    dialog.setProgress(0);
+                    dialog.setTitle((attempt == 1 ? "正在下载" : "已自动切换") + " · 线路 "
+                            + attempt + "/" + routes.size());
+                    return manager.download(url, pending.getPath(), attempt < routes.size())
+                            .observeOn(AndroidSchedulers.mainThread())
+                            .doOnNext(dialog::setProgress)
+                            .ignoreElements()
+                            .andThen(Observable.fromCallable(() -> UpdatePackageVerifier.verify(
+                                    getContext().getApplicationContext(), pending, info.versionCode,
+                                    info.downloadDigest)).subscribeOn(Schedulers.io()));
+                }).subscribeOn(AndroidSchedulers.mainThread()))
+                .map(file -> {
+                    if (!file.renameTo(ready)) throw new java.io.IOException("无法保存已校验的更新包");
+                    return ready;
+                })
+                .doFinally(() -> {
+                    if (pending.exists() && !pending.delete()) pending.deleteOnExit();
+                });
+    }
 
     private void setReleaseNotes(View view, VersionInfo info) {
         CommonMarkdownView markdownView = view.findViewById(R.id.release_notes);
@@ -191,7 +266,7 @@ public class UpdateInfoDialogBuilder extends MaterialDialog.Builder {
             return;
         }
         final String label = context.getString(R.string.text_update_history_count, history.size());
-        toggle.setText(label + "  ·  " + context.getString(R.string.text_expand));
+        toggle.setText(context.getString(R.string.host_joined_label, label, context.getString(R.string.text_expand)));
         toggle.setVisibility(View.VISIBLE);
         container.setVisibility(View.GONE);
         // 历史更新默认收起，而每条说明都是一个 CommonMarkdownView（WebView）：全部预建
@@ -204,8 +279,8 @@ public class UpdateInfoDialogBuilder extends MaterialDialog.Builder {
                 buildUpdateHistoryViews(container, history);
             }
             container.setVisibility(expanded ? View.VISIBLE : View.GONE);
-            toggle.setText(label + "  ·  " + context.getString(
-                    expanded ? R.string.text_collapse : R.string.text_expand));
+            toggle.setText(context.getString(R.string.host_joined_label, label,
+                    context.getString(expanded ? R.string.text_collapse : R.string.text_expand)));
         });
     }
 

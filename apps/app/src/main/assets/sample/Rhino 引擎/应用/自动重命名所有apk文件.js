@@ -3,22 +3,22 @@
 var RENAME = false;
 var dir = files.path("./apk-rename-demo");
 files.ensureDir(dir + "/");
+console.info("扫描目录：" + dir);
 listDir(dir);
 
-
 function listDir(dir) {
-    // console.log("搜索文件夹: " + dir);
     let children = files.listDir(dir);
     for (let i = 0; i < children.length; i++) {
-        let file = children[i];
+        let file = String(children[i]);
+        if (file.charAt(0) === "." || file === "Android") continue;
         let fullPath = files.join(dir, file);
         if (files.isDir(fullPath)) {
             listDir(fullPath);
             continue;
         }
-        if (file.endsWith(".apk")) {
+        if (/\.apk$/i.test(file)) {
             let apkInfo = app.getApkInfo(fullPath);
-            if (apkInfo) {
+            if (apkInfo && apkInfo.applicationInfo) {
                 rename(dir, fullPath, apkInfo);
             }
         }
@@ -28,6 +28,13 @@ function listDir(dir) {
 function rename(dir, file, apkInfo) {
     let newName = apkInfo.applicationInfo.label + "_v" + apkInfo.versionName + "_" +
         apkInfo.packageName + ".apk";
+    newName = newName.replace(/[\\/\x00-\x1f:*?"<>|]/g, "_");
+    let destination = files.join(dir, newName);
+    if (String(file) === String(destination)) return;
+    if (files.exists(destination)) {
+        console.warn("已存在同名文件，跳过：" + file);
+        return;
+    }
     if (RENAME) {
         if (!files.rename(file, newName)) throw new Error("重命名失败：" + file);
     }

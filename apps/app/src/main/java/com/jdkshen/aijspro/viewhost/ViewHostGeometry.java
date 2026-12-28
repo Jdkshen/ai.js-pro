@@ -1,15 +1,25 @@
 package com.jdkshen.aijspro.viewhost;
 
+import android.graphics.Outline;
 import android.os.Build;
 import android.os.Looper;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
 import android.view.ViewParent;
 import android.widget.FrameLayout;
 
 import androidx.annotation.Keep;
 
+import androidx.lifecycle.LifecycleOwner;
+import androidx.lifecycle.ViewModelStoreOwner;
+import androidx.lifecycle.ViewTreeLifecycleOwner;
+import androidx.lifecycle.ViewTreeViewModelStoreOwner;
+import androidx.savedstate.SavedStateRegistryOwner;
+import androidx.savedstate.ViewTreeSavedStateRegistryOwner;
+
+import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.WeakHashMap;
 
@@ -28,6 +38,72 @@ public final class ViewHostGeometry {
     private static final WeakHashMap<View, OriginalTransform> originals = new WeakHashMap<>();
 
     private ViewHostGeometry() { }
+
+    // The framework background provider can read empty drawable bounds while a
+    // newly attached overlay is INVISIBLE. Use measured geometry independent of
+    // background draw timing. The Node SurfaceView has its own compositor layer.
+    public static void clipChrome(View root, float radius) {
+        requireMainThread();
+        root.setOutlineProvider(new ViewOutlineProvider() {
+            @Override public void getOutline(View view, Outline outline) {
+                int w = view.getWidth(), h = view.getHeight();
+                if (w > 0 && h > 0) outline.setRoundRect(0, 0, w, h, radius);
+                else outline.setEmpty();
+            }
+        });
+        root.setClipToOutline(true);
+    }
+
+    // Inspect the tree locally. Returning a few names avoids wrapping each View and
+    // java.lang.Class in Rhino on the UI thread during the initial attach.
+    public static String[] inspectHierarchy(View root) {
+        requireMainThread();
+        ArrayList<String> hits = new ArrayList<>();
+        inspect(root, 0, hits);
+        return hits.toArray(new String[0]);
+    }
+
+    static String riskPrefix(String name) {
+        if (name.contains("androidx.compose") || name.contains("ComposeView")) return "C:";
+        if (name.startsWith("androidx.recyclerview.") || name.startsWith("androidx.viewpager")
+                || name.startsWith("androidx.fragment.app.FragmentContainerView")
+                || name.startsWith("androidx.appcompat.widget.Toolbar")
+                || name.startsWith("com.google.android.material.appbar.MaterialToolbar")) return "A:";
+        return null;
+    }
+
+    private static boolean inspect(View view, int depth, ArrayList<String> hits) {
+        if (view == null || depth > 18) return false;
+        String name = view.getClass().getName();
+        String prefix = riskPrefix(name);
+        if ("C:".equals(prefix)) {
+            hits.add(prefix + name);
+            return true;
+        }
+        // Bound diagnostics, but keep looking for Compose behind the ninth AndroidX view.
+        if (prefix != null && hits.size() < 9) hits.add(prefix + name);
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0, count = group.getChildCount(); i < count; i++) {
+                if (inspect(group.getChildAt(i), depth + 1, hits)) return true;
+            }
+        }
+        return false;
+    }
+
+    public static boolean supportsOwners(Object activity) {
+        return activity instanceof LifecycleOwner && activity instanceof ViewModelStoreOwner
+                && activity instanceof SavedStateRegistryOwner;
+    }
+
+    // Set owners on the host wrapper only. Never overwrite a script's own view tags.
+    public static void bindOwners(View wrapper, Object activity) {
+        requireMainThread();
+        if (!supportsOwners(activity)) throw new IllegalArgumentException("Missing ViewTree owners");
+        ViewTreeLifecycleOwner.set(wrapper, (LifecycleOwner) activity);
+        ViewTreeViewModelStoreOwner.set(wrapper, (ViewModelStoreOwner) activity);
+        ViewTreeSavedStateRegistryOwner.set(wrapper, (SavedStateRegistryOwner) activity);
+    }
 
     /**
      * Keep the content at its natural size, transform its RenderNode and size only

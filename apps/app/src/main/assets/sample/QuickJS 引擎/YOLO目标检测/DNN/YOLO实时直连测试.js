@@ -83,11 +83,6 @@ console.log('[模型] 本次识别使用：' + MODEL.name + '（' + shapeText(MO
 
 var detector = yolo.load(loadOptionsFor(backend, MODEL));
 
-if (!requestScreenCapture('portrait')) {
-    detector.close();
-    throw new Error('用户取消了屏幕捕获授权');
-}
-
 // ---- 统计工具 ----
 function percentile(sorted, ratio) {
     var index = Math.min(sorted.length - 1, Math.ceil(sorted.length * ratio) - 1);
@@ -116,8 +111,14 @@ var inferenceArr = [];
 var totalArr = [];
 var errors = 0;
 
-var loopStarted = performance.now();
+var loopStarted;
+var captureStarted = false;
 try {
+    if (!requestScreenCapture('portrait')) {
+        throw new Error('用户取消了屏幕捕获授权');
+    }
+    captureStarted = true;
+    loopStarted = performance.now();
     for (var index = 0; index < TOTAL_FRAMES; index++) {
         var capStart = performance.now();
         var frame = captureScreen(CAPTURE_OPTIONS);
@@ -151,7 +152,11 @@ try {
         // 不再叠加固定帧间延迟，让测试反映真实端到端速度。
     }
 } finally {
-    detector.close();
+    try {
+        detector.close();
+    } finally {
+        if (captureStarted) images.stopScreenCapture();
+    }
 }
 
 var elapsedMs = performance.now() - loopStarted;

@@ -1,7 +1,8 @@
 "quickjs";
 // QuickJS 全模块回归测试
 // 用途：200 余项断言覆盖全部白名单模块与 Java 互操作，输出 === QUICKJS_REGRESSION_OK ===
-// 前置：无（无障碍 / 截图相关用例在缺少权限时自动跳过）
+// 前置：需要悬浮窗权限。无障碍服务就绪时会返回桌面并滑动，否则跳过相关测试。
+// 没有截图权限时用 OpenCV 合成帧。请查看末尾统计，跳过的项目不计入通过数。
 // 覆盖：Java 互操作 / images / floaty / ui / dialogs / threads / events / engines / http / files / storages / device / app / shell / console 浮窗 / 选择器 / 手势/输入 / timers / continuation / require
 
 var pass = 0, fail = 0, skipped = 0;
@@ -9,8 +10,11 @@ function assert(name, cond) {
     if (cond) { pass++; console.log('✅ ' + name); }
     else { fail++; console.error('❌ ' + name); }
 }
-// 需要帧的用例：有截图权限用屏幕帧，没有就用 OpenCV 合成的帧（不依赖授权）
-function withScreenFrame(test) {
+function skip(name, reason) {
+    skipped++;
+    console.warn('SKIP ' + name + '：' + reason);
+}
+function assertWithScreenFrame(name, test) {
     var frame = null;
     try {
         frame = images.captureScreen();
@@ -19,14 +23,24 @@ function withScreenFrame(test) {
     }
     if (frame === null || frame === undefined) {
         var opencv = images.opencv;
-        if (!opencv.Mat || !opencv.CvType || !opencv.Scalar) return true; // 无 OpenCV 时跳过
+        if (!opencv || !opencv.Mat || !opencv.CvType || !opencv.Scalar) {
+            skip(name, '无法获取屏幕帧，且 OpenCV 合成帧不可用');
+            return;
+        }
         var mat = new opencv.Mat(32, 32, opencv.CvType.CV_8UC4);
-        mat.setTo(new opencv.Scalar(16, 96, 240, 255));
-        frame = images.matToImage(mat);
-        mat.release();
+        try {
+            mat.setTo(new opencv.Scalar(16, 96, 240, 255));
+            frame = images.matToImage(mat);
+        } finally {
+            mat.release();
+        }
+        if (frame == null) {
+            assert(name + '（合成帧失败）', false);
+            return;
+        }
     }
     try {
-        return test(frame);
+        assert(name, test(frame));
     } finally {
         frame.recycle();
     }
@@ -95,8 +109,13 @@ assert('device.getBattery()', typeof device.getBattery() === 'number');
 
 // --- shell ---
 assert('shell', typeof shell === 'function');
+var vdTarget = $plugins.getDisplayInfo();
 var r = shell('echo OK');
-assert('shell 执行', r.code === 0 && r.result.trim() === 'OK');
+if (vdTarget) {
+    assert('虚拟屏拒绝通用 Shell', r.code !== 0 && String(r.error).includes('VD_SHELL_UNSUPPORTED'));
+} else {
+    assert('shell 执行', r.code === 0 && r.result.trim() === 'OK');
+}
 assert('shell.isRootAvailable', typeof shell.isRootAvailable === 'function');
 
 // --- dialogs ---
@@ -156,19 +175,20 @@ try {
 } catch (e) {
     if (!/无障碍服务未启动|accessibility service/i.test(String(e))) throw e;
     accessibilityReady = false;
-    skipped++;
-    console.warn('SKIP 无障碍选择器：服务未就绪');
+    skip('无障碍选择器', '服务未就绪');
 }
 if (accessibilityReady) {
 assert('packageName().find() 返回集合', uiNodes !== null && typeof uiNodes.size === 'function');
 assert('集合 size() 是数字', typeof uiNodes.size() === 'number');
-assert('集合 get() 与 empty()', typeof uiNodes.get(0) === 'object' || uiNodes.size() === 0);
+assert('集合 get() 与 empty()', uiNodes.size() === 0 || typeof uiNodes.get(0) === 'object');
 var clickableNodes = clickable(true).find();
 assert('clickable(true).find() 可用', typeof clickableNodes.size() === 'number');
-var anyNode = clickableNodes.size() > 0 ? clickableNodes.get(0) : uiNodes.get(0);if (anyNode === null || anyNode === undefined) {
+var anyNode = clickableNodes.size() > 0 ? clickableNodes.get(0) : uiNodes.size() > 0 ? uiNodes.get(0) : null;
+if (anyNode === null || anyNode === undefined) {
     // 刚启动时窗口还没稳定，带超时的 findOne 会等到控件出现（这也是阻塞路径的实际验证）。
     anyNode = clickable(true).findOne(3000);
-}assert('能取到控件对象', anyNode !== null && anyNode !== undefined && typeof anyNode.bounds === 'function');
+}
+assert('能取到控件对象', anyNode !== null && anyNode !== undefined && typeof anyNode.bounds === 'function');
 if (anyNode !== null && anyNode !== undefined) {
     var nodeRect = anyNode.bounds();
     assert('控件 bounds() 返回矩形', nodeRect !== null && !isNaN(nodeRect.width())
@@ -236,7 +256,7 @@ if (predicateRoot !== null && predicateRoot !== undefined) {
     assert('findAndReturnList 返回带 size() 的列表',
         Array.isArray(returnedList) && typeof returnedList.size === 'function' && returnedList.size() <= 5);
 } else {
-    assert('findAndReturnList（无根节点时跳过）', true);
+    skip('findAndReturnList', '无根节点');
 }
 }
 assert('io 模块', typeof io === 'object' && typeof io.open === 'function' && io.files === files);
@@ -319,16 +339,14 @@ assert('RootShell 按键助手', typeof KeyCode === 'function' && typeof Tap ===
     && typeof Right === 'function' && typeof OK === 'function' && typeof VolumeUp === 'function'
     && typeof VolumeDown === 'function' && typeof Menu === 'function' && typeof Camera === 'function');
 if (accessibilityReady) {
-    home();
-    sleep(800);
+    if (!vdTarget) { home(); sleep(800); }
     var gestureX = Math.round(device.width / 2);
     var gestureFrom = Math.round(device.height * 0.7);
     var gestureTo = Math.round(device.height * 0.5);
     assert('gesture 真实滑动', typeof gesture(200, [gestureX, gestureFrom], [gestureX, gestureTo]) === 'boolean');
     assert('gestures 真实滑动', typeof gestures([0, 200, [gestureX, gestureFrom], [gestureX, gestureTo]]) === 'boolean');
 } else {
-    skipped++;
-    console.warn('SKIP 真实手势：无障碍服务未就绪');
+    skip('真实手势', '无障碍服务未就绪');
 }
 
 // --- continuation / 跨线程回调 / web 模块 ---
@@ -373,12 +391,13 @@ assert('跨线程任务分发（页面 call/eval）', (function () {
 delete global.__aiCrossThreadTestFn;
 
 var regressionWebView = null;
+var webViewError = '当前环境不可用';
 try {
     regressionWebView = newInjectableWebView();
 } catch (e) {
-    regressionWebView = null;
+    webViewError = String(e);
 }
-if (regressionWebView !== null) {
+if (regressionWebView != null) {
     var injectedValues = [];
     regressionWebView.loadData('<html><body><h1 id="t">hello-quickjs</h1></body></html>', 'text/html', 'utf-8');
     regressionWebView.inject('document.getElementById("t").innerText', function (value) {
@@ -387,7 +406,7 @@ if (regressionWebView !== null) {
     sleep(4000);
     assert('WebView inject 回调', injectedValues.length > 0);
 } else {
-    assert('WebView 创建（当前环境不可用）', true);
+    skip('WebView inject 回调', webViewError);
 }
 
 // --- floaty / UI 等价性（控件属性、窗口尺寸、ui.<id>、ui.emitter、ui.post）---
@@ -830,48 +849,63 @@ assert('OpenCV Java API 直连', (function () {
     importClass('org.opencv.imgproc.Imgproc');
     importClass('org.opencv.core.CvType');
     var src = new org.opencv.core.Mat(4, 4, CvType.CV_8UC1);
-    var dst = new org.opencv.core.Mat();
-    Imgproc.threshold(src, dst, 10, 255, Imgproc.THRESH_BINARY);
-    return dst.rows() === 4 && dst.cols() === 4 && Number(dst.channels()) === 1;
+    var dst;
+    try {
+        dst = new org.opencv.core.Mat();
+        Imgproc.threshold(src, dst, 10, 255, Imgproc.THRESH_BINARY);
+        return dst.rows() === 4 && dst.cols() === 4 && Number(dst.channels()) === 1;
+    } finally {
+        if (dst) dst.release();
+        src.release();
+    }
 })());
-assert('帧 → Mat → 帧 往返', withScreenFrame(function (screen) {
+assertWithScreenFrame('帧 → Mat → 帧 往返', function (screen) {
     var mat = images.toMat(screen);
-    var back = images.matToImage(mat);
-    var same = Number(mat.rows()) === Number(screen.pixelHeight)
-        && Number(mat.cols()) === Number(screen.pixelWidth)
-        && Math.abs(back.width - screen.width) < 2 && Math.abs(back.height - screen.height) < 2;
-    back.recycle();
-    mat.release();
-    return same;
-}));
-assert('images.inRange（OpenCV 路径）', withScreenFrame(function (screen) {
+    var back;
+    try {
+        back = images.matToImage(mat);
+        return back != null && Number(mat.rows()) === Number(screen.pixelHeight)
+            && Number(mat.cols()) === Number(screen.pixelWidth)
+            && Math.abs(back.width - screen.width) < 2 && Math.abs(back.height - screen.height) < 2;
+    } finally {
+        if (back) back.recycle();
+        mat.release();
+    }
+});
+assertWithScreenFrame('images.inRange（OpenCV 路径）', function (screen) {
     var binary = images.inRange(screen, '#000000', '#FFFFFF');
-    var ok = binary !== null && binary.width === screen.width;
-    binary.recycle();
-    return ok;
-}));
-assert('images.toBytes/fromBytes 往返', withScreenFrame(function (screen) {
+    try {
+        return binary != null && binary.width === screen.width;
+    } finally {
+        if (binary) binary.recycle();
+    }
+});
+assertWithScreenFrame('images.toBytes/fromBytes 往返', function (screen) {
     var bytes = images.toBytes(screen, 'png', 100);
     var decoded = images.fromBytes(bytes);
-    var ok = bytes.length > 8 && decoded.width === screen.width;
-    decoded.recycle();
-    return ok;
-}));
-assert('images.medianBlur 可用', withScreenFrame(function (screen) {
+    try {
+        return decoded != null && bytes.length > 8 && decoded.width === screen.width;
+    } finally {
+        if (decoded) decoded.recycle();
+    }
+});
+assertWithScreenFrame('images.medianBlur 可用', function (screen) {
     var blurred = images.medianBlur(screen, 3);
-    var ok = blurred !== null && blurred.width === screen.width;
-    blurred.recycle();
-    return ok;
-}));
-assert('images.findAllPointsForColor', withScreenFrame(function (screen) {
+    try {
+        return blurred != null && blurred.width === screen.width;
+    } finally {
+        if (blurred) blurred.recycle();
+    }
+});
+assertWithScreenFrame('images.findAllPointsForColor', function (screen) {
     var points = images.findAllPointsForColor(screen, '#1060F0', { threshold: 4 });
     if (!Array.isArray(points)) return false;
     if (points.length === 0) {
         // 屏幕帧：只验证类型与不抛异常
         return true;
     }
-    return points[0].x >= 0 && points[0].x <= screen.width && points[0].y >= 0;
-}));
+    return points[0].x >= 0 && points[0].x < screen.width && points[0].y >= 0 && points[0].y < screen.height;
+});
 
 // --- 内置模块：crypto / zips / util / automator / context / rawInput ---
 assert('crypto.md5', crypto.md5('abc') === '900150983cd24fb0d6963f7d28e17f72');

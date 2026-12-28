@@ -240,7 +240,12 @@
       stopSound: function () { return hostCall('stop'); },
       getVolume: function (stream) { return hostCall('getVolume', { stream: stream || 'music' }); },
       setVolume: function (volume, stream) {
-        return hostCall('setVolume', { volume: Number(volume) || 0, stream: stream || 'music' });
+        const value = Number(volume);
+        if ((typeof volume !== 'number' && typeof volume !== 'string') ||
+            !String(volume).trim() || !Number.isFinite(value)) {
+          throw new TypeError('media.setVolume 需要有效音量');
+        }
+        return hostCall('setVolume', { volume: value, stream: stream || 'music' });
       },
       getMaxVolume: function (stream) {
         return hostCall('getVolume', { stream: stream || 'music' }).max;

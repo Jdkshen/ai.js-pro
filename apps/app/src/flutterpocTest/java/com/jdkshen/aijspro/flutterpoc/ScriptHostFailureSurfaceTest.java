@@ -1,6 +1,9 @@
 package com.jdkshen.aijspro.flutterpoc;
 
 import android.os.Bundle;
+import android.util.Log;
+import com.jdkshen.aijspro.flutterpoc.scriptproc.HostConsoleSink;
+import com.jdkshen.aijspro.flutterpoc.scriptproc.ScriptFailureLog;
 import com.jdkshen.aijspro.flutterpoc.scriptproc.PocScriptHost;
 import com.stardust.autojs.script.JavaScriptSource;
 import org.json.JSONArray;
@@ -64,6 +67,85 @@ public class ScriptHostFailureSurfaceTest {
         assertFalse(helper(true, true, false));
         assertFalse(helper(false, false, false));
         assertFalse(helper(true, false, true));
+    }
+
+    private static void console(String token, String line, String[] texts, int[] levels) throws Exception {
+        Method method = Class.forName(HOST).getDeclaredMethod("onConsole", String.class, String.class,
+                int.class, String[].class, int[].class, long[].class);
+        method.setAccessible(true);
+        method.invoke(null, token, line, Log.ERROR, texts, levels, null);
+    }
+
+    private static long errors(String token, String needle) {
+        return HostConsoleSink.snapshot(20, "script:" + token).stream()
+                .filter(row -> row.level == Log.ERROR && row.line.contains(needle)).count();
+    }
+
+    @Test public void allEnginesShowBothStartupAndRuntimeFailures() throws Exception {
+        for (String engine : new String[] { JavaScriptSource.ENGINE_RHINO, JavaScriptSource.ENGINE_QUICKJS,
+                JavaScriptSource.ENGINE_NODE24 }) {
+            String key = "startup-" + engine;
+            putTask(key, "starting");
+            assertTrue(callOnError(key, "preflight " + engine));
+            assertEquals(1, errors(key, "preflight " + engine));
+            assertEquals(1, errors(key, "启动失败"));
+            callOnError(key, "preflight " + engine);
+            assertEquals(1, errors(key, "preflight " + engine));
+
+            key = "runtime-" + engine;
+            putTask(key, "starting");
+            callOnStarted(key, "probe", engine);
+            assertFalse(callOnError(key, "thrown " + engine + "\n    at probe.js:31"));
+            assertEquals(1, errors(key, "thrown " + engine));
+            assertEquals(1, errors(key, "运行失败"));
+            assertEquals(1, errors(key, "probe.js:31"));
+        }
+    }
+
+    @Test public void dedupeOnlyTheCorrespondingTerminalErrorAcrossBothWireFormats() throws Exception {
+        putTask("batch", "starting");
+        callOnStarted("batch", "probe", JavaScriptSource.ENGINE_QUICKJS);
+        console("batch", "ignored", new String[]{"info", "TypeError: expected\n    at file.js:7"},
+                new int[]{Log.INFO, Log.ERROR});
+        callOnError("batch", "TypeError: expected");
+        assertEquals(1, errors("batch", "TypeError: expected"));
+        assertEquals(0, errors("batch", "运行失败"));
+
+        putTask("old", "starting");
+        console("old", "legacy failure", null, null);
+        callOnError("old", "legacy failure");
+        assertEquals(1, errors("old", "legacy failure"));
+
+        putTask("separate", "starting");
+        console("separate", "first error", null, null);
+        callOnError("separate", "different error");
+        assertEquals(1, errors("separate", "first error"));
+        assertEquals(1, errors("separate", "different error"));
+    }
+
+    @Test public void stopOrStaleReceiptsNeverAddErrors() throws Exception {
+        putTask("stop", "stopping");
+        callOnError("stop", "ignored stop");
+        callOnError("unknown", "ignored old error");
+        putTask("interrupted", "starting");
+        callOnError("interrupted", "脚本已停止");
+        assertEquals(0, errors("stop", ""));
+        assertEquals(0, errors("unknown", ""));
+        assertEquals(0, errors("interrupted", ""));
+    }
+
+    @Test public void missingFileAppearsEvenBeforeATaskExists() {
+        long since = HostConsoleSink.version();
+        String path = new java.io.File(temp.getRoot(), "no-such-script.js").getPath();
+        java.io.IOException failure = new java.io.IOException("脚本文件不存在");
+        try {
+            ScriptFailureLog.submit(path, () -> { throw failure; });
+            fail("expected a missing script");
+        } catch (java.io.IOException expected) {
+            assertSame(failure, expected);
+            assertTrue(HostConsoleSink.snapshotSince(since, 20, null).stream().anyMatch(row ->
+                    row.level == Log.ERROR && row.line.contains("脚本文件不存在") && row.name.equals("no-such-script.js")));
+        }
     }
 
     private static boolean helper(boolean tracked, boolean started, boolean stopping) throws Exception {

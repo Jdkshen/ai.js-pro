@@ -212,7 +212,9 @@
    * 那是 Node24 宿主投影协议里没有的参数——**明确报错而不是静默忽略**（否则用户以为拿到了缩略帧）。
    */
   function captureOptions(options) {
-    var fresh = true;
+    // Synchronous captureScreen shares Rhino/QuickJS latest-available semantics.
+    // The asynchronous MediaProjection nextImage API still waits for a new frame.
+    var fresh = false;
     var timeoutMillis = DEFAULT_CAPTURE_TIMEOUT_MS;
     if (options == null) { return { fresh: fresh, timeoutMillis: timeoutMillis }; }
     if (typeof options === 'number' || typeof options === 'string') {
@@ -227,7 +229,10 @@
       throw apiError('Node24 的 images.captureScreen 只支持 mode=full（收到 ' + String(options.mode)
         + '）；缩略帧请先 requestScreenCapture({width, height}) 申请捕获面尺寸');
     }
-    if (options.fresh != null) { fresh = options.fresh !== false; }
+    if (options.fresh != null) {
+      if (typeof options.fresh !== 'boolean') throw apiTypeError('fresh 必须是布尔值');
+      fresh = options.fresh;
+    }
     var timeout = options.timeout != null ? options.timeout : options.timeoutMillis;
     if (timeout != null) {
       timeoutMillis = finiteNumber(timeout, 'timeout');
@@ -241,7 +246,7 @@
   }
 
   /**
-   * images 门面构造：全部方法同步、全部转发到 prelude 的 imageModule / kind:"projection"。
+   * images 门面构造：常规截图同步，虚拟屏帧流使用 prelude 的异步桥。
    * 不在这里做任何像素或颜色运算（唯一实现仍在 Java 侧 Node24Images），避免出现第二套判据。
    */
   function createImages(image) {
@@ -261,6 +266,10 @@
     var images = {
       // ---- 句柄类型（与 prelude 同一 Image 类；id/width/height/recycle 都一致）----
       Image: image.Image,
+      openFrameStream: image.openFrameStream,
+      captureIndependent: image.captureIndependent,
+      startCaptureTrace: image.startCaptureTrace,
+      readPixelsInto: image.readPixelsInto,
 
       // ---- images.read / write（同步；相对路径按脚本所在目录解析，与 Pro 一致）----
       read: function (path) { return image.readImageSync(path); },

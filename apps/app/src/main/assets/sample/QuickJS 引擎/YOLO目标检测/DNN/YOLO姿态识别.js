@@ -84,15 +84,18 @@ console.log('[模型] 本次识别使用：' + MODEL.name + '（' + shapeText(MO
 var detector = yolo.load(loadOptionsFor(backend, MODEL));
 
 var frame = null;
+var captureStarted = false;
 try {
     if (!requestScreenCapture('portrait')) {
         throw new Error('用户取消了屏幕捕获授权');
     }
+    captureStarted = true;
 
     // 预热 1 帧（首次推理含图优化，耗时不计入）
     var warmup = captureScreen(CAPTURE_OPTIONS);
-    try { detector.detect(warmup, { confidence: 0.25, nms: 0.45 }); } catch (e) { /* ignore */ }
-    warmup.recycle();
+    try { detector.detect(warmup, { confidence: 0.25, nms: 0.45 }); } finally {
+        warmup.recycle();
+    }
 
     frame = captureScreen(CAPTURE_OPTIONS);
     if (!frame) throw new Error('截图失败');
@@ -146,6 +149,10 @@ try {
     toastLog(backend + ' 姿态识别完成：检出 ' + detections.length + ' 个，带关键点 ' + poseCount + ' 个');
 
 } finally {
-    if (frame) frame.recycle();
-    detector.close();
+    try {
+        if (frame) frame.recycle();
+        detector.close();
+    } finally {
+        if (captureStarted) images.stopScreenCapture();
+    }
 }

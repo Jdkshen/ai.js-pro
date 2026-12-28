@@ -141,7 +141,6 @@ public final class ConsoleLogService extends Service {
     /** Process-wide client, with a bounded cache and decoding off the UI thread. */
     static final class Remote {
         private static final Remote INSTANCE=new Remote();
-        private final Context context=GlobalAppContext.get().getApplicationContext();
         private final HandlerThread thread=new HandlerThread("console-log-client");
         private final Handler worker;
         private final Handler main=new Handler(Looper.getMainLooper());
@@ -174,12 +173,13 @@ public final class ConsoleLogService extends Service {
         static Remote get() { return INSTANCE; }
         synchronized void start() {
             if (bound) return;
+            Context context=GlobalAppContext.get().getApplicationContext();
             try { bound=context.bindService(new Intent(context,ConsoleLogService.class),connection,Context.BIND_AUTO_CREATE); }
             catch (RuntimeException error) { Log.w("ConsoleLog", "Cannot bind log broker",error); }
         }
         synchronized void stop() {
             session=""; host=null;
-            if (bound) { bound=false; try { context.unbindService(connection); } catch (RuntimeException ignored) { } }
+            if (bound) { bound=false; try { GlobalAppContext.get().getApplicationContext().unbindService(connection); } catch (RuntimeException ignored) { } }
         }
         void clear() { worker.post(() -> { if (host==null) { clearPending=true; start(); } else send(CLEAR); }); }
 

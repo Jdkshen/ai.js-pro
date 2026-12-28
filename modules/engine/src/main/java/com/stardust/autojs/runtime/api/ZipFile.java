@@ -253,6 +253,13 @@ public class ZipFile {
                 return files;
             }
         }
+        // QuickJS passes JS arrays to Object parameters as a Java List.
+        if (fileList instanceof Iterable<?>) {
+            for (Object item : (Iterable<?>) fileList) {
+                if (item != null) files.add(new java.io.File(String.valueOf(item)));
+            }
+            return files;
+        }
         files.add(new java.io.File(String.valueOf(fileList)));
         return files;
     }

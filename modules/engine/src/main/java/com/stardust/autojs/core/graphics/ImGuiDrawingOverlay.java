@@ -32,7 +32,19 @@ public final class ImGuiDrawingOverlay implements AutoCloseable {
     private volatile boolean closed;
     private final Context context;
 
-    public ImGuiDrawingOverlay(Context context) { this.context = context; ALL.add(this); }
+    private final boolean virtual;
+
+    public ImGuiDrawingOverlay(Context context) { this(context, false); }
+    public ImGuiDrawingOverlay(Context context, boolean virtual) {
+        this.context = context;
+        this.virtual = virtual;
+        ALL.add(this);
+    }
+    public static void closeMainDisplay() {
+        ImGuiDrawingOverlay[] overlays;
+        synchronized (ALL) { overlays = ALL.toArray(new ImGuiDrawingOverlay[0]); }
+        for (ImGuiDrawingOverlay overlay : overlays) if (!overlay.virtual) overlay.close();
+    }
     public static void closeAll() {
         ImGuiDrawingOverlay[] overlays;
         synchronized (ALL) { overlays = ALL.toArray(new ImGuiDrawingOverlay[0]); }
@@ -44,7 +56,7 @@ public final class ImGuiDrawingOverlay implements AutoCloseable {
         Runnable action = () -> {
             if (closed) { result.complete(false); return; }
             try {
-                Context owner = com.stardust.view.accessibility.AccessibilityService.Companion.getInstance();
+                Context owner = virtual ? null : com.stardust.view.accessibility.AccessibilityService.Companion.getInstance();
                 boolean trusted = owner != null;
                 if (!trusted) {
                     if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(context)) {

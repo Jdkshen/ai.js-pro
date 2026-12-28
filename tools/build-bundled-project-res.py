@@ -336,7 +336,8 @@ def _build_project(
     sidecar = {
         "packageName": PACKAGE_NAME,
         "resourcePackageName": resource_package_name,
-        "hostRes": str(host_res_label),
+        # This metadata ships in the APK. Keep the variant, omit developer paths.
+        "hostRes": host_res_label.name,
         "appResourcesSha256": host_resources_sha256,
         "generatedAt": datetime.now().astimezone().isoformat(timespec="seconds"),
     }

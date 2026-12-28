@@ -708,6 +708,53 @@ class McpHttpServerTest {
         assertTrue("重新 start() 之后应恢复", server.acceptLoopAlive)
     }
 
+    @Test
+    fun slowBusyResponsesHaveBoundedConcurrencyAndReleaseAllSockets() {
+        val release = CountDownLatch(1)
+        val entered = CountDownLatch(4)
+        val closed = CountDownLatch(32)
+        val workers = Collections.synchronizedSet(mutableSetOf<Thread>())
+        val clients = List(32) {
+            object : Socket() {
+                override fun getOutputStream(): OutputStream {
+                    workers.add(Thread.currentThread())
+                    entered.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                    throw IOException("aborted response")
+                }
+                override fun close() {
+                    if (!isClosed) closed.countDown()
+                    super.close()
+                }
+            }
+        }
+        val accepted = CountDownLatch(1)
+        val listener = object : ServerSocket() {
+            var count = 0
+            override fun accept(): Socket {
+                if (count < clients.size) return clients[count++]
+                accepted.countDown()
+                release.await(5, TimeUnit.SECONDS)
+                close()
+                throw IOException("closed")
+            }
+        }
+        val saturated = ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(1))
+        saturated.shutdown()
+        val loop = Thread { server.acceptConnections(listener, saturated) }
+        loop.start()
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            assertTrue("slow writes blocked accept", accepted.await(3, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            loop.join(3000)
+            listener.close()
+        }
+        assertTrue(closed.await(3, TimeUnit.SECONDS))
+        assertEquals(4, workers.size)
+    }
+
     /**
      * W4 task-55：**flaky 的确定性复现**（不是靠概率碰运气）。
      *

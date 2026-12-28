@@ -17,7 +17,7 @@ console.log('runOnUiThread === runOnMainThread = ' + (runOnUiThread === runOnMai
 // 2) 窗口 + 控件：真实 View API 与系统动画
 var win = floaty.window(
     '<vertical padding="8"><text id="label" text="主线程调度" textSize="16sp"/></vertical>',
-    { x: 260, y: 420 });
+    { x: Math.min(260, Math.floor(device.width / 4)), y: Math.min(420, Math.floor(device.height / 3)) });
 
 var padding = runOnMainThread(function () {
     var view = win.label.javaView;          // 真实 android.view.View

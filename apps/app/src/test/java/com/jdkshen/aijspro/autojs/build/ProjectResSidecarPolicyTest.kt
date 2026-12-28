@@ -3,6 +3,8 @@ package com.jdkshen.aijspro.autojs.build
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Rule
@@ -94,6 +96,18 @@ class ProjectResSidecarPolicyTest {
             renamed.templateDigest, renamed.renamedDigest, renamed))
         assertNull(ProjectResSidecarPolicy.renameHostTable(resourceTable(0x7e), "com.example.chess"))
         assertNull(ProjectResSidecarPolicy.renameHostTable(resourceTable().copyOf(260), "com.example.chess"))
+    }
+
+    @Test fun customTemplateNeverWritesTruncatedNameOrInvalidPackageHeader() {
+        val table = resourceTable(0x7e)
+        val original = table.copyOf()
+        assertFalse(ApkBuilder.rewriteFirstResourcePackage(table, "a".repeat(128)))
+        assertArrayEquals(original, table)
+        assertFalse(ApkBuilder.rewriteFirstResourcePackage(table.copyOf(290), "com.test"))
+        val broken = original.copyOf().apply { this[14] = 8; this[15] = 0 }
+        assertFalse(ApkBuilder.rewriteFirstResourcePackage(broken, "com.test"))
+        assertTrue(ApkBuilder.rewriteFirstResourcePackage(table, "com.test"))
+        assertEquals("com.test", String(table, 24, 16, Charsets.UTF_16LE))
     }
 
     @Test fun unknownNeverDrops() {

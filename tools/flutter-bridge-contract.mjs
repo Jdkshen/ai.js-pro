@@ -61,7 +61,7 @@ const dartChannels = [];
 for (const f of dartFiles) {
   const t = read(f);
   let m;
-  const reCall = /(?:\bcall|invokeMethod(?:<[^>]*>)?)\s*\(\s*'([A-Za-z0-9_]+)'/g;
+  const reCall = /(?:\bcall|\b_reads\.read|invokeMethod(?:<[^>]*>)?)\s*\(\s*'([A-Za-z0-9_]+)'/g;
   while ((m = reCall.exec(t))) dartCalls.push({ name: m[1], file: f });
   const reChan = /(BasicMessageChannel(?:<[^>]*>)?|EventChannel(?:<[^>]*>)?|MethodChannel)\s*\(\s*'([^']+)'/g;
   while ((m = reChan.exec(t))) dartChannels.push({ kind: m[1].replace(/<[^>]*>/, ''), name: m[2] });
@@ -83,10 +83,25 @@ const reRow = /^\|\s*`([A-Za-z0-9_]+)`\s*\|/gm;
 let dm;
 while ((dm = reRow.exec(sec))) docMethods.push(dm[1]);
 const docChannels = ['autojs.local.bridge','autojs.local.logs','com.jdkshen.aijspro/back'].filter((c) => doc.includes(c));
-const docEvents = ['nativePackagingReady','pendingAction','taskChanged','accessibilityState','debugConnectionState','prefsChanged','processResumed'].filter((e) => doc.includes(e));
+const docEvents = ['nativePackagingReady','pendingAction','taskChanged','accessibilityState','debugConnectionState','prefsChanged','processResumed','vdPreviewHidden'].filter((e) => doc.includes(e));
 
 // ---- compare ----
 const gaps = [];
+// The v2 capability list must contain only reachable methods. Check the dedicated
+// table, not incidental references in prose. This does not infer argument types.
+const protocol = read(join(NATIVE_DIR, 'FlutterBridgeProtocol.java'));
+const advertised = protocol.match(/METHODS\s*=\s*Arrays\.asList\(([\s\S]*?)\);/)?.[1] ?? '';
+const v2 = [...advertised.matchAll(/"([A-Za-z0-9_]+)"/g)].map(m => m[1]);
+const capabilityTable = doc.split('| 范围 | 方法 |')[1]?.split(/\r?\n\r?\n/)[0] ?? '';
+const documented = [...capabilityTable.matchAll(/`([A-Za-z0-9_]+)`/g)].map(m => m[1]);
+if (!v2.length || v2.length !== uniq(v2).length) gaps.push('v2 能力清单缺失或重复');
+for (const name of v2) {
+  if (!reachable.includes(name)) gaps.push('v2 方法不可达: ' + name);
+  if (!documented.includes(name)) gaps.push('v2 文档缺方法: ' + name);
+}
+for (const name of documented) {
+  if (!v2.includes(name)) gaps.push('v2 未声明的方法: ' + name);
+}
 const missingInDoc = nativeBridge.filter((n) => !docMethods.includes(n));
 const extraInDoc = docMethods.filter((n) => !nativeBridge.includes(n));
 const dartNotNative = dartBridge.filter((n) => !reachable.includes(n) && !dartBack.includes(n));
@@ -94,7 +109,7 @@ const chanMissing = ['autojs.local.bridge','autojs.local.logs','com.jdkshen.aijs
 const EV_FILE = P('apps/app/src/flutterpoc/java/com/jdkshen/aijspro/flutterpoc/FlutterBridgeEvents.java');
 const EV_CODEC = P('apps/app/src/flutterpoc/java/com/jdkshen/aijspro/flutterpoc/FlutterBridgeEventCodec.java');
 const evCode = existsSync(EV_CODEC) ? uniq(Array.from(read(EV_CODEC).matchAll(/static\s+final\s+String\s+EVENT_[A-Z_]+\s*=\s*"([^"]+)"/g)).map((m) => m[1])) : [];
-const evNew = ['taskChanged','accessibilityState','debugConnectionState','prefsChanged','processResumed'];
+const evNew = ['taskChanged','accessibilityState','debugConnectionState','prefsChanged','processResumed','vdPreviewHidden'];
 const evMissing = evNew.filter((e) => !docEvents.includes(e));
 const evCodeMissing = evCode.filter((e) => !docEvents.includes(e));
 if (missingInDoc.length) gaps.push('native-only(文档缺): ' + missingInDoc.join(','));
@@ -122,7 +137,7 @@ console.log('detail: nativeAll=' + nativeAll.length + ' reachable=' + reachable.
 console.log('detail: 非桥方法(内部动作标签)=' + unreachableLabels.length + ' [' + unreachableLabels.join(',') + ']');
 console.log('WARN dartDeadCalls=' + dartNotNative.length + ' [' + dartNotNative.map((n) => n + '@' + ((dartCalls.find((c) => c.name === n) || {}).file || '?')).join(', ') + ']' + (dartNotNative.length ? '  <-- Dart 调了但原生没有 case；默认不 gate，--strict 时 FAIL' : ''));
 console.log('detail: dartNames=' + dartNames.length + ' backChannelOnly=[' + dartBack.join(',') + '] channels=' + channelsDart.join(','));
-console.log('detail: docEvents=' + docEvents.length + '/7 evCode=[' + evCode.join(',') + '] docChannels=' + docChannels.length + '/3');
+console.log('detail: docEvents=' + docEvents.length + '/8 evCode=[' + evCode.join(',') + '] docChannels=' + docChannels.length + '/3');
 if (gaps.length === 0) { console.log('PASS: 0 gaps'); process.exit(0); }
 console.log('FAIL: ' + gaps.length + ' gap group(s)');
 process.exit(1);

@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="host_drawer_moved">Open the sidebar on the Flutter home screen.</string>
+    <string name="host_terminal_app_label">App backend (app)</string>
+    <string name="host_terminal_app_description">App backend (app) · UID %1$d\nFiles and build tools use the app identity. Select Shizuku or built-in ADB for system actions.</string>
+    <string name="host_terminal_detecting">Checking %1$s (%2$s)…</string>
+    <string name="host_terminal_state_error">%1$s status unavailable (%2$s)\nThe backend remains %3$s</string>
+    <string name="host_terminal_last_exit">Last command · %1$s · exit=%2$d · %3$s · %4$s s · cwd %5$s</string>
+    <string name="host_terminal_last">Last command · %1$s · %2$s · %3$s s · cwd %4$s</string>
+    <string name="host_terminal_backend">Backend %1$s</string>
+    <string name="host_terminal_unstarted">Not started (requested %1$s)</string>
+    <string name="host_terminal_requested">Requested backend %1$s</string>
+    <string name="host_terminal_starting">Starting</string>
+    <string name="host_terminal_ok">Success</string>
+    <string name="host_terminal_nonzero">Nonzero exit</string>
+    <string name="host_terminal_failed">Failed (%1$s)</string>
+    <string name="host_terminal_job">Running · job=%1$s · %2$s · %3$s s · %4$s</string>
+    <string name="host_terminal_idle">Idle · Backend %1$s · cwd %2$s</string>
+    <string name="host_guest_loading">Loading %1$s display…</string>
+    <string name="host_guest_screen">%1$s display</string>
+    <string name="host_inspector_search">Find node</string>
+    <string name="host_inspector_search_close">Close node search</string>
+    <string name="host_inspector_search_running">Searching nodes…</string>
+    <string name="host_inspector_search_none">Find node · 0/0 · No matches</string>
+    <string name="host_inspector_search_count">Find node · %1$d/%2$d</string>
+    <string name="host_inspector_invisible">%1$s\nMarked invisible by Android</string>
+    <string name="host_inspector_properties">Selected · %1$d\nPress and hold a property to copy it.</string>
+    <string name="host_layout_compile_hint">%1$s\n\nBuild first and follow the installation prompt. The virtual display requires Shizuku access and the same APK installed on this device.</string>
+    <string name="host_layout_compile_ok">Built and verified</string>
+    <string name="host_layout_compile_error">Build failed</string>
+    <string name="host_layout_compiling">Building</string>
+    <string name="host_layout_dark">Dark</string>
+    <string name="host_layout_light">Light</string>
+    <string name="host_layout_failure">Canvas update failed · %1$s</string>
+    <string name="host_rpc_approval_timeout">This request expires after 20 seconds. Approval remembers this computer.</string>
+    <string name="host_sample_running">Checking AI.js Pro samples…</string>
+    <string name="host_sample_completed">Samples checked (%1$d) · Failures (%2$d)</string>
+    <string name="host_sample_failed">Sample check failed</string>
+    <string name="host_notification_style">Live style · %1$s</string>
+    <string name="host_read_failed">Read failed · %1$s</string>
+    <string name="host_studio_total">%1$s · Controls (%2$d)</string>
+    <string name="host_studio_location">Save to %1$s</string>
+    <string name="host_studio_preview_head">%1$s\n… Preview truncated. Saving writes the complete file.</string>
+    <string name="host_studio_export_error">Generation failed · %1$s</string>
+    <string name="host_studio_layer_hidden">Hidden · %1$s</string>
+    <string name="host_studio_layer_locked">Locked · %1$s</string>
+    <string name="host_studio_layer_template">Template · %1$s</string>
+    <string name="host_studio_layer_resize">Drag to move · Resize from the lower right</string>
+    <string name="host_studio_layer_order">Reorder in Layers</string>
+    <string name="host_studio_layer_order_h">Drag horizontally to reorder</string>
+    <string name="host_studio_layer_order_v">Drag vertically to reorder</string>
+    <string name="host_studio_drag_h">Row · Position %1$s</string>
+    <string name="host_studio_drag_v">Column · Position %1$s</string>
+</resources>

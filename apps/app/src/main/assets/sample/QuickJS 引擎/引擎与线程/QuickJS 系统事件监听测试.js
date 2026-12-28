@@ -4,6 +4,10 @@
 // 前置：无障碍服务（按键与触摸事件）
 // 覆盖：events / 手势/输入 / timers
 
+if ($plugins.getDisplayInfo()) {
+    toastLog("虚拟屏无法单独监听系统通知，请使用界面内事件。");
+    exit();
+}
 function assert(name, condition) {
     if (!condition) throw new Error('ASSERT_FAIL: ' + name);
     console.log('PASS:', name);

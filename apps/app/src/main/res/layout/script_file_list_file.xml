@@ -16,6 +16,7 @@
         android:gravity="center_vertical"
         android:minHeight="60dp"
         android:orientation="horizontal"
+        android:paddingEnd="0dp"
         android:paddingStart="16dp">
 
         <FrameLayout
@@ -31,6 +32,7 @@
             android:textSize="22sp"
             tools:text="J" />
         <ImageView
+            android:contentDescription="@null"
             android:id="@+id/file_code_icon"
             android:layout_width="22dp"
             android:layout_height="22dp"
@@ -71,6 +73,7 @@
         </LinearLayout>
 
         <ImageView
+            android:contentDescription="@string/text_run"
             android:id="@+id/run"
             android:layout_width="48dp"
             android:layout_height="48dp"
@@ -81,6 +84,7 @@
             app:tint="?attr/colorOnSurfaceVariant" />
 
         <ImageView
+            android:contentDescription="@string/text_more"
             android:id="@+id/more"
             android:layout_width="48dp"
             android:layout_height="48dp"

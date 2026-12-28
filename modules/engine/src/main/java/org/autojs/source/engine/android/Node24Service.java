@@ -9,6 +9,7 @@ import android.content.IntentFilter;
 import android.os.*;
 import android.system.Os;
 import com.stardust.autojs.engine.node24.NodeHostedCommands;
+import com.stardust.autojs.execution.ScriptUiDisplay;
 import com.stardust.autojs.engine.node24.NodeHostedWindow;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -36,7 +37,7 @@ public class Node24Service extends Service {
         return value;
     }
     public static final int EXECUTE=1,RESULT=2,CANCEL=3,EVENT=4,LOG=5;
-    static final int HOST_READY=6,HOST_COMMAND=7,HOST_REPLY=8;
+    static final int HOST_READY=6,HOST_COMMAND=7,HOST_REPLY=8,JOB_STARTED=9;
     // task-167：主进程 -> :node24 的任务状态广播/控制通道（主进程任务页要能看到 uiScript keep-alive 任务）。
     public static final String ACTION_NODE24_STATE="com.jdkshen.aijspro.NODE24_STATE";
     public static final String ACTION_NODE24_CONTROL="com.jdkshen.aijspro.NODE24_CONTROL";
@@ -63,7 +64,9 @@ public class Node24Service extends Service {
     private static final long NATIVE_STOP_GRACE_MS=2500L;
     private static final long CLEANUP_DEADLINE_MS=6000L;
     private static final int FORCE_STOP_REQUESTS=4;
+    private static final NodeProcessSlot PROCESS_SLOT = new NodeProcessSlot();
     private final AtomicReference<Job> active=new AtomicReference<>();
+    private boolean destroyed;
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
     // The Node worker is occupied for the whole lifetime of a UI. Never block it or
     // the main Messenger handler on a command which needs the Android UI thread.
@@ -86,26 +89,59 @@ public class Node24Service extends Service {
                 return;
             }
             if (message.what==CANCEL) {
-                Job job=active.get();
-                if (job!=null && job.id.equals(message.getData().getString("id"))) job.cancel();
+                cancelJob(message.getData().getString("id"));
                 return;
             }
             if (message.what==EVENT) {
                 // task-58/59：主进程把 UI/生命周期事件投递到 :node24 的轮询队列（B 的 NodeUiHost 用）。
                 Job job=active.get();
-                if (job!=null) job.postEvent(message.getData());
+                if (job!=null && job.id.equals(message.getData().getString("id"))) job.postEvent(message.getData());
                 return;
             }
             if (message.what!=EXECUTE || message.replyTo==null) return;
+            String id=null;
             try {
                 JSONObject request=new JSONObject(message.getData().getString("payload"));
+                id=request.getString("id");
                 Job job=new Job(request,message.replyTo);
                 if(!active.compareAndSet(null,job)) { enqueuePending(job); return; }
-                broadcastState("started",job);
-                worker.execute(job);
-            } catch(Exception error) { android.util.Log.e("Node24Service","Invalid engine request",error); }
+                startJob(job);
+            } catch(Exception error) {
+                android.util.Log.e("Node24Service","Invalid engine request",error);
+                if(id!=null) try {
+                    sendResult(message.replyTo, new JSONObject().put("id",id).put("status","ENGINE_ERROR")
+                            .put("success",false).put("message","Node 请求无效：" + error.getMessage()).toString());
+                } catch(Exception replyError) { android.util.Log.w("Node24Service","Cannot report invalid request",replyError); }
+            }
         }
     });
+
+    /** Main looper only. Claim the process before dispatching anything to the worker. */
+    private void startJob(Job job) {
+        if (destroyed || !PROCESS_SLOT.acquire(job.lease)) {
+            active.compareAndSet(job, null);
+            replyBusy(job,"上一个 Node 实例仍在退出，请稍后重试");
+            return;
+        }
+        broadcastState("started",job);
+        worker.execute(job);
+    }
+
+    private void cancelJob(String id) {
+        if (id == null) return;
+        Job job=active.get();
+        if (job!=null && job.id.equals(id)) { job.cancel(); return; }
+        Job queued=null;
+        synchronized (pending) {
+            for (java.util.Iterator<PendingJob> it=pending.iterator(); it.hasNext();) {
+                Job candidate=it.next().job;
+                if (candidate.id.equals(id)) { it.remove(); queued=candidate; break; }
+            }
+        }
+        if (queued!=null) try {
+            queued.reply(new JSONObject().put("status","CANCELLED").put("success",false).put("cancelled",true));
+        } catch (org.json.JSONException invalid) { android.util.Log.w("Node24Service","Invalid cancellation reply",invalid); }
+    }
     /** task-174：当前 job 忙时排队；等待期间不再让客户端立刻 BUSY。 */
     private void enqueuePending(Job job) {
         Job running=active.get();
@@ -121,7 +157,7 @@ public class Node24Service extends Service {
             }
             pending.addLast(new PendingJob(job,SystemClock.elapsedRealtime()+PENDING_TIMEOUT_MS));
             android.util.Log.i("Node24Service","job queued id="+job.id
-                    +" pending="+pending.size()+" active="+(active.get()==null?"none":active.get().id));
+                    +" pending="+pending.size()+" active="+(running==null?"none":running.id));
         }
         mainHandler.postDelayed(this::drainPending,PENDING_TIMEOUT_MS+100L);
     }
@@ -139,8 +175,7 @@ public class Node24Service extends Service {
                 }
                 if(active.compareAndSet(null,head.job)) {
                     pending.pollFirst();
-                    broadcastState("started",head.job);
-                    worker.execute(head.job);
+                    startJob(head.job);
                 }
                 return;
             }
@@ -177,9 +212,8 @@ public class Node24Service extends Service {
                         failPendingForCancel();
                         if(job!=null) job.cancel();
                     }
-                    else if(job==null)return;
-                    else if("cancel".equals(command) && job.id.equals(intent.getStringExtra(EXTRA_ID))) job.cancel();
-                    else if("query".equals(command)) broadcastState("started",job);
+                    else if("cancel".equals(command)) cancelJob(intent.getStringExtra(EXTRA_ID));
+                    else if(job!=null && "query".equals(command)) broadcastState("started",job);
                 }
             };
             IntentFilter filter=new IntentFilter(ACTION_NODE24_CONTROL);
@@ -294,6 +328,8 @@ public class Node24Service extends Service {
 
     @Override public IBinder onBind(Intent intent) { return messenger.getBinder(); }
     @Override public void onDestroy() {
+        destroyed=true;
+        failPendingForCancel();
         try { if(controlReceiver!=null) unregisterReceiver(controlReceiver); } catch(Throwable ignored) { }
         controlReceiver=null;
         Job job=active.get();if(job!=null)job.cancel();hostedWorker.shutdownNow();worker.shutdown();super.onDestroy();
@@ -312,9 +348,18 @@ public class Node24Service extends Service {
             sendBroadcast(intent);
         } catch(Throwable error) { android.util.Log.w("Node24Service","broadcast state failed",error); }
     }
+    private static void sendResult(Messenger reply, String json) throws RemoteException {
+        Message response = Message.obtain(null, RESULT);
+        Bundle data = new Bundle();
+        data.putString("payload", json);
+        response.setData(data);
+        reply.send(response);
+    }
     private final class Job implements Runnable {
+        final Object lease=new Object();
         final String id,source,filename;final long timeout;final long holdMillis;final boolean uiScript;final Messenger reply;
         final String ticket;
+        final ScriptUiDisplay uiDisplay;
         volatile boolean hosted;
         final int ownerEngineId;
         final long startedAt=System.currentTimeMillis();
@@ -327,6 +372,8 @@ public class Node24Service extends Service {
         volatile boolean runComplete, cleanupComplete, cleanupFailed;
         final java.util.concurrent.atomic.AtomicBoolean retirementScheduled = new java.util.concurrent.atomic.AtomicBoolean();
         final java.util.concurrent.atomic.AtomicBoolean retirementWatchStarted = new java.util.concurrent.atomic.AtomicBoolean();
+        final java.util.concurrent.atomic.AtomicBoolean retirementClaimed = new java.util.concurrent.atomic.AtomicBoolean();
+        final java.util.concurrent.atomic.AtomicBoolean replied = new java.util.concurrent.atomic.AtomicBoolean();
         /** 实时日志只由 node24-output 线程写入；锁同时保护 seq/delivered 与 64 KiB/条数预算。 */
         private final java.util.concurrent.atomic.AtomicBoolean cleanupStarted=
                 new java.util.concurrent.atomic.AtomicBoolean();
@@ -344,6 +391,8 @@ public class Node24Service extends Service {
             holdMillis=Math.max(0L,Math.min(600_000L,request.optLong("holdMillis",0L)));
             uiScript=request.optBoolean("uiScript",false);
             ticket=request.optString(NodeHostedCommands.TICKET,null);
+            uiDisplay=ScriptUiDisplay.read(request);
+            if (uiDisplay!=null && ticket!=null) throw new IOException("虚拟屏目标和执行模式冲突");
             if(!id.matches("[A-Za-z0-9_-]{1,64}") || source.length()>Node24SourceTransport.MAX_BYTES || !filename.startsWith("/")
                 || filename.length()>1024 || filename.indexOf(0)>=0 || timeout<1 || timeout>3600000)
                 throw new IOException("Invalid Node request (timeout 1..3600000 ms)");
@@ -375,6 +424,8 @@ public class Node24Service extends Service {
                 if (requests >= FORCE_STOP_REQUESTS) startHardCancellation();
                 return;
             }
+            Node24HostBridge currentHost = host;
+            if (currentHost != null) currentHost.cancelDisplayGestures();
             failPendingForCancel();
             broadcastState("stopping", this);
             final Node24Engine current = engine;
@@ -433,8 +484,8 @@ public class Node24Service extends Service {
                     Job running=active.get();
                     if(running!=null && running!=this) return;
                     android.util.Log.w("Node24Service","cancel force halt id="+id
-                            +" active="+(active.get()==null?"none":active.get().id));
-                    haltProcess();
+                            +" active="+(running==null?"none":running.id));
+                    haltUnfinished("停止请求超时");
                 }, "node24-cancel-forcehalt");
                 forceHalt.setDaemon(true);
                 forceHalt.start();
@@ -455,7 +506,7 @@ public class Node24Service extends Service {
                 }
                 android.util.Log.w("Node24Service","cancel watchdog: force halt id="+id
                         +" pool="+poolProcess+" finished="+finished);
-                haltProcess();
+                haltUnfinished("原生引擎停止超时");
             }, "node24-cancel-watchdog");
             watchdog.setDaemon(true);
             watchdog.start();
@@ -464,6 +515,22 @@ public class Node24Service extends Service {
         /** task-175：池进程（:node24_1..N）取消后保持 warm，下一次运行可 <1s 复用；旧 :node24 继续退出。 */
         private boolean isPoolProcess() {
             return actualProcessName().contains(":node24_");
+        }
+
+        private void haltUnfinished(String reason) {
+            // Normal release and an expired watchdog can race. Claim the slot before
+            // draining its queue, otherwise a late timeout may kill a new occupant.
+            if(active.get() != this || !retirementClaimed.compareAndSet(false,true)
+                    || !PROCESS_SLOT.retire(lease, false)) return;
+            failPendingForCancel();
+            // The slot is unsafe. Keep it occupied until death, but send a terminal result
+            // before killing it so a requested stop is not mistaken for an unexpected crash.
+            try {
+                reply(NodeProcessExit.retirement(cancelled, reason));
+            } catch (org.json.JSONException invalid) {
+                android.util.Log.w("Node24Service", "Unable to report slot retirement", invalid);
+            }
+            haltProcess();
         }
 
         private void haltProcess() {
@@ -477,10 +544,8 @@ public class Node24Service extends Service {
             Thread halt = new Thread(() -> {
                 try { Thread.sleep(350L); } catch (InterruptedException ignored) { }
                 // task-174：有排队请求/新 job 接手时不能杀进程。
-                if(active.get()!=null) return;
-                synchronized(pending) { if(!pending.isEmpty()) drainPending(); }
-                if(active.get()!=null) return;
-                haltProcess();
+                synchronized(pending) { if(!pending.isEmpty()) return; }
+                if(PROCESS_SLOT.retire(lease, true)) haltProcess();
             }, "node24-cancel-halt");
             halt.setDaemon(true);
             halt.start();
@@ -562,8 +627,7 @@ public class Node24Service extends Service {
                 catch (InterruptedException ignored) { return; }
                 if (!retired && active.get() == this) {
                     android.util.Log.e("Node24Service", "cleanup deadline; recycle unsafe slot id="+id);
-                    failPendingForCancel();
-                    haltProcess();
+                    haltUnfinished("界面或运行资源清理超时");
                 }
             }, "node24-cleanup-deadline");
             deadline.setDaemon(true);
@@ -578,15 +642,16 @@ public class Node24Service extends Service {
                     try { Thread.sleep(350L); }
                     catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
                     if (active.get() == this) {
-                        failPendingForCancel();
-                        haltProcess();
+                        haltUnfinished("界面或运行资源清理失败");
                     }
                 }, "node24-unsafe-slot-retirement");
                 retire.setDaemon(true);
                 retire.start();
                 return;
             }
+            if(!retirementClaimed.compareAndSet(false,true)) return;
             lifecycle.released();
+            PROCESS_SLOT.release(lease);
             retirementDone.countDown();
             if (active.compareAndSet(this, null)) {
                 broadcastState(cancelled ? "cancelled" : "finished", this);
@@ -609,9 +674,15 @@ public class Node24Service extends Service {
             } catch(Throwable error) { android.util.Log.w("Node24Service","Invalid host event",error); }
         }
         void reply(JSONObject result) {
+            if (!replied.compareAndSet(false,true)) return;
             try {
                 result.put("id",id).put("engine","NODE24_SOURCE");
-                Message response=Message.obtain(null,RESULT);Bundle data=new Bundle();data.putString("payload",result.toString());response.setData(data);reply.send(response);
+                try {
+                    sendResult(reply,NodeResultPayload.encode(result));
+                } catch (TransactionTooLargeException rejected) {
+                    // Retry the response only. Never run the job twice.
+                    sendResult(reply,NodeResultPayload.compact(result));
+                }
             } catch(Exception error) { android.util.Log.w("Node24Service","Client disconnected",error); }
         }
         /**
@@ -648,7 +719,6 @@ public class Node24Service extends Service {
         @Override public void run() {
             lifecycle.running();
             long start=SystemClock.elapsedRealtime();JSONObject result=new JSONObject();
-            boolean replied=false;
             // task-65：stage 记录当前步骤；外层 catch 打 Log.e，任何一步异常都能定位。
             String stage="job-start";
             long nativeTimeout=nativeTimeoutMillis();
@@ -657,14 +727,21 @@ public class Node24Service extends Service {
                     +" holdMillis="+holdMillis+" uiScript="+uiScript
                     +" nativeTimeoutMillis="+nativeTimeout+" scriptLen="+source.length());
             try {
+                Message started=Message.obtain(null,JOB_STARTED);
+                Bundle identity=started.getData();
+                identity.putString("id",id);
+                identity.putString("process",actualProcessName());
+                identity.putInt("pid",android.os.Process.myPid());
+                reply.send(started);
                 stage="runtime-load";
                 File runtime=Node24Libraries.load(Node24Service.this);
                 // task-58：注入 node24/prelude.js（+ 可选 node24/ui.js），并给 Node 提供 Java 反射宿主桥。
                 stage="prelude-wrap";
-                String prepared=Node24Prelude.wrap(Node24Service.this,source,filename);
+                String prepared=Node24Prelude.wrap(Node24Service.this,source,filename,uiDisplay != null);
                 stage="host-bridge";
+                if (uiDisplay != null) uiDisplay.checkAvailable(Node24Service.this);
                 bridge=new Node24HostBridge(Node24Service.this,
-                        Node24Prelude.projectDir(filename), ownerEngineId);
+                        Node24Prelude.projectDir(filename), ownerEngineId, uiDisplay);
                 android.util.Log.i("Node24Service","host bridge ready id="+id+" "+bridge.describeState());
                 // task-164：清掉上一次运行残留的 floating overlay/Node UI。
                 try { bridge.closeUiOverlay(); } catch(Throwable ignored) { }
@@ -680,7 +757,12 @@ public class Node24Service extends Service {
                             hosted=true;
                             hostedReply(null,null);
                         }
-                        engine=current;host=bridge;if(cancelled){bridge.beginCallbackShutdown();current.cancel();}
+                        engine=current;host=bridge;
+                        if (cancelled) {
+                            bridge.cancelDisplayGestures();
+                            bridge.beginCallbackShutdown();
+                            current.cancel();
+                        }
                         watcher=new UiLifecycleWatcher(id,bridge,this::cancel);
                         Node24Engine.Result value;
                         try {
@@ -785,13 +867,12 @@ public class Node24Service extends Service {
             }
             try {
                 if (!retirementDone.await(CLEANUP_DEADLINE_MS + 500L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                    failPendingForCancel();
-                    haltProcess();
+                    haltUnfinished("等待运行资源释放超时");
                     return;
                 }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
-                haltProcess();
+                haltUnfinished("等待运行资源释放时被中断");
                 return;
             }
             // 取消竞态兜底：Job.cancel 可能发生在结果收集或 finally 清理期间；最终回复前
@@ -805,7 +886,7 @@ public class Node24Service extends Service {
             try {result.put("elapsedMillis",SystemClock.elapsedRealtime()-start);}catch(Exception ignored){
                 // 只是补一个统计字段失败，不影响结果正确性 ⇒ 可吞（同上）。
             }
-            if(!replied) reply(result);
+            reply(result);
             finishAndHaltIfCancelled();
         }
     }

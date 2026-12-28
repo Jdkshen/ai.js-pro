@@ -1,8 +1,7 @@
 "rhino";
 var i = dialogs.multiChoice("下列作品出自李贽的是", ["《焚书》", "《西湖寻梦》", "《高太史全集》", "《续焚烧书》", "《藏书》"]);
-toast("选择了: " + i);
-if (i.length == 2 && i.toString() == [0, 4].toString()) {
-    toast("答对辣");
+if (!i || !i.length) {
+    toast("未选择");
 } else {
-    toast("答错辣");
+    toast(i.length === 2 && i.indexOf(0) >= 0 && i.indexOf(4) >= 0 ? "回答正确" : "再试一次");
 }

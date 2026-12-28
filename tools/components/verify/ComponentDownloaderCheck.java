@@ -37,7 +37,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *   <li>下载安装：bytes/shaVerified/fromCache 三个事实位 + 装好的目录里 READY/active 正确
  *       + {@code ComponentStore.scan} 能看见该组件；</li>
  *   <li>缓存命中：第二次调用不联网（bytes=0，fromCache=true）；</li>
- *   <li>续传：服务端第一次只发 2 MB 就断，客户端第二次发 Range 接着下 ⇒ 最终字节数不少、内容 sha 正确；</li>
+ *   <li>续传：首个分段只发 256 KiB，重试从断点继续，整包通过大小和摘要校验；</li>
  *   <li>失败面：sha 不符 / 大小不符 / HTTP 404 / ABI 不符（安装器的 NATIVE_ABI_MISMATCH 原样透传，
  *       且「装失败时包保留 ⇒ 重试不再下载」）；</li>
  *   <li>清理：{@link ComponentDownloader#discardPartial}；失败路径不留半成品；</li>
@@ -59,7 +59,7 @@ public final class ComponentDownloaderCheck {
     private static final long DOCUMENTED_SIZE = 14753207L;
 
     /** 续传测试：服务端第一次只发这么多就断开。 */
-    private static final long TRUNCATE_AFTER_BYTES = 2L * 1024L * 1024L;
+    private static final long TRUNCATE_AFTER_BYTES = 256L * 1024L;
 
     private static final AtomicLong sTruncateAfter = new AtomicLong(0);
     private static final AtomicBoolean sRangeSeen = new AtomicBoolean(false);
@@ -558,25 +558,29 @@ public final class ComponentDownloaderCheck {
     private static void sendZip(HttpExchange exchange, byte[] zipBytes) throws Exception {
         String range = exchange.getRequestHeaders().getFirst("Range");
         long start = 0;
+        long end = zipBytes.length - 1L;
         int code = 200;
         if (range != null && range.startsWith("bytes=")) {
             int dash = range.indexOf('-');
             if (dash > "bytes=".length()) {
                 start = Long.parseLong(range.substring("bytes=".length(), dash).trim());
+                if (range.length() > dash + 1) {
+                    end = Math.min(end, Long.parseLong(range.substring(dash + 1).trim()));
+                }
                 code = 206;
                 sRangeSeen.set(true);
-                sRangeStart.set(start);
+                if (start == TRUNCATE_AFTER_BYTES) sRangeStart.set(start);
             }
         }
-        long remainingAll = zipBytes.length - start;
+        long remainingAll = end - start + 1;
         exchange.getResponseHeaders().set("Accept-Ranges", "bytes");
         if (code == 206) {
             exchange.getResponseHeaders().set("Content-Range",
-                    "bytes " + start + "-" + (zipBytes.length - 1) + "/" + zipBytes.length);
+                    "bytes " + start + "-" + end + "/" + zipBytes.length);
         }
         exchange.sendResponseHeaders(code, remainingAll);
         OutputStream out = exchange.getResponseBody();
-        long limit = sTruncateAfter.getAndSet(0);
+        long limit = start == 0 ? sTruncateAfter.getAndSet(0) : 0;
         long remaining = limit > 0 ? Math.min(remainingAll, limit) : remainingAll;
         int offset = (int) start;
         int chunk = 64 * 1024;

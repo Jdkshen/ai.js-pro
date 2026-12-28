@@ -996,9 +996,76 @@
             };
         }
 
+        // Different Java proxies can represent the same View. Use its stable bridge
+        // handle, and reject old ready events after replacement or destruction.
+        const logFilters = new Map();
+        function setViewLogFilter(view, predicate, filters = logFilters, start) {
+            const handle = view.__handle;
+            const previous = filters.get(handle);
+            if (predicate == null) {
+                if (previous) {
+                    view.endLogFilter(previous.token);
+                    filters.delete(handle);
+                }
+                return;
+            }
+            if (typeof predicate !== 'function') throw new TypeError('setLogFilter 需要函数或 null');
+            const token = start ? start(handle) : javaSession().startLogFilter(view, handle);
+            filters.set(handle, {view, token, predicate});
+        }
+        function releaseLogFilters(filters = logFilters) {
+            for (const state of filters.values()) {
+                try { state.view.endLogFilter(state.token); }
+                catch (ignored) { /* The Java handle may already be released. */ }
+            }
+            filters.clear();
+        }
+        const logItemMethods = {
+            getLevel() { return this.level; },
+            getContent() { return this.content; },
+            getTime() { return this.time; }
+        };
+        function processLogFilter(event, filters = logFilters) {
+            const state = filters.get(event.handle);
+            if (!state || state.token !== event.token) return;
+            const {view, token, predicate} = state;
+            try {
+                const raw = view.pollLogFilter(token);
+                if (raw == null) filters.delete(event.handle);
+                if (!raw) return;
+                const {batch, items} = JSON.parse(raw);
+                let mask = '';
+                try {
+                    for (const item of items) {
+                        if (filters.get(event.handle) !== state) return;
+                        const accepted = predicate(Object.setPrototypeOf(item, logItemMethods));
+                        if (accepted && typeof accepted.then === 'function') {
+                            Promise.resolve(accepted).catch(() => {});
+                            throw new TypeError('setLogFilter 回调必须同步返回');
+                        }
+                        mask += accepted ? '1' : '0';
+                    }
+                } catch (error) {
+                    view.applyLogFilter(token, batch, '!');
+                    throw error;
+                }
+                view.applyLogFilter(token, batch, mask);
+            } catch (error) {
+                console.error('[ui] 日志筛选失败：', error);
+            }
+        }
+
         // Extend the existing Java proxy, so binding/findViewById/native callbacks all
         // keep the same View identity and Java method/argument conversion.
         function realViewMember(view, name) {
+            if (name === 'setLogFilter' || name === 'getLogFilter') {
+                if (typeof view.beginLogFilter !== 'function') return undefined;
+                if (name === 'getLogFilter') return function () {
+                    const current = logFilters.get(view.__handle);
+                    return current ? current.predicate : null;
+                };
+                return predicate => setViewLogFilter(view, predicate);
+            }
             const extras = viewExtras(view);
             if (name === 'extras') return extras.data;
             if (name === 'findView') return function (idOrName) {
@@ -2289,6 +2356,7 @@
                 return false;
             }
             uiClosed = true;
+            releaseLogFilters();
             if (pollTimer != null) {
                 clearInterval(pollTimer);
                 pollTimer = null;
@@ -2529,6 +2597,7 @@
             if (!instance || !event) return;
             const name = String(event.type || '');
             if (realUiMode && name === 'create') {
+                if (event.recreated) releaseLogFilters();
                 // recreate replaces the Android object while keeping the JS Activity/session alive.
                 realActivity = javaSession().getActivity();
                 if (instance.initialStatusBar) javaSession().configureStatusBar(JSON.stringify(instance.initialStatusBar));
@@ -2597,6 +2666,10 @@
                 console.warn('[ui] 视图状态轮询失败：', error);
             }
             events.forEach(function (event) {
+                if (event && event.type === 'console_filter_ready') {
+                    processLogFilter(event);
+                    return;
+                }
                 // 2.9/2.1：View 事件独立于 Activity 生命周期分发（脚本可以先挂监听再 setMainActivity）。
                 if (event && VIEW_EVENT_TYPES[String(event.type || '')]) {
                     if (String(event.type) === 'click') dispatchViewClick(event);
@@ -3363,6 +3436,15 @@
             setMainActivity: setMainActivity,
             close: close,
             __pollTimer: function () { return pollTimer; },
+            // Local overlays share the predicate protocol but own their event queues and lifetimes.
+            __createOverlayLogFilters: function () {
+                const filters = new Map();
+                return {
+                    set(view, predicate, start) { setViewLogFilter(view, predicate, filters, start); },
+                    process(event) { processLogFilter(event, filters); },
+                    release() { releaseLogFilters(filters); }
+                };
+            },
             // 契约测试hook：直接跑一轮 pollEvents（pollTimer 是 interval id，不是函数）。
             __viewProtocolPoll: function () { pollEventsOnce(); },
             // task-254：内部探针（测试/诊断用；不承诺稳定 API）。

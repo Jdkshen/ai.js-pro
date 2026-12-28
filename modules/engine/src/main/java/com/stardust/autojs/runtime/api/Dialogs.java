@@ -104,7 +104,9 @@ public class Dialogs implements AutoCloseable {
     private Context getContext() {
         if (mThemeWrapper != null)
             return mThemeWrapper;
-        mThemeWrapper = new ContextThemeWrapper(mRuntime.uiHandler.getContext().getApplicationContext(), R.style.Theme_AppCompat_Light);
+        Context base = mRuntime.uiHandler.getContext().getApplicationContext();
+        if (mRuntime.getScriptDisplay() != null) base = mRuntime.getScriptDisplay().overlayContext(base);
+        mThemeWrapper = new ContextThemeWrapper(base, R.style.Theme_AppCompat_Light);
         return mThemeWrapper;
     }
 
@@ -198,6 +200,7 @@ public class Dialogs implements AutoCloseable {
         // resumed since this script was attached. Never borrow its window.
         JavaScriptEngine engine = mRuntime.engines.myEngine();
         Object bound = engine == null ? null : engine.getTag("activity");
+        if (mRuntime.getScriptDisplay() != null && !(bound instanceof Activity)) return null;
         Context context = bound instanceof Activity
                 ? (Activity) bound : mRuntime.app.getCurrentActivity();
         if (!(context instanceof Activity)) {
@@ -364,6 +367,8 @@ public class Dialogs implements AutoCloseable {
             return;
         }
         mHosted.show(dialog, show);
+        if (mRuntime.getScriptDisplay() != null && dialog.getWindow() != null)
+            mRuntime.getScriptDisplay().confirm(dialog.getContext(), dialog.getWindow().getDecorView());
     }
 
     private void trackDialog(MaterialDialog dialog) {

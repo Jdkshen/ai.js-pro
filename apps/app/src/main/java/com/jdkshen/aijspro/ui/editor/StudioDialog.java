@@ -625,10 +625,17 @@ final class StudioDialog extends Dialog {
 
     private void runGeneratedOnly() {
         if (!(host instanceof ProCodeEditorActivity)) { toast("请从编程器进入工作室"); return; }
-        choose("运行生成的界面 · 不包含原业务脚本",new String[]{"Rhino","QuickJS","Node.js"},i -> {
+        int engines = FORMATS.length - 1; // JSON is export-only.
+        String[] options = new String[engines * 2];
+        for (int i=0; i<engines; i++) {
+            options[i] = TITLES[i];
+            options[i + engines] = "托管运行 · " + TITLES[i];
+        }
+        choose("运行生成的界面 · 不包含原业务脚本",options,i -> {
             int token=generation;
             JSONObject snapshot=document();
-            String format=FORMATS[i];
+            boolean hosted=i>=engines;
+            String format=FORMATS[i%engines];
             worker.execute(() -> {
                 try {
                     File dir=new File(host.getCacheDir(),"studio-preview");
@@ -636,7 +643,7 @@ final class StudioDialog extends Dialog {
                     File script=StudioFiles.writeNew(dir,"studio-"+java.util.UUID.randomUUID(),format,generated);
                     main.post(() -> {
                         if (!alive() || token!=generation || document()!=snapshot) { script.delete(); return; }
-                        if (!((ProCodeEditorActivity)host).runStudioPreview(script)) script.delete();
+                        if (!((ProCodeEditorActivity)host).runStudioPreview(script,hosted)) script.delete();
                     });
                     File[] stale=dir.listFiles();
                     if (stale!=null) for (File old:stale) {
@@ -820,7 +827,7 @@ final class StudioDialog extends Dialog {
         String message = design ? (restoredMessage != null ? restoredMessage :
                 legacy != null ? "原脚本 · 静态预览  ⓘ" : "点选编辑 · 双指缩放")
                 : "本地模拟 · 不运行脚本";
-        hint.setText(message + "   ·   " + session.children().length() + " 个控件");
+        hint.setText(host.getString(R.string.host_studio_total, message, session.children().length()));
         if (legacy != null) hint.setOnClickListener(v -> alert().setTitle("原脚本预览")
                 .setMessage(legacy.summary()).setPositiveButton("知道了", null).show());
         restoredMessage = null;
@@ -1409,14 +1416,14 @@ final class StudioDialog extends Dialog {
                 "." + originalFormat + (originalFormat.endsWith("js") && originalFormat.length() == 3 ? "" : ".js");
         file.addView(label("  " + suffix, 15, colors.textPrimary));
         card.addView(file, spaced(5));
-        TextView dir = chip("保存到  " + directory, false, v -> {
+        TextView dir = chip(host.getString(R.string.host_studio_location, directory), false, v -> {
             if (writing) return;
             new FileChooserDialogBuilder(host).dir(Environment.getExternalStorageDirectory().getPath(),
                     directory.isDirectory() ? directory.getPath() : Environment.getExternalStorageDirectory().getPath())
                     .chooseDir().singleChoice(chosen -> {
                         if (!alive() || token != generation || writing) return;
                         directory = chosen;
-                        ((TextView) v).setText("保存到  " + directory);
+                        ((TextView) v).setText(host.getString(R.string.host_studio_location, directory));
                     }).title("选择保存位置").show();
         });
         dir.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
@@ -1446,7 +1453,7 @@ final class StudioDialog extends Dialog {
                     int begin = generated.indexOf(revision.optInt("version")==2?StudioFiles.MARKER_V2:StudioFiles.MARKER);
                     int end = generated.indexOf('\n', begin);
                     if (original && generated.length() > 8192) {
-                        code.setText(generated.substring(0,8192) + "\n… 仅显示开头，保存时写入完整文件");
+                        code.setText(host.getString(R.string.host_studio_preview_head, generated.substring(0, 8192)));
                     } else if (!original && !"json".equals(format) && begin >= 0 && end > begin) {
                         String readable = generated.substring(0, begin) + "// 工作室源稿（已折叠）" + generated.substring(end);
                         code.setText(readable);
@@ -1463,7 +1470,7 @@ final class StudioDialog extends Dialog {
                 });
             } catch (Exception error) {
                 main.post(() -> {
-                    if (alive() && token == generation) code.setText("生成失败  " + error.getMessage());
+                    if (alive() && token == generation) code.setText(host.getString(R.string.host_studio_export_error, error.getMessage()));
                 });
             }
         });

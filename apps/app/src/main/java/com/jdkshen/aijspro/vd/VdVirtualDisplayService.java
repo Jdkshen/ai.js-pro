@@ -1,13 +1,18 @@
 package com.jdkshen.aijspro.vd;
 
 import android.content.Context;
+import com.stardust.autojs.execution.ScriptDisplayKey;
+import com.stardust.autojs.runtime.api.shizuku.ShellIdleGate;
 import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.ImageReader;
 import android.os.Bundle;
+import android.os.Binder;
+import android.os.ParcelFileDescriptor;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.view.InputDevice;
@@ -16,20 +21,16 @@ import android.view.MotionEvent;
 import com.jdkshen.aijspro.vd.VdFrameMetadata.Disposition;
 import com.jdkshen.aijspro.vd.VdFrameMetadata.Source;
 
-import java.io.ByteArrayOutputStream;
-import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * vd2 —— 自建虚拟屏的 shell 侧服务（Shizuku UserService，运行在 shell uid）。
@@ -39,35 +40,94 @@ import java.util.concurrent.atomic.AtomicInteger;
  *
  * 与 dsh.vd 的差异：尺寸/密度/端口可传，不写死 1200×2652；帧直接来自 ImageReader，不走 screencap。
  *
- * HTTP（默认 :17802，跟 dsh.vd 的 17801 错开）：
- *   GET  /status        {ok,displayId,width,height,dpi,port,frames,lastFrameAgoMs}
- *   GET  /shot          image/jpeg（后台屏刷新；外部 Surface 读缓存；无帧 503）
- *   GET  /display/stop  销毁
- *   POST /input/tap     {x,y}
- *   POST /input/swipe   {x1,y1,x2,y2,ms}
- *   POST /input/key     {key: back|home|enter|del}
+* HTTP（默认 :17802，跟 dsh.vd 的 17801 错开）：
+*   GET  /status        {ok,displayId,width,height,dpi,port,frames,lastFrameAgoMs}
+*   GET  /shot          image/jpeg（后台屏刷新；外部 Surface 读缓存；无帧 503）
+*   GET  /display/stop  销毁
+*   POST /input/tap     {x,y}
+*   POST /input/swipe   {x1,y1,x2,y2,ms}
+ *   POST /input/key     {key: back|home|enter|del|dpad_up|dpad_down|dpad_left|dpad_right|dpad_center}
+ *
+ * 所有请求必须带 X-VD-Token（status() 经 Binder 返回的 per-service 随机 token）；
+ * Origin 请求一律 403，Host 必须是 127.0.0.1/localhost；header ≤ 8 KiB、body ≤ 64 KiB。
  */
 public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
 
-    private final Context ctx;
-    private final int width, height, dpi, port;
+    // Let Android retire the virtual display's own content instead of transferring
+    // it to the user's foreground task. This flag is not in every SDK stub.
+    private static final int DISPLAY_FLAGS = displayFlags();
+    // Display creation and Display.getFlags() use different sets of constants.
+    private static final int REQUEST_FOCUS = VdDisplayPolicy.focusFlags(
+            flag(DisplayManager.class, "VIRTUAL_DISPLAY_FLAG_OWN_FOCUS"),
+            flag(DisplayManager.class, "VIRTUAL_DISPLAY_FLAG_STEAL_TOP_FOCUS_DISABLED"));
+    private static final int FOCUS = VdDisplayPolicy.focusFlags(
+            flag(android.view.Display.class, "FLAG_OWN_FOCUS"),
+            flag(android.view.Display.class, "FLAG_STEAL_TOP_FOCUS_DISABLED"));
+    private static final int TRUSTED = flag(android.view.Display.class, "FLAG_TRUSTED");
 
-    private volatile VirtualDisplay vd;
+    private static int flag(Class<?> type, String name) {
+        try {
+            return type.getField(name).getInt(null);
+        } catch (ReflectiveOperationException | SecurityException unsupported) {
+            return 0;
+        }
+    }
+
+    private static int displayFlags() {
+        int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
+                | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY;
+        try {
+            flags |= DisplayManager.class.getField("VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL")
+                    .getInt(null);
+        } catch (ReflectiveOperationException | SecurityException unsupported) {
+            android.util.Log.w("VdDisplay", "Display content removal policy unavailable");
+        }
+        return flags;
+    }
+
+    // Only the Shizuku root owns the slot table. Each child is an independent
+    // Binder with its own monitor, output lease, image reader and pointer stream.
+    private final int slot;
+    private final ShellIdleGate usage;
+    private boolean held;
+    private final boolean externalProcess;
+    // External Shizuku guards its own service. The internal broker binds this once per session.
+    private final int authorizedAppUid;
+    private final VdVirtualDisplayService[] extraScreens;
+    private boolean destroyed;
+    private final Context ctx;
+    private final int initialWidth, initialHeight, initialDpi, port;
+    // All changes to the display, its size and its output lease hold this service's monitor.
+    private VdSize attachedSize;
+
+    private volatile DisplayLease vd;
+    // A failed resize can fail twice: old release and rollback of the staged
+    // display. Keep the latter addressable for the next stop/resize attempt.
+    private DisplayLease pendingRollback;
+    private HostRegistration host;
     private static final String SHOT_CACHE_HEADERS =
             "Cache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\n";
     private final VdImageSnapshotter.Options snapshotOptions;
     private ImageReader reader;
     private volatile VdImageSnapshotter imageSnapshots;
+    // Armed only when switching back from a preview that already produced pixels.
+    private CountDownLatch readerHandoff;
     // Guarded by the service monitor. Each source attachment has its own epoch.
     private String sourceEpoch;
     private long externalSequence;
     private ExportFrame externalFrame;
     private int lastFrameBytes;
-    private long lastFrameAt;
-    private final AtomicInteger frames = new AtomicInteger();
+    private long lastFrameObservedUptimeMs;
+    private long frames;
 
-    private ServerSocket server;
-    private volatile boolean running;
+   private ServerSocket server;
+   private volatile boolean running;
+    // Every request on the legacy loopback port must present this per-service secret.
+    // It is only handed to this app over the dedicated AIDL call (never in status/HTTP replies).
+    private final String httpToken;
+    private static final int MAX_HTTP_CLIENTS = 16;
+    private final java.util.concurrent.Semaphore httpClients =
+            new java.util.concurrent.Semaphore(MAX_HTTP_CLIENTS);
 
     /**
      * Shizuku 11.0.3 用 Class.newInstance() 起服务 ⇒ **必须有 public 无参构造**（不认 (Context,Bundle)）。
@@ -78,34 +138,43 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
         this(shellContext(), null);
     }
 
-    /**
-     * createVirtualDisplay 会校验「包名是否属于调用者 uid」（DisplayManagerService 侧）：
-     * 我们跑在 Shizuku 的服务进程里，uid 是 shell(2000) 或 root(0)，而 Context 包名却是
-     * com.jdkshen.aijspro（uid 10450）⇒ 真机报 SecurityException: packageName must match the owner uid。
-     *
-     * 解法（.4 交接文档 §8.3 修法 A）：把系统 Context 包一层，按**实际 uid** 换成对应 shell 包名：
-     *   uid 0    → "android"（root 视角的系统包名）
-     *   uid 2000 → "com.android.shell"
-     *   其它     → 保持原包名（正常 app 进程不会走到这里）
-     */
-    private static Context shellNamedContext(Context base) {
-        if (base == null) return null;
-        final String name;
-        int uid = android.os.Process.myUid();
-        if (uid == 2000) name = "com.android.shell";
-        else if (uid == 0) name = "android";
-        else name = base.getPackageName();
-        android.util.Log.i("VdDisplay", "shellNamedContext uid=" + uid + " packageName=" + name);
-        return new android.content.ContextWrapper(base) {
-            @Override public String getPackageName() { return name; }
-            @Override public String getOpPackageName() { return name; }
-        };
+    /** Called locally by the authenticated broker on its main looper, never via AIDL. */
+    @androidx.annotation.Keep
+    public static IBinder forInternalAdb(int appUid) {
+        VdDisplayIdentity.requireBroker(android.os.Process.myUid(), appUid);
+        return forInternalAdb(appUid, new ShellIdleGate());
+    }
+
+    @androidx.annotation.Keep
+    public static IBinder forInternalAdb(int appUid, ShellIdleGate usage) {
+        VdDisplayIdentity.requireBroker(android.os.Process.myUid(), appUid);
+        Context base = shellContext();
+        if (base == null) throw new IllegalStateException("VD_CONTEXT_UNAVAILABLE");
+        return new VdVirtualDisplayService(base, null, appUid, usage);
+    }
+
+    // Only the Binder sender owns a temporary transport. A direct local invocation
+    // hands ownership to its caller and must not recycle the returned pixels here.
+    private final VdFrameReply<Runnable> streamReplies = new VdFrameReply<>(Runnable::run);
+
+    @Override public boolean onTransact(int code, android.os.Parcel data, android.os.Parcel reply, int flags)
+            throws android.os.RemoteException {
+        if (authorizedAppUid != -1 && Binder.getCallingUid() != authorizedAppUid) {
+            throw new SecurityException("内置 ADB 虚拟屏仅允许已绑定的应用 UID 访问");
+        }
+        if (code != TRANSACTION_readStreamFrame) return super.onTransact(code, data, reply, flags);
+        // The generated Stub writes the Bundle synchronously. After that the Parcel
+        // owns its FD or inline copy, including when the client is still decoding it.
+        try (VdFrameReply<Runnable>.Scope ignored = streamReplies.begin()) {
+            return super.onTransact(code, data, reply, flags);
+        }
     }
 
     private static Context shellContext() {
         try {
             Class<?> activityThread = Class.forName("android.app.ActivityThread");
-            Object thread = activityThread.getMethod("systemMain").invoke(null);
+            Object thread = activityThread.getMethod("currentActivityThread").invoke(null);
+            if (thread == null) thread = activityThread.getMethod("systemMain").invoke(null);
             return (Context) activityThread.getMethod("getSystemContext").invoke(thread);
         } catch (Throwable t) {
             android.util.Log.w("VdDisplay", "system context 获取失败: " + t);
@@ -114,12 +183,26 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
     }
 
     public VdVirtualDisplayService(Context context, Bundle args) {
-        this.ctx = shellNamedContext(context);
-        this.width = args != null ? args.getInt("width", 720) : 720;
-        this.height = args != null ? args.getInt("height", 1591) : 1591;
-        this.dpi = args != null ? args.getInt("dpi", 320) : 320;
-        this.port = args != null ? args.getInt("port", 17802) : 17802;
-        VdImageSnapshotter.Options options;
+        this(context, args, -1, new ShellIdleGate());
+    }
+
+    private VdVirtualDisplayService(Context context, Bundle args, int authorizedAppUid, ShellIdleGate usage) {
+        this.usage = usage;
+        // Only a dedicated Shizuku UserService owns its process. Never exit the
+        // app, a test instance, or the internal broker shared with shell jobs.
+        int uid = android.os.Process.myUid();
+        externalProcess = authorizedAppUid == -1 && context != null && (uid == 2000 || uid == 0);
+        slot = 1;
+        this.authorizedAppUid = authorizedAppUid;
+        extraScreens = new VdVirtualDisplayService[MAX_SCREENS - 1];
+        this.ctx = context;
+        VdNativePixels.init(context, authorizedAppUid);
+        initialWidth = args != null ? args.getInt("width", 0) : 0;
+        initialHeight = args != null ? args.getInt("height", 0) : 0;
+        initialDpi = args != null ? args.getInt("dpi", 0) : 0;
+       this.port = authorizedAppUid != -1 ? -1 : args != null ? args.getInt("port", 17802) : 17802;
+        httpToken = authorizedAppUid == -1 && port > 0 ? VdHttpAuth.newToken() : null;
+       VdImageSnapshotter.Options options;
         try {
             options = readSnapshotOptions(args == null ? Bundle.EMPTY : args);
         } catch (IllegalArgumentException invalidOptions) {
@@ -127,6 +210,90 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
             options = null;
         }
         snapshotOptions = options;
+        if (externalProcess) {
+            Handler main = new Handler(Looper.getMainLooper());
+            main.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (usage.retireIfIdle()) destroy();
+                    else main.postDelayed(this, 1000);
+                }
+            }, ShellIdleGate.TIMEOUT_MS);
+        }
+    }
+
+    private VdVirtualDisplayService(VdVirtualDisplayService root, int slot) {
+        this.slot = slot;
+        usage = root.usage;
+        externalProcess = false;
+        authorizedAppUid = root.authorizedAppUid;
+        extraScreens = null;
+        ctx = root.ctx;
+        initialWidth = root.initialWidth;
+        initialHeight = root.initialHeight;
+        initialDpi = root.initialDpi;
+       snapshotOptions = root.snapshotOptions;
+       port = -1;
+        httpToken = null;
+   }
+
+    /** Rebinding a client to an existing service must retain the same screen identities. */
+    @Override public synchronized IBinder screen(int requested) {
+        if (destroyed) throw new IllegalStateException("VD_SERVICE_DESTROYED");
+        if (requested == slot) return this;
+        if (extraScreens == null || requested < 2 || requested > MAX_SCREENS) {
+            throw new IllegalArgumentException("VD_INVALID_SLOT");
+        }
+        int index = requested - 2;
+        if (extraScreens[index] == null) {
+            extraScreens[index] = new VdVirtualDisplayService(this, requested);
+        }
+        return extraScreens[index];
+    }
+
+    private String displayName() {
+        return slot == 1 ? "vd2" : "vd2-" + slot;
+    }
+
+    // Shizuku 11 has no non-daemon option. Tie the dedicated service to the
+    // app's main process. The internal broker already monitors its own owner.
+    @Override public synchronized boolean attachHost(IBinder owner) {
+        if (!externalProcess || destroyed || owner == null || !owner.isBinderAlive()) return false;
+        if (host != null) {
+            if (host.owner == owner) return true;
+            if (host.owner.isBinderAlive()) return false;
+            // Its death notification may be queued. Never orphan screens if
+            // registration of the replacement also fails.
+        }
+        HostRegistration registration = new HostRegistration(owner);
+        try {
+            owner.linkToDeath(registration, 0);
+        } catch (android.os.RemoteException dead) {
+            return false;
+        }
+        unlinkHostLocked();
+        host = registration;
+        return true;
+    }
+
+    private final class HostRegistration implements IBinder.DeathRecipient {
+        final IBinder owner;
+
+        HostRegistration(IBinder owner) { this.owner = owner; }
+
+        @Override public void binderDied() {
+            synchronized (VdVirtualDisplayService.this) {
+                if (host == this) destroy();
+            }
+        }
+    }
+
+    private void unlinkHostLocked() {
+        HostRegistration previous = host;
+        host = null;
+        if (previous != null) {
+            try { previous.owner.unlinkToDeath(previous, 0); }
+            catch (java.util.NoSuchElementException alreadyGone) { /* Death already delivered. */ }
+        }
     }
 
     private static VdImageSnapshotter.Options readSnapshotOptions(Bundle args) {
@@ -149,7 +316,7 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
         Handler active = looperHandler;
         if (active != null && active.getLooper().getThread().isAlive()) return active;
 
-        HandlerThread worker = new HandlerThread("vd-looper");
+        HandlerThread worker = new HandlerThread("vd-looper-" + slot);
         worker.setDaemon(true);
         worker.start();
         Looper owner = worker.getLooper();
@@ -162,160 +329,377 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
 
     private Handler looperHandler;
 
-    /**
-     * 建虚拟屏。优先走「修法 C」（.4 交接文档 §8.10，实测唯一可行）：
-     *   DisplayManager.createVirtualDisplay 内部用的是**它自己的 mContext**，所以包装 Context 没用 ✗
-     *   （§8.9 更正）。必须直调 DisplayManagerGlobal.createVirtualDisplay(Context, MediaProjection,
-     *   VirtualDisplayConfig, Callback, Executor)，把我们那个包名是 com.android.shell / android 的
-     *   wrapper Context 作为第一个参数传进去，DMS 才会按 uid 匹配通过。
-     * 反射失败（老系统没有 VirtualDisplayConfig）时回退公共 API。
-     */
-    private android.hardware.display.VirtualDisplay createVirtualDisplayCompat(
-            DisplayManager dm, ImageReader reader) throws Exception {
-        int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
-                | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY;
+    // DisplayManager retains the context used to look up the service. Overriding
+    // getPackageName() on an outer ContextWrapper does not change that cached context.
+    // Obtain the manager from a real package context so the public API uses the
+    // correct platform signature (Handler, Executor, or the older display arguments).
+    static Context displayContext(Context base, int uid) {
+        if (base == null) throw new IllegalStateException("VD_CONTEXT_UNAVAILABLE");
+        // Root has no package of its own. Use the original context and let Android
+        // decide whether it supports a root display without a registered package.
+        if (uid == 0) return base;
+        String[] packages = null;
         try {
-            Class<?> configClass = Class.forName("android.hardware.display.VirtualDisplayConfig");
-            Class<?> builderClass = Class.forName("android.hardware.display.VirtualDisplayConfig$Builder");
-            Object builder = builderClass
-                    .getConstructor(String.class, int.class, int.class, int.class)
-                    .newInstance("vd2", width, height, dpi);
-            builderClass.getMethod("setSurface", android.view.Surface.class)
-                    .invoke(builder, reader.getSurface());
-            builderClass.getMethod("setFlags", int.class).invoke(builder, flags);
-            Object config = builderClass.getMethod("build").invoke(builder);
-            Class<?> globalClass = Class.forName("android.hardware.display.DisplayManagerGlobal");
-            Object global = globalClass.getMethod("getInstance").invoke(null);
-            java.lang.reflect.Method create = globalClass.getMethod("createVirtualDisplay",
-                    Context.class,
-                    android.media.projection.MediaProjection.class,
-                    configClass,
-                    Class.forName("android.hardware.display.VirtualDisplay$Callback"),
-                    java.util.concurrent.Executor.class);
-            Object display = create.invoke(global, ctx, null, config, null, null);
-            android.util.Log.i("VdDisplay", "createVirtualDisplayCompat: DisplayManagerGlobal 直调成功，pkg=" + ctx.getPackageName());
-            return (android.hardware.display.VirtualDisplay) display;
-        } catch (Throwable reflectionError) {
-            Throwable cause = reflectionError;
-            if (cause instanceof java.lang.reflect.InvocationTargetException && cause.getCause() != null) {
-                cause = cause.getCause();
-            }
-            android.util.Log.w("VdDisplay", "DisplayManagerGlobal 反射建屏失败，回退公共 API: " + cause, cause);
-            return dm.createVirtualDisplay("vd2", width, height, dpi, reader.getSurface(),
-                    flags, null, ensureLooper());
+            packages = base.getPackageManager().getPackagesForUid(uid);
+        } catch (RuntimeException unavailable) {
+            android.util.Log.w("VdDisplay", "Cannot enumerate display owner uid=" + uid, unavailable);
+        }
+        return VdDisplayIdentity.resolveOwner(base, uid, packages);
+    }
+
+    // Some platform contexts inherit their parent's AppOps attribution even after
+    // createPackageContext(). Only after an explicit package/UID rejection, request
+    // a standalone context for the SAME resource-only package, without a parent.
+    private static Context independentDisplayContext(Context owner) {
+        String name = owner.getPackageName();
+        try {
+            Class<?> threadClass = Class.forName("android.app.ActivityThread");
+            Object thread = threadClass.getMethod("currentActivityThread").invoke(null);
+            if (thread == null) return null;
+            Object loaded = threadClass.getMethod("peekPackageInfo", String.class, boolean.class)
+                    .invoke(thread, name, false);
+            if (loaded == null) return null;
+            java.lang.reflect.Method create = Class.forName("android.app.ContextImpl")
+                    .getDeclaredMethod("createAppContext", threadClass, Class.forName("android.app.LoadedApk"));
+            create.setAccessible(true);
+            Context fresh = (Context) create.invoke(null, thread, loaded);
+            if (fresh == null || (android.os.Build.VERSION.SDK_INT >= 29
+                    && !name.equals(fresh.getOpPackageName()))) return null;
+            return fresh;
+        } catch (ReflectiveOperationException | RuntimeException unsupported) {
+            android.util.Log.w("VdDisplay", "Independent owner context unavailable", unsupported);
+            return null;
         }
     }
 
-    public synchronized String start() throws android.os.RemoteException {
+    // One callback per creation attempt, independent of the slot, id and
+    // changing reader/surface epochs. A delayed stop cannot retire a successor.
+    class DisplayLease extends VirtualDisplay.Callback {
+        private VirtualDisplay handle;
+        private final int requestedRefreshRate;
+
+        DisplayLease() { this(0); }
+        DisplayLease(int requestedRefreshRate) { this.requestedRefreshRate = requestedRefreshRate; }
+
+        // Display policy, not application-rendered FPS. A vendor may round a request.
+        float refreshRate() {
+            if (handle == null) return -1f;
+            try {
+                float rate = handle.getDisplay().getRefreshRate();
+                return rate > 0 && Float.isFinite(rate) ? rate : -1f;
+            } catch (RuntimeException unavailable) {
+                return -1f;
+            }
+        }
+
+        int id() { return handle.getDisplay().getDisplayId(); }
+        boolean valid() { return handle.getDisplay().isValid(); }
+        void release() { handle.release(); }
+
+        @Override public void onStopped() {
+            synchronized (VdVirtualDisplayService.this) {
+                if (vd == this) {
+                    clearReleasedDisplayLocked();
+                } else if (pendingRollback == this) {
+                    pendingRollback = null;
+                } else return;
+                if (vd == null) closeEmptySlotLocked();
+            }
+        }
+    }
+
+    private DisplayLease createVirtualDisplayCompat(android.view.Surface surface, VdSize size, int refreshRate) {
+        // onTransact has already checked the client. Context and permission lookups
+        // made locally must now see the same service identity as the display server.
+        long caller = Binder.clearCallingIdentity();
+        int uid = android.os.Process.myUid();
+        Context owner = null;
         try {
-            if (vd != null) return "OK " + vd.getDisplay().getDisplayId();
-            if (snapshotOptions == null) return "ERR VD_FRAME_INVALID_OPTIONS";
-            // shell 进程的 binder 线程没有 Looper，而 createVirtualDisplay 会检查它 ⇒ 这里先 prepare。
+            owner = displayContext(ctx, uid);
+            return VdDisplayIdentity.createForOwner(owner, uid,
+                    context -> createOwnedDisplay(context, surface, size, refreshRate),
+                    VdVirtualDisplayService::independentDisplayContext);
+        } catch (SecurityException denied) {
+            if (!VdDisplayIdentity.mismatch(denied)) throw denied;
+            throw new SecurityException(denied.getMessage()
+                    + " backend=" + (authorizedAppUid == -1 ? "shizuku" : "internal-adb")
+                    + " package=" + (owner == null ? "unresolved" : owner.getPackageName()), denied);
+        } finally {
+            Binder.restoreCallingIdentity(caller);
+        }
+    }
+
+    private DisplayLease createOwnedDisplay(Context owner, android.view.Surface surface, VdSize size, int refreshRate) {
+        int uid = android.os.Process.myUid();
+        android.util.Log.i("VdDisplay", "create slot=" + slot + " uid=" + uid
+                + " package=" + owner.getPackageName());
+        DisplayManager manager = (DisplayManager) owner.getSystemService(Context.DISPLAY_SERVICE);
+        if (manager == null) throw new IllegalStateException("VD_DISPLAY_MANAGER_UNAVAILABLE");
+        int optionalFlag = trustedCreationFlag(owner);
+        return VdDisplayPolicy.create(DISPLAY_FLAGS, optionalFlag, REQUEST_FOCUS, flags -> {
+            DisplayLease lease = new DisplayLease(refreshRate);
+            // Filtering the producer by physical vsync phase loses most frames from
+            // self-paced games on high-refresh panels. Keep the system default here.
+            // VdGameTexture coalesces new buffers at the requested preview rate.
+            lease.handle = manager.createVirtualDisplay(displayName(), size.getWidth(), size.getHeight(),
+                    size.getDpi(), surface, flags, lease, ensureLooper());
+            return lease.handle == null ? null : lease;
+        });
+    }
+
+    private int trustedCreationFlag(Context owner) {
+        try {
+            if (owner.checkPermission("android.permission.ADD_TRUSTED_DISPLAY",
+                    android.os.Process.myPid(), android.os.Process.myUid())
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) return 0;
+            return DisplayManager.class.getField("VIRTUAL_DISPLAY_FLAG_TRUSTED").getInt(null);
+        } catch (ReflectiveOperationException | SecurityException unsupported) {
+            return 0;
+        }
+    }
+
+    private static boolean hasFlags(VirtualDisplay created, int flags) {
+        if (created == null || flags == 0) return false;
+        android.view.Display display = created.getDisplay();
+        return display != null && display.isValid() && (display.getFlags() & flags) == flags;
+    }
+
+    private static boolean focusIsolated(VirtualDisplay created) {
+        return TRUSTED != 0 && FOCUS != 0 && hasFlags(created, TRUSTED | FOCUS);
+    }
+
+    private VdSize resolveSize(int width, int height, int dpi) {
+        return attachedSize == null
+                ? VdSize.resolve(width, height, dpi, -1, -1, -1)
+                : VdSize.resolve(width, height, dpi, attachedSize.getWidth(),
+                        attachedSize.getHeight(), attachedSize.getDpi());
+    }
+
+    private String mismatch(VdSize requested) {
+        return "ERR VD_EXISTS_SIZE_MISMATCH current=" + attachedSize + " requested=" + requested;
+    }
+
+    @Override public synchronized String start() {
+        return vd == null ? startSized(initialWidth, initialHeight, initialDpi, false)
+                : startSized(0, 0, 0, false);
+    }
+
+    @Override public synchronized String startSized(int w, int h, int dpi, boolean force) {
+        // Keep an established profile through a resize, and never change it on attach/detach.
+        return startLocked(w, h, dpi, force, vd == null ? 0 : vd.requestedRefreshRate);
+    }
+
+    @Override public synchronized String startWithRefreshRate(int w, int h, int dpi, int refreshRate) {
+        if (refreshRate != GAME_REFRESH_RATE) return "ERR VD_INVALID_REFRESH_RATE";
+        if (android.os.Build.VERSION.SDK_INT < 34) return "ERR VD_REFRESH_RATE_UNSUPPORTED";
+        return startLocked(w, h, dpi, false, refreshRate);
+    }
+
+    private String startLocked(int w, int h, int dpi, boolean force, int refreshRate) {
+        if (destroyed) return "ERR VD_SERVICE_DESTROYED";
+        final VdSize requested;
+        try {
+            requested = resolveSize(w, h, dpi);
+        } catch (IllegalArgumentException invalid) {
+            return "ERR " + invalid.getMessage();
+        }
+        String cleanup = retryRollbackLocked();
+        if (cleanup != null) return cleanup;
+        if (vd != null) {
+            if (refreshRate != vd.requestedRefreshRate) return "ERR VD_EXISTS_REFRESH_RATE_MISMATCH";
+            if (requested.equals(attachedSize)) return "OK " + vd.id();
+            if (!force) return mismatch(requested);
+        }
+        if (!acquireSlot()) return "ERR VD_SERVICE_RETIRED";
+        try { return openReaderLocked(requested, false, refreshRate); }
+        finally { releaseEmptySlot(); }
+    }
+
+    // This slot's monitor protects held. Siblings and command jobs share only the
+    // small gate. Do not drop a lease during a resize or surface hand-off.
+    private boolean acquireSlot() {
+        if (!held) held = usage.acquire();
+        return held;
+    }
+
+    private void releaseEmptySlot() {
+        if (vd == null && pendingRollback == null && held) {
+            held = false;
+            usage.release();
+        }
+    }
+
+    /**
+     * Stage both the reader and its listener before touching the current output. A failed
+     * setSurface must leave the old display, lease and epoch intact for a later retry.
+     */
+    private String openReaderLocked(VdSize size, boolean detach, int refreshRate) {
+        if (snapshotOptions == null) return "ERR VD_FRAME_INVALID_OPTIONS";
+        final boolean resized = !detach && vd != null;
+        VdImageSnapshotter staged = null;
+        DisplayLease created = null;
+        try {
             if (Looper.myLooper() == null) Looper.prepare();
             Handler owner = ensureLooper();
-            DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
-            ImageReader boundReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3);
-            reader = boundReader;
-            resetFrameSourceLocked(UUID.randomUUID().toString());
-            imageSnapshots = new VdImageSnapshotter(sourceEpoch, boundReader, owner,
-                    snapshotOptions, snapshot -> {
-                        synchronized (VdVirtualDisplayService.this) {
-                            if (running && reader == boundReader && externalSurface == null) {
-                                lastFrameBytes = snapshot.jpegBytes();
-                                lastFrameAt = System.currentTimeMillis();
-                                frames.incrementAndGet();
-                            }
-                        }
-                    });
-            vd = createVirtualDisplayCompat(dm, boundReader);
-            if (vd == null) { releaseDisplayOnly(); return "ERR createVirtualDisplay=null"; }
-            attachedWidth=width; attachedHeight=height; attachedDpi=dpi;
-            running = true;
-            // HTTP 只是**可选**（给 viewhost / 外部客户端用）。端口被占（真机踩过 EADDRINUSE）
-            // 不能让整个 start() 失败 —— Binder 路径才是主通路，虚拟屏已经建好了。
+            String epoch = UUID.randomUUID().toString();
+            ImageReader next = ImageReader.newInstance(size.getWidth(), size.getHeight(),
+                    PixelFormat.RGBA_8888, 3);
             try {
-                startHttp();
-            } catch (Throwable httpError) {
-                android.util.Log.w("VdDisplay", "HTTP 未启动（不影响 Binder 通路）: " + httpError);
+                staged = new VdImageSnapshotter(epoch, next, owner, snapshotOptions, snapshot -> {
+                    synchronized (VdVirtualDisplayService.this) {
+                        if (running && reader == next && snapshot.epoch.equals(sourceEpoch)) {
+                            recordFrameLocked(snapshot.jpegBytes(), snapshot.observedUptimeMillis);
+                            finishReaderHandoffLocked();
+                        }
+                    }
+                });
+            } catch (Throwable error) {
+                next.close();  // ownership transfers only after construction
+                throw error;
             }
-            return "OK " + vd.getDisplay().getDisplayId();
-        } catch (Throwable t) {
-            releaseDisplayOnly();
-            android.util.Log.e("VdDisplay", "start failed", t);
-            return "ERR " + t;
+
+            int id;
+            if (detach) {
+                id = vd.id();
+                vd.handle.setSurface(next.getSurface());
+                cancelActiveTouchLocked();
+                clearExternalSurfaceLocked();
+            } else {
+                created = createVirtualDisplayCompat(next.getSurface(), size, refreshRate);
+                if (created == null) return "ERR createVirtualDisplay=null";
+                id = created.id();
+                String failure = replaceDisplayLocked(created, size);
+                created = null;
+                if (failure != null) return failure;
+            }
+            reader = next;
+            imageSnapshots = staged;
+            staged = null;
+            resetFrameSourceLocked(epoch);
+            running = true;
+            // The legacy HTTP protocol has no slot argument. Never bind it for a child.
+            if (!detach && slot == 1 && authorizedAppUid == -1) startHttpIfAvailable();
+            return detach ? "OK" : "OK " + id + (resized ? " resized=true" : "");
+        } catch (Throwable error) {
+            android.util.Log.e("VdDisplay", detach ? "detach failed" : "start failed", error);
+            if (VdDisplayIdentity.mismatch(error))
+                return VdDisplayIdentity.mismatchError(android.os.Process.myUid(), error);
+            return (detach ? "ERR VD_SURFACE_SWITCH_FAILED: " : "ERR ") + error;
+        } finally {
+            if (created != null) rollbackLocked(created);
+            if (staged != null) staged.close();
         }
     }
 
+    private void startHttpIfAvailable() {
+        try {
+            startHttp();
+        } catch (Throwable httpError) {
+            android.util.Log.w("VdDisplay", "HTTP 未启动（不影响 Binder 通路）: " + httpError);
+        }
+    }
 
     /* ---------------- 路线 A：外部 Surface 直通（画中画） ---------------- */
 
-    private volatile android.view.Surface externalSurface;
-    private String surfaceOwner="";
-    private volatile int attachedWidth = 0;
-    private volatile int attachedHeight = 0;
-    private volatile int attachedDpi = 0;
+    private android.view.Surface externalSurface;
+    private String surfaceOwner = "";
 
-    /**
-     * 用调用方给的 Surface 建虚拟屏（零拷贝直通）。
-     * 必须带 VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH，否则后续注入到这块 display 的 MotionEvent 会被丢（文档坑 #3）。
-     */
-    public synchronized String attachSurface(android.view.Surface surface,int w,int h,int dpi) throws android.os.RemoteException {
-        return attachOwnedSurface(surface,w,h,dpi,"legacy");
+    @Override public synchronized String attachSurface(android.view.Surface surface, int w, int h, int dpi) {
+        // Only the legacy API can create a display. A late PiP callback cannot undo stop().
+        return attachLocked(surface, w, h, dpi, "legacy", true, 0);
     }
-    public synchronized String attachOwnedSurface(android.view.Surface surface,int w,int h,int dpi,String owner) throws android.os.RemoteException {
+
+    @Override public synchronized String attachOwnedSurface(android.view.Surface surface, int w, int h,
+            int dpi, String owner) {
+        return attachLocked(surface, w, h, dpi, owner, false, 0);
+    }
+
+    @Override public synchronized String attachOwnedSurfaceOnDisplay(android.view.Surface surface, int w,
+            int h, int dpi, String owner, int displayId) {
+        if (displayId <= 0) {
+            releaseIncoming(surface);
+            return "ERR VD_DISPLAY_CHANGED";
+        }
+        return attachLocked(surface, w, h, dpi, owner, false, displayId);
+    }
+
+    private String attachLocked(android.view.Surface surface, int w, int h, int dpi,
+            String owner, boolean legacy, int expectedId) {
+        DisplayLease created = null;
         try {
-            if(owner==null || owner.isEmpty() || owner.length()>160) { releaseIncoming(surface); return "ERR invalid-owner"; }
-            if (surface == null || !surface.isValid()) { releaseIncoming(surface); return "ERR surface-invalid"; }
-            if (w<=0 || h<=0 || w>8192 || h>8192 || (long)w*h>16777216L || dpi<=0 || dpi>1600) {
-                releaseIncoming(surface); return "ERR invalid-display-size";
+            if (destroyed) return "ERR VD_SERVICE_DESTROYED";
+            if (owner == null || owner.isEmpty() || owner.length() > 160) return "ERR invalid-owner";
+            if (surface == null || !surface.isValid()) return "ERR surface-invalid";
+            if (vd == null && !legacy) return "ERR no-display";
+            if (expectedId > 0 && vd.id() != expectedId) return "ERR VD_DISPLAY_CHANGED";
+            if (w <= 0 || h <= 0 || dpi <= 0) return "ERR VD_INVALID_SIZE";
+            final VdSize requested;
+            try {
+                requested = resolveSize(w, h, dpi);
+            } catch (IllegalArgumentException invalid) {
+                return "ERR " + invalid.getMessage();
             }
-            // 修法 C（交接文档 §4.6.3）：已经有一块屏就**只换输出 Surface**，不销毁 VirtualDisplay，
-            // 这样上一次失败/重建不会把屏上的 App 弄丢（实测失败 pip 后 vdgrab 变成 1170B 纯黑就是这个原因）。
+            String epoch = UUID.randomUUID().toString();
+            int id;
             if (vd != null) {
-                try {
-                    if(touchDisplay>=0 && touchDownTime>0) {
-                        injectTouch(touchDisplay,MotionEvent.ACTION_CANCEL,0,0,touchDownTime,SystemClock.uptimeMillis());
-                        touchDisplay=-1; touchDownTime=0;
-                    }
-                    if (attachedWidth!=w || attachedHeight!=h || attachedDpi!=dpi) vd.resize(w,h,dpi);
-                    android.view.Surface previous=externalSurface;
-                    vd.setSurface(surface);
-                    if(previous!=null && previous!=surface) previous.release();
-                    retireImageSourceLocked();
-                    externalSurface = surface; surfaceOwner=owner;
-                    attachedWidth=w; attachedHeight=h; attachedDpi=dpi;
-                    resetFrameSourceLocked(UUID.randomUUID().toString());
-                    running = true;
-                    startTaskRedirector(vd.getDisplay().getDisplayId());
-                    android.util.Log.i("VdDisplay", "attachSurface 复用 displayId=" + vd.getDisplay().getDisplayId());
-                    return "OK " + vd.getDisplay().getDisplayId();
-                } catch (Throwable reuseError) {
-                    android.util.Log.w("VdDisplay", "setSurface 复用失败，退回重建: " + reuseError);
-                }
+                if (!requested.equals(attachedSize)) return mismatch(requested);
+                id = vd.id();
+                vd.handle.setSurface(surface);
+                cancelActiveTouchLocked();
+                retireImageSourceLocked();
+            } else {
+                if (Looper.myLooper() == null) Looper.prepare();
+                String cleanup = retryRollbackLocked();
+                if (cleanup != null) return cleanup;
+                if (!acquireSlot()) return "ERR VD_SERVICE_RETIRED";
+                created = createVirtualDisplayCompat(surface, requested, 0);
+                if (created == null) return "ERR createVirtualDisplay=null";
+                id = created.id();
+                vd = created;
+                created = null;
+                attachedSize = requested;
             }
-            releaseDisplayOnly();
-            vd = createVirtualDisplayOnSurface(surface, w, h, dpi);
-            if (vd == null) { releaseIncoming(surface); return "ERR createVirtualDisplay=null"; }
-            externalSurface = surface; surfaceOwner=owner;
-            resetFrameSourceLocked(UUID.randomUUID().toString());
-            attachedWidth=w; attachedHeight=h; attachedDpi=dpi;
+            android.view.Surface previous = externalSurface;
+            externalSurface = surface;
+            surfaceOwner = owner;
+            releaseIncoming(previous);
+            resetFrameSourceLocked(epoch);
             running = true;
-            android.util.Log.i("VdDisplay", "attachSurface ok displayId=" + vd.getDisplay().getDisplayId() + " " + w + "x" + h + "@" + dpi);
-            startTaskRedirector(vd.getDisplay().getDisplayId());
-            return "OK " + vd.getDisplay().getDisplayId();
-        } catch (Throwable t) {
-            if(externalSurface==surface) releaseDisplayOnly(); else releaseIncoming(surface);
-            android.util.Log.e("VdDisplay", "attachSurface failed", t);
-            return "ERR " + t;
+            // Attaching a surface must never move unrelated tasks from other displays.
+            return "OK " + id;
+        } catch (Throwable error) {
+            android.util.Log.e("VdDisplay", "attach failed", error);
+            if (VdDisplayIdentity.mismatch(error))
+                return VdDisplayIdentity.mismatchError(android.os.Process.myUid(), error);
+            return "ERR VD_SURFACE_SWITCH_FAILED: " + error;
+        } finally {
+            if (created != null) rollbackLocked(created);
+            releaseEmptySlot();
+            releaseIncoming(surface); // No-op when the service took ownership.
         }
     }
 
-    public synchronized String detachOwnedSurface(String owner) throws android.os.RemoteException {
-        if(!surfaceOwner.equals(owner)) return "ERR owner-expired";
-        return detachSurface();
+    private void cancelActiveTouchLocked() {
+        if (touchDisplay >= 0 && touchDownTime > 0) {
+            injectTouch(touchDisplay, MotionEvent.ACTION_CANCEL, 0, 0, touchDownTime, SystemClock.uptimeMillis());
+        }
+        touchDownTime = 0;
+        touchDisplay = -1;
+    }
+
+    private void clearExternalSurfaceLocked() {
+        android.view.Surface previous = externalSurface;
+        externalSurface = null;
+        surfaceOwner = "";
+        releaseIncoming(previous);
+    }
+
+    public String detachOwnedSurface(String owner) throws android.os.RemoteException {
+        if (owner == null) return "ERR owner-expired";
+        return switchToReader(owner);
     }
     public synchronized String touchOwned(String owner,int action,int displayId,int x,int y,long time) throws android.os.RemoteException {
-        if(!surfaceOwner.equals(owner)) return "ERR owner-expired";
+        if (externalSurface == null || !surfaceOwner.equals(owner)) return "ERR owner-expired";
         switch(action) {
             case MotionEvent.ACTION_DOWN: return touchBegin(displayId,x,y,time);
             case MotionEvent.ACTION_MOVE: return touchMove(displayId,x,y,time);
@@ -324,11 +708,49 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
             default: return "ERR invalid-touch-action";
         }
     }
+    /**
+     * FLT-04: manual preview multi-touch. Each edge carries the complete pointer snapshot
+     * (pointerIds/xs/ys); actionIndex indexes it for POINTER_DOWN / POINTER_UP. A single
+     * finger uses the same path with one-element arrays, so the service is stateless about
+     * individual fingers and a late edge from an older stream cannot strand one.
+     */
+    @Override public synchronized String touchOwnedPointers(String owner, int action, int displayId,
+            int actionIndex, int[] pointerIds, int[] xs, int[] ys, long time) throws android.os.RemoteException {
+        if (externalSurface == null || !surfaceOwner.equals(owner)) return "ERR owner-expired";
+        if (vd == null || vd.id() != displayId) return "ERR display-not-owned";
+        String invalid = VdTouchRules.snapshotError(attachedSize, action, actionIndex, pointerIds, xs, ys);
+        if (invalid != null) return invalid;
+        boolean down = action == VdTouchQueue.DOWN;
+        if (down) {
+            if (commandDisplay == displayId) return "ERR VD_INPUT_BUSY";
+            if (activeGesture != null) activeGesture.cancelLocked();
+            if (touchDisplay >= 0 && touchDownTime > 0)
+                injectTouch(touchDisplay, MotionEvent.ACTION_CANCEL, 0, 0, touchDownTime, SystemClock.uptimeMillis());
+            touchDownTime = time > 0 ? time : SystemClock.uptimeMillis();
+            touchDisplay = displayId;
+        } else if (touchDisplay != displayId || touchDownTime <= 0) {
+            return "ERR gesture-not-active";
+        }
+        long when = Math.max(touchDownTime, time > 0 ? time : SystemClock.uptimeMillis());
+        String response = injectTouchSnapshot(displayId, action, actionIndex, pointerIds, xs, ys, touchDownTime, when);
+        boolean ends = action == VdTouchQueue.UP || action == VdTouchQueue.CANCEL
+                || (action == VdTouchQueue.POINTER_UP && pointerIds.length <= 1);
+        if (down && !"OK".equals(response)) { touchDisplay = -1; touchDownTime = 0; }
+        else if (ends) { touchDisplay = -1; touchDownTime = 0; }
+        return response;
+    }
     public synchronized String pushOwnedJpeg(String owner,byte[] jpeg) throws android.os.RemoteException {
         if (externalSurface == null || !surfaceOwner.equals(owner)) return "ERR owner-expired";
         return publishExternalJpeg(jpeg, Source.EXTERNAL_JPEG, SystemClock.uptimeMillis()) != null
                 ? "OK" : "ERR VD_FRAME_NO_FRAME";
     }
+    @Override public synchronized String previewEpoch(int displayId, String owner) {
+        if (!running || vd == null || displayId <= 0 || vd.id() != displayId
+                || externalSurface == null || !externalSurface.isValid()
+                || !surfaceOwner.equals(owner)) return null;
+        return sourceEpoch;
+    }
+
     @Override public synchronized Bundle pushOwnedJpegFrame(String owner, byte[] jpeg, long observedUptimeMs) {
         Bundle result = new Bundle();
         if (externalSurface == null || !surfaceOwner.equals(owner)) return result;
@@ -344,13 +766,41 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
         if(surface!=null && surface!=externalSurface) try { surface.release(); } catch(Throwable ignored) { }
     }
 
-    public synchronized String detachSurface() throws android.os.RemoteException {
-        stopTaskRedirector();
-        releaseDisplayOnly();
-        externalSurface = null;
-        running = false;
-        android.util.Log.i("VdDisplay", "detachSurface");
-        return "OK";
+    @Override public String detachSurface() {
+        return switchToReader(null);
+    }
+
+    private String switchToReader(String expectedOwner) {
+        final CountDownLatch ready;
+        final VdImageSnapshotter selected;
+        synchronized (this) {
+            if (expectedOwner != null && (externalSurface == null || !expectedOwner.equals(surfaceOwner))) {
+                return "ERR owner-expired";
+            }
+            if (vd == null || externalSurface == null) return "OK";
+            boolean hadFrame = externalFrame != null;
+            String result = openReaderLocked(attachedSize, true, vd.requestedRefreshRate);
+            if (!hadFrame || !"OK".equals(result)) return result;
+            selected = imageSnapshots;
+            ready = new CountDownLatch(1);
+            readerHandoff = ready;
+        }
+        // Completion follows publication, never a timer-based retry. A still-empty reader
+        // is reported by the close receipt. Never return a stale preview JPEG.
+        try {
+            ready.await(VdSize.HANDOFF_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        synchronized (this) {
+            if (readerHandoff == ready) readerHandoff = null;
+            return imageSnapshots == selected ? "OK" : "ERR VD_FRAME_SOURCE_CHANGED";
+        }
+    }
+
+    private void finishReaderHandoffLocked() {
+        if (readerHandoff != null) readerHandoff.countDown();
+        readerHandoff = null;
     }
 
     /** PixelCopy 推回来的帧：让 /shot 与 vdgrab 在直通模式下依然可用。 */
@@ -364,24 +814,31 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
         if (jpeg == null || jpeg.length == 0 || !running || vd == null || externalSurface == null
                 || sourceEpoch == null) return null;
         VdFrameMetadata metadata = new VdFrameMetadata(sourceEpoch, ++externalSequence,
-                vd.getDisplay().getDisplayId(), source, observedUptimeMs, 0);
+                vd.id(), source, observedUptimeMs, 0);
         externalFrame = new ExportFrame(jpeg, metadata, Disposition.EXTERNAL_CACHED);
-        lastFrameBytes = jpeg.length;
-        lastFrameAt = System.currentTimeMillis();
-        frames.incrementAndGet();
+        recordFrameLocked(jpeg.length, observedUptimeMs);
         return metadata;
     }
 
+    /** Count only newly published frames. Exporting a cached JPEG never changes its age. */
+    private void recordFrameLocked(int bytes, long observedUptimeMs) {
+        frames++;
+        lastFrameBytes = bytes;
+        lastFrameObservedUptimeMs = observedUptimeMs;
+    }
+
     private void resetFrameSourceLocked(String epoch) {
+        if (sourceEpoch != null) VdStreamResult.retire(sourceEpoch);
         sourceEpoch = epoch;
         externalSequence = 0;
         externalFrame = null;
         lastFrameBytes = 0;
-        lastFrameAt = 0;
+        lastFrameObservedUptimeMs = 0;
     }
 
     /** Revoke the reader now and leave ImageReader cleanup to its owner. */
     private void retireImageSourceLocked() {
+        finishReaderHandoffLocked();
         VdImageSnapshotter retired = imageSnapshots;
         ImageReader retiredReader = reader;
         imageSnapshots = null;
@@ -394,182 +851,84 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
         }
     }
 
-    /** 只释放屏幕，不动 HTTP（attachSurface 里用；stop() 才连 HTTP 一起关）。 */
-    private void releaseDisplayOnly() {
-        running = false;
-        retireImageSourceLocked();
-        try { if (vd != null) vd.release(); } catch (Throwable ignored) { }
+    /** The old output stays usable until its display has actually been released. */
+    synchronized String replaceDisplayLocked(DisplayLease next, VdSize size) {
+        if (vd != null) {
+            String failure = releaseDisplayOnly();
+            if (failure != null) {
+                String rollback = rollbackLocked(next);
+                return rollback == null ? failure : failure + " rollback=" + rollback;
+            }
+        }
+        vd = next;
+        attachedSize = size;
+        running = true;
+        return null;
+    }
+
+    private String rollbackLocked(DisplayLease created) {
+        pendingRollback = created;
+        return retryRollbackLocked();
+    }
+
+    private String retryRollbackLocked() {
+        if (pendingRollback == null) return null;
+        String failure = releaseLocked(pendingRollback);
+        if (failure == null) pendingRollback = null;
+        return failure;
+    }
+
+    private String releaseLocked(DisplayLease display) {
+        try {
+            display.release();
+            return null;
+        } catch (RuntimeException failure) {
+            android.util.Log.e("VdDisplay", "Display release failed for slot " + slot, failure);
+            return "ERR VD_DISPLAY_RELEASE_FAILED displayId=" + display.id()
+                    + " " + failure.getClass().getSimpleName();
+        }
+    }
+
+    private String releaseDisplayOnly() {
+        if (vd == null) return null;
+        if (activeGesture != null) activeGesture.cancelLocked();
+        cancelActiveTouchLocked();
+        String failure = releaseLocked(vd);
+        if (failure == null) clearReleasedDisplayLocked();
+        return failure;
+    }
+
+    private void clearReleasedDisplayLocked() {
         vd = null;
-        android.view.Surface oldSurface=externalSurface;
-        externalSurface=null; surfaceOwner="";
-        try { if(oldSurface!=null) oldSurface.release(); } catch(Throwable ignored) { }
-        attachedWidth=0; attachedHeight=0; attachedDpi=0;
+        running = false;
+        if (activeGesture != null) activeGesture.cancelLocked();
+        touchDownTime = 0;
+        touchDisplay = -1;
+        retireImageSourceLocked();
+        clearExternalSurfaceLocked();
+        attachedSize = null;
         resetFrameSourceLocked(null);
-        touchDownTime=0; touchDisplay=-1;
+        frames = 0;
     }
-
-    /** 反射 DisplayManagerGlobal 建屏到指定 Surface（沿用 createVirtualDisplayCompat 的伪装 Context 方案）。 */
-    private android.hardware.display.VirtualDisplay createVirtualDisplayOnSurface(
-            android.view.Surface out, int w, int h, int dpi) throws Throwable {
-        // 不要再加 1<<5：交接文档说的 VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH 在本 SDK 取不到，
-        // 手写 32 会被 DisplayManagerService 当成 SHOW_WHEN_LOCKED_INSECURE，与 PUBLIC 冲突 ⇒
-        //   IllegalArgumentException: Public display must not be marked as SHOW_WHEN_LOCKED_INSECURE
-        // 实测（K40 / Android 17）不带它也能建屏；注入走 shell input -d <id>，不依赖该 flag。
-        int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
-                | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY;
-        Class<?> configClass = Class.forName("android.hardware.display.VirtualDisplayConfig");
-        Class<?> builderClass = Class.forName("android.hardware.display.VirtualDisplayConfig$Builder");
-        Object builder = builderClass.getConstructor(String.class, int.class, int.class, int.class)
-                .newInstance("vd2", w, h, dpi);
-        builderClass.getMethod("setSurface", android.view.Surface.class).invoke(builder, out);
-        builderClass.getMethod("setFlags", int.class).invoke(builder, flags);
-        Object config = builderClass.getMethod("build").invoke(builder);
-        Class<?> globalClass = Class.forName("android.hardware.display.DisplayManagerGlobal");
-        Object global = globalClass.getMethod("getInstance").invoke(null);
-        java.lang.reflect.Method create = globalClass.getMethod("createVirtualDisplay",
-                Context.class,
-                android.media.projection.MediaProjection.class,
-                configClass,
-                Class.forName("android.hardware.display.VirtualDisplay$Callback"),
-                java.util.concurrent.Executor.class);
-        return (android.hardware.display.VirtualDisplay) create.invoke(global, ctx, null, config, null, null);
-    }
-
-
-    /* ---------------- 方案 B：把跑到物理屏的 task 搬回虚拟屏（§4.22） ---------------- */
-
-    private volatile TaskRedirector redirector;
-    private static final String SELF_PACKAGE = "com.jdkshen.aijspro";
-
-    /**
-     * 虚拟屏里的 App 内部 startActivity 默认落在 display 0（多 display 经典问题，§4.21.4）。
-     * 这里用 shell 身份（uid 2000，不受 hiddenapi 限流）轮询 task 列表，把非自己/非桌面的 task
-     * 搬到目标 display。400ms 轮询：会看到物理屏闪一下再回来（彻底的方案要 registerTaskStackListener）。
-     */
-    private void startTaskRedirector(int targetDisplayId) {
-        stopTaskRedirector();
-        TaskRedirector worker = new TaskRedirector(targetDisplayId);
-        redirector = worker;
-        worker.start();
-    }
-
-    private void stopTaskRedirector() {
-        TaskRedirector worker = redirector;
-        redirector = null;
-        if (worker != null) { worker.running = false; worker.interrupt(); }
-    }
-
-    private static final class TaskRedirector extends Thread {
-        private static final int MAX_TASKS = 100;
-        private static final long POLL_MS = 400L;
-        private final int target;
-        volatile boolean running = true;
-
-        TaskRedirector(int target) {
-            super("vd-task-redirect");
-            setDaemon(true);
-            this.target = target;
-        }
-
-        @Override
-        public void run() {
-            Object iatm;
-            java.lang.reflect.Method getTasks;
-            java.lang.reflect.Method moveTask;
-            String homePackage;
-            try {
-                Class<?> atmClass = Class.forName("android.app.ActivityTaskManager");
-                iatm = atmClass.getMethod("getService").invoke(null);
-                if (iatm == null) { android.util.Log.w("VdDisplay", "redirect: getService null"); return; }
-                // 方法名对不上时把真实签名打出来（§4.29.7），下次直接照抄。
-                dumpTaskManagerMethods(iatm);
-                // dump 出来的真实签名（1599 实测）：IActivityTaskManager 没有 getTasks[int]，
-                // 有 getRecentTasks(int maxNum, int flags, int userId)。
-                getTasks = iatm.getClass().getMethod("getRecentTasks", int.class, int.class, int.class);
-                // dump 实测（1600）：没有 moveTaskToDisplay(int,int,boolean)，
-                // 正确的是 moveRootTaskToDisplay(int taskId, int displayId)（两参，无 onTop）。
-                moveTask = iatm.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class);
-                homePackage = resolveHomePackage();
-            } catch (Throwable error) {
-                android.util.Log.w("VdDisplay", "redirect: hidden api unavailable: " + error);
-                return;
-            }
-            android.util.Log.i("VdDisplay", "redirect started target=" + target + " home=" + homePackage);
-            while (running) {
-                try {
-                    Object list = getTasks.invoke(iatm, MAX_TASKS, 0 /* RECENT_IGNORE_UNAVAILABLE */, 0 /* userId */);
-                    if (list instanceof java.util.List) {
-                        for (Object item : (java.util.List<?>) list) {
-                            if (item == null) continue;
-                            Class<?> cls = item.getClass();
-                            int taskId = (Integer) cls.getMethod("taskId").invoke(item);
-                            int displayId;
-                            try { displayId = (Integer) cls.getMethod("displayId").invoke(item); } catch (Throwable ignored) { continue; }
-                            if (displayId == target) continue;
-                            String pkg = null;
-                            try {
-                                Object top = cls.getMethod("topActivity").invoke(item);
-                                if (top != null) {
-                                    Object name = top.getClass().getMethod("getPackageName").invoke(top);
-                                    if (name != null) pkg = name.toString();
-                                }
-                            } catch (Throwable ignored) { }
-                            if (pkg == null || SELF_PACKAGE.equals(pkg) || pkg.equals(homePackage)) continue;
-                            if (!running) return;
-                            moveTask.invoke(iatm, taskId, target);
-                            android.util.Log.i("VdDisplay", "redirect task=" + taskId + " pkg=" + pkg + " " + displayId + " -> " + target);
-                        }
-                    }
-                } catch (Throwable error) {
-                    android.util.Log.w("VdDisplay", "redirect iteration failed: " + error);
-                }
-                try { Thread.sleep(POLL_MS); } catch (InterruptedException stop) { return; }
-            }
-            android.util.Log.i("VdDisplay", "redirect stopped");
-        }
-
-        /** 把 IActivityTaskManager 里与 task/display 相关的方法签名全打出来（只在启动时打一次）。 */
-        private static void dumpTaskManagerMethods(Object iatm) {
-            try {
-                for (java.lang.reflect.Method method : iatm.getClass().getMethods()) {
-                    String name = method.getName();
-                    if (!name.contains("ask") && !name.contains("move") && !name.contains("isplay")) continue;
-                    android.util.Log.i("VdDisplay", "IATM method: " + name + java.util.Arrays.toString(method.getParameterTypes()));
-                }
-            } catch (Throwable error) {
-                android.util.Log.w("VdDisplay", "dump IATM methods failed: " + error);
-            }
-        }
-
-        /** 桌面包名：优先用公开 API 查，失败回落到常见桌面名（别写死 AOSP）。 */
-        private static String resolveHomePackage() {
-            try {
-                android.content.Intent home = new android.content.Intent(android.content.Intent.ACTION_MAIN);
-                home.addCategory(android.content.Intent.CATEGORY_HOME);
-                android.content.Context context = shellContext();
-                if (context != null) {
-                    // 公开 API（AppGlobals 是 @hide，release javac 会编不过 —— 踩过）。
-                    android.content.pm.ResolveInfo info = context.getPackageManager().resolveActivity(home, 0);
-                    if (info != null && info.activityInfo != null) return info.activityInfo.packageName;
-                }
-            } catch (Throwable ignored) { }
-            return "com.miui.home";
-        }
-    }
-
 
     /* ---------------- 实时三段式触摸（§4.39） ---------------- */
 
     private volatile long touchDownTime = 0L;
     private volatile int touchDisplay = -1;
     private android.hardware.input.InputManager inputManager;
-    private java.lang.reflect.Method injectInputMethod, eventDisplayMethod;
+    private java.lang.reflect.Method injectInputMethod, eventDisplayMethod, eventGetDisplayMethod;
 
     public synchronized String touchBegin(int displayId, int x, int y, long downTime) throws android.os.RemoteException {
-        if (vd==null || vd.getDisplay().getDisplayId()!=displayId) return "ERR display-not-owned";
+        if (vd==null || vd.id()!=displayId) return "ERR display-not-owned";
+        String invalid = VdTouchRules.coordinateError(attachedSize, x, y);
+        if (invalid != null) return invalid;
+        if (commandDisplay == displayId) return "ERR VD_INPUT_BUSY";
+        if (activeGesture != null) activeGesture.cancelLocked();
         if (touchDisplay>=0) injectTouch(touchDisplay,MotionEvent.ACTION_CANCEL,x,y,touchDownTime,SystemClock.uptimeMillis());
         touchDownTime=downTime>0?downTime:SystemClock.uptimeMillis(); touchDisplay=displayId;
-        return injectTouch(displayId,MotionEvent.ACTION_DOWN,x,y,touchDownTime,touchDownTime);
+        String response = injectTouch(displayId,MotionEvent.ACTION_DOWN,x,y,touchDownTime,touchDownTime);
+        if (!"OK".equals(response)) { touchDisplay=-1; touchDownTime=0; }
+        return response;
     }
     public synchronized String touchMove(int displayId, int x, int y, long eventTime) throws android.os.RemoteException {
         return touchEdge(displayId,MotionEvent.ACTION_MOVE,x,y,eventTime);
@@ -581,12 +940,48 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
         return touchEdge(displayId,MotionEvent.ACTION_CANCEL,x,y,eventTime);
     }
     private String touchEdge(int displayId,int action,int x,int y,long eventTime) {
-        if(vd==null || vd.getDisplay().getDisplayId()!=displayId || touchDisplay!=displayId || touchDownTime<=0)
+        if(vd==null || vd.id()!=displayId || touchDisplay!=displayId || touchDownTime<=0)
             return "ERR gesture-not-active";
+        // CANCEL only ends the stream and its coordinates are ignored; every real edge is
+        // validated exactly like the shell tap/swipe paths.
+        if (action != MotionEvent.ACTION_CANCEL) {
+            String invalid = VdTouchRules.coordinateError(attachedSize, x, y);
+            if (invalid != null) return invalid;
+        }
         long when=Math.max(touchDownTime,eventTime>0?eventTime:SystemClock.uptimeMillis());
         String result=injectTouch(displayId,action,x,y,touchDownTime,when);
         if(action==MotionEvent.ACTION_UP || action==MotionEvent.ACTION_CANCEL) { touchDisplay=-1; touchDownTime=0; }
         return result;
+    }
+
+    /** FLT-04: build the complete multi-pointer event; actions use VdTouchQueue constants. */
+    private String injectTouchSnapshot(int displayId, int action, int actionIndex,
+            int[] pointerIds, int[] xs, int[] ys, long downTime, long eventTime) {
+        int count = pointerIds.length;
+        MotionEvent.PointerProperties[] properties = new MotionEvent.PointerProperties[count];
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[count];
+        boolean lifted = action == VdTouchQueue.UP || action == VdTouchQueue.POINTER_UP;
+        for (int i = 0; i < count; i++) {
+            properties[i] = new MotionEvent.PointerProperties();
+            properties[i].id = pointerIds[i];
+            properties[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            coords[i] = new MotionEvent.PointerCoords();
+            coords[i].x = xs[i];
+            coords[i].y = ys[i];
+            coords[i].pressure = lifted && (action == VdTouchQueue.UP || i == actionIndex) ? 0f : 1f;
+            coords[i].size = 1f;
+        }
+        MotionEvent event = null;
+        try {
+            int masked = VdTouchRules.motionAction(action, actionIndex);
+            event = MotionEvent.obtain(downTime, eventTime, masked, count, properties, coords,
+                    0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+            if (event == null) return "ERR VD_TOUCH_UNAVAILABLE";
+            return injectOnDisplay(event, displayId);
+        } catch (Throwable error) {
+            android.util.Log.w("VdTouch", "multi-touch inject failed: " + error);
+            return "ERR " + error.getClass().getSimpleName();
+        } finally { if (event != null) event.recycle(); }
     }
 
     /** injectInputEvent(ASYNC) 代替 fork input 进程：单次 97ms -> <5ms。 */
@@ -595,6 +990,14 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
         MotionEvent event=null;
         try {
             event=MotionEvent.obtain(downTime,eventTime,action,(float)x,(float)y,0);
+            return injectOnDisplay(event, displayId);
+        } finally { if(event!=null) event.recycle(); }
+    }
+
+    @android.annotation.SuppressLint("BlockedPrivateApi")
+    private String injectOnDisplay(MotionEvent event, int displayId) {
+        try {
+            if (displayId <= 0 || !matchesDisplay(displayId)) return "ERR VD_DISPLAY_CHANGED";
             event.setSource(InputDevice.SOURCE_TOUCHSCREEN);
             setEventDisplayId(event,displayId);
             if(inputManager==null) inputManager=(android.hardware.input.InputManager)ctx.getSystemService(Context.INPUT_SERVICE);
@@ -605,7 +1008,7 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
         } catch(Throwable error) {
             android.util.Log.w("VdTouch","inject failed: "+error);
             return "ERR "+error.getClass().getSimpleName();
-        } finally { if(event!=null) event.recycle(); }
+        }
     }
 
     /** Never silently inject into the default display when the hidden display setter fails. */
@@ -616,7 +1019,161 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
             eventDisplayMethod.setAccessible(true);
         }
         eventDisplayMethod.invoke(event,displayId);
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            if (eventGetDisplayMethod == null) {
+                eventGetDisplayMethod = Class.forName("android.view.InputEvent").getDeclaredMethod("getDisplayId");
+                eventGetDisplayMethod.setAccessible(true);
+            }
+            if (!Integer.valueOf(displayId).equals(eventGetDisplayMethod.invoke(event))) {
+                throw new IllegalStateException("VD_DISPLAY_CHANGED");
+            }
+        }
     }
+    // Only one pointer stream can own a display. Never sleep on the display monitor or Binder pool.
+    private GestureRun activeGesture;
+
+    @Override @SuppressWarnings("deprecation")
+    public String startScriptGesture(int displayId, Bundle request) {
+        if (request == null) return "ERR VD_INVALID_GESTURE";
+        android.os.IBinder owner = request.getBinder("token");
+        android.os.ResultReceiver result = request.getParcelable("completion");
+        byte[] bytes = request.getByteArray("strokes");
+        if (owner == null || result == null || bytes == null || bytes.length > 512 * 1024)
+            return "ERR VD_INVALID_GESTURE";
+        VdSize size;
+        synchronized (this) {
+            if (!matchesDisplay(displayId)) return "ERR VD_DISPLAY_CHANGED";
+            size = attachedSize;
+        }
+        VdGesturePlan plan;
+        try {
+            plan = new VdGesturePlan(new String(bytes, StandardCharsets.UTF_8), size);
+        } catch (org.json.JSONException | IllegalArgumentException invalid) {
+            return "ERR VD_INVALID_GESTURE";
+        }
+        synchronized (this) {
+            if (!matchesDisplay(displayId) || attachedSize != size) return "ERR VD_DISPLAY_CHANGED";
+            if (pointerBusy(displayId)) return "ERR VD_INPUT_BUSY";
+            GestureRun job = new GestureRun(displayId, plan, result, owner);
+            try {
+                owner.linkToDeath(job, 0);
+                activeGesture = job;
+                job.start();
+                return "OK";
+            } catch (android.os.RemoteException | RuntimeException failure) {
+                activeGesture = null;
+                return "ERR VD_GESTURE_START_FAILED";
+            }
+        }
+    }
+
+    @Override public synchronized String cancelScriptGesture(int displayId, android.os.IBinder token) {
+        if (activeGesture != null && activeGesture.display == displayId && activeGesture.owner == token)
+            activeGesture.cancelLocked();
+        return "OK";
+    }
+
+    private final class GestureRun extends Thread implements android.os.IBinder.DeathRecipient, VdGesturePlan.Sink {
+        final int display;
+        final VdGesturePlan plan;
+        final android.os.ResultReceiver result;
+        final android.os.IBinder owner;
+        private long startAt, down;
+        private MotionEvent last;
+
+        GestureRun(int id, VdGesturePlan plan, android.os.ResultReceiver result, android.os.IBinder token) {
+            super("VdScriptGesture");
+            this.display = id;
+            this.plan = plan;
+            this.result = result;
+            this.owner = token;
+        }
+
+        @Override public void binderDied() {
+            synchronized (VdVirtualDisplayService.this) { cancelLocked(); }
+        }
+
+        void cancelLocked() {
+            if (activeGesture != this) return;
+            interrupt();
+            finishLocked();
+        }
+
+        private void finishLocked() {
+            if (activeGesture != this) return;
+            if (last != null) {
+                last.setAction(MotionEvent.ACTION_CANCEL);
+                injectOnDisplay(last, display);
+                last.recycle();
+                last = null;
+            }
+            activeGesture = null;
+        }
+
+        @Override public void run() {
+            String error = null;
+            try {
+                startAt = SystemClock.uptimeMillis();
+                plan.play(this);
+            } catch (InterruptedException stopped) {
+                error = "VD_GESTURE_CANCELLED";
+            } catch (RuntimeException failed) {
+                error = "VD_GESTURE_FAILED";
+                android.util.Log.w("VdTouch", "gesture ended", failed);
+            } finally {
+                synchronized (VdVirtualDisplayService.this) {
+                    if (activeGesture != this) error = "VD_GESTURE_CANCELLED";
+                    finishLocked();
+                }
+                try { owner.unlinkToDeath(this, 0); } catch (java.util.NoSuchElementException ignored) { }
+                Bundle response = new Bundle();
+                if (error != null) response.putString("error", error);
+                result.send(error == null ? 0 : 1, response);
+            }
+        }
+
+        @Override public void waitUntil(int ms) throws InterruptedException {
+            if (isInterrupted()) throw new InterruptedException();
+            long delay = startAt + ms - SystemClock.uptimeMillis();
+            if (delay > 0) Thread.sleep(delay);
+        }
+
+        @Override public void send(VdGesturePlan.Edge edge, int index, java.util.List<VdGesturePlan.Finger> active) {
+            int n = active.size();
+            int pointer = index << MotionEvent.ACTION_POINTER_INDEX_SHIFT;
+            int action = edge == VdGesturePlan.Edge.DOWN
+                    ? (n == 1 ? MotionEvent.ACTION_DOWN : MotionEvent.ACTION_POINTER_DOWN | pointer)
+                    : edge == VdGesturePlan.Edge.UP
+                    ? (n == 1 ? MotionEvent.ACTION_UP : MotionEvent.ACTION_POINTER_UP | pointer) : MotionEvent.ACTION_MOVE;
+            MotionEvent.PointerProperties[] properties = new MotionEvent.PointerProperties[n];
+            MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[n];
+            for (int i = 0; i < n; i++) {
+                VdGesturePlan.Finger finger = active.get(i);
+                properties[i] = new MotionEvent.PointerProperties();
+                properties[i].id = finger.id;
+                properties[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
+                coords[i] = new MotionEvent.PointerCoords();
+                coords[i].x = finger.x;
+                coords[i].y = finger.y;
+                coords[i].pressure = edge == VdGesturePlan.Edge.UP && index == i ? 0f : 1f;
+                coords[i].size = 1f;
+            }
+            synchronized (VdVirtualDisplayService.this) {
+                if (activeGesture != this || !matchesDisplay(display)) throw new IllegalStateException("VD_DISPLAY_CHANGED");
+                long now = SystemClock.uptimeMillis();
+                if (action == MotionEvent.ACTION_DOWN) down = now;
+                MotionEvent event = MotionEvent.obtain(down, now, action, n, properties, coords, 0, 0,
+                        1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+                try {
+                    String sent = injectOnDisplay(event, display);
+                    if (!"OK".equals(sent)) throw new IllegalStateException(sent);
+                    if (last != null) last.recycle();
+                    last = action == MotionEvent.ACTION_UP ? null : MotionEvent.obtain(event);
+                } finally { event.recycle(); }
+            }
+        }
+    }
+
     private static final class ExportFrame {
         final byte[] jpeg;
         final VdFrameMetadata metadata;
@@ -668,9 +1225,147 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
                 throw new IOException("VD_FRAME_SOURCE_CHANGED");
             }
             VdFrameMetadata metadata = new VdFrameMetadata(snapshot.epoch, snapshot.sequence,
-                    vd.getDisplay().getDisplayId(), Source.IMAGE_READER,
+                    vd.id(), Source.IMAGE_READER,
                     snapshot.observedUptimeMillis, snapshot.sourceTimestampNanos);
             return new ExportFrame(jpeg, metadata, Disposition.valueOf(read.disposition));
+        }
+    }
+
+    // A large frame must not occupy the Binder transaction buffer. A pipe also keeps
+    // the image out of shared storage. Bound writers even if the client stops reading:
+    // every lease has a write deadline (L-03) so an unread pipe can only occupy one permit
+    // for a bounded time instead of permanently exhausting all 3.
+    private final java.util.concurrent.Semaphore scriptFrames = new java.util.concurrent.Semaphore(3);
+
+    // A separate process-wide budget across the three slots. Preview backpressure
+    // never borrows the slots reserved for legacy screenshot and evidence pipes.
+    private static final java.util.concurrent.Semaphore previewCopies = new java.util.concurrent.Semaphore(3);
+
+    private synchronized boolean isStreamSource(int id, VdImageSnapshotter selected, String epoch) {
+        return running && vd != null && vd.id() == id && selected == imageSnapshots
+                && externalSurface == null && epoch.equals(sourceEpoch);
+    }
+
+    @Override public Bundle readStreamFrame(int displayId, int x, int y, int width, int height,
+            String knownEpoch, long knownSequence, int timeoutMs, boolean compare) {
+        long deadline = SystemClock.uptimeMillis() + timeoutMs;
+        final VdImageSnapshotter selected;
+        final String epoch;
+        synchronized (this) {
+            selected = imageSnapshots;
+            epoch = sourceEpoch;
+            if (displayId <= 0 || selected == null || epoch == null
+                    || !isStreamSource(displayId, selected, epoch)
+                    || (knownEpoch != null && !knownEpoch.isEmpty() && !epoch.equals(knownEpoch))) {
+                return VdStreamResult.error("VD_FRAME_SOURCE_CHANGED");
+            }
+        }
+        if (timeoutMs <= 0) return VdStreamResult.error("VD_FRAME_NO_FRAME");
+        if (!previewCopies.tryAcquire()) return VdStreamResult.error("VD_FRAME_BUSY");
+        try {
+            // Both waiting for the owner and transferring the pixels must be outside
+            // the service monitor. The owner's JPEG callback also takes that monitor.
+            long after = epoch.equals(knownEpoch) ? knownSequence : 0;
+            VdImageSnapshotter.Raw raw = selected.readRaw(x, y, width, height, after, compare,
+                    deadline - SystemClock.uptimeMillis(), streamReplies.active());
+            // Keep the immutable sender alive even across timeouts, source changes
+            // and exceptions during marshalling. Never recycle it via the Bundle.
+            if (raw.shared != null) streamReplies.track(raw::release);
+            if (!isStreamSource(displayId, selected, epoch)) {
+                if (raw.shared == null) raw.release();
+                return VdStreamResult.error("VD_FRAME_SOURCE_CHANGED");
+            }
+            if (raw.error != null) return VdStreamResult.error(raw.error);
+            if (SystemClock.uptimeMillis() >= deadline) {
+                if (raw.shared == null) raw.release();
+                return VdStreamResult.error("VD_FRAME_TIMEOUT");
+            }
+            Bundle result = raw.shared != null || raw.bitmap == null ? VdStreamResult.reader(raw, epoch)
+                    : VdStreamResult.frame(raw.bitmap, epoch, raw.sequence, raw.observed,
+                    "IMAGE_READER", x, y, after, compare);
+            if (isStreamSource(displayId, selected, epoch)) {
+                if (SystemClock.uptimeMillis() < deadline) {
+                    if (raw.shared == null && raw.bitmap != null && streamReplies.active())
+                        streamReplies.track(() -> VdStreamResult.sent(result));
+                    return result;
+                }
+                if (raw.shared == null) VdStreamResult.discard(result);
+                return VdStreamResult.error("VD_FRAME_TIMEOUT");
+            }
+            if (raw.shared == null) VdStreamResult.discard(result);
+            VdStreamResult.retire(epoch); // late comparison after detach may have repopulated it
+            return VdStreamResult.error("VD_FRAME_SOURCE_CHANGED");
+        } finally {
+            previewCopies.release();
+        }
+    }
+
+    /** Only expose the visible top component of our own secondary display to the script. */
+    @SuppressWarnings("deprecation")
+    @Override public String foregroundOnDisplay(int displayId) {
+        synchronized (this) {
+            if (displayId <= 0 || !running || vd == null || vd.id() != displayId) {
+                throw new IllegalStateException("VD_DISPLAY_CHANGED");
+            }
+        }
+        if (android.os.Build.VERSION.SDK_INT < 29) return "";
+        try {
+            android.app.ActivityManager manager = ctx.getSystemService(android.app.ActivityManager.class);
+            for (android.app.ActivityManager.RunningTaskInfo task : manager.getRunningTasks(64)) {
+                // TaskInfo.displayId is not in the public SDK stubs. Without it never use the first task.
+                if (task.getClass().getField("displayId").getInt(task) != displayId) continue;
+                if (android.os.Build.VERSION.SDK_INT >= 32 && !task.isVisible()) continue;
+                if (task.topActivity == null) return "";
+                synchronized (this) {
+                    if (!running || vd == null || vd.id() != displayId) {
+                        throw new IllegalStateException("VD_DISPLAY_CHANGED");
+                    }
+                }
+                return task.topActivity.flattenToString();
+            }
+        } catch (ReflectiveOperationException | SecurityException | LinkageError unavailable) {
+            return "";
+        }
+        return "";
+    }
+
+    @Override public ParcelFileDescriptor openScriptFrame(int displayId, String epoch, long sequence) {
+        if (displayId <= 0 || !scriptFrames.tryAcquire()) throw new IllegalStateException("VD_FRAME_BUSY");
+        VdScriptFrameWrite.Permit permit = new VdScriptFrameWrite.Permit(scriptFrames);
+        ParcelFileDescriptor[] pipe = null;
+        boolean handedOff = false;
+        try {
+            ExportFrame frame = readJpegForExport(epoch == null ? "" : epoch, sequence);
+            if (frame.metadata.displayId != displayId) throw new IOException("VD_DISPLAY_CHANGED");
+            pipe = ParcelFileDescriptor.createReliablePipe();
+            final ParcelFileDescriptor[] ends = pipe;
+            try {
+                VdScriptFrameWrite.start("vd-script-frame",
+                        new ParcelFileDescriptor.AutoCloseOutputStream(ends[1]), frame.jpeg,
+                        () -> closeScriptPipe(ends), permit,
+                        VdScriptFrameWrite.DEFAULT_TIMEOUT_MILLIS);
+            } catch (Throwable failed) {
+                // start() 已经关闭 pipe 两端并恰好释放一次许可，这里不要再清理一遍。
+                handedOff = true;
+                if (failed instanceof RuntimeException) throw (RuntimeException) failed;
+                if (failed instanceof Error) throw (Error) failed;
+                throw new IllegalStateException("VD_FRAME_WRITE_FAILED", failed);
+            }
+            handedOff = true;
+            return pipe[0];
+        } catch (IOException error) {
+            throw new IllegalStateException(error.getMessage(), error);
+        } finally {
+            if (!handedOff) {
+                if (pipe != null) closeScriptPipe(pipe);
+                permit.releaseOnce();
+            }
+        }
+    }
+
+    private static void closeScriptPipe(ParcelFileDescriptor[] ends) {
+        for (ParcelFileDescriptor end : ends) {
+            try { end.close(); } catch (IOException ignored) { }
         }
     }
 
@@ -716,19 +1411,38 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
     public synchronized String status() throws android.os.RemoteException {
         try {
             org.json.JSONObject json = new org.json.JSONObject();
-            json.put("ok", vd != null);
-            json.put("displayId", vd == null ? -1 : vd.getDisplay().getDisplayId());
-            // 直通模式用 attach 时传的尺寸（虚拟屏真实尺寸），否则回落到构造参数。
-            json.put("width", attachedWidth > 0 ? attachedWidth : width);
-            json.put("height", attachedHeight > 0 ? attachedHeight : height);
-            json.put("dpi", attachedDpi > 0 ? attachedDpi : dpi);
-            json.put("frames", frames.get());
-            json.put("frameBytes", lastFrameBytes);
-            json.put("lastFrameAgoMs", lastFrameAt == 0 ? -1 : (System.currentTimeMillis() - lastFrameAt));
+            boolean active = running && vd != null && attachedSize != null;
+            json.put("ok", active);
+            json.put("slot", slot);
+            json.put("servicePid", android.os.Process.myPid());
+            if (pendingRollback != null) json.put("pendingReleaseId", pendingRollback.id());
+            json.put("trustedDisplay", active && hasFlags(vd.handle, TRUSTED));
+            json.put("focusIsolated", active && focusIsolated(vd.handle));
+            json.put("displayId", active ? vd.id() : -1);
+            json.put("width", active ? attachedSize.getWidth() : -1);
+            json.put("height", active ? attachedSize.getHeight() : -1);
+            json.put("dpi", active ? attachedSize.getDpi() : -1);
+            json.put("requestedRefreshRate", active ? vd.requestedRefreshRate : 0);
+            json.put("refreshRate", active ? vd.refreshRate() : -1);
+            json.put("previewTargetFps", active ? vd.requestedRefreshRate : 0);
+            boolean hasFrame = active && lastFrameBytes > 0;
+            json.put("frames", hasFrame ? frames : org.json.JSONObject.NULL);
+            json.put("frameBytes", hasFrame ? lastFrameBytes : org.json.JSONObject.NULL);
+            json.put("lastFrameAgoMs", hasFrame
+                    ? Math.max(0L, SystemClock.uptimeMillis() - lastFrameObservedUptimeMs)
+                    : org.json.JSONObject.NULL);
             return json.toString();
         } catch (Throwable t) {
             return "ERR " + t;
         }
+    }
+
+    /**
+     * Legacy 17802 loopback HTTP token for the same-app MCP client. Deliberately separate
+     * from status(): status/vdstatus/vdlist output must never carry it.
+     */
+    @Override public String httpToken() {
+        return httpToken;
     }
 
     /** 把最近一帧 JPEG 落盘（Binder 直传，不经 HTTP）。返回 "OK <bytes> <path>" 或 "ERR …"。 */
@@ -742,54 +1456,61 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
     }
 
     private String writeExport(ExportFrame frame, String path) throws IOException {
-        File temporary = null;
         try {
-            File target = new File(path).getAbsoluteFile();
-            File parent = target.getParentFile();
-            if (parent == null || (!parent.isDirectory() && !parent.mkdirs() && !parent.isDirectory())) {
-                throw new IOException("cannot create screenshot output directory");
-            }
-            temporary = File.createTempFile(".vd-shot-", ".jpg.part", parent);
-            try (FileOutputStream out = new FileOutputStream(temporary)) {
-                out.write(frame.jpeg);
-            }
-            // 文件由 shell 进程创建，应用 UID 也需要读取权限。
-            boolean chmodOk = temporary.setReadable(true, false);
-            synchronized (this) {
-                if (!running || !frame.metadata.epoch.equals(sourceEpoch)) {
-                    throw new IOException("VD_FRAME_SOURCE_CHANGED");
-                }
-                Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE,
-                        StandardCopyOption.REPLACE_EXISTING);
-            }
-            temporary = null;
-            android.util.Log.i("VdDisplay", "saveJpeg chmod-readable=" + chmodOk + " " + target.getAbsolutePath());
-            return target.getAbsolutePath();
+            return VdJpegFile.write(path, frame.jpeg, this,
+                    () -> running && frame.metadata.epoch.equals(sourceEpoch));
         } catch (Exception error) {
             android.util.Log.e("VdDisplay", "saveJpeg failed: " + path, error);
             if ("VD_FRAME_SOURCE_CHANGED".equals(error.getMessage())) {
                 throw new IOException("VD_FRAME_SOURCE_CHANGED", error);
             }
             throw new IOException("VD_FRAME_WRITE_FAILED: " + error.getMessage(), error);
-        } finally {
-            if (temporary != null && !temporary.delete()) {
-                android.util.Log.w("VdDisplay", "could not remove screenshot temporary file");
-            }
         }
     }
 
-    public synchronized String stop() throws android.os.RemoteException {
-        running=false;
-        stopTaskRedirector();
-        try { if(server!=null) server.close(); } catch(Throwable ignored) { }
-        server=null;
-        releaseDisplayOnly();
+    @Override public synchronized String stopOnDisplay(int displayId) {
+        if (!matchesDisplay(displayId)) return "ERR VD_DISPLAY_CHANGED";
+        return stop();
+    }
+
+    @Override public synchronized String stop() {
+        String failure = retryRollbackLocked();
+        if (failure == null) failure = releaseDisplayOnly();
+        if (failure != null) return failure;
+        closeEmptySlotLocked();
         return "OK";
     }
 
-    /** Shizuku 销毁钩子：stop() 现在声明了 RemoteException，这里兜住（销毁失败不影响进程退出）。 */
-    public void destroy() {
-        try { stop(); } catch (Throwable ignored) { }
+    private void closeEmptySlotLocked() {
+        if (vd != null || pendingRollback != null) return;
+        try { if (server != null) server.close(); }
+        catch (IOException failure) { android.util.Log.w("VdDisplay", "HTTP close failed", failure); }
+        server = null;
+        releaseEmptySlot();
+        // The snapshotter posts its final reader cleanup in clearReleasedDisplayLocked().
+        // Drain those queued callbacks before retiring this slot's owner thread.
+        if (looperHandler != null) {
+            looperHandler.getLooper().quitSafely();
+            looperHandler = null;
+        }
+    }
+
+    /** Only Shizuku teardown retires the entire service. Normal stop() is local to one slot. */
+    @Override public synchronized void destroy() {
+        if (destroyed) return;
+        destroyed = true;
+        unlinkHostLocked();
+        stop();
+        if (extraScreens != null) {
+            for (VdVirtualDisplayService child : extraScreens) {
+                if (child != null) child.destroy();
+            }
+        }
+        if (externalProcess) {
+            // Shizuku's destroy transaction releases the service but does not
+            // terminate the user process. Allow the current Binder reply to finish.
+            new Handler(Looper.getMainLooper()).post(() -> System.exit(0));
+        }
     }
 
     /* ---------------- 输入注入：走 shell `input -d <displayId>` ---------------- */
@@ -797,7 +1518,7 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
     // 编译不过（not in public SDK）。我们本来就跑在 shell uid，直接 `input -d <id>` 更简单也更稳。
 
     private String displayIdText() {
-        try { return vd == null ? "" : String.valueOf(vd.getDisplay().getDisplayId()); }
+        try { return vd == null ? "" : String.valueOf(vd.id()); }
         catch (Throwable t) { return ""; }
     }
 
@@ -810,8 +1531,11 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
             byte[] chunk = new byte[4096];
             int read;
             while ((read = process.getInputStream().read(chunk)) > 0) buffer.write(chunk, 0, read);
-            process.waitFor();
+            int exit = process.waitFor();
             String text = new String(buffer.toByteArray(), "UTF-8").trim();
+            if (exit != 0 || text.startsWith("Error:") || text.startsWith("Exception")) {
+                return "ERR VD_INPUT_FAILED exit=" + exit + " " + text;
+            }
             return text.isEmpty() ? "OK" : text;
         } catch (Throwable t) {
             android.util.Log.e("VdDisplay", "shell fail: " + command + " -> " + t);
@@ -819,89 +1543,213 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
         }
     }
 
+    // Exclude simultaneous pointer streams, without holding the service lock while input runs.
+    private int commandDisplay = -1;
+
+    private boolean pointerBusy(int displayId) {
+        return activeGesture != null || touchDisplay >= 0 || commandDisplay == displayId;
+    }
+
+    /**
+     * FLT-05: tap/swipe/script click/swipe all reach here (the shell input path), so the
+     * display bounds are enforced once, under the same monitor that reads attachedSize,
+     * before any command is built. Invalid coordinates never spawn a shell.
+     */
+    private String pointerCommand(int expected, String command, int... xy) {
+        final int id;
+        synchronized (this) {
+            if (!running || vd == null) return "ERR VD_DISPLAY_CHANGED";
+            id = vd.id();
+            if (id <= 0 || (expected != -1 && expected != id)) return "ERR VD_DISPLAY_CHANGED";
+            String invalid = VdTouchRules.coordinateError(attachedSize, xy);
+            if (invalid != null) return invalid;
+            if (pointerBusy(id)) return "ERR VD_INPUT_BUSY";
+            commandDisplay = id;
+        }
+        try {
+            return shell("input -d " + id + " " + command);
+        } finally {
+            synchronized (this) {
+                if (commandDisplay == id) commandDisplay = -1;
+            }
+        }
+    }
+
     public String tap(int x, int y) throws android.os.RemoteException {
-        String id = displayIdText();
-        if (id.isEmpty()) return "ERR no-display";
-        return shell("input -d " + id + " tap " + x + " " + y);
+        return pointerCommand(-1, "tap " + x + " " + y, x, y);
+    }
+
+    @Override public String tapOnDisplay(int x, int y, int displayId) {
+        if (displayId <= 0) return "ERR VD_DISPLAY_CHANGED";
+        return pointerCommand(displayId, "tap " + x + " " + y, x, y);
     }
 
     public String swipe(int x1, int y1, int x2, int y2, int ms) throws android.os.RemoteException {
-        String id = displayIdText();
-        if (id.isEmpty()) return "ERR no-display";
-        return shell("input -d " + id + " swipe " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + ms);
+        if (ms < 0 || ms > 60000) return "ERR VD_INVALID_DURATION";
+        return pointerCommand(-1, "swipe " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + ms,
+                x1, y1, x2, y2);
     }
 
     public String key(String k) throws android.os.RemoteException {
         String id = displayIdText();
         if (id.isEmpty()) return "ERR no-display";
-        String code = "home".equals(k) ? "KEYCODE_HOME"
-                : "enter".equals(k) ? "KEYCODE_ENTER"
-                : "del".equals(k) ? "KEYCODE_DEL"
-                : "KEYCODE_BACK";
-        return shell("input -d " + id + " keyevent " + code);
+        return sendDisplayKey(id, k);
+    }
+
+    private synchronized boolean matchesDisplay(int id) {
+        return id > 0 && running && String.valueOf(id).equals(displayIdText());
+    }
+
+    @Override public String swipeOnDisplay(int x1, int y1, int x2, int y2, int ms, int displayId) {
+        if (!matchesDisplay(displayId)) return "ERR VD_DISPLAY_CHANGED";
+        if (ms < 0 || ms > 60000) return "ERR VD_INVALID_DURATION";
+        return pointerCommand(displayId, "swipe " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + ms,
+                x1, y1, x2, y2);
+    }
+
+    @Override public String keyOnDisplay(int displayId, String key) {
+        if (!matchesDisplay(displayId)) return "ERR VD_DISPLAY_CHANGED";
+        return sendDisplayKey(String.valueOf(displayId), key);
+    }
+
+    @Override public String keyOwned(String owner, int displayId, String k) {
+        synchronized (this) {
+            if (externalSurface == null || owner == null || owner.isEmpty() || !owner.equals(surfaceOwner))
+                return "ERR owner-expired";
+            if (displayId <= 0 || !String.valueOf(displayId).equals(displayIdText()))
+                return "ERR display-changed";
+        }
+        // Never re-resolve the active display after releasing the monitor.
+        return sendDisplayKey(String.valueOf(displayId), k);
+    }
+
+    private String sendDisplayKey(String id, String k) {
+        ScriptDisplayKey key = ScriptDisplayKey.fromWire(k);
+        if (key == null) return "ERR VD_UNSUPPORTED_KEY";
+        final int target = Integer.parseInt(id);
+        if (!matchesDisplay(target)) return "ERR VD_DISPLAY_CHANGED";
+        String reply = shell(key.command(target));
+        if (key != ScriptDisplayKey.HOME) return reply;
+        // Only observe this display. Never launch the phone launcher or repeat HOME.
+        return VdHomeResult.verify(reply, new VdHomeResult.Probe() {
+            public boolean current() { return matchesDisplay(target); }
+            public boolean homeVisible() { return hasVisibleHomeTask(target); }
+            public long now() { return SystemClock.elapsedRealtime(); }
+            public void pause(long ms) { SystemClock.sleep(ms); }
+        });
+    }
+
+    @SuppressWarnings("deprecation")
+    private boolean hasVisibleHomeTask(int target) {
+        if (target <= 0 || android.os.Build.VERSION.SDK_INT < 29) return false;
+        try {
+            android.app.ActivityManager manager = ctx.getSystemService(android.app.ActivityManager.class);
+            for (android.app.ActivityManager.RunningTaskInfo task : manager.getRunningTasks(64)) {
+                if (task.getClass().getField("displayId").getInt(task) != target) continue;
+                if (android.os.Build.VERSION.SDK_INT >= 32 && !task.isVisible()) continue;
+                android.content.Intent base = task.baseIntent;
+                return base != null && task.topActivity != null
+                        && android.content.Intent.ACTION_MAIN.equals(base.getAction())
+                        && (base.hasCategory(android.content.Intent.CATEGORY_HOME)
+                            || base.hasCategory(android.content.Intent.CATEGORY_SECONDARY_HOME))
+                        && task.topActivity.equals(base.getComponent());
+            }
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+            return false;
+        }
+        return false;
     }
 
     /* ---------------- HTTP ---------------- */
 
     private void startHttp() throws Exception {
         if(server!=null && !server.isClosed()) return;
-        final ServerSocket listening=new ServerSocket(port);
+        // The legacy VD2 port allows input and frame reads. Keep it on this device and
+        // require the per-service token (VdHttpAuth) on every request.
+        final ServerSocket listening = new ServerSocket(port, 16, java.net.InetAddress.getByName("127.0.0.1"));
         server=listening;
         Thread thread=new Thread(() -> {
             while(!listening.isClosed()) {
+                Socket socket;
                 try {
-                    Socket socket=listening.accept();
-                    Thread client=new Thread(() -> serve(socket),"vd-http-client"); client.setDaemon(true); client.start();
+                    socket=listening.accept();
                 } catch(Throwable error) {
                     if(listening.isClosed()) return;
                     android.util.Log.w("VdDisplay","http accept failed: "+error);
                     return;
+                }
+                if(!httpClients.tryAcquire()) {
+                    try { socket.close(); } catch(Throwable ignored) { }
+                    continue;
+                }
+                DisplayLease accepted = vd;
+                try {
+                    Thread client=new Thread(() -> {
+                        try { serve(socket, listening, accepted); }
+                        finally { httpClients.release(); }
+                    },"vd-http-client"); client.setDaemon(true); client.start();
+                } catch(Throwable spawnFailed) {
+                    httpClients.release();
+                    try { socket.close(); } catch(Throwable ignored) { }
+                    android.util.Log.w("VdDisplay","http client spawn failed: "+spawnFailed);
                 }
             }
         },"vd-http");
         thread.setDaemon(true); thread.start();
     }
 
-    private void serve(Socket s) {
+    // Never allow a request queued on an old listener to stop a replacement.
+    synchronized String stopHttp(ServerSocket listener, DisplayLease accepted) {
+        if (server != listener || vd != accepted || accepted == null) return "ERR VD_DISPLAY_CHANGED";
+        String result = stop();
+        if (!"OK".equals(result)) return result;
+        // HTTP does not pass through VdHost's system-side verification.
         try {
+            if (!accepted.valid()) return "OK";
+        } catch (RuntimeException failure) {
+            android.util.Log.w("VdDisplay", "HTTP display removal check failed", failure);
+        }
+        return "ERR VD_DISPLAY_RELEASE_UNCONFIRMED displayId=" + accepted.id();
+    }
+
+    private void serve(Socket s, ServerSocket listener, DisplayLease accepted) {
+        try {
+            s.setSoTimeout(5000);
             InputStream in = s.getInputStream();
-            ByteArrayOutputStream head = new ByteArrayOutputStream();
-            int c, last = 0;
-            while (last != 0x0d0a0d0a && (c = in.read()) >= 0) {
-                head.write(c); last = (last << 8) | c;
+            VdHttpAuth.Request request;
+            byte[] body;
+            try {
+                String head = VdHttpAuth.readHead(in);
+                // Auth/Origin/Host/size checks happen before a single body byte is read.
+                request = VdHttpAuth.parse(head, port, httpToken);
+                body = request.contentLength > 0
+                        ? VdHttpAuth.readBody(in, request.contentLength) : new byte[0];
+            } catch (VdHttpAuth.Rejected rejected) {
+                reply(s, rejected.status, "application/json",
+                        VdHttpAuth.errorJson(rejected.code).getBytes(StandardCharsets.UTF_8),
+                        SHOT_CACHE_HEADERS);
+                return;
             }
-            String h = new String(head.toByteArray(), "UTF-8");
-            String[] lines = h.split("\r\n");
-            String[] first = lines.length > 0 ? lines[0].split(" ") : new String[]{"GET", "/"};
-            String path = first.length > 1 ? first[1] : "/";
-            int len = 0;
-            for (String l : lines) {
-                if (l.toLowerCase().startsWith("content-length:")) {
-                    try { len = Integer.parseInt(l.substring(15).trim()); } catch (Throwable ignored) { }
-                }
-            }
-            byte[] body = new byte[len];
-            int read = 0;
-            while (read < len) {
-                int n = in.read(body, read, len - read);
-                if (n <= 0) break;
-                read += n;
-            }
-            String js = new String(body, "UTF-8");
+            String path = request.path;
+            String js = new String(body, StandardCharsets.UTF_8);
             if (path.startsWith("/shot")) {
                 serveShot(s);
             } else if (path.startsWith("/status")) {
                 reply(s,200,"application/json",status().getBytes("UTF-8"));
-            } else if (path.startsWith("/display/stop")) {
-                stop();
-                reply(s, 200, "application/json", "{\"ok\":true}".getBytes("UTF-8"));
+            } else if (path.equals("/display/stop") || path.startsWith("/display/stop?")) {
+                String result = stopHttp(listener, accepted);
+                boolean ok = "OK".equals(result);
+                String bodyText = ok ? "{\"ok\":true}"
+                        : "{\"ok\":false,\"error\":" + org.json.JSONObject.quote(result) + "}";
+                reply(s, ok ? 200 : 503, "application/json",
+                        bodyText.getBytes(StandardCharsets.UTF_8), SHOT_CACHE_HEADERS);
             } else if (path.startsWith("/input/tap")) {
                 reply(s, 200, "application/json", ("{\"result\":\"" + tap(i(js, "x"), i(js, "y")) + "\"}").getBytes("UTF-8"));
             } else if (path.startsWith("/input/swipe")) {
                 int ms = i(js, "ms"); if (ms <= 0) ms = 300;
                 reply(s, 200, "application/json", ("{\"result\":\"" + swipe(i(js, "x1"), i(js, "y1"), i(js, "x2"), i(js, "y2"), ms) + "\"}").getBytes("UTF-8"));
             } else if (path.startsWith("/input/key")) {
-                reply(s, 200, "application/json", ("{\"result\":\"" + key(str(js, "key", "back")) + "\"}").getBytes("UTF-8"));
+                reply(s, 200, "application/json", ("{\"result\":\"" + key(str(js, "key", "")) + "\"}").getBytes("UTF-8"));
             } else {
                 reply(s, 404, "application/json", "{\"error\":\"not found\"}".getBytes("UTF-8"));
             }
@@ -943,8 +1791,11 @@ public class VdVirtualDisplayService extends IVdVirtualDisplay.Stub {
     private static void reply(Socket s, int code, String type, byte[] data, String headers) {
         try {
             OutputStream o = s.getOutputStream();
-            String head = "HTTP/1.1 " + code + " X\r\nContent-Type: " + type
-                    + "\r\nContent-Length: " + data.length + "\r\n" + headers + "Connection: close\r\n\r\n";
+            String head = "HTTP/1.1 " + code + " " + VdHttpAuth.reason(code)
+                    + "\r\nContent-Type: " + type
+                    + "\r\nContent-Length: " + data.length
+                    + "\r\nX-Content-Type-Options: nosniff\r\n" + headers
+                    + "Connection: close\r\n\r\n";
             o.write(head.getBytes("UTF-8"));
             o.write(data);
             o.flush();

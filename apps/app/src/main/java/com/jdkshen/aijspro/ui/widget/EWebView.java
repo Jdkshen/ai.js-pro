@@ -8,9 +8,7 @@ import android.content.Intent;
 import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
 import android.net.Uri;
-import android.os.Build;
 
-import androidx.annotation.RequiresApi;
 
 import android.util.AttributeSet;
 import android.webkit.ValueCallback;
@@ -90,11 +88,7 @@ public class EWebView extends FrameLayout implements SwipeRefreshLayout.OnRefres
     }
 
     public void evalJavaScript(String script) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-            mWebView.evaluateJavascript(script, null);
-        } else {
-            mWebView.loadUrl("javascript:" + script);
-        }
+        mWebView.evaluateJavascript(script, null);
     }
 
     @SuppressLint("CheckResult")
@@ -140,8 +134,6 @@ public class EWebView extends FrameLayout implements SwipeRefreshLayout.OnRefres
             return false;
         }
 
-        // For Android >= 5.0
-        @RequiresApi(api = Build.VERSION_CODES.LOLLIPOP)
         @Override
         public boolean onShowFileChooser(WebView webView,
                                          ValueCallback<Uri[]> filePathCallback,
@@ -198,7 +190,6 @@ public class EWebView extends FrameLayout implements SwipeRefreshLayout.OnRefres
             mSwipeRefreshLayout.setRefreshing(false);
         }
 
-        @RequiresApi(api = Build.VERSION_CODES.LOLLIPOP)
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             return shouldOverrideUrlLoading(view, request.getUrl().toString());

@@ -3,8 +3,11 @@
 setScreenMetrics(1080, 1920);
 
 //如果你使用的是MIUI，此脚本运行后会出现桌面多屏幕编辑
-home();
-sleep(1500);
+// 虚拟屏可能没有自己的桌面，直接在屏内当前应用演示。
+if (!$plugins.getDisplayInfo()) {
+    home();
+    sleep(1500);
+}
 gestures([350, [800, 300],
         [500, 1000]
     ],

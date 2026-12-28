@@ -6,6 +6,7 @@
               android:minHeight="38dp"
               android:gravity="center_vertical"
               android:padding="4dp"
+              android:paddingEnd="4dp"
               android:paddingStart="12dp">
 
     <TextView
@@ -13,6 +14,7 @@
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:layout_weight="1"
+        android:paddingStart="0dp"
         android:paddingEnd="12dp"
         android:textColor="?android:attr/textColorSecondary"
         android:textSize="13sp"

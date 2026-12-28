@@ -26,6 +26,22 @@ public final class AutomationConnectionState {
         return state!=null && state.getBoolean("ready");
     }
 
+    /** Unknown is not evidence of a disconnect. The caller must also verify the system setting. */
+    public static boolean confirmedDisconnected(Context context) {
+        if (Looper.myLooper() == Looper.getMainLooper()) throw new IllegalStateException("Worker required");
+        Bundle result = query(context);
+        return result != null && !result.containsKey("error") && result.containsKey("ready")
+                && !result.getBoolean("ready");
+    }
+
+    public static boolean requestDisableSelf(Context context) {
+        if (Looper.myLooper() == Looper.getMainLooper()) throw new IllegalStateException("Worker required");
+        Bundle result = context.getContentResolver().call(
+                Uri.parse("content://" + context.getPackageName() + ".automation.state"),
+                "disableSelf", null, null);
+        return result != null && result.getBoolean("requested");
+    }
+
     public static void refresh(Context context) {
         if (!refreshing.compareAndSet(false,true)) return;
         Context app=context.getApplicationContext();

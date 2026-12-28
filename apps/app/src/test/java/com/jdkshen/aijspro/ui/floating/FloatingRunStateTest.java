@@ -4,6 +4,33 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class FloatingRunStateTest {
+    @Test public void aHostedRequestDoesNotPretendToStartARegularTaskOrLockFailedLaunches() {
+        FloatingRunState state = new FloatingRunState();
+        assertTrue(state.beginHosted(0));
+        assertFalse(state.stopAction());
+        assertFalse(state.beginHosted(499));
+        assertFalse(state.beginStart(499));
+        state.update(false, 500);
+        assertTrue(state.beginStart(500));
+        assertFalse(state.beginHosted(1600)); // Ordinary launch has not returned.
+    }
+
+    @Test public void hostedLaunchDoesNotLoseOtherRunningTasksOrBypassAStop() {
+        FloatingRunState state = new FloatingRunState();
+        state.update(true, 0);
+        assertTrue(state.beginHosted(0));
+        assertTrue(state.stopAction());
+        assertFalse(state.beginStop(499));
+        assertTrue(state.beginStop(500));
+        assertFalse(state.beginHosted(1001));
+        state.update(false, 1002);
+        assertTrue(state.beginHosted(1002));
+        state.update(true, 1250);
+        assertTrue(state.stopAction());
+        state.update(false, 1300);
+        assertFalse(state.stopAction());
+    }
+
     @Test public void startIsSingleFlightUntilConfirmedAndThenBecomesStop() {
         FloatingRunState state = new FloatingRunState();
         assertTrue(state.beginStart(0));

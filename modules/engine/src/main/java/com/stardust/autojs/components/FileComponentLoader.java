@@ -87,24 +87,9 @@ public final class FileComponentLoader {
 
     /** 当前生效目录（读 {@code active} 标记）；没有安装过则 null。 */
     public static File activeDirOrNull(Context context, String id) {
-        File base = componentBase(context, id);
-        File marker = new File(base, ACTIVE_MARKER);
-        if (!marker.isFile()) {
-            return null;
-        }
-        String version;
-        try {
-            version = ComponentArchive.readText(marker).trim();
-        } catch (Exception error) {
-            Log.w(TAG, "C-COMP: read active marker failed id=" + id + " : " + error);
-            return null;
-        }
-        if (version.isEmpty() || version.contains("..") || version.indexOf('/') >= 0) {
-            Log.w(TAG, "C-COMP: active marker unsafe id=" + id + " version=" + version);
-            return null;
-        }
-        File dir = new File(base, version);
-        return new File(dir, ComponentManifest.FILE_NAME).isFile() ? dir : null;
+        File dir = ComponentStore.activeDirOrNull(root(context), id);
+        if (dir != null) ComponentTransaction.checkPublisher(root(context), id, dir.getName());
+        return dir != null && new File(dir, ComponentManifest.FILE_NAME).isFile() ? dir : null;
     }
 
     // ------------------------------------------------------------------ 安装
@@ -125,37 +110,7 @@ public final class FileComponentLoader {
                 || effectiveId.indexOf('/') >= 0 || effectiveId.indexOf('\\') >= 0) {
             throw new IllegalArgumentException("安装组件需要合法 id（[A-Za-z0-9._-]，不含路径）：" + id);
         }
-        // 1) 先读包里的 component.json（不落盘）
-        byte[] manifestBytes = ComponentArchive.readZipEntry(zipFile, ComponentManifest.FILE_NAME, 64 * 1024);
-        ComponentManifest manifest = ComponentManifest.parse(
-                new String(manifestBytes, Charset.forName("UTF-8")));
-        if (!effectiveId.equals(manifest.id)) {
-            throw new IllegalArgumentException("组件 id 与清单不一致：请求=" + effectiveId + " 清单=" + manifest.id);
-        }
-        // 2) 版本目录：已存在 ⇒ 默认拒绝（.so 不可卸载，覆盖会让新旧两份同时存在）
-        File base = componentBase(context, manifest.id);
-        if (!base.isDirectory() && !base.mkdirs()) {
-            throw new IllegalStateException("创建组件目录失败：" + base.getAbsolutePath());
-        }
-        File versionDir = new File(base, manifest.version);
-        if (versionDir.exists()) {
-            if (!replaceExisting) {
-                throw new IllegalStateException("组件版本目录已存在：" + versionDir.getAbsolutePath()
-                        + "（COMPONENT_VERSION_EXISTS）。.so 一旦 load 不能卸载，覆盖升级请先 bump version；"
-                        + "确要覆盖传 replaceExisting=true 并接受本进程内新旧两份并存。");
-            }
-            ComponentArchive.deleteRecursively(versionDir);
-        }
-        // 3) 解压 + READY + active
-        int files = ComponentArchive.extract(zipFile, versionDir);
-        String abi = manifest.nativeAbi.isEmpty() ? primaryAbi() : manifest.nativeAbi;
-        // READY 的字段形状照抄 PluginNativeLoader:103（versionCode|abi|copied|source），便于日志/排障对齐
-        ComponentArchive.writeText(new File(versionDir, READY_MARKER),
-                manifest.version + "|" + abi + "|" + files + "|source=zip");
-        ComponentArchive.writeText(new File(base, ACTIVE_MARKER), manifest.version);
-        Log.i(TAG, "C-COMP: installed id=" + manifest.id + " version=" + manifest.version
-                + " files=" + files + " dir=" + versionDir.getAbsolutePath());
-        return versionDir;
+        return ComponentRegistry.install(context, zipFile, effectiveId, replaceExisting).descriptor.versionDir();
     }
 
     public static File installFromZip(Context context, File zipFile, String id) {

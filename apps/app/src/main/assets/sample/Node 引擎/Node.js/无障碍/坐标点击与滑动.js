@@ -4,17 +4,20 @@ const { accessibility, click, swipe, longClick, press,
     performGesture, performGestures, StrokeDescription } = require('accessibility');
 
 async function main() {
-    await accessibility.enableService({ toast: true });
-    await click(200, 200);
-    await swipe(500, 10, 500, 1800, 2000);
-    await longClick(500, 500);
-    await press(500, 500, 1000);
-    await performGesture([{ x: 300, y: 1400 }, { x: 300, y: 400 }], 400);
-    await performGestures([
-        new StrokeDescription([{ x: 300, y: 400 }, { x: 300, y: 1400 }], 350),
-        new StrokeDescription([{ x: 600, y: 400 }, { x: 600, y: 1400 }], 350),
-        new StrokeDescription([{ x: 900, y: 400 }, { x: 900, y: 1400 }], 350),
-    ]);
+    const target = require('plugins').getDisplayInfo();
+    if (!target) await accessibility.enableService({ toast: true });
+    // 以下是 1080 × 1920 参考点。虚拟屏手势需要实际像素坐标。
+    const x = n => target ? Math.floor(target.width * n / 1080) : n;
+    const y = n => target ? Math.floor(target.height * n / 1920) : n;
+    const point = (a, b) => ({ x: x(a), y: y(b) });
+    await click(x(200), y(200));
+    await swipe(x(500), y(10), x(500), y(1800), 2000);
+    await longClick(x(500), y(500));
+    await press(x(500), y(500), 1000);
+    await performGesture([point(300, 1400), point(300, 400)], 400);
+    await performGestures([300, 600, 900].map(column =>
+        new StrokeDescription([point(column, 400), point(column, 1400)], 350)
+    ));
 }
 
 main();

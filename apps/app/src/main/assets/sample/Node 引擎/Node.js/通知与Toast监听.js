@@ -4,6 +4,10 @@ const notification = require('notification');
 const { accessibility } = require('accessibility');
 
 async function main() {
+    if (require('plugins').getDisplayInfo()) {
+        console.log('通知和 Toast 监听范围是整台手机，虚拟屏不打开系统授权或监听全局事件。');
+        return;
+    }
     // Toast监听，需要无障碍服务
     await accessibility.enableService({
         toast: true

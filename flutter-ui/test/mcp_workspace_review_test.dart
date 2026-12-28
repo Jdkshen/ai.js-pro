@@ -37,7 +37,7 @@ void main() {
           case 'list':
             return ok({
               'items': [
-                {'source': 'builtin', 'name': '内置例子', 'description': '脚本操作', 'engines': 'Rhino'},
+                {'source': 'builtin', 'name': '内置例子', 'description': '脚本操作', 'engines': 'Rhino', 'version': 'dev-1849'},
                 {'source': 'personal', 'name': '个人笔记', 'engines': 'QuickJS'},
               ],
             });
@@ -200,6 +200,16 @@ void main() {
     expect(find.text('暂无待审阅的改动'), findsOneWidget);
     await tap(tester, find.text('应用历史'));
     expect(find.text('暂无应用历史'), findsOneWidget);
+  });
+
+  testWidgets('内置技能展示版本且可按版本查询', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: McpSkillLibraryPage()));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('内置 dev-1849'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), 'dev-1849');
+    await tester.pumpAndSettle();
+    expect(find.text('内置例子'), findsOneWidget);
+    expect(find.text('个人笔记'), findsNothing);
   });
 
   testWidgets('内置技能只读，另存副本不覆盖内置，个人技能编辑和删除均绑定摘要', (tester) async {

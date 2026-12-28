@@ -583,12 +583,9 @@ final class PluginBridge {
         return result;
     }
 
-    /** 能否安装未知来源应用（API<26 恒 true；26+ 用 canRequestPackageInstalls）。 */
+    /** 当前应用是否获准安装未知来源应用。 */
     private static boolean canInstallPackages(Activity activity) {
         try {
-            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O) {
-                return true;
-            }
             return activity.getPackageManager().canRequestPackageInstalls();
         } catch (Throwable error) {
             Log.w(TAG, "canRequestPackageInstalls 查询失败（按不可用处理）：" + error);
@@ -602,17 +599,15 @@ final class PluginBridge {
      */
     private static JSONObject openInstallPermissionSettings(Activity activity) throws Exception {
         boolean opened = false;
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            try {
-                android.content.Intent intent = new android.content.Intent(
-                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        android.net.Uri.parse("package:" + activity.getPackageName()));
-                intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-                activity.startActivity(intent);
-                opened = true;
-            } catch (Throwable error) {
-                Log.w(TAG, "精确定位安装未知来源页失败，退通用页：" + error);
-            }
+        try {
+            android.content.Intent intent = new android.content.Intent(
+                    android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    android.net.Uri.parse("package:" + activity.getPackageName()));
+            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            activity.startActivity(intent);
+            opened = true;
+        } catch (Throwable error) {
+            Log.w(TAG, "精确定位安装未知来源页失败，退通用页：" + error);
         }
         if (!opened) {
             try {

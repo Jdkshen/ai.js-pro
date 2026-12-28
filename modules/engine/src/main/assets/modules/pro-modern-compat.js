@@ -1,6 +1,14 @@
 // Pro modern module adapters for the QuickJS host. Coverage is exported explicitly.
 (function (g) {
     'use strict';
+    // Keep the Java ImageWrapper accessors available on native QuickJS frames.
+    const frameProto = g.NativeFrame && g.NativeFrame.prototype;
+    if (frameProto && !frameProto.getWidth) {
+        Object.defineProperty(frameProto, 'getWidth', { value: function () { return this.width; }, configurable: true });
+    }
+    if (frameProto && !frameProto.getHeight) {
+        Object.defineProperty(frameProto, 'getHeight', { value: function () { return this.height; }, configurable: true });
+    }
     const modules = Object.create(null);
     const coverage = Object.create(null);
     function register(name, api, limitations) {

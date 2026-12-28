@@ -12,6 +12,14 @@
 
 `learn_aijspro_skill` 默认返回章节目录，传 `section` 只读需要的一节。需要导出整份指南时传 `section=all`。轻量地址的 MCP 指南正文从 `structuredContent.data.text` 读取。`read_api_doc` 默认每页 4,000 个 UTF-16 码元，`includeExamples=false`，可显式调整。`read_script`、`read_sample` 默认每页 8,192 字节。按 `nextOffset` 续读。
 
+## 大文件传输与断点续传
+
+先调用 `file_transfer_guide {}`。从 dev-1824 起，`/mcp/core` 和 `/mcp` 都在 `initialize` 的 `instructions` 中提示此工具。电脑端需要本地文件读写和直连手机 HTTP 的能力，可用系统 curl，无需下载助手。不要在手机 `terminal_exec` 里操作电脑路径，也不要将文件正文、Base64 或十六进制内容输出到终端或对话。
+
+1. 上传用 `file_upload`，传手机 `path`、字节数 `size` 和整文件 `sha256`，默认保护已有目标。下载用 `file_download`，传手机 `path`。从 `structuredContent.data` 取会话信息。仅使用同源的 `streamUrl`，或用当前 MCP 的协议、主机和端口直接拼接 `streamPath`（`/mcp/transfer/<id>/content`），不再加 `/mcp/core` 或 `/mcp`。
+2. 上传用 PUT。中断后调用 `file_resume {"transferId":"<id>","action":"status"}`，按手机确认的 `offset` 续传。若 `offset == size` 则跳过 PUT。最后必须调用 `file_resume {"transferId":"<id>","action":"finish"}` 校验并提交。
+3. 下载用 GET，指定每个会话独立的本地 `.part` 文件，按本地长度续传。先核对大小和整文件 SHA-256，再调用 `file_resume` 的 `finish`，收到 `complete=true` 后再改名，避免覆盖已有文件。
+
 ## 工具分类
 
 tools/list 的每项都带 category/categoryTitle，description 也以 [分类] 开头；get_status 的 toolCategories 返回各类数量。分类只用于导航，不改变工具名、参数和权限。
@@ -19,8 +27,10 @@ tools/list 的每项都带 category/categoryTitle，description 也以 [分类] 
 | 分类 | 工具 |
 |---|---|
 | 状态与诊断 | get_status（含 `toolCatalog`/`mcp`/`template`/`toolCategories`/`baseline` 等自检块）、**get_baseline**、read_apk_logs、get_mcp_log |
-| 脚本与执行 | list_scripts、read_script、search_scripts、continue_result、run_script、check_syntax、list_executions、get_execution、wait_execution、stop_script、stop_all_scripts |
-| 工作区 | workspace_open/list/read/write/delete/diff/request_apply/mkdir/cancel/cleanup |
+| 脚本与执行 | list_scripts、read_script、search_scripts、continue_result、run_test、run_script、check_syntax、list_executions、get_execution、wait_execution、stop_script、stop_all_scripts |
+| 工作区 | workspace_open/list/read/write/edit_file/write_files/delete/diff/request_apply/mkdir/cancel/cleanup |
+| 写代码与插入 | file_read_text、file_search_text、file_edit_text、file_append_text、workspace_edit_file、workspace_write_files |
+| 技能书 | learn_aijspro_skill、skills_list、skill_read |
 | 项目目录 | project_folder（state/create/set/tidy；产出自动归置） |
 | 引擎与 API | list_engines、list_engine_api、probe_engine_api、engine_api_diff、call_engine_api |
 | 设备与无障碍 | get_ui_layout、capture_screen、**dev_screen_diff**、ui_find/click/long_click/node_action/input/swipe/global/wait/scroll、app_list/info/launch/open_settings/open_url、apk_install/uninstall |
@@ -34,8 +44,8 @@ tools/list 的每项都带 category/categoryTitle，description 也以 [分类] 
 
 1. 先调用一次 learn_aijspro_skill，再调用 get_status / list_scripts / list_engines 了解现场。
 2. 只读：list_scripts → read_script / search_scripts；不要猜文件是否存在。
-3. 运行：run_script 的 path/file/source 三选一；path/file 仅支持操作目录内的 .js 文件（.mjs/.auto/.xml 目前只能从手机运行）；需要结果与错误日志必须 wait:true（timeoutSeconds 建议 30~120）。
-4. 改真实文件：workspace_open → workspace_read/write/delete → workspace_diff → workspace_request_apply（workspace_write 本身不落盘）。
+3. 自建临时测试、冒烟验证和问题复现主动用 run_test 传 source 或 code，无需用户提醒。只写相对路径，查看 testCleanup.state 确认清理。普通运行、依赖项目路径或要保留产物用 run_script。轻量地址查看日志传 includeLogs:true。
+4. 改代码先查 `skill_read {"source":"builtin","name":"aijs-code-edit"}`。工程内用 workspace_open → workspace_read → workspace_edit_file → workspace_diff → workspace_request_apply。独立文件可用 file_edit_text 直接修改。
 5. 任何失败：先看返回的 error/status，再调用 get_execution / wait_execution / get_mcp_log；不要重复猜参数。
 
 清理浮窗前先 `list_overlays` 看 `pid/ownerEngineId`。`close_overlays({})` 仅移除 MCP 所在进程登记的 View，不停止其它脚本，也不保证移除其它进程的浮窗；返回的 `overlayCount` 是跨进程剩余项。指定 `executionId` 会定向停止对应的 MCP 任务并清理其浮窗；需要停止全部脚本时显式使用 `stop_all_scripts`。
@@ -109,6 +119,18 @@ INVALID_ARGUMENT 或缺参数时，人类可读的 message 仍会给「可用参
 
 ## API 文档与代码示例（离线）
 
+- Rhino、QuickJS 的 `events.observeGesture()` 仅限主屏脚本工作线程。用户确认后触摸探索会临时改变整机操作。设置退出超时，最后用 `events.removeListener("gesture", fn)` 解绑。不要在虚拟屏或无人值守的批量探测中调用。
+- Node.js 的 `require("accessibility").triggerAccessibilityButton()` 和 `triggerAccessibilityShortcut()` 需要分别配置无障碍功能按钮和音量键快捷目标。只在获准测试的目标上调用，返回 true 后回读实际页面。
+- 三引擎读取 IMEI 或 Wi-Fi MAC 受限时返回 null。仅核对是否可用，不把原值写进日志、测试结果或 MCP 响应。
+
+- 未 Root 的手机如已授权内置 ADB 或外部 Shizuku，单指触控可用 `new RootAutomator({adb:true})`（Rhino、QuickJS），或 Node.js 的 `await require("root_automator").createRootAutomator({adb:true})`。使用完在 `finally` 里调用 `exit()`，Node.js 用 `await`。不同时指定 root 与 adb，Rhino、QuickJS 的 `engines.execAutoFile(path,{adb:true})` 仅支持主屏同尺寸、默认方向的 v1 单指短点，先校验全文件。多指及原始事件仍需 Root，执行句柄不能用作成功凭证。
+- 主屏按键需确认用户允许。Rhino、QuickJS 可显式选择 `shell.setDefaultOptions({adb:true})`。脚本绑定虚拟屏后，不能把不支持的系统按键改发主屏。分屏也需确认当前前台任务支持，操作后回读窗口状态。
+- QuickJS 的 `continuation.await(promise, timeoutMs)` 和 `continuation.create()` 可在脚本线程等待异步结果。UI 回调里用异步方式，处理拒绝与超时。录屏授权由用户决定，用完及时释放。
+
+按成员读取文档时，请先检查 `testStatus` 和 `supportEvidence`。`checked` 代表具体样例通过，`negative` 只验证了拒绝、取消、空结果等边界情况，或系统接受请求但没有确认效果，`namespace` 代表模块和成员验证。不要把加载、边界测试或模拟结果当成所有参数均已在真机跑通。
+
+Node.js 可用 `require("node:trace_events")` 创建原生跟踪。请用独立可写工作目录，确认没有同名跟踪日志，在 `finally` 中调用 `disable()`。使用 `run_test` 时应在脚本结束前验证事件、只返回摘要，测试目录会自动清理。
+
 编写脚本前先用 `search_api_docs` 查接口，再用 `read_api_doc` 阅读参数、返回值、兼容范围及完整示例。两项工具读取与 App「API 文档」完全相同的离线索引，不访问网络、不占用三引擎运行槽、不执行示例。
 
 ```json
@@ -130,7 +152,7 @@ INVALID_ARGUMENT 或缺参数时，人类可读的 message 仍会给「可用参
   1. `probe_engine_api {"engine":"nodejs","module":"image","name":"matchTemplateMulti"}` 看导出类型/arity；
   2. `run_script {"engine":"nodejs","path":"<示例根>/图片与颜色处理/多模板匹配(matchTemplateMulti).js","wait":true,"timeoutSeconds":60}`（示例名用 `list_samples` 查找），预期 `ok:true`、`api:Image.matchTemplateMulti`；
   3. 需要组合参数时用 `call_engine_api` 直接调用并记录耗时/返回；只有 probe 与 run_script 都明确不存在/报未实现，才写「未接入」，并附 `build` 和错误原文。
-- 旧文档源（当前定位到 `docs/guides/Node24基础自动化API.md` §3.3）仍有同类『matchTemplate（多结果）…仍未接入』的过期句子（与 `.4` 反馈的 `matchTemplateMulti` 在同一段/同一批结论）；已报告维护者修源并重建索引。本页只改随包 `assets/mcp` 文档，`search_api_docs` 若读到旧句子，以上面的实测为准。
+- 用 `search_api_docs` 搜索 `matchTemplateMulti`，通过 `read_api_doc` 查看 Node.js 当前接口和示例。按设备和组件版本验证参数。
 
 
 ## 界面工作室 ui_studio
@@ -226,7 +248,7 @@ dev-1754 可用 `schema(version=2,example=patterns)` 获取双页 sample。v2 �
 | getUiLayout | get_ui_layout | 可选 windowId、displayId、packageName、maxNodes、maxDepth、timeoutMillis；返回 nodeCount、节点属性、窗口和诊断，XML 可选 |
 | captureScreen | capture_screen | 可选 format=png/jpg、quality=1..100、dataUri、maxWidth、timeoutMillis；返回 MCP image 和尺寸信息 |
 | checkSyntax | check_syntax | code 必填；可选 engine=rhino/quickjs/nodejs、name；只编译，返回 valid、errors、executed=false |
-| runScript | run_script | path/file/source 三选一；path/file 仅支持操作目录内的 .js 文件（.mjs/.auto/.xml 只能从手机运行）；可选 engine、wait、timeoutSeconds、name、workingDirectory、config |
+| runScript | run_script | path/file/source 三选一。path/file 仅支持操作目录内的 .js 文件。可选 engine、wait、timeoutSeconds、name、workingDirectory、config。临时验证优先用 run_test |
 | learnAutoJsSkill | learn_aijspro_skill | 返回本说明 |
 | stopAllScripts | stop_all_scripts | 停止整个应用的脚本，包括非 MCP 启动的脚本 |
 | getMcpLog | get_mcp_log | 可选 maxChars（默认 20000，最大 200000）、executionId、channel=script/service/all |
@@ -426,10 +448,12 @@ am broadcast --user 0 -n com.jdkshen.aijspro/.mcp.AijsUiReceiver \
 ```
 
 ```json
-{"name":"runScript","arguments":{"engine":"quickjs","source":"console.log('hello'); 1 + 2;","wait":true,"timeoutSeconds":30}}
+{"name":"run_test","arguments":{"engine":"quickjs","source":"files.write('./probe.txt', 'ok'); console.log(files.read('./probe.txt'));","includeLogs":true}}
 ```
 
-source 在内存中执行，不写入或覆盖真实脚本。workingDirectory 默认操作目录；文件入口默认文件所在目录，路径均限制在手机选定的 MCP 操作目录内。
+临时测试用 `run_test`，只传 `source` 或别名 `code`，可选引擎。默认等待，临时文件只写相对路径。用 `get_execution` 核对 `testCleanup.state`，只有 `CLEANED` 表示已清理。详见内置技能书 `aijs-debug`。
+
+普通运行用 `run_script`，默认不清理。内存源码默认使用操作目录，文件入口默认使用文件所在目录。显式指定的工作目录须在手机选定的 MCP 操作目录内。
 
 config 支持：
 
@@ -444,13 +468,19 @@ config 支持：
 {"name":"run_script","arguments":{"file":"main.js","engine":"rhino","wait":true,"config":{"arguments":{"message":"hello"},"loopTimes":1}}}
 ```
 
-任务结果包含 `executionId`、`engine`、`status`，以及引擎提供的结果或错误。完整保存 `executionId`。服务重启后，旧 ID 返回 `SERVICE_RESTARTED`。`wait` 超时返回 `timedOut:true`，任务仍可运行。用 `get_execution` 查看状态，或用 `stop_script` 停止指定任务。`stop_script` 返回 `stopRequested:true`，其中 `status:"STOPPING"` 只表示停止已受理，不代表已退出；再调用 `get_execution` 或 `wait_execution` 确认 `STOPPED` 终态（若停止前已自然结束，也可能是 `SUCCEEDED`/`FAILED`）。重复调用是安全的，返回 `alreadyStopping:true`。
+任务结果包含 `executionId`、`engine`、`status`，以及引擎提供的结果或错误。宿主分配了 `taskToken` 时，可用它对应手机「任务管理」中的同一实例。MCP 的查询、等待和停止仍使用完整的 `executionId`，不要传 `taskToken` 或 `engineExecutionId`。
 
-同步等待共用两个独立槽位。槽位满时返回 HTTP 503 `wait_busy`，可按 `Retry-After` 短暂退避。`run_script {wait:true}` 收到该错误时本次任务未提交，改用 `wait:false` 提交后获取执行 ID。
+dev-1809 起，可用 `runId` 关联同一次执行的跨进程记录。`eventSequence` 只在同一 `runId`、同一 `eventStream` 中比较（MCP 为 `mcp`，任务页为 `host`），分页仍用 `nextCursor`。详情包含来源 `trigger`、请求引擎 `requestedEngine` 和细分阶段 `runState`。启动中 `STARTING` 沿用 `status=QUEUED`，取消完成 `CANCELLED` 沿用 `status=STOPPED`。
+
+`stop_all_scripts` 的 `success` 表示宿主确认了请求投递。`completed` 还要求原任务已退出。`stopped` 仅统计调用前在任务页登记、随后已退出的任务。`pending` 和 `pendingMcp` 分别按任务页、MCP 统计，可能重合。对单个脚本请使用 `stop_script` 并查询终态。
+
+服务重启后，旧 ID 返回 `SERVICE_RESTARTED`。`wait` 超时返回 `timedOut:true`，任务仍可运行。用 `get_execution` 查看状态，或用 `stop_script` 停止指定任务。`stop_script` 返回 `stopRequested:true`，其中 `status:"STOPPING"` 只表示停止已受理，不代表已退出；再调用 `get_execution` 或 `wait_execution` 确认 `STOPPED` 终态（若停止前已自然结束，也可能是 `SUCCEEDED`/`FAILED`）。重复调用是安全的，返回 `alreadyStopping:true`。
+
+同步等待共用两个独立槽位。槽位满时返回 HTTP 503 `wait_busy`，可按 `Retry-After` 短暂退避。`run_test` 或 `run_script` 同步等待收到该错误时本次任务未提交，可改用 `wait:false` 提交后获取执行 ID。
 
 轻量地址的 `list_executions` 默认返回最新 20 条任务摘要。可传 `offset` 和 `limit`，单页最多 50 条。用返回的 `nextCursor` 作为下次调用的 `cursor` 继续翻页。用 `get_execution(executionId)` 单独读取结果和错误详情。
 
-任务日志只包含当前任务的控制台输出，最多保留最近 300 条，每条最多 16 KiB。轻量地址的 `get_execution`、`wait_execution` 和 `run_script`（`wait:true`）默认省略日志。需要日志时传 `includeLogs:true`，再用 `nextAfterLogId` 作为下次的 `afterLogId`。默认每页最多 30 条、总计 8,192 个 UTF-16 码元，可用 `logLimit` 和 `maxLogChars` 调整。有 `hasMoreLogs=true` 时还可续读当前保留的日志。
+任务日志只包含当前任务的控制台输出，最多保留最近 300 条，每条最多 16 KiB。轻量地址的 `get_execution`、`wait_execution` 和同步等待的 `run_test`、`run_script` 默认省略日志。需要日志时传 `includeLogs:true`，再用 `nextAfterLogId` 作为下次的 `afterLogId`。默认每页最多 30 条、总计 8,192 个 UTF-16 码元，可用 `logLimit` 和 `maxLogChars` 调整。有 `hasMoreLogs=true` 时还可续读当前保留的日志。
 
 全局 `read_apk_logs` 用 `nextAfterId` 作为下一次的 `afterId`，可设 `limit` 和 `maxChars`。轻量地址默认最多 30 条、总计 8,192 个 UTF-16 码元。`get_mcp_log` 不指定任务时可能包含其他脚本输出，`channel=service` 读取 MCP 服务最近 30 条请求记录，`channel=all` 同时读取。
 
@@ -471,6 +501,8 @@ stopAllScripts 影响整个应用；只处理一个任务时使用 stop_script(e
 
 
 ## 三种引擎与 API 调用
+
+- 三引擎的 `storages.create(name)` 会把输入框的 `Editable` 保存为纯文字。兼容旧版本可写 `store.put("title", String(view.getText()))`。验证界面状态恢复时，用独立存储连续启动两次，再清理本次测试数据。
 
 - engine 支持 rhino、quickjs、nodejs；node / node24 是 Node 别名。首行 `// @engine quickjs`、`// @engine rhino`、`// @engine node24` 也可选择引擎；工具的 engine 参数优先于源码首行。字符串指令如 `"nodejs";` 应独占一行。
 - 无引擎参数且源码无指令时，compat 版默认 Rhino。lite 版没有 Rhino 执行引擎，应显式选 QuickJS。
@@ -498,7 +530,7 @@ stopAllScripts 影响整个应用；只处理一个任务时使用 stop_script(e
 
 - list_scripts/read_script/search_scripts/continue_result：检索操作目录。
 - list_samples/read_sample：获取实际内置示例。
-- workspace_open/read/write/delete/diff/request_apply：建立私有副本、修改、查看并应用；应用会校验外部修改、备份并支持手机历史回退。
+- workspace_open/read/write/edit_file/write_files/delete/diff/request_apply：建立私有副本、修改、查看并应用。应用会校验外部修改、备份并支持手机历史回退。
 - workspace_mkdir/cancel/cleanup：目录创建、请求取消和副本清理。
 - list_executions/get_execution/wait_execution/stop_script：管理本 MCP 服务启动的任务。
 
@@ -620,6 +652,44 @@ apk_workspace_open → apk_session_create → apk_resource_read（拿 targetVers
 
 APK 快照单包 512MiB、工作区总量 1GiB、最多 16 个工作区；每个工作区最多 8 个编辑会话，单会话最多 2000 个变更条目/512MiB；单条目分析上限 64MiB，普通文本 10MiB，大条目用 `apk_read_bytes` 分页；分页结果最多 80,000 项、16 个游标；工具响应上限 24MiB。旧 `mt_*` 名称只是 dispatch 兼容别名，不额外注册为规范工具。
 
+## 写代码与代码插入（workspace_edit_file、workspace_write_files、file_edit_text、file_append_text）
+
+先确认要审阅暂存还是直接写入。原文件有业务逻辑时，优先局部插入。首行有引擎声明时，通常在第 1 行后插入。`/mcp/core` 和 `/mcp` 均可查 `skill_read {"source":"builtin","name":"aijs-code-edit"}`。
+
+**工作区暂存**。打开项目时传操作目录下的项目相对路径，工作区内的 `path` 相对该项目。以下示例将代码插到第 2 行之前。用上一步返回的真实值替换占位符。
+
+```json
+{"name":"workspace_open","arguments":{"path":"示例项目"}}
+{"name":"workspace_read","arguments":{"workspaceId":"<工作区 ID>","path":"main.js"}}
+{"name":"workspace_edit_file","arguments":{"workspaceId":"<工作区 ID>","path":"main.js","expectedStagedRevision":"<stagedRevision>","expectedFileRevision":"<fileRevision>","mode":"insert_before_line","startLine":2,"writeText":"console.log('启动');"}}
+{"name":"workspace_diff","arguments":{"workspaceId":"<工作区 ID>","details":true}}
+{"name":"workspace_request_apply","arguments":{"workspaceId":"<工作区 ID>","expectedStagedRevision":"<审阅后的 stagedRevision>","reviewOnPhone":true}}
+```
+
+`needsApply=true` 表示仅已暂存。读完全部差异再请求应用。`pendingApproval=true` 需在手机确认。确认 `state=APPLIED` 后重新读文件。继续编辑前重新取该文件的版本。整文件暂存用 `workspace_write` 和 `content`。工作区支持 UTF-8 的 js、mjs、cjs、json、txt、md、xml、css、html；运行入口另查 `run_script`。
+
+**直接写入**。文件工具的 `path` 相对操作目录。先 `file_read_text`，从返回值复制 `encoding` 和 `targetVersion`。已有文件一律核对原版本。下例直接插在唯一标记之后，只发送新增代码。示例使用无 BOM 的 UTF-8 文件。
+
+```json
+{"name":"file_read_text","arguments":{"path":"示例项目/main.js"}}
+{"name":"file_edit_text","arguments":{"path":"示例项目/main.js","encoding":"utf-8","targetVersion":"<原文件 SHA-256>","edits":[{"mode":"insert_after_match","matchText":"// 初始化","writeText":"\nconsole.log('已初始化');"}]}}
+```
+
+| mode | 定位和换行 |
+|---|---|
+| insert_before_line / insert_after_line | `startLine` 从 1 开始，插入完整行，自动补分隔换行并沿用相邻行的换行格式。空文件只可在第 1 行前插入或使用首尾模式。 |
+| insert_before_match / insert_after_match | `matchText` 给出唯一原文，插在匹配片段的前面或后面，所需换行写入 `writeText`。重复时增加上下文。 |
+| prepend / append | 写入文件开头或末尾，不自动补换行。文件头有 BOM 时保留 BOM 在最前。仅追加也可用 `file_append_text`。 |
+
+按行插入及首尾写入要求 `writeText` 非空。`file_search_text` 的 `lineNumber` 从 1 开始，`file_read_text` 分页的 `startLine` 从 0 开始。只在同一版本上复用行号。一次 `file_edit_text` 最多 200 项，以同一原文为准，重复插入点或重叠替换会拒绝整批。新建文件传 `targetVersion="missing"` 和唯一的 `write_target`。若版本失效或网络中断，先重读确认，避免重复插入。
+
+**新建代码文件**。只有明确要求直接新建时才走下面的流程。`workspace_mkdir` 会创建真实目录，`file_edit_text` 创建后检查实际返回的 `path`，避免写到意外位置。使用已有目录可跳过第一步。
+
+```json
+{"name":"workspace_mkdir","arguments":{"path":"示例项目"}}
+{"name":"file_edit_text","arguments":{"path":"示例项目/main.js","organize":false,"targetVersion":"missing","encoding":"utf-8","edits":[{"mode":"write_target","writeText":"\"rhino\";\nconsole.log('示例');\n"}]}}
+```
+
 ## 审阅暂存、局部编辑和整批回退
 
 在手机 MCP 页面打开「代码改动」和「应用历史」。先用 get_status 记下完整 deviceId，后续请求可带 expectedDeviceId，校验失败会在执行前返回 DEVICE_MISMATCH。状态页短码便于辨认，调用时使用完整 ID。它和每次服务启动变化的 executionServiceInstance 分开。
@@ -630,7 +700,9 @@ APK 快照单包 512MiB、工作区总量 1GiB、最多 16 个工作区；每个
 4. workspace_diff 传 details=true 获取真实行号、上下文和统计。precise=false 表示超出精确计算预算。truncated=true 时把 nextCursor 作为 cursor 续读。continued=true 表示长行还有后续。只使用看完的 stagedRevision 作为 workspace_request_apply 的 expectedStagedRevision。旧调用可以不传版本，此时 reviewRevisionChecked=false。
 5. 默认写入已授权的真实文件，reviewOnPhone=true 则先进入 PENDING_APPROVAL。手机确认请求会换发版本，撤销申请后保留暂存。STAGED_REVISION_CONFLICT 需重读差异，SOURCE_CHANGED 需核对磁盘文件。手机回退会验证应用后未另存。RECOVERY_REQUIRED 请保留备份并核对 recoveryFailed 中的路径。
 
-## 项目技能书和运行证据
+## 项目技能书和运行证据（skills_list、skill_read）
+
+查 `skills_list {"source":"builtin"}` 读取本版内置书名、版本和摘要。`aijs-code-edit` 讲写入与插入，`aijs-virtual-display` 讲三窗和内置 ADB，`aijs-file-transfer` 讲大文件传输。内置版本随应用更新，项目和个人技能保留自己的内容与版本。
 
 - learn_aijspro_skill 可传 section、offset、maxChars。以 structuredContent.data.text 拼接，按 nextOffset 续读，回传 expectedSha256。目录、章节和全文仍可读取。
 - skills_list 的 projectPath 相对操作目录。同名先选项目，再选个人、内置。项目文件使用 skills/名称/SKILL.md，或在 docs/*.md 的 --- 头部标明 name 和 skill: true。可附 description、version、engines。仅把文档作为参考。个人收藏由手机用户保存，远程接口只读。
@@ -650,6 +722,8 @@ MCP 和应用内终端复用同一底层，默认使用手机应用 UID，无需
 > B13：执行前先用 `shell_capabilities` 按所选 `backend` 自检；`terminal_exec` 是管道终端（`pty=false`），不提供全屏编辑器、交互 PTY 或完整作业控制。grep/cat/归档/python 的实际能力按当前后端探测，不把历史缺口当成所有设备的固定结论。`workingDirectory` 须在 MCP 操作目录内，命令只能访问所选身份实际有权限的文件。
 
 ### Android 客体
+
+两个后端的 `status` 均返回 `backend`、`state`、`active`、`screenAvailable`、`controlTransport` 和 `capabilities`。`capabilities.supportedActions` 列出后端支持的操作，详细参数用 `action=capabilities` 查询。执行前仍需核对当前实例、会话、权限和画面状态。
 
 `android_vm` 默认使用 `backend: "internal"`（Android 13 ARM64，按需下载运行组件与系统镜像）。`backend: "vmos"` 操作手机上已连接的 VMOS+ 实例。先对选定后端调用 `capabilities` 读取支持的动作与参数，再用 `status` 核对实例。除 `capabilities/status/screenshot` 外均需 MCP 执行权限。
 
@@ -699,15 +773,15 @@ MCP 和应用内终端复用同一底层，默认使用手机应用 UID，无需
 |---|---|---|
 | `app`（默认） | 普通应用 UID；适合应用私有目录及已安装的编译组件 | 普通命令保持应用身份。`autoRoute` 默认关闭；显式开启时只允许既有只读白名单切换，并返回真实执行后端 |
 | `shizuku` | **固定外部** Shizuku/Sui；外部服务须已运行并由用户授权。真实 UID 以诊断为准 | 不跟随三引擎默认 provider；连接或授权失败不会改走内置 ADB 或 app。显式 `autoRoute` 的命令分类预路由见下文 |
-| `adb` | **内置 ADB 组件**已安装，用户完成本机无线调试配对并显式激活；服务真实 UID 必须为 **2000** | 应用自用的 shell 服务，无需 Root、不依赖外部 Shizuku 应用；未激活或失联明确失败，不会改走外部服务或 app |
+| `adb` | **内置 ADB 组件**已安装，用户已完成本机无线调试配对，手动激活或在本机打开自动重连；服务真实 UID 必须为 **2000** | 应用自用的 shell 服务，无需 Root、不依赖外部 Shizuku 应用；不可按需连接或重连失败时明确报错，不会改走外部服务或 app |
 
 内置服务以 shell UID 2000 执行命令，仅接受本应用 UID 的调用；它不会把应用自身 UID 改成 2000，也不提供 Root 权限。外部 Shizuku/Sui 仍可独立选择使用。应用内终端同样提供这三项后端选择和各自的真实连接状态。
 
-任务返回的 `backend` / `requestedBackend` 是请求值；`executionBackend` 是启动器确认的实际后端，未取得进程句柄时为 null，`backendVerified` 为 false。取得句柄后以 `executionBackend` / `effectiveBackend` 判断执行路由，不根据命令自行输出的文字猜身份；远程服务已接收但命令执行失败时，仍会保留该服务的真实后端。`autoRoute=true` 可把只读编译器探测从 shell 后端改走 app；它不会把显式 `adb` 系统命令改成外部 `shizuku`，也不会自动激活内置服务。
+任务返回的 `backend` / `requestedBackend` 是请求值；`executionBackend` 是启动器确认的实际后端，未取得进程句柄时为 null，`backendVerified` 为 false。取得句柄后以 `executionBackend` / `effectiveBackend` 判断执行路由，不根据命令自行输出的文字猜身份；远程服务已接收但命令执行失败时，仍会保留该服务的真实后端。`autoRoute=true` 可把只读编译器探测从 shell 后端改走 app；它不会把显式 `adb` 系统命令改成外部 `shizuku`，只有已选内置且开启自动重连时才会按需启动。
 
-### 内置 ADB 组件：privilege_control 操作流程（无 Root）
+## 内置 ADB 组件与自动重连（privilege_control）
 
-按 `state → install → 本机 UI 手动配对 → activate → terminal_exec backend=adb` 使用。首次无线配对要求 Android 11+；配对码只由用户在手机本机界面输入，MCP **没有 `pair` 动作，也不接收 `code` 参数**。AI 不代填或自动点击系统授权弹窗，不把配对码写入工具参数、脚本或日志。
+按 `state → install → 本机 UI 手动配对 → 本机开启自动重连或手动 activate → terminal_exec backend=adb` 使用。首次无线配对要求 Android 11+；配对码只由用户在手机本机界面输入，MCP **没有 `pair` 动作，也不接收 `code` 参数**。AI 不代填或自动点击系统授权弹窗，不把配对码写入工具参数、脚本或日志。
 
 1. 调 `privilege_control {action:"state"}` 查看 `wirelessSupported`、`componentInstalled`、`paired`、`available`、`backendUid` 和错误信息。dev1629 起，`deviceIp/localAddresses` 表示当前本机地址，`pairPort/connectPort` 分别表示已确认本机的唯一配对/连接端口；零表示尚未发现或存在多个候选，不能沿用为有效端口。`host/port` 是历史成功连接配置，`pairingAssistant.executionHost` 是通知助手使用的本机回环地址，均不冒充本轮发现结果。手动 `activate` 仍使用经本机地址校验的 `host`。
 2. 缺组件时调 `action:"install"`，随后查询 `state`，等 `componentInstalled:true`；开始下载不表示安装完成。
@@ -731,11 +805,13 @@ MCP 和应用内终端复用同一底层，默认使用手机应用 UID，无需
 {"name":"terminal_read","arguments":{"jobId":"terminal-返回的ID","offset":0,"waitMillis":1000}}
 ```
 
-`activate` 会选择内置 provider。`privilege_control` 的 `action:"select"` 接受 `provider:"internal-adb"` 或 `provider:"shizuku"`，只切换三引擎公共 `shizuku` API 和 `rish` / `i` 的默认 provider，不会替你启动服务或申请授权；MCP 显式 `backend:"shizuku"` 继续固定使用外部服务。选择外部 provider 会停止内置服务。`action:"stop"` 停止整个内置服务及其命令，保留内置选择状态；再次调用前须重新激活，或显式选择外部 provider。普通 `terminal_stop(jobId)` 只停止指定任务，不停止整个服务。
+`activate` 会选择内置 provider。`privilege_control` 的 `action:"select"` 接受 `provider:"internal-adb"` 或 `provider:"shizuku"`，切换内置虚拟屏、三引擎公共 `shizuku` API 和 `rish` / `i` 的默认 provider，不会替你启动服务或申请授权；MCP 显式 `backend:"shizuku"` 继续固定使用外部服务。选择外部 provider 会停止内置服务。`action:"stop"` 停止整个内置服务及其命令，保留内置选择状态；再次调用前须重新激活，或显式选择外部 provider。普通 `terminal_stop(jobId)` 只停止指定任务，不停止整个服务。
 
-**虚拟屏尚未迁移到内置 ADB。** `vd_control` / `vdstart` / `pip` 的虚拟屏执行入口仍需**外部 Shizuku** 运行并由用户授权；`privilege_control.available:true` 和 `backend:"adb"` 不能代替这项前置条件。
+内置虚拟屏由当前选择的服务创建。用 `vdlist.backend` 检查 `internal-adb` 或 `shizuku`。切换后端、停止内置服务前先保存并停止该服务的虚拟屏。已配对后可在手机内置 ADB 页面主动开启「自动重连」。仅在实际开屏、运行命令等操作时连接。开机、打开应用及刷新状态不会主动启动 Shell。最后一块屏关闭且命令和安装任务均结束后，空闲 30 秒释放本应用的 Shell 服务，保留配对并保持外部 Shizuku 主服务不变。backendOnDemand=true 且 active=false 表示待命。再次使用时需本机已解锁、无线调试仍开启且配对有效。重启不保留虚拟屏、应用进度或脚本，请重新开屏和查询 ID。手动停止服务或切回外部后自动重连会关闭。MCP 通过 `privilege_control` 的 `state` 查看 `autoReconnect` 和 `reconnectStatus`，不能开启该选项。
 
-### 终端任务与输出
+vdlist、vdstatus 和 vdstop 的 systemCheck.verified 表示系统显示列表与当前服务已核对。residuals 只列有归属证据的残留：本服务曾报告为 active、后来不再 active 但仍被系统列出的同一 displayId 屏（持久化 owned id 账本）。仅同名、从未由本服务拥有过的外来屏不会列入，也不会再挡 vdstop/cleanup/自有屏切换；旧版升级或清除应用数据后账本为空，旧残屏不会自动认领，仍按「虚拟屏 → 检查旧服务」处理。vdstop 用 displayId 锁定目标，成功时 stopVerified=true 只证明该屏已释放。若有残留，保存工作并停用三屏，在手机「虚拟屏 → 检查旧服务」确认处理。普通查询不会启动 Shell。
+
+## 终端任务与输出
 
 1. `get_build_tools` 检测 PATH 中 clang/clang++、javac/java、Gradle、aapt2、zipalign、apksigner 等；`found=true` 仅表示定位到命令，`verified=false` 表示尚未试编译。`optionalComponents` 另返回可选 C/C++ 组件的状态与安装命令；此查询不会下载或执行编译器。
 
@@ -745,6 +821,7 @@ MCP 和应用内终端复用同一底层，默认使用手机应用 UID，无需
 4. `terminal_write(jobId,input?,eof?)` 排队写 stdin，不自动补换行；eof=true 关闭输入。accepted 只表示入队，读取结果中的 inputError/pendingInput 确认是否写入。
 5. `terminal_stop(jobId)` 只停止该命令及同进程组子进程，`terminal_list` 查询本 MCP 所有终端任务。MCP 服务停止会清理自己的终端，应用界面的终端由界面生命周期独立管理。
 6. `shell_rish(command, workingDirectory?, env?, timeoutSeconds?)` 是固定**外部 Shizuku** 任务后端的兼容工具，**异步返回 jobId**，不是同步 code/result/error；用 terminal_read/write/stop 继续管理。内置服务须用 `terminal_exec backend:"adb"`。停止远程任务由所属执行服务回收进程组。
+7. 内置 ADB、外部 Shizuku 后端直接执行设备命令（例如 `id -u`），省略电脑端的 `adb shell` 前缀。若系统提示 `has not requested permission`，先核对手机上的实际 APK 是否声明该权限。普通发布版不含 `WRITE_SECURE_SETTINGS`，支持手动授权的局域网开发版仅声明权限，授权由用户决定。
 
 状态：STARTING / RUNNING / SUCCEEDED / FAILED / STOPPED / TIMED_OUT。停止后 processActive 可能短暂仍为 true，应继续读取直到清理完成。判断编译成功需状态 SUCCEEDED、exitCode=0，并检查实际产物；服务/应用进程重启后任务不会自动重放，输出不可恢复，旧任务的丢失/淘汰信息可查 `terminal_list`。后台守护进程自行 setsid 脱离进程组不受本接口管理，不要用于启动守护服务。
 
@@ -1154,7 +1231,7 @@ apk_inject_gadget 的 preloadMode 有三个取值：**provider（默认）、dt_
 
 - **16 个只派发别名**：`dex_read_class_outline`/`dex_xref`/`dex_search_members`/`dex_call_graph`/`dex_hierarchy`/`dex_interface_table`/`dex_list_classes`/`dex_list_methods` → 对应 `apk_dex_*`；`so_inspect`/`so_list_items`/`so_map_address`/`so_xref`/`so_disassemble`/`so_analyze_control_flow`/`so_patch_instructions`/`so_patch_string` → 对应 `apk_native_*`。
 - **新旧等价、旧名（canonical）长期保留**：`dex_xref` 与 `apk_dex_xref` 是同一个工具，同一 workspace 调用返回键集逐字相同。
-- **别名不出现在 `tools/list`**（advertised 仍是 **225**，不占客户端上下文）；用 `tool_schema{tool:"dex_xref"}` 查参数会回显 `resolved=apk_dex_xref` 与 `familyAliases[]`。
+- 这组别名不单独占用 `tools/list`。当前数量以 `get_status.toolCatalog` 为准。
 - 未知工具名仍会给近邻建议（近邻池含族别名）；`tier=core`/`groups` 过滤**不含**别名。
 
 ## dev-1431~1433 行为变化（基线自检 / job 默认正文 / 警告收窄）
@@ -1201,9 +1278,11 @@ apk_inject_gadget 的 preloadMode 有三个取值：**provider（默认）、dt_
 | 路径超出操作目录 / 文件不存在 | 传了 /sdcard 绝对路径或路径写错 | path 用相对操作目录的路径；先 list_scripts 看实际文件 |
 | 必须提供 path/file/source 之一 | run_script 三个入口都没给 | path/file 是相对路径字符串；source 直接放源码字符串 |
 | engine 无效 | 传了 node / node24 / 大小写错误 | 可用 rhino、quickjs、nodejs（node24 是 nodejs 别名） |
-| run_script 成功但拿不到 result/logs | 没传 wait:true | 加 wait:true, timeoutSeconds:60；或事后 wait_execution |
+| run_test 不接受 path 或 workingDirectory | 测试只接受内存源码并使用独立目录 | 传 source 或 code。依赖原项目时改用 run_script |
+| run_test 或 run_script 没返回日志 | 轻量地址省略日志或任务仍在执行 | 用 get_execution 传 executionId、includeLogs:true，需要等待时用 wait_execution |
+| testCleanup.state 为 RETAINED 或 FAILED | 保留了失败证据，未确认退出或清理遇到问题 | 查看 reason 和 directory，有 evidencePath 时报告证据位置，勿自行批量删除 |
 | wait=true 返回 timedOut=true | 脚本还在跑/死循环 | 不能当成成功；继续 wait_execution 或 stop_script |
-| run_script 报“只能运行存在的 .js 文件” | 传了 .mjs/.auto/.xml 或路径不存在 | MCP 目前仅支持操作目录内的 .js 文件；其它类型从手机运行 |
+| run_script 报“只能运行存在的 .js 文件” | 传了 .mjs/.auto/.xml 或路径不存在 | run_script 仅支持操作目录内的 .js 文件。虚拟屏运行 .mjs 可用 vd_control 的 vdscript |
 | stop_script 返回 status=STOPPING | 停止已受理，尚未到达终态 | 用 get_execution/wait_execution 确认 STOPPED；重复 stop_script 返回 alreadyStopping=true |
 | workspace_write 后真实脚本没变 | 只改了私有工作区 | 继续调用 workspace_request_apply 并检查应用结果 |
 | get_ui_layout 返回空/失败 | 无障碍未开启或页面受保护 | 先确认无障碍；用 capture_screen 截图确认页面；看 diagnostics |
@@ -1212,7 +1291,7 @@ apk_inject_gadget 的 preloadMode 有三个取值：**provider（默认）、dt_
 
 ## 给 AI 客户端的接入提示（可复制）
 
-> 你已连接 AI.js Pro MCP。按需调用 learn_aijspro_skill 取目录并读相关章节；参数以 tools/list 的 inputSchema 为准。JSON 布尔/数字用原生类型；path 用相对操作目录；run_script 的 path/file/source 三选一；要结果必须 wait:true；修改真实文件必须走 workspace_open→write→diff→request_apply；失败先看 error 再调用 get_execution/wait_execution/get_mcp_log，禁止猜字段和猜文件路径。
+> 已连接 AI.js Pro MCP。先用 get_status 核对设备和操作目录。learn_aijspro_skill 按章节读取，skills_list 查技能书，参数以 tools/list 的 inputSchema 为准。改代码先读内置 aijs-code-edit，工程修改先审阅再应用。自建临时测试主动用 run_test，写相对路径并核对 testCleanup.state。运行原项目或要保留产物用 run_script。按 executionId 查结果。
 
 
 ## APK 深入分析与可选资源编译
@@ -1244,7 +1323,7 @@ apk_inject_gadget 的 preloadMode 有三个取值：**provider（默认）、dt_
 
 上例调用 apk_dex_call_graph。先从列表/搜索得到真实 locator，不照抄示例中的类名。
 
-## capture_screen 完整参数说明（工具描述里的长文已搬到这里，省 tools/list 上下文）
+## capture_screen 完整参数说明（截屏）
 
 脚本的 MediaProjection 截图授权由用户手动确认；Android 14+ 支持时可选单应用或整个屏幕，不再强制整屏。单应用仅捕获所选窗口，目标不可见时不能自动扩大为整屏；图像尺寸与坐标也不一定等于屏幕。MCP 无障碍截图是另一通道，不等同于单应用录屏授权。从悬浮入口申请权限使用独立临时任务，不主动前置主界面。悬浮运行/停止共用按钮，运行中为红色，沿用停止全部脚本范围。
 
@@ -1319,11 +1398,23 @@ apk_inject_gadget 的 preloadMode 有三个取值：**provider（默认）、dt_
 - `action=calibrate`：传两组对应点（`windowPoint1`/`screenshotPoint1`[/2]）持久化标定值。
 - `action=convert`：传 `from`/`to`/`point|rect` 换算。`action=clear` 清除标定。
 
-## run_script 完整说明
-运行现有文件或内存源码（`path`/`file`/`source` 三选一；`source` 传源码字符串）；需要结果/错误日志时 `wait=true`。`path`/`file` 仅支持操作目录内存在的 `.js` 文件；`.mjs`、`.auto` 与非布局 `.xml` 目前只能从手机运行（MCP 会报参数错）。
+## run_script 完整说明与 run_test 测试自动清理
+自建临时测试、冒烟验证和问题复现优先用 `run_test`。普通运行、依赖原项目路径或要保留产物时用 `run_script`，传 `path`、`file` 或 `source`，需要同步结果时加 `wait:true`。`path` 和 `file` 仅支持操作目录内存在的 `.js` 文件。虚拟屏运行 `.js`、`.mjs` 或项目请用 `vd_control` 的 `vdscript`。
 - `timeoutSeconds` 是 **MCP 等待上限**（1..600 秒，默认 60），**不是脚本生命周期**：`path` 脚本在 Node 宿主最长 1 小时；超过 600 秒请 `wait=false` 后轮询 `wait_execution`/`get_execution`。
 - **Node 执行池并发上限 3 个**、最多排队 5 个/30 秒，超过会返回带「并发上限 3 个」的启动失败，请串行或错峰。
-- 示例：`{"engine":"quickjs","source":"console.log(1)","wait":true,"timeoutSeconds":30}`
+
+**临时测试自动清理**（Rhino、QuickJS、Node.js）
+
+```json
+{"name":"run_test","arguments":{"engine":"quickjs","source":"files.write('./probe.txt', 'ok'); console.log(files.read('./probe.txt'));","includeLogs":true}}
+```
+
+- `run_test` 强制启用测试模式，默认 `wait:true`。`engine` 可选，`timeoutSeconds` 与 `run_script` 相同。轻量地址查日志加 `includeLogs:true`。兼容原来的 `run_script` 传 `source` 和 `testMode:true`，后者仍默认异步。
+- 每次测试使用应用私有的独立工作目录。传 `source` 或别名 `code`，不传 `path`、`file`、`workingDirectory`、`config.workingDirectory` 或 `config.path`。写文件用目录内的相对路径，退出前关闭文件和后台写入任务。
+- 服务收到脚本结束回执后异步清理。客户端断开、等待超时和申请停止都不能证明脚本已经结束。必要时只用本次 `executionId` 调用 `stop_script`。
+- 用 `get_execution` 核对 `testCleanup.state`。遇到 `ACTIVE` 或 `PENDING`，稍后复查。只有 `CLEANED` 表示已清理。遇到 `RETAINED` 或 `FAILED`，报告 `directory` 和 `reason`，勿自行递归删除。
+- 失败时需要保留的日志、截图和复现数据写到 `./evidence/`，保留位置见 `testCleanup.evidencePath`。成功时该目录也会清理。交付物请另行归档。
+- 测试模式不限制脚本对外部文件的访问。普通运行、目录外文件和显式归档不参与自动清理。勿用绝对路径或 `..` 改写原文件。
 
 ## locator 参数完整说明（APK / DEX / 资源族工具通用）
 
@@ -1366,51 +1457,204 @@ apk_inject_gadget 的 preloadMode 有三个取值：**provider（默认）、dt_
 
 ## 虚拟屏（vd_control）实操要点
 
-依据 device4 的 vd-画中画-路线A.md（§4.6~§4.10 实测）与 K40 复测。
+`vd_control`（别名 `vd`）有两套接口。先确认要操作的屏幕，再选择 `op`。
 
-当前虚拟屏后端仍为**外部 Shizuku**，尚未迁移到内置 ADB；`privilege_control` 激活成功不能替代虚拟屏的外部服务授权。
-
-### 两种模式
-| 模式 | op | 说明 |
+| 目标 | 操作 | 前提 |
 |---|---|---|
-| 后台屏（AI 自测用，推荐）| `vdstart` → `vdstatus` → `am start --display <id>` → `vdgrab` / `vdtap` | 不需要 PiP、不需要人看 ✓ |
-| 画中画（给人看）| `pip{on:true}` | Surface 直通显示。Android 管理小窗触摸，MCP 远程操作使用 `vdtap` 和 `vdswipe`。 |
+| AI.js Pro 内置虚拟屏 | `vdlist`、`vdtriple`、`vdcompare`、`vdstart`、`vdstatus`、`vdscript`、`vdscripts`、`vdscriptstop`、`vdfloat`、`vdmulti`、`vdtree`、`vdclick`、`vdgrab`、`vdshot`、`vdtap`、`vdswipe`、`vdkey`、`pip`、`vdstop` | 已配对并启动内置 ADB，或选择已授权的外部 Shizuku。 |
+| 独立 dsh.vd / VD2 服务 | `status`、`start`、`stop`、`uitree`、`shot`、`tap` 等 | 通过本机 HTTP 访问，`port` 默认 17801，VD2 常用 17802。服务未启动时检查 `DHVD_UNAVAILABLE`。 |
 
-### PiP 参数与生命周期
+脚本绑定虚拟屏后可调用方向键和确认键。MCP 通过 `vd_control` 的 `vdkey` 传目标 `displayId`，`key` 可用 `dpad_up`、`dpad_down`、`dpad_left`、`dpad_right`、`dpad_center`。发送后请回读目标控件。电源、音量和相机快捷键不在虚拟屏支持范围内。
 
-调用形如 `vd_control({"op":"pip","on":true,"w":540,"h":1200,"dpi":320,"fullscreen":false})`，别名 `vd` 使用同一 Schema。`on/fullscreen` 为 JSON 布尔值，`w/h/dpi` 为整数；默认值为 1200×2652、520 dpi。每边 1..8192，dpi 1..1600，且总像素不得超过 16777216；非法参数在请求 Activity/虚拟屏前失败，设备仍可能拒绝有效范围内的尺寸。
+虚拟屏使用 `vdkey` 发送 Home 后，只核对目标屏的桌面任务。返回 `VD_HOME_NOT_CONFIRMED` 时，先用 `vdtree` 或截图确认当前页面，避免向原页面继续输入。
 
-`w/h/dpi` 是**新建虚拟屏**的配置，传给 Surface 缓冲和虚拟屏创建；不是系统 PiP 小窗的物理像素尺寸。`fullscreen:true` 只控制新建窗口不自动进入 PiP。已有 PiP 时重复打开会复用原窗口、保留原模式和尺寸，不是调整大小或全屏切换接口。
+`viewhost_control` 管理脚本原生界面。系统自由窗口通过 `windowId` 定位。这两者的目标 ID 均不能充当虚拟屏的 `display`。
 
-`on:false` 请求关闭现存窗口；返回 `stopped` 表示是否找到 Activity 并提交关闭请求，不表示已同步验证虚拟屏销毁。调用后按需要查询 `vdstatus`；不要根据一个 `ok:true` 就推断创建、显示或关闭已全部完成。
+### 同一脚本在三种分辨率下并排预览
 
-`vdtap/vdswipe` 使用虚拟屏像素坐标。坐标、滑动时长 `ms`、`user`、`display` 及 `port` 都使用整数，`forceStop` 使用布尔值。`vdshot` 或 `vdgrab{outPath}` 成功后返回文件路径与字节数。读取失败时查看 `error` 所列的无帧、窗口或绑定状态。
+新建屏可单独打开游戏节能。先查 `vdlist.refreshRateSupported`，Android 14 及以上可用。单屏传 `{"op":"vdstart","slot":1,"refreshRate":30}`，三窗按槽传 `{"op":"vdtriple","mode":"show","sizes":[{"slot":2,"refreshRate":30}]}`。沿用手机尺寸可省略宽高和 DPI，降低渲染负载可等比调低三项，例如 1080×2400 @ 440 DPI 可改用 `{"op":"vdstart","slot":1,"w":720,"h":1600,"dpi":293,"refreshRate":30}`。不传 `refreshRate` 时新屏使用系统默认，现屏保持原配置。调整已有屏需保存任务并手动停止该屏后重建。
 
-### 起应用进虚拟屏的正确姿势（§4.7.4）
-```sh
-# ✅ 用 -n 显式 activity（activity 名可 cmd package resolve-activity --brief <pkg> 取最后一行）
-am start --display <id> -n <pkg>/<activity>
-# ❌ -p <pkg> -a MAIN -c LAUNCHER 常报 unable to resolve Intent
-# ⚠️ 目标已在运行（物理屏或 :script）时会 'delivered to currently running top-most instance'，
-#    不会在虚拟屏新开 ⇒ 先 am force-stop <pkg> 再起（代价：物理屏上的同应用也会退）
+从 dev-1868 起，`refreshRate:30` 是游戏节能的兼容入口。小窗合并新画面，目标每秒 30 帧，底层虚拟屏沿用系统刷新率。用 `vdstatus` 或 `vdlist` 分别查看 `requestedRefreshRate`（请求值，0 为默认）、`refreshRate`（系统报告的虚拟屏 Hz，-1 为不可用）、`previewTargetFps`（小窗目标，0 表示不限）和 `previewFps`（最近约一秒的小窗纹理更新率）。小窗初开、静止超过采样时效、已收为图标、已隐藏或未开节能时，可能没有 `previewFps`。这些数字不能代表游戏内部的渲染帧率。系统 PiP 和后台截图不经过小窗限帧。收为图标后，节能小窗降低隐藏预览的更新频率。
+
+单次检测应用帧率可传 `{"op":"vdfps","slot":1}` 或指定 `displayId`。只读取本服务的活动虚拟屏，按可见任务和图层父子关系核对归属。返回 `appLayerFps`（应用图层实际呈现帧率）、`source`、`package`、`spanMs`、`frameCount`、`frameIntervalP95Ms`，小窗有近期采样时另给 `previewFps`。图层呈现不代表内部逻辑更新。系统不可用、静止、样本不足、多个可见任务或图层不明确时报告失败，不以小窗帧数或刷新率代替。按需调用即可。
+
+`vdtriple` 一次处理三块内置虚拟屏，在其他应用上方显示需要允许悬浮窗。先用 `vdlist` 查看已有屏和手机尺寸。**只打开或重排三个小窗**执行下方命令，不会启动脚本。需要自定义新屏时，请直接使用带 `sizes` 的示例，避免先创建默认尺寸的屏。
+
+```json
+{"name":"vd_control","arguments":{"op":"vdtriple","mode":"show"}}
 ```
 
-### 虚拟屏的控件与画面
+**同一脚本对比三种尺寸**时，先把支持多实例的纯界面脚本放在操作目录下的 `测试/界面对比.js`，或换成实际路径。Rhino、QuickJS 和 Node.js 均按文件或工程自动选引擎。每行单独调用，确认三屏界面都已绘制后再调最后一行生成对比图。
 
-从 `vdstatus` 取实际 `displayId`。目标窗口只有出现在 `get_ui_layout.windows` 时才能通过 `windowId` 读取或操作。如果设备没有公开虚拟屏的无障碍窗口，可用 `vdshot` 截图，结合离线 OCR 或图色核对界面。
+```jsonl
+{"name":"vd_control","arguments":{"op":"vdlist"}}
+{"name":"vd_control","arguments":{"op":"vdtriple","mode":"run","path":"测试/界面对比.js","sizes":[{"slot":1,"w":720,"h":1600,"dpi":320},{"slot":2,"w":1080,"h":2400,"dpi":420},{"slot":3,"w":1200,"h":800,"dpi":240}]}}
+{"name":"vd_control","arguments":{"op":"vdcompare"}}
+```
 
-### 帧相关
-- `vd_control({"op":"vdgrab","includeFrame":true})` 返回尺寸相关的字节数结果与 `frame`。用 `vdshot` 或为 `vdgrab` 加 `outPath` 可同时保存 JPEG。
-- `frame` 包含 `frameId`、`epoch`、`sequence`、`displayId`、`source`、`disposition` 和 `cached`。HTTP `/shot` 通过 `X-VD-Frame-*` 与 `X-VD-Display-Id` 返回同一帧的描述。普通后台读取来自 `IMAGE_READER`，PiP 直通通常来自 `PIXEL_COPY`，外部 Surface 的 HTTP 截图读取已发布的缓存。
-- `observedUptimeMs` 记录应用取得 ImageReader 帧或收到 PixelCopy 完成回调的单调时钟时间。可选的 `sourceTimestampNanos` 使用来源缓冲区时钟。验证一次点击后的页面变化时，检查截图像素或目标节点状态。
-- **静态页面连续两次 `vdgrab` 字节完全相同是正常的**，不代表卡住；要看变化就 `vdtap`/`vdswipe` 一下再抓。
-- 重应用（QQ 等）冷启动 8~10 秒，`am start` 后别急着抓帧。
-- `screencap -d <id>` **对虚拟屏无效**（`Display Id is not valid`），只能靠 `vdgrab`。
+- `mode` 必填。仅 `run` 传 `path`，可选操作目录内的 `.js`、`.mjs` 或含 `project.json` 的项目目录。调用一次会在每个可用屏上各运行一份，脚本的存储和网络副作用可能共享。
+- `sizes` 可省略或传空数组，最多三项。每项必填 `slot/w/h/dpi`，`slot` 为 1～3 且不可重复。未列出的位置沿用已有屏，新屏匹配手机。若已有屏与要求不同，预检返回 `VD_EXISTS_SIZE_MISMATCH`，不重建原屏。要保留原尺寸就省略该项。
+- 检查 `count` 成功数和 `screens[]` 的 `slot`、`displayId`、实际尺寸、`ok`、`code` 和 `error`。部分失败时顶层也为 `ok:false`，错误码 `VD_TRIPLE_PARTIAL`，其余屏可能已成功。已有脚本的屏在 `run` 时返回 `VD_SCRIPT_BUSY`。先用 `vdscripts` 按屏核对，避免重复提交。
+- 保留各屏的 `runId` 和 `executionId`。单停一个脚本用 `vdscriptstop` 加实际 `displayId` 和该次 `runId`。单独重排一个小窗可用 `{"op":"vdfloat","slot":2,"mode":"tile"}`，已收起会展开。只显示并保留现有位置和收起状态用 `show`。只查看已有任务无需再次运行脚本。
 
-### 已知限制
-- **displayId 每次会变**（进程重建就换号），**绝对不要记死**，每次 `vdstatus` 取。
-- 首次冷启动 Shizuku UserService 要 >45 秒；App 启动后会自动预热（`VdHost.prewarm`），之后 attach 只要 7~12ms。
-- 每次 bump `UserServiceArgs.version` 会留一个孤儿 `:vd` 进程 + 一个孤儿 display；清理：`pkill -9 -f aijspro:vd`（Shizuku/root 身份）。
+### 启动、看屏与关闭
+
+`vdlist` 返回 `phone` 的像素宽高和 DPI，以及 `screens` 三个位置。每个位置的 `slot` 为 1、2 或 3。`active:true` 表示已启动。`displayId` 为本次运行的真实正整数屏号，重建后可能变化。三引擎共用这套目标规则。`vdlist` 与 `vdstatus` 顶层还给出所选后端的只读状态：`backend`（`internal-adb` 或 `shizuku`）、`backendRunning`、`backendAuthorized`、`backendOnDemand` 和 `backendError`；后端未运行或未授权时先按 `backendError` 处理，不要当成无屏。
+
+- 单屏操作传 `slot` 或 `displayId`。同时传入会核对归属，旧屏号、主屏 0 和相互冲突的目标均会被拒绝。建议先选位置启动，随后绑定实时 `displayId`，尤其是点按、输入和关屏。
+- `vdscript`、`vdscripts`、`vdscriptstop`、`vdfloat` 必须显式选屏。其他内置单屏操作均未指定目标时使用 1 号屏。外部 HTTP 接口不支持 `slot`。
+- 以下每行是一次独立调用。按需创建，用户只要一屏时执行前两行即可。3 号屏示范自定义尺寸。
+
+```jsonl
+{"name":"vd_control","arguments":{"op":"vdlist"}}
+{"name":"vd_control","arguments":{"op":"vdstart","slot":1}}
+{"name":"vd_control","arguments":{"op":"vdstart","slot":2}}
+{"name":"vd_control","arguments":{"op":"vdstart","slot":3,"w":720,"h":1600,"dpi":320}}
+{"name":"vd_control","arguments":{"op":"vdstatus","slot":3}}
+```
+
+- `vdstart` 与 `pip` 省略 `w/h/dpi` 时沿用该位置已有虚拟屏的配置。首次创建默认自动匹配手机主屏分辨率和 DPI。宽高各为 1～8192 的整数，总像素不超过 16777216，dpi 为 1～1600 的整数。
+- 读 `vdstatus` 顶层的 `slot`、`ok`、`displayId`、`width`、`height`、`dpi`。旧客户端仍可读取 `result`。无屏时 `ok:false`，显示 ID、宽、高和 dpi 为 `-1`。尚无已发布帧时 `frames`、`frameBytes`、`lastFrameAgoMs` 为 `null`。`backendRunning`、`backendAuthorized` 和 `backendError` 说明所选后端是否就绪、已授权及原因；`backendOnDemand:true` 且 `backendRunning:false` 表示内置 ADB 按需待命，仍可 `vdstart`。只有后端可用但当前无屏时 `vdstatus` 才是正常空闲（不标 `isError`）；后端未运行或未授权时返回 `isError:true`，按 `backendError` 处理。绑定或操作本身失败仍看 `error`。`vdlist` 顶层同样带这些字段；仅传 `slot` 的 `vdscript`、`vdfloat`、`vdmulti` 遇到后端不可用会直接返回 `VD_SHIZUKU_UNAVAILABLE` 或 `VD_INTERNAL_ADB_UNAVAILABLE`，不再笼统报 `VD_DISPLAY_CHANGED`。
+- `pip` 传 `on:true` 时优先打开或复用手机上的交互小窗。没有悬浮窗权限或系统预览已打开时走系统预览。传 `systemPip:true` 明确使用系统画中画，切换时只关闭本屏小窗。其他屏有小窗会拒绝切换。传 `fullscreen:true` 请求全屏预览，已有系统预览沿用原模式。
+- `vdfloat` 只控制已创建虚拟屏的交互小窗。用实际 `displayId` 或 `slot`，`mode` 选 `show` 显示、`tile` 打开并归位到该屏对应的列、`hide` 隐藏、`collapse` 收为图标、`expand` 恢复，或用 `small / medium / large` 调档。收起时先恢复再调档。若返回 `VD_SYSTEM_PIP_ACTIVE`，先用 `pip` 传 `on:false` 关系统预览，再用 `show`。调档保留虚拟屏分辨率和任务。
+- 已有屏与请求的尺寸或 dpi 不同，`vdstart` 返回 `VD_EXISTS_SIZE_MISMATCH`，`pip` 返回 `VD_SIZE_MISMATCH`。要保留原屏任务，省略尺寸参数。只有为 `pip` 明确传入 `on:true,force:true` 且配置不同时才会重建，**原屏中的任务会丢失**。确认可中断任务后再执行，重建后重读 `vdstatus`。
+- `pip` 的 `on:false` 关闭预览，保留虚拟屏在后台运行。`vdstop` 才销毁选中的内置虚拟屏。已显示画面时，关窗会等后台首帧发布，最多等待 700 ms。若回执仍为 `firstFramePending:true`，后续可用 `vdstatus` 查看帧状态。
+- 打开预览返回 `firstFramePending` 和 `firstFramePublished`。空屏尚无应用绘制时可处于「连接中…」，此时可向同一 `displayId` 启动应用。首帧会自动发布，之后小窗按需抓图。显式导出失败时不会返回旧图冒充成功。
+
+最多三块虚拟屏分别显示为独立小窗。各窗可单独移动、缩放、收起和隐藏。`vdlist` 返回每屏的 `floating`、`collapsed`、`previewOnly`，显示中还会返回 `scale`。下例要求 1～3 号屏已创建，最后一行只隐藏 2 号窗，保留全部任务。
+
+```jsonl
+{"name":"vd_control","arguments":{"op":"vdfloat","slot":1,"mode":"show"}}
+{"name":"vd_control","arguments":{"op":"vdfloat","slot":2,"mode":"show"}}
+{"name":"vd_control","arguments":{"op":"vdfloat","slot":3,"mode":"show"}}
+{"name":"vd_control","arguments":{"op":"vdfloat","slot":2,"mode":"hide"}}
+```
+
+系统画中画为单实例，与交互小窗互斥。遇到 `VD_PREVIEW_IN_USE` 时可保持后台操作。若获准切换，先用 `vdlist` 检查每块屏，按实际 `displayId` 逐个调用 `pip` 并传 `on:false` 关闭冲突预览。
+
+按需选择下面的操作，先把示例中的 `9` 换成实际 `displayId`。
+
+```jsonl
+{"name":"vd_control","arguments":{"op":"pip","displayId":9,"on":true}}
+{"name":"vd_control","arguments":{"op":"vdfloat","displayId":9,"mode":"medium"}}
+{"name":"vd_control","arguments":{"op":"vdfloat","displayId":9,"mode":"collapse"}}
+{"name":"vd_control","arguments":{"op":"vdfloat","displayId":9,"mode":"expand"}}
+{"name":"vd_control","arguments":{"op":"pip","displayId":9,"on":true,"systemPip":true}}
+{"name":"vd_control","arguments":{"op":"pip","displayId":9,"on":false}}
+```
+
+### 在内置虚拟屏运行脚本
+
+手机可从「侧栏 → 虚拟屏 → 运行脚本」选我的脚本或内置示例，或点示例、文件、项目的「⋮ → 在虚拟屏运行」。编程器中点「其他 → 在虚拟屏运行」或长按「托管」。要停止某条脚本，放大小窗后点顶部三点菜单中的「停止虚拟屏脚本」，或在虚拟屏页的「运行中脚本」选择该条。手机操作无需开启 MCP。
+
+`/mcp/core` 和 `/mcp` 都能发现 `vd_control`。先调用 `vdstatus`，无屏时先调 `vdstart`，再取实际的正整数 `displayId`。下面的 `9` 和任务 ID 是占位值。每次 `vdscript` 都是一次新执行，脚本和项目两种写法选其一。
+
+```jsonl
+{"name":"vd_control","arguments":{"op":"vdscript","showPreview":true,"displayId":9,"path":"测试/任务.js"}}
+{"name":"vd_control","arguments":{"op":"vdscript","displayId":9,"path":"我的项目/时钟"}}
+{"name":"get_execution","arguments":{"executionId":"<从 vdscript 返回值复制>","includeLogs":true}}
+{"name":"stop_script","arguments":{"executionId":"<要停止的执行 ID>"}}
+{"name":"wait_execution","arguments":{"executionId":"<要核对的执行 ID>","timeoutSeconds":10}}
+```
+
+- `path` 指向操作目录内的 `.js`、`.mjs` 文件或含 `project.json` 的目录。引擎由脚本或项目自动选择，支持 Rhino、QuickJS 和 Node.js。`vdscript` 必须用 `displayId` 或 `slot`，不使用旧版 `vdmulti` 的 `display`，不接收 `source`。若屏已切换或关闭，请重读 `vdstatus`，不会自动改跑主屏。
+- `vdscript` 可传 `showPreview:true`，先打开或复用手机交互小窗，再启动脚本。打开失败时不会提交脚本。返回的 `preview` 记录打开时的状态，已收起时用 `vdfloat` 的 `expand` 展开。省略或传 `false` 保持原有显示状态。已有任务只需显示时用 `vdfloat` 的 `show`，请勿再次运行脚本。
+- `ok:true` 时查看 `status`。`ATTACHED` 表示 UI 已挂载到指定屏，`STARTED` 表示普通脚本已启动，`COMPLETED` 表示普通脚本已完成。`executionStatus` 是回执时的执行状态。通过 `executionId` 查询日志、等待或只停这一条，不传 `runId`。启动等待超时会尝试定向停止，有 `executionId` 时先查终态，再决定是否重试。
+- 用 `vdshot` 或 `vdtree` 核对界面效果。虚拟屏共享手机应用和数据，窗口节点依赖系统暴露。先用无副作用的脚本核对操作目标。
+- `vdstatus.floating:true` 表示 AI.js Pro 的交互小窗已显示。`collapsed:true` 表示已收为图标或侧边标签。最小预览贴边后继续往外推可收成侧边标签，点按或向内拉出可恢复预览。在顶部三点菜单中收为图标，或发送 `vdfloat` 的 `collapse`。点图标恢复原尺寸。缩至最小仍显示预览（`collapsed:false`），拖动画面后松手贴边，轻点放大，也可直接拖左下角或右下角连续缩放。恢复和放大的点击均不传给应用。放大后拖顶部移动，拖底角或底部横条缩放。三点菜单里的 × 仅隐藏当前预览。`previewOnly:true` 表示本地触摸已锁定（含图标和最小档），放大后才能操作画面。该锁仅限制小窗本地触摸，不会停止脚本或禁用远程操作。`floating:false` 时请勿据此判断系统画中画的触摸能力。
+
+#### 按屏查找和停止一条脚本
+
+`vdscripts` 列出该屏从手机和 MCP 启动的脚本，返回 `count` 和 `scripts[]`，每条含 `runId / name / engine / startedAt / stopping`。从结果中选取确切的 `runId`，同名脚本可按引擎和启动时间区分。示例里的 `9` 均替换为 `vdstatus` 返回的正整数。
+
+```jsonl
+{"name":"vd_control","arguments":{"op":"vdscripts","displayId":9}}
+{"name":"vd_control","arguments":{"op":"vdscriptstop","displayId":9,"runId":"<所选脚本的 runId>"}}
+{"name":"vd_control","arguments":{"op":"vdscripts","displayId":9}}
+```
+
+`vdscriptstop` 只接受当前屏号或位置和目标 `runId`，不能用 `executionId`、脚本名或路径代替。`stopRequested:true` 与 `STOPPING` 仅表示请求已受理，再查同屏列表确认该条已移除。查不到目标时先核对屏号和任务，勿改用全停。当前 MCP 发起的脚本仍可用 `stop_script` 和 `wait_execution` 按 `executionId` 停止并查终态。
+
+#### 脚本里的插件、Shell 与手势
+
+- Rhino、QuickJS 用 `$plugins.getDisplayInfo()`，Node.js 用 `require('plugins').getDisplayInfo()` 核对目标屏号、像素尺寸和 DPI。普通主屏运行返回 `null`。SDK 插件的宿主和包 Context 使用目标屏。要打开插件桌面入口，请用插件模块的 `launch(pkg)`。旧 SDK 用工厂收到的 Context 启动本包无参数默认桌面入口（含独立进程 Activity）可直接运行，其他 Intent 报 `VD_PLUGIN_UI_UNSUPPORTED`。
+- 若由插件的独立服务自行发起界面启动，服务需声明 `com.jdkshen.aijspro.vd.PROTOCOL=1`，通过 `com.jdkshen.aijspro.vd.TARGET` 中的 launcher 请求打开自身入口。收到 `VD_PLUGIN_PROTOCOL_REQUIRED` 时需升级插件，不能退回主屏启动。无 Activity 的旧计算插件可继续绑定。验收应用位置应检查实际窗口的 displayId，脚本启动回执不能证明窗口已打开。
+- Rhino、QuickJS 用 `shell(cmd)`，Node.js 用 `await require('shell').exec(cmd)`。可用单条 `input tap`、`input press x y 毫秒`、`input swipe`、`input text`、`input keyevent`（HOME、BACK、ENTER、DEL）、`am start` 启动桌面入口及 `screencap -p 路径.png`。省略屏号会跟随当前任务。检查返回的 `code` 和 `error`，跨屏、复合命令和不支持的调用会被拒绝。文字输入要求 Android 11 及以上、无障碍可用、该屏有焦点的非密码编辑框。
+- Rhino、QuickJS 用 `gestures([480,[120,490],[280,810],[470,485]],[105,240,[465,755],[332,606],[172,702]])`。Node.js 用 `await require('accessibility').performGestures([{duration:480,points:[[120,490],[280,810],[470,485]]},{delay:105,duration:240,points:[[465,755],[332,606],[172,702]]}])`。示例坐标适用于 720×1591 的测试页，运行前按当前屏幕和页面核对坐标。
+- 触摸流冲突返回 `VD_INPUT_BUSY` 时，先等待前一个动作结束。异步手势只表示已提交，退出脚本会取消在途手势。系统权限、第三方自建浮窗、未接入的独立进程、原生库或绕开脚本 API 的系统调用无法保证跟随目标屏。不要用这些方式重试被拒绝的命令。
+
+### 打开应用
+
+在主屏输入期间需要后台运行时，先读 `vdstatus.focusIsolated`。值为 true 表示系统已给该虚拟屏启用独立焦点且禁止其抢占顶层焦点。值为 false 或缺失时，不能保证主屏输入不受影响，请先确认用户当前未在主屏输入。创建后才会应用该策略，切换小窗或隐藏预览不会重新创建屏幕。
+
+系统权限弹窗由 Android 决定位置。`vdstatus.trustedDisplay` 仅表示系统已确认当前虚拟屏受信任，不代表已授予某项应用权限，也不保证所有厂商的特殊授权页都能留在小窗。出现请求时暂停自动操作，请用户放大后在虚拟屏内手动选择。交互小窗处于最小档时轻点画面放大。系统画中画先轻点小窗再点系统放大按钮。字段为 false 或缺失时，先告知用户权限页面可能回到主屏。内置 VD2 的 17802 端口仅在手机本机监听，远程操作仍使用 MCP。
+
+从 `vdstatus` 取当前正整数 `displayId`。以下示例中的 `9` 都要换成实际值。重建后 ID 可能变化。
+
+```jsonl
+{"name":"vd_control","arguments":{"op":"vdmulti","displayId":9,"package":"com.android.settings","showPreview":true}}
+```
+
+`vdmulti` 推荐传 `displayId`，与脚本共用当前内置虚拟屏。加 `showPreview:true` 会先打开或复用手机交互小窗。过期屏号、冲突的屏号、按屏启动时要求 `forceStop` 都会被拒绝。保留旧参数 `display` 以支持外部屏。未传目标时使用内置 1 号屏，未开启则拒绝启动。默认先使用机主 `user:0`。仅传入包名且省略 `user` 和 `component` 时，如果无法解析机主的启动入口，再尝试双开用户 999。确定目标后只启动一次。显式指定 `user` 时只查该用户。解析失败可传 `component`，形如 `包名/Activity类名`。若命令送到了已有实例，先通过目标屏的节点或截图确认页面位置，避免反复启动。仅旧式外部屏调用允许同时指定 `package` 和 `forceStop:true`，这会先停止指定包的应用实例，可能中断同一用户在主屏运行的任务。
+
+#### 最近任务中的卡片
+
+手机端可在侧栏「开发 → 虚拟屏」选应用启动，使用内置 ADB 或已授权的 Shizuku，无需开启 MCP。Android 9 及以上，首次启动当前虚拟屏的应用时会请求在屏内全屏显示（--windowingMode 1）。这个参数只控制屏内应用，手机上的画中画仍是小窗。应用自身的方向和宽高比限制仍可能产生留边。启动后回读可见任务，返回 actualDisplayId 和 actualTaskId。系统权限弹窗可能使任务切回主屏，此时返回 VD_LAUNCH_OTHER_DISPLAY，未确认目标时返回 VD_LAUNCH_UNCONFIRMED。先处理提示再重试，切勿代替用户授权。
+
+用 `displayId` 或旧参数 `display > 0` 首次启动时，`vdmulti` 自动添加 `--activity-exclude-from-recents`，让虚拟屏中新建的任务不出现在系统最近任务里。可在回执的 `command` 中核对。主屏 `display:0` 会被拒绝。
+
+手写 `am start` 时也要带上该标志，否则虚拟屏应用可能留下卡片。将 `<id>` 换成当前虚拟屏的 `displayId`，将 `<pkg>/<act>` 换成实际组件名。
+
+```sh
+am start --display <id> --activity-exclude-from-recents --windowingMode 1 --activity-multiple-task -n <pkg>/<act>
+```
+
+在当前内置虚拟屏上，省略 action 或使用 MAIN 的普通启动和手机选择应用一致。同一用户、同一入口已有任务时先核实归属，恢复原任务，不重发 MAIN。回执含 `resumed:true` 和 `actualTaskId`。明确指定其他 action 时仍按原命令处理。首次启动时加 `--activity-multiple-task`，降低系统搬走主屏原任务的风险。独立任务仍共享应用数据。识别到单任务入口已在其他屏运行时，返回 `VD_TASK_ON_OTHER_DISPLAY`，请先处理原窗口。任务查询失败时会返回 `VD_TASK_QUERY_UNAVAILABLE`，请检查 Shizuku 和系统的 `am stack list` 支持情况。不同系统的任务描述可能不同，最终用截图或节点核对。
+
+`pip{on:false}` 只收起预览。`vdstop` 会销毁虚拟屏，支持相应策略的系统同时结束该屏中的页面。先保存工作。原有主屏卡片不会被批量删除。系统内部可能仍记录已排除的任务，判断可见卡片请查看桌面最近任务。
+
+### 查找控件与点击
+
+需要 Android 11 及以上，并开启 AI.js Pro 无障碍服务。先读树，确认目标唯一、可见，再发送点击。下面的两次调用分别展示读和点。
+
+```jsonl
+{"name":"vd_control","arguments":{"op":"vdtree","display":9,"maxNodes":80,"withBounds":true}}
+{"name":"vd_control","arguments":{"op":"vdclick","display":9,"text":"设置"}}
+```
+
+- `vdtree` 和 `vdclick` 支持 `slot`、`displayId`，也兼容旧参数 `display`，同时传入必须匹配。仅读该屏顶层应用窗口，不把任务移到主屏。
+- `vdtree` 的 `text` 可选，精确匹配文字或内容描述。`maxNodes` 默认 80，可取 1～300，`withBounds` 默认开启。`bounds` 是虚拟屏像素 `[x,y,宽,高]`，已裁到可见区域。检查 `truncated` 判断结果是否截断。密码框及系统标记为敏感的控件不返回文字或描述。
+- `vdclick` 必填 `text`，会重新读取目标并点击可见区域中心。重名、禁用、树读取不完整、窗口遮挡或位置改变时拒绝执行。遇到 `VD_NODE_AMBIGUOUS`，请先对照截图和坐标，再决定是否使用 `vdtap`。`performed:true` 表示点击已发出，页面变化仍需回读。
+- 系统未公开该屏窗口或自绘页面无可读节点时，`vdtree` 可返回 `ok:true,nodes:[],reason:"no-node",fallback:"vdshot+OCR"`。此时请使用 `vdshot`，结合 OCR 或图色定位。`vdclick` 未命中会返回 `ok:false,performed:false`。缺少无障碍服务或屏号不符会返回错误。
+- `vdtap` 使用整数 `x/y`，`vdswipe` 使用整数 `x1/y1/x2/y2` 和时长 `ms`。所有坐标均按虚拟屏像素计算。
+
+### 多屏对比预览
+
+要比较一个 UI 的适配情况，可在已启动的屏上分别运行相同的 UI 脚本。先核对脚本没有副作用。各屏共享 Android 用户和项目存储。以下路径替换为实际脚本，确认各屏已经显示内容再执行最后一行。
+
+```jsonl
+{"name":"vd_control","arguments":{"op":"vdscript","slot":1,"path":"测试/布局.js"}}
+{"name":"vd_control","arguments":{"op":"vdscript","slot":2,"path":"测试/布局.js"}}
+{"name":"vd_control","arguments":{"op":"vdscript","slot":3,"path":"测试/布局.js"}}
+{"name":"vd_control","arguments":{"op":"vdcompare"}}
+```
+
+`vdcompare` 将全部运行中的两至三块屏按位置顺序等比并排保存为一张 JPEG。可指定 `outPath`。结果含 `path`、`bytes`、合成图宽高和 `screens[]` 各屏的 `slot`、`displayId`、原宽高、DPI、`frame`。采集先后进行，不切换窗口。若任一运行屏无法取帧或抓取期间被替换，则返回错误。请在目标屏原图上定位点击，勿将对比图坐标直接传给 `vdtap`。
+
+### 保存截图和核对画面
+
+```jsonl
+{"name":"vd_control","arguments":{"op":"vdgrab","includeFrame":true}}
+{"name":"vd_control","arguments":{"op":"vdshot","includeFrame":true}}
+{"name":"vd_control","arguments":{"op":"vdgrab","outPath":"检查/设置.jpg","includeFrame":true}}
+```
+
+- `vdgrab` 省略 `outPath` 时返回 JPEG 字节数，不保存文件。`vdshot` 总会保存文件。保存成功检查 `path` 和 `bytes`。需要保留的截图请指定独立文件名。
+- 相对路径以操作根下的默认项目为基准。路径已包含项目名前缀时不会重复拼接。绝对路径限制在操作根内。操作根为脚本根时，也可写入 `/storage/emulated/0/Download/AIjsPro/`。
+- `vdshot` 省略 `outPath` 时存入 `<项目>/_vd/`，自动命名的截图按时间保留最近 20 张。自动保存成功后，操作根中符合 `_vd_<13位时间戳>.jpg` 格式的旧 JPEG 会归档到 `_vd/legacy/`，不覆盖同名文件。
+- `vdgrab` 和 `vdshot` 均可传 `includeFrame:true`，有无路径均返回对应帧的 `frameId`、`epoch`、`sequence`、`displayId`、`source`、`disposition` 和 `cached`，位于 `frame` 对象中。后台通常来自 `IMAGE_READER`，PiP 直通通常来自 `PIXEL_COPY`。内置服务 HTTP `/shot` 使用 `X-VD-Frame-*` 和 `X-VD-Display-Id` 描述对应帧，外部 Surface 可能复用已发布缓存。
+- `observedUptimeMs` 表示应用取得缓冲区或收到 PixelCopy 完成回调时的单调时钟读数。`sourceTimestampNanos` 使用来源缓冲区的时钟。静止页面允许复用同一帧，验证点击效果请核对预期像素或节点变化。
+
 ## ViewHost：脚本原生界面托管
 
 从 dev-1749 开始，`viewhost_control` 的 `start → launch` 在引擎进程内创建托管界面，不为它新建系统任务。传可读的相对脚本路径及会话 ID，脚本须声明 UI 模式，例如 `"ui rhino";`、`"ui quickjs";`、`"ui nodejs";`。兼容字段 `launchBehind:true` 表示后台托管启动。普通 `run_script` 仍按前台启动，事后 `host` 不会改变它原来的任务。脚本主动跳转其他应用或需要系统 Activity 返回结果时，请用普通运行。
@@ -1419,12 +1663,16 @@ Rhino 和 QuickJS 在 `:script` 内托管。Node.js 需要 Android 8 及以上�
 
 - **Android 11 及以上**可在同一个 `sessionId` 下连续 `launch` 多个脚本。Rhino、QuickJS、Node.js 共用一个悬浮面板，点标签切换。Node 目标的 `backend=node24_shared_surface`。需要从 MCP 切换时，对已托管的 `targetId` 再发 `host`，无需重启或重复 `launch`。
 - **Android 8 至 10** 的 Node 托管使用兼容后端 `node24_local_overlay`。同一时间只托管一个 Node 目标，不与 Rhino、QuickJS 混合展示。切换前先 `restore`。
-- 用 `state` 或 `targets` 检查每个目标的 `hosted` 与 `selected`。已托管的其他标签仍可保留在会话中。用 `query`、`tap`、`setText`、`snap` 时明确传入该脚本的 `targetId`。同窗模式的 `resize` 和 `fit` 作用于共用面板。
+- 用 `state` 或 `targets` 检查每个目标的 `hosted` 与 `selected`。已托管的其他标签仍可保留在会话中。用 `query`、`tap`、`setText`、`scroll`、`snap` 时明确传入该脚本的 `targetId`。同窗模式的 `resize` 和 `fit` 作用于共用面板。
 
 启动后检查 `data.applied`、`data.hosted`，为每个脚本分别记录 `data.targetId` 和 `data.executionId`。`restore` 只还原界面，不停止脚本。传 `targetId` 还原指定目标，省略则还原本会话全部目标。脚本仍运行时可用同一 `targetId` 再 `host`。后台托管启动的源界面不出现在最近任务中。
 
-- 从 dev-1781 起，点小窗 × 或直接调用 `close`，还原成功后会请求停止本会话通过 `launch` 启动且仍在托管的所有脚本。外部通过 `targets → host` 接入的脚本只还原。`data.stopRequestedCount` 是已发出的停止请求数，用 `get_execution` 逐个确认终态。
-- 要让某个脚本继续运行，先用 `restore(targetId)` 单独还原它，再关闭会话。要单独结束运行，用 `stop_script` 传对应的 `executionId`。
+- 从 dev-1816 起，单独关一个标签请用 `closeTarget` 和准确的 `targetId`。检查 `targetClosed` 判断该页是否关闭，`closed` 表示整个会话关闭。`close` 拒绝任何目标参数。
+- 仅在确实需要关闭整窗时调用无目标的 `close`，还原成功后会请求停止本会话通过 `launch` 启动的所有脚本。外部通过 `targets → host` 接入的脚本只还原。`data.stopRequestedCount` 是已发出的停止请求数，用 `get_execution` 逐个确认终态。
+- `launch` 的原生 `android.app.Dialog`、AlertDialog 和页面内触发的 PopupWindow 优先使用页面的 `targetId` 查询与点按。检查 `dialog=true` 后再选弹窗内控件，收起后重新查询页面。切换标签会关闭已跟踪的 PopupWindow。
+- 从 dev-1831 起，已还原的本会话脚本也可以 `closeTarget(targetId)`，关闭整个会话时也会被请求停止。要保留其他脚本请只关指定页。`stillRunningExecutionIds` 给出回执时查到的未结束执行 ID，按 ID 核实即可。
+- `visibleBounds` 是裁剪交集。文字或 ID 命中点被挡时返回 `NODE_OCCLUDED` 和 `error.topmost`，请先关闭遮罩或切换目标，勿自动改用坐标重试。
+- `scroll`、`setText` 返回的 `lastDrain.phase=layoutPending` 表示 UI 已执行操作，仍有布局调整。缺少执行确认时查 `state.unknownRevision` 与 `lastDrain.pending`，先回读再决定下一步。
 
 推荐按以下顺序使用。示例参数是工具的扁平 arguments，不再套 `params`：
 
@@ -1440,7 +1688,7 @@ Rhino 和 QuickJS 在 `:script` 内托管。Node.js 需要 Android 8 及以上�
 {"name":"viewhost_control","arguments":{"action":"setText","sessionId":"同一sessionId","targetId":"同一targetId","index":0,"value":"示例文本"}}
 {"name":"viewhost_control","arguments":{"action":"snap","sessionId":"同一sessionId","targetId":"同一targetId"}}
 {"name":"viewhost_control","arguments":{"action":"snap","sessionId":"同一sessionId","targetId":"同一targetId","whole":true}}
-{"name":"viewhost_control","arguments":{"action":"close","sessionId":"同一sessionId"}}
+{"name":"viewhost_control","arguments":{"action":"closeTarget","sessionId":"同一sessionId","targetId":"同一targetId"}}
 ```
 
 - `state` 不自动启动；`start` 必须得到真实 ready。`created=false` 表示复用了现有会话。MCP 服务停止仅清理由本实例创建的会话，不使用“停止全部脚本”或关闭别人的原型服务。
@@ -1449,15 +1697,19 @@ Rhino 和 QuickJS 在 `:script` 内托管。Node.js 需要 Android 8 及以上�
 - `state.winH=0` 表示自动高度。看 `window.mode`、`window.contentVisible` 和 `window.contentHeightPx` 判断共用面板是否展开及实际内容高度。折叠时内容高度为 0，其他窗口遮挡需另查。
 - `launch` 托管的脚本弹窗按所属页面隔离并跟随缩放。默认 `snap` 保持目标原尺寸，有弹窗时截弹窗。`whole:true` 截当前展开小窗的顶栏、页面和窗内弹窗，不能用整窗像素直接调用 `tap`。目标未选中或已折叠时返回 `TARGET_NOT_VISIBLE`，不会自动切页或展开。Node 整窗需 Android 11 以上，旧版返回 `VIEWHOST_WHOLE_UNSUPPORTED`。
 - `widthPx/heightPx` 是物理像素，`heightPx=0` 恢复自动高度。`fit` 的 `mode=scale` 等比，`mode=stretch` 独立轴拉伸；保留原内容自然尺寸，不触发页面响应式重排。最小浮窗尺寸规则仍生效，以返回的实际尺寸为准。
-- `query` 最多返回 300 个节点及 `truncated`。dev-1782 起，三引擎保留未裁切的 `x/y/w/h/cx/cy`，`vis` 表示节点在当前目标视口内可见。`visibleBounds` 给出可见交集的 `left/top/right/bottom`，采用目标原始像素，右、下边界不包含在内。完全移出可见区域时为 `null`。该矩形不判断其他应用遮挡。
-- `tap` 用 `text` 或 `x/y`，二者选一。部分可见时优先用文字，或取 `visibleBounds` 的中心。折叠、非当前标签先用 `host` 选中。离屏匹配不点击，滚动后请重新查询。
+- `query` 默认 `scope=auto`，长树优先返回可见控件。`visible` 只看可见控件，`all` 按树的深度优先顺序返回。每页 `limit` 最多 300，首个 `offset` 为 0，下一页用返回的 `nextOffset`，沿用原范围和页大小。树变化或滚动后重新从头查询。单次最多遍历 4096 个节点，`scanTruncated=true` 表示超出遍历上限。复用列表只能查询已创建的行。
+- 三引擎保留未裁切的 `x/y/w/h/cx/cy`，`vis` 表示节点在当前目标视口内可见。`visibleBounds` 给出可见交集的 `left/top/right/bottom`，采用目标原始像素，右、下边界不包含在内。完全移出可见区域时为 `null`。该矩形不判断其他应用遮挡。
+- `tap` 选择 `id`、`text`、`x/y` 之一。控件 `id` 可用脚本名或整数资源 ID。多个同名可点目标返回 `NODE_AMBIGUOUS`，先看 `error.candidates`，用唯一 ID 或从 1 开始的 `occurrence` 选择。坐标取 `visibleBounds` 中心。标签折叠或未选中时先 `host`。
+- `scroll` 指定 `targetId` 和非零 `dy`，正值向末尾，负值向开头，单位为目标原始像素。多个滚动区用 `id` 选容器。检查 `scrolled` 和 `canScrollDown`，再 `query` 确认内容。不要使用主屏手势代替。
+- `setText` 默认 `autofill=suppress`，仅在本次写入期间临时排除目标输入框，结束后还原。需要系统自动填充交互时可传 `preserve`。
+- 请求超时或 `unknownOutcome=true` 时先查 `state`，不要重放点击、滚动或输入。检查 `launchHistory` 中的 `executionId`，用 `get_execution` 确认终态。仍在运行且确实要结束时对该 ID 调用 `stop_script`。控制器失效不代表脚本已停。
 - `setText.index` 使用输入框的 `editIndex`，从 0 开始，包含离屏输入框，区别于节点序号 `i`。离屏返回 `NODE_NOT_VISIBLE`，禁用返回 `NODE_DISABLED`，不会改写其他输入框。密码框不回传明文。
 - `snap` 必填目标，可选相对操作目录的 PNG `path`，不得覆盖现有文件；省略路径按现有产出归置器放默认项目，返回实际路径/organized。只画所选 View（最多800万像素），不是全屏抓帧，特殊 Surface 内容可能无法由 View.draw 获取。没有申请录屏或无障碍权限。
-- `acceptedRevision` 只说明已接收，`appliedRevision` 说明 UI 队列和布局更新已完成，不等于首帧/FPS。`unknownOutcome=true`、超时、`applied=false` 时先读 state；不要直接重放 tap/setText。还原失败会保留恢复记录并明确报错，不能把 `ok=true` 一项当作关闭成功，要看 `active/closed/restored/applied`。
+- `acceptedRevision` 只说明已接收，`appliedRevision` 说明操作已执行。滚动、输入后布局可能仍在变化。`unknownOutcome=true`、超时、`applied=false` 时先读 state；不要直接重放 tap/setText。还原失败会保留恢复记录并明确报错，不能把 `ok=true` 一项当作关闭成功，要看 `active/closed/restored/applied`。
 - 普通操作默认且最多 3 秒，含排队和回执。仅 `launch` 冷启动默认 15 秒，最多 30 秒。返回的 `requestId` 用于定位请求。失败的布局请求记录为 `failedRevision`，不会持续显示正在应用。
 - `tap` 返回 `accepted=true, queued=true, applied=false` 代表已投递。用 `query` 回读文字或用 `targets` 确认窗口关闭，勿因尚未读到新文字重复点击。若窗口重建后仍可确认身份，沿用 ID 并重新 `host`。遇到 `TARGET_GONE` 应重新枚举。
 - 正常退出用 `close`。若超时先查 `state`，已失效的会话会自动清理。仍然卡住时调用 `{"action":"reset","sessionId":"原会话ID"}`，再 `start` 获取新 ID。`inactive` 表示旧路由已关闭，`restored=false` 和 `unknownOutcome=true` 表示尚未确认旧视图还原。重置会尝试正常关闭，请另查脚本终态。
 - 内置控制层仍使用 Rhino；原生 `ViewHostGeometry` 批量处理变换和子视图同步。没有把原型七个模块全部改写成 Java，也不据函数耗时宣称帧率提升。
 - `OVERLAY_PERMISSION_REQUIRED`：用户在 Android 设置手动授予浮窗权限。`VERSION_MISMATCH`：先关闭原会话，再启动新资产版本。`SESSION_MISMATCH/OWNER_MISMATCH/TARGET_GONE`：重新读取状态/targets，禁止猜 ID。当前没有通用跨引擎 View 搬运，也没有独立 zoom API。
 
-虚拟屏继续用 `vd_control`：`vdstatus` 查询已有内置屏，`vdstart/pip` 需要**外部 Shizuku** 已运行并由用户授权，尚未迁移到内置 ADB；没有授权不会自动申请或回退。预览通过原生 Surface，编码/上传走后台，触摸有序并按窗口租约隔离；`vdstop` 是显式停止整个内置虚拟屏，独立于 ViewHost `close` 不同。
+内置虚拟屏请用 `vd_control`。`vdstart` 和 `pip` 复用当前选中的内置 ADB 或外部 Shizuku。`pip` 传 `on:false` 后虚拟屏转入后台，`vdstop` 销毁选中的内置虚拟屏。ViewHost 的 `close` 只处理对应托管会话。

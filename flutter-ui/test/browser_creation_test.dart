@@ -87,6 +87,19 @@ void main() {
     expect(find.text('新建$choice'), findsOneWidget);
   }
 
+  testWidgets('横屏高度不足时新建菜单可滚动，首末项可点', (tester) async {
+    await showBrowser(tester);
+    await tester.binding.setSurfaceSize(const Size(640, 210));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('新建菜单'));
+    await tester.pumpAndSettle();
+    expect(find.text('文件').hitTestable(), findsOneWidget);
+    await tester.ensureVisible(find.text('导入'));
+    await tester.pumpAndSettle();
+    expect(find.text('导入').hitTestable(), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   Future<void> selectNode(WidgetTester tester) async {
     final node = find.text('Node.js');
     await tester.ensureVisible(node);

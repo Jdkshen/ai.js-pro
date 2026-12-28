@@ -1,0 +1,374 @@
+[
+  {
+    "engine": "rhino",
+    "access": "global",
+    "name": "$io",
+    "test": "typeof $io.open===\"function\"&&$io.files===files&&io===$io"
+  },
+  {
+    "engine": "rhino",
+    "access": "global",
+    "name": "ui.emitter",
+    "test": "ui.emitter===null"
+  },
+  {
+    "engine": "rhino",
+    "access": "global",
+    "name": "util.debuglog",
+    "test": "(function(){var f=util.debuglog(\"API\");f(\"probe\");return typeof f===\"function\"})()"
+  },
+  {
+    "engine": "rhino",
+    "access": "global",
+    "name": "util.deprecate",
+    "test": "(function(){var f=util.deprecate(function(x){return x+1},\"probe\");return f(3)===4&&f(6)===7})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "global",
+    "name": "open",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');var p=d+'/global-'+Date.now()+'.txt';if(files.exists(p))throw Error('collision');try{files.write(p,'probe');var f=open(p,'r');try{return String(f.read())==='probe'}finally{f.close()}}finally{if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "device.OS",
+    "test": "(function(){var os=require(\"device\").OS;return os.sdkVersionCode>20&&!!os.sdkName})()"
+  },
+  {
+    "engine": "quickjs",
+    "access": "global",
+    "name": "colors.equals",
+    "test": "colors.equals(colors.RED,colors.RED)&&!colors.equals(colors.RED,colors.BLUE)"
+  },
+  {
+    "engine": "quickjs",
+    "access": "global",
+    "name": "context.getCacheDir",
+    "test": "(function(){var f=context.getCacheDir();return f!=null&&String(f).indexOf(\"/\")===0})()"
+  },
+  {
+    "engine": "quickjs",
+    "access": "global",
+    "name": "context.getExternalCacheDir",
+    "test": "(function(){var f=context.getExternalCacheDir();return f!=null&&String(f).indexOf(\"/\")===0})()"
+  },
+  {
+    "engine": "quickjs",
+    "access": "global",
+    "name": "context.getExternalFilesDir",
+    "test": "(function(){var f=context.getExternalFilesDir(null);return f!=null&&String(f).indexOf(\"/\")===0})()"
+  },
+  {
+    "engine": "quickjs",
+    "access": "global",
+    "name": "context.getFilesDir",
+    "test": "(function(){var f=context.getFilesDir();return f!=null&&String(f).indexOf(\"/\")===0})()"
+  },
+  {
+    "engine": "quickjs",
+    "access": "global",
+    "name": "context.getNoBackupFilesDir",
+    "test": "(function(){var f=context.getNoBackupFilesDir();return f!=null&&String(f).indexOf(\"/\")===0})()"
+  },
+  {
+    "engine": "quickjs",
+    "access": "global",
+    "name": "open",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');var p=d+'/global-'+Date.now()+'.txt';if(files.exists(p))throw Error('collision');try{files.write(p,'probe');var f=open(p,'r');try{return String(f.read())==='probe'}finally{f.close()}}finally{if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "quickjs",
+    "access": "global",
+    "name": "shell",
+    "test": "(function(){var s=shell(\"echo API\",false);return s.code===0&&String(s.result).trim()===\"API\"})()"
+  },
+  {
+    "engine": "quickjs",
+    "access": "require",
+    "name": "device.OS",
+    "test": "(function(){var os=require(\"device\").OS;return os.sdkVersionCode>20&&!!os.sdkName})()"
+  },
+  {
+    "engine": "rhino",
+    "access": "global",
+    "name": "open",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');var p=d+'/global-'+Date.now()+'.txt';if(files.exists(p))throw Error('collision');try{files.write(p,'probe');var f=open(p,'r');try{return String(f.read())==='probe'}finally{f.close()}}finally{if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "rhino",
+    "access": "global",
+    "name": "shell",
+    "test": "(function(){var s=shell(\"echo API\",false);return s.code===0&&String(s.result).trim()===\"API\"})()"
+  },
+  {
+    "engine": "rhino",
+    "access": "require",
+    "name": "device.OS",
+    "test": "(function(){var os=require(\"device\").OS;return os.sdkVersionCode>20&&!!os.sdkName})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "global",
+    "name": "images.read",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=images,src=im.fromBase64(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=im.save(src,p,\"png\",100);dest=im.read(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "global",
+    "name": "images.readImage",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=images,src=im.fromBase64(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=im.save(src,p,\"png\",100);dest=im.readImage(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "global",
+    "name": "images.save",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=images,src=im.fromBase64(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=im.save(src,p,\"png\",100);dest=im.read(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "global",
+    "name": "images.write",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=images,src=im.fromBase64(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=im.write(src,p,\"png\",100);dest=im.read(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "image.exportPixels",
+    "test": "(async function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=require(\"image\"),src=im.decodeImageSync(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var x=await im.exportPixels(src,{format:\"gray\"});return x.bytes===36&&files.exists(String(x.path))}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "image.exportPixelsSync",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=require(\"image\"),src=im.decodeImageSync(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var x=im.exportPixelsSync(src,{format:\"gray\"});return x.bytes===36&&files.exists(String(x.path))}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "image.readImage",
+    "test": "(async function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=require(\"image\"),src=im.decodeImageSync(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=im.writeImageSync(src,p,\"png\",100);dest=await im.readImage(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "image.readImageSync",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=require(\"image\"),src=im.decodeImageSync(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=im.writeImageSync(src,p,\"png\",100);dest=im.readImageSync(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "image.writeImage",
+    "test": "(async function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=require(\"image\"),src=im.decodeImageSync(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=await im.writeImage(src,p,\"png\",100);dest=im.readImageSync(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "image.writeImageSync",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=require(\"image\"),src=im.decodeImageSync(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=im.writeImageSync(src,p,\"png\",100);dest=im.readImageSync(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "images.read",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=require(\"images\"),src=im.fromBase64(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=im.save(src,p,\"png\",100);dest=im.read(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "images.readImage",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=require(\"images\"),src=im.fromBase64(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=im.save(src,p,\"png\",100);dest=im.readImage(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "images.save",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=require(\"images\"),src=im.fromBase64(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=im.save(src,p,\"png\",100);dest=im.read(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "images.write",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=require(\"images\"),src=im.fromBase64(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=im.write(src,p,\"png\",100);dest=im.read(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "quickjs",
+    "access": "global",
+    "name": "images.read",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=images,src=im.fromBase64(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=im.save(src,p,\"png\",100);dest=im.read(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "quickjs",
+    "access": "global",
+    "name": "images.save",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=images,src=im.fromBase64(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=im.save(src,p,\"png\",100);dest=im.read(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "quickjs",
+    "access": "global",
+    "name": "images.saveImage",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=images,src=im.fromBase64(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=im.saveImage(src,p,\"png\",100);dest=im.read(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "quickjs",
+    "access": "require",
+    "name": "image.readImageSync",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=require(\"image\"),src=im.decodeImageSync(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=im.writeImageSync(src,p,100);dest=im.readImageSync(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "quickjs",
+    "access": "require",
+    "name": "image.writeImageSync",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=require(\"image\"),src=im.decodeImageSync(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=im.writeImageSync(src,p,100);dest=im.readImageSync(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "rhino",
+    "access": "global",
+    "name": "images.read",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=images,src=im.fromBase64(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=im.save(src,p,\"png\",100);dest=im.read(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "rhino",
+    "access": "global",
+    "name": "images.save",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=images,src=im.fromBase64(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=im.save(src,p,\"png\",100);dest=im.read(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "rhino",
+    "access": "global",
+    "name": "images.saveImage",
+    "test": "(function(){var d=String(files.cwd()).replace(/\\/+$/,'');if(!/\\/mcp-test-\\d+$/.test(d))throw Error('test directory required');\nvar p=d+'/img-'+Date.now()+'-'+Math.floor(Math.random()*1e8)+'.png';if(files.exists(p))throw Error('collision');\nvar im=images,src=im.fromBase64(\"iVBORw0KGgoAAAANSUhEUgAAAAYAAAAGCAIAAABvrngfAAAAFElEQVR4nGP4z8DAAMZwBpSklRAA/Ncj3V5Ars0AAAAASUVORK5CYII=\"),dest;try{var ok=im.saveImage(src,p,\"png\",100);dest=im.read(p);return ok!==false&&!!dest&&Number(typeof dest.getWidth===\"function\"?dest.getWidth():dest.width)===6&&files.exists(p)}finally{if(dest)dest.recycle();src.recycle();if(files.exists(p))files.remove(p)}})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "threads.atomic",
+    "test": "(function(t){const a=t.atomic(0); const b=t.start(function(x){for(let i=0;i<30;i++)x.incrementAndGet();return x.get()},a); a.addAndGet(20);b.join(4000);if(b.error)throw Error(b.error);return a.get()===50})(require('threads'))"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "threads.exec",
+    "test": "(function(t){const h=t.exec('api','__args.n*2',{n:3});h.join(4000);if(h.error)throw Error(h.error);return h.result===6})(require('threads'))"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "axios.delete",
+    "test": "(async function(){const r=await require(\"axios\").delete(\"__ECHO__DELETE\");return r.status===200&&r.data.echo===\"ok\"})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "axios.get",
+    "test": "(async function(){const r=await require(\"axios\").get(\"__ECHO__GET\");return r.status===200&&r.data.echo===\"ok\"})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "axios.head",
+    "test": "(async function(){const r=await require(\"axios\").head(\"__ECHO__HEAD\");return r.status===200})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "axios.options",
+    "test": "(async function(){const r=await require(\"axios\").options(\"__ECHO__OPTIONS\");return r.status===200&&r.data.echo===\"ok\"})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "axios.patch",
+    "test": "(async function(){const r=await require(\"axios\").patch(\"__ECHO__PATCH\",{message:\"probe\"});return r.status===200&&r.data.echo===\"ok\"})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "axios.post",
+    "test": "(async function(){const r=await require(\"axios\").post(\"__ECHO__POST\",{message:\"probe\"});return r.status===200&&r.data.echo===\"ok\"})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "axios.put",
+    "test": "(async function(){const r=await require(\"axios\").put(\"__ECHO__PUT\",{message:\"probe\"});return r.status===200&&r.data.echo===\"ok\"})()"
+  },
+  {
+    "engine": "nodejs",
+    "access": "require",
+    "name": "axios.request",
+    "test": "(async function(){const r=await require(\"axios\").request({method:\"get\",url:\"__ECHO__GET\"});return r.status===200&&r.data.echo===\"ok\"})()"
+  },
+  {
+    "engine": "quickjs",
+    "access": "global",
+    "name": "http.buildRequest",
+    "test": "(function(){var r=http.buildRequest(\"__ECHO__GET\",{method:\"GET\"});return r!=null})()"
+  },
+  {
+    "engine": "quickjs",
+    "access": "global",
+    "name": "http.get",
+    "test": "(function(){var r=http.get(\"__ECHO__GET\");return r.statusCode===200&&r.body.json().echo===\"ok\"})()"
+  },
+  {
+    "engine": "quickjs",
+    "access": "global",
+    "name": "http.post",
+    "test": "(function(){var r=http.post(\"__ECHO__POST\",{message:\"probe\"});return r.statusCode===200&&r.body.json().echo===\"ok\"})()"
+  },
+  {
+    "engine": "quickjs",
+    "access": "global",
+    "name": "http.postJson",
+    "test": "(function(){var r=http.postJson(\"__ECHO__POST\",{message:\"probe\"});return r.statusCode===200&&r.body.json().echo===\"ok\"})()"
+  },
+  {
+    "engine": "quickjs",
+    "access": "global",
+    "name": "http.postMultipart",
+    "test": "(function(){var r=http.postMultipart(\"__ECHO__POST\",{message:\"probe\"});return r.statusCode===200&&r.body.json().echo===\"ok\"})()"
+  },
+  {
+    "engine": "quickjs",
+    "access": "global",
+    "name": "http.request",
+    "test": "(function(){var r=http.request(\"__ECHO__GET\",{method:\"GET\"});return r.statusCode===200&&r.body.json().echo===\"ok\"})()"
+  },
+  {
+    "engine": "rhino",
+    "access": "global",
+    "name": "http.buildRequest",
+    "test": "(function(){var r=http.buildRequest(\"__ECHO__GET\",{method:\"GET\"});return r!=null})()"
+  },
+  {
+    "engine": "rhino",
+    "access": "global",
+    "name": "http.get",
+    "test": "(function(){var r=http.get(\"__ECHO__GET\");return r.statusCode===200&&r.body.json().echo===\"ok\"})()"
+  },
+  {
+    "engine": "rhino",
+    "access": "global",
+    "name": "http.post",
+    "test": "(function(){var r=http.post(\"__ECHO__POST\",{message:\"probe\"});return r.statusCode===200&&r.body.json().echo===\"ok\"})()"
+  },
+  {
+    "engine": "rhino",
+    "access": "global",
+    "name": "http.postJson",
+    "test": "(function(){var r=http.postJson(\"__ECHO__POST\",{message:\"probe\"});return r.statusCode===200&&r.body.json().echo===\"ok\"})()"
+  },
+  {
+    "engine": "rhino",
+    "access": "global",
+    "name": "http.postMultipart",
+    "test": "(function(){var r=http.postMultipart(\"__ECHO__POST\",{message:\"probe\"});return r.statusCode===200&&r.body.json().echo===\"ok\"})()"
+  },
+  {
+    "engine": "rhino",
+    "access": "global",
+    "name": "http.request",
+    "test": "(function(){var r=http.request(\"__ECHO__GET\",{method:\"GET\"});return r.statusCode===200&&r.body.json().echo===\"ok\"})()"
+  }
+]

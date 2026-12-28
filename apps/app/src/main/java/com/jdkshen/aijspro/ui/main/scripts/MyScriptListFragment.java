@@ -55,7 +55,7 @@ public class MyScriptListFragment extends ViewPagerFragment implements FloatingA
     private static final String TAG = "MyScriptListFragment";
 
     public MyScriptListFragment() {
-        super(0);
+        super(0, R.string.text_create_or_import_script);
     }
 
     ExplorerView mExplorerView;

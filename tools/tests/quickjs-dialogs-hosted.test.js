@@ -114,3 +114,23 @@ test('main-thread shortcut returns a promise without blocking the UI', async () 
     assert.equal(await result, true);
     assert.equal(states.size + timers.size, 0);
 });
+
+test('successive confirm and prompt keep the submitted values when dismissal is queued', () => {
+    const {dialogs, timers, states, emit, tick} = fixture();
+    const seen = [];
+    dialogs.confirm('Continue', accepted => {
+        seen.push(accepted);
+        if (accepted) dialogs.prompt('Name', '', value => seen.push(value));
+    });
+    emit(1, 'positive', self);
+    emit(1, 'dismiss', self);
+    tick();
+    assert.equal(states.size, 1);
+    assert.equal(states.get(2).visible, true);
+    emit(2, 'input', 'QuickJS', self);
+    emit(2, 'positive', self);
+    emit(2, 'dismiss', self);
+    tick();
+    assert.deepEqual(seen, [true, 'QuickJS']);
+    assert.equal(states.size + timers.size, 0);
+});

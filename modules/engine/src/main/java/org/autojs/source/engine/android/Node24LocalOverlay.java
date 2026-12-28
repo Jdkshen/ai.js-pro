@@ -16,6 +16,9 @@ import android.widget.FrameLayout;
 import android.widget.TextView;
 
 import com.stardust.autojs.engine.node24.NodeUiHost;
+import com.stardust.autojs.execution.ScriptUiDisplay;
+import com.stardust.autojs.core.console.ConsoleImpl;
+import com.stardust.autojs.core.console.ConsoleView;
 import com.stardust.autojs.overlay.OverlayRegistry;
 
 import org.json.JSONArray;
@@ -37,7 +40,7 @@ import java.util.concurrent.atomic.AtomicReference;
  *
  * <p>大 XML 走主进程 show 时回复会被 Binder/15s 超时丢弃；这里在 Node 进程内直接
  * inflate 真实 View + WindowManager 挂载，点击/触摸/拖动全部本地处理，不再跨进程。
- * 仅接管 op=floatingWindow；任何失败返回 null，由 Node24HostBridge 回退主进程 overlay。
+ * 仅接管 op=floatingWindow。只有未指定虚拟屏时才能回退到主进程。
  */
 public final class Node24LocalOverlay {
     private static final String TAG = "Node24LocalOverlay";
@@ -48,22 +51,36 @@ public final class Node24LocalOverlay {
     private Node24LocalOverlay() {
     }
 
-    /** 返回 null 表示未接管/失败，调用方回退主进程 NodeUiBridgeService。 */
-    public static JSONObject handle(Context context, String projectDir, JSONObject request) throws Exception {
+    /** A null result is eligible for the legacy service only on the main display. */
+    static JSONObject handle(Context context, String projectDir, JSONObject request,
+                             ScriptUiDisplay display) throws Exception {
         if (request == null || !"floatingWindow".equals(request.optString("op", ""))) {
             return null;
         }
+        JSONObject result = handleLocal(context, projectDir, request, display);
+        // Returning null to the host invokes the legacy default-display service.
+        // A virtual overlay must never go there, even when its window has gone away.
+        if (result == null && display != null) {
+            return new JSONObject().put("ok", false).put("error", "虚拟屏浮窗创建失败或窗口已关闭，未操作主屏");
+        }
+        return result;
+    }
+
+    private static JSONObject handleLocal(Context context, String projectDir, JSONObject request,
+                                          ScriptUiDisplay display) throws Exception {
+        String owner = request.getString("owner");
         String action = request.optString("action", "show");
         if ("show".equals(action) && request.optString("overlayId", "").isEmpty()) {
             try {
-                return show(context, projectDir, request);
+                return show(context, projectDir, request, display);
             } catch (Throwable error) {
+                if (display != null) return new JSONObject().put("ok", false).put("error", String.valueOf(error.getMessage()));
                 Log.w(TAG, "local overlay show failed, fallback main: " + error, error);
                 return null;
             }
         }
         if ("info".equals(action)) {
-            Overlay last = latest();
+            Overlay last = latest(owner);
             if (last == null) return null;
             try { return last.info(); } catch (Throwable error) {
                 // task-161：读失败与「没有这个 overlay」都返回 null ⇒ 不留痕就无法排障（契约不变，只补日志）。
@@ -72,12 +89,12 @@ public final class Node24LocalOverlay {
             }
         }
         if ("closeAll".equals(action)) {
-            closeAll();
+            closeOwner(owner);
             return ok();
         }
         String id = request.optString("overlayId", "");
         Overlay overlay = OVERLAYS.get(id);
-        if (overlay == null) return null;
+        if (overlay == null || !overlay.ownerTag.equals(owner)) return null;
         try {
             return overlay.handle(action, request);
         } catch (Throwable error) {
@@ -90,33 +107,44 @@ public final class Node24LocalOverlay {
         return !OVERLAYS.isEmpty();
     }
 
+    /** Each local overlay has its own log source, independent of an Activity's lifecycle. */
+    public static void onConsoleLine(Node24ConsoleLine line) {
+        for (Overlay overlay : OVERLAYS.values()) {
+            ConsoleImpl console = overlay.logConsole;
+            if (console != null) console.println(line.level, line.text);
+        }
+    }
+
     /** 供 Node24HostBridge 把真实 View 注册成 Java 对象句柄（binding.raw()）。 */
-    public static View findRawView(String overlayId, int viewId) {
+    static View findRawView(String overlayId, int viewId, String owner) {
         if (overlayId == null || overlayId.isEmpty()) return null;
         Overlay overlay = OVERLAYS.get(overlayId);
-        if (overlay == null) return null;
+        if (overlay == null || !overlay.ownerTag.equals(owner)) return null;
         Object result = runOnMain(() -> overlay.rawView(viewId), 2000L);
         return result instanceof View ? (View) result : null;
     }
 
-    public static void closeAll() {
+    static void closeOwner(String owner) {
         // 快照遍历：close() 会从 OVERLAYS 移除自身。
         for (Overlay overlay : new ArrayList<>(OVERLAYS.values())) {
-            overlay.close();
+            if (overlay.ownerTag.equals(owner)) overlay.close();
         }
-        OVERLAYS.clear();
     }
 
-    private static Overlay latest() {
+    private static Overlay latest(String owner) {
         Overlay found = null;
-        for (Overlay overlay : OVERLAYS.values()) found = overlay;
+        for (Overlay overlay : OVERLAYS.values()) {
+            if (overlay.ownerTag.equals(owner)) found = overlay;
+        }
         return found;
     }
 
-    private static JSONObject show(Context context, String projectDir, JSONObject request) throws Exception {
+    private static JSONObject show(Context context, String projectDir, JSONObject request,
+                                   ScriptUiDisplay display) throws Exception {
         if (context == null) return null;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
                 && !android.provider.Settings.canDrawOverlays(context)) {
+            if (display != null) throw new SecurityException("请先在 AI.js Pro 中手动授予悬浮窗权限");
             return null;
         }
         final String xml = request.optString("xml", "").trim();
@@ -131,18 +159,27 @@ public final class Node24LocalOverlay {
         final String ownerTag = request.optString("owner", "");
         final boolean touchable = request.optBoolean("touchable", true);
         final Object result = runOnMain(() -> {
+            Overlay overlay = null;
             try {
-                Context app = context.getApplicationContext();
-                WindowManager wm = (WindowManager) app.getSystemService(Context.WINDOW_SERVICE);
+                // getApplicationContext() discards a virtual display's WindowManager.
+                Context visual = display == null ? context.getApplicationContext() : display.overlayContext(context);
+                WindowManager wm = (WindowManager) visual.getSystemService(Context.WINDOW_SERVICE);
                 if (wm == null) return null;
-                Overlay overlay = new Overlay(app, wm, "local-" + SEQ.incrementAndGet(),
-                        ownerEngineId, ownerTag, touchable);
+                overlay = new Overlay(visual, wm, "local-" + SEQ.incrementAndGet(),
+                        ownerEngineId, ownerTag, touchable, display);
                 overlay.build(xml, text, x, y, width, height, flags, touchable);
                 com.stardust.autojs.engine.node24.StudioLiveRoot.overlay(overlay.root, "node", ownerEngineId, projectDir);
+                JSONObject info = overlay.info();
+                // Keep the legacy show() handle in sync with the attached local window.
+                info.put("x", overlay.params.x).put("y", overlay.params.y);
+                if (xml.isEmpty()) info.put("text", text);
                 OVERLAYS.put(overlay.id, overlay);
-                return overlay.info();
+                return info;
             } catch (Throwable error) {
+                if (overlay != null) overlay.close();
                 Log.w(TAG, "create local overlay failed", error);
+                if (display != null) return new JSONObject().put("ok", false)
+                        .put("error", "虚拟屏浮窗创建失败：" + error.getMessage());
                 return null;
             }
         }, 5000L);
@@ -181,8 +218,10 @@ public final class Node24LocalOverlay {
         final String id;
         final int ownerEngineId;
         final String ownerTag;
+        final ScriptUiDisplay display;
         boolean touchable;
         final ArrayDeque<JSONObject> events = new ArrayDeque<>();
+        volatile ConsoleImpl logConsole;
         FrameLayout root;
         View content;
         WindowManager.LayoutParams params;
@@ -197,8 +236,9 @@ public final class Node24LocalOverlay {
         long lastDragForwardAt;
 
         Overlay(Context context, WindowManager wm, String id, int ownerEngineId, String ownerTag,
-                boolean touchable) {
+                boolean touchable, ScriptUiDisplay display) {
             this.context = context;
+            this.display = display;
             this.wm = wm;
             this.id = id;
             this.ownerEngineId = ownerEngineId;
@@ -273,7 +313,7 @@ public final class Node24LocalOverlay {
             }
             params.x = x;
             params.y = y;
-            wm.addView(root, params);
+            attachWindow();
             // task-218：所有本地 overlay 统一登记，脚本结束/引擎清理时可 closeByOwner。
             OverlayRegistry.register(ownerEngineId, ownerTag, "nodejs",
                     OverlayRegistry.Kind.NODE_UI, root, wm, touchable);
@@ -297,8 +337,21 @@ public final class Node24LocalOverlay {
             });
         }
 
+        @SuppressWarnings("deprecation")
+        void attachWindow() {
+            if (display != null) {
+                android.view.Display actual = wm.getDefaultDisplay();
+                if (actual == null || !actual.isValid() || actual.getDisplayId() != display.getId()) {
+                    throw new IllegalStateException("虚拟屏浮窗目标已失效");
+                }
+            }
+            wm.addView(root, params);
+            if (display != null) display.confirm(context, root);
+        }
+
         JSONObject info() throws Exception {
             JSONObject response = new JSONObject().put("ok", true).put("overlayId", id);
+            if (display != null) response.put("displayId", display.getId());
             response.put("views", views == null ? new JSONObject() : views);
             return response;
         }
@@ -322,6 +375,7 @@ public final class Node24LocalOverlay {
             root.addView(newContent, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
             content = newContent;
+            logConsole = null;
             views = newViews;
             dragAnchors.clear();
             dragAnchor = 0;
@@ -332,6 +386,34 @@ public final class Node24LocalOverlay {
 
         JSONObject handle(String action, JSONObject request) throws Exception {
             switch (action) {
+                case "startLogFilter": {
+                    int viewId = request.getInt("viewId");
+                    int handle = request.getInt("handle");
+                    Object token = runOnMain(() -> {
+                        View raw = rawView(viewId);
+                        if (!(raw instanceof ConsoleView) || OVERLAYS.get(id) != this) return null;
+                        ConsoleView view = (ConsoleView) raw;
+                        if (logConsole == null) {
+                            logConsole = new ConsoleImpl(new com.stardust.util.UiHandler(context));
+                        }
+                        if (!view.usesConsole(logConsole)) view.setConsole(logConsole);
+                        String key = view.beginLogFilter();
+                        view.setLogFilterReadyListener(key, () -> {
+                            try {
+                                JSONObject event = new JSONObject().put("type", "console_filter_ready")
+                                        .put("handle", handle).put("token", key);
+                                synchronized (events) {
+                                    if (OVERLAYS.get(id) == this) events.addLast(event);
+                                }
+                            } catch (org.json.JSONException impossible) {
+                                throw new IllegalStateException(impossible);
+                            }
+                        });
+                        return key;
+                    }, 2000L);
+                    if (!(token instanceof String)) throw new IllegalStateException("浮窗日志控件不可用");
+                    return ok().put("token", token);
+                }
                 case "viewCommand":
                     return viewCommand(request);
                 case "enableDrag": {
@@ -377,13 +459,15 @@ public final class Node24LocalOverlay {
                     final int sy = request.optInt("y", params.y);
                     final int sw = request.optInt("width", params.width);
                     final int sh = request.optInt("height", params.height);
-                    runOnMain(() -> {
+                    Object shown = runOnMain(() -> {
                         params.x = sx; params.y = sy;
                         if (sw > 0) params.width = sw;
                         if (sh > 0) params.height = sh;
-                        try { if (root != null && root.getParent() == null) wm.addView(root, params); } catch (Throwable error) { Log.w(TAG, "local overlay re-show failed", error); }
-                        return null;
+                        if (root == null || OVERLAYS.get(id) != this) return false;
+                        if (root.getParent() == null) attachWindow();
+                        return true;
                     }, 2000L);
+                    if (!Boolean.TRUE.equals(shown)) throw new IllegalStateException("浮窗已关闭或无法重新显示");
                     return ok();
                 }
                 case "reload": {
@@ -702,9 +786,10 @@ public final class Node24LocalOverlay {
 
         void close() {
             OVERLAYS.remove(id);
+            logConsole = null;
             try { OverlayRegistry.unregister(root); } catch (Throwable ignored) { }
             runOnMain(() -> {
-                if (root != null && root.isAttachedToWindow()) wm.removeViewImmediate(root);
+                if (root != null && root.getParent() != null) wm.removeViewImmediate(root);
                 return null;
             }, 2000L);
         }

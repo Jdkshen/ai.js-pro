@@ -2,6 +2,7 @@
 "rhino";
 ui.layout(
     <vertical padding="16">
+        <text text="虚拟屏只读 · 亮度由手机共享" id="displayTip" visibility="gone"/>
         <checkbox id="auto" text="自动亮度"/>
         <text textColor="black" textSize="16sp" margin="8">亮度</text>
         <seekbar id="brightness" max="100"/>
@@ -22,3 +23,10 @@ ui.brightness.setOnSeekBarChangeListener({
         }
     }
 });
+
+// 虚拟屏与手机共享设备设置，展示实测值但不修改全局设置。
+if ($plugins.getDisplayInfo()) {
+    ui.displayTip.setVisibility(0);
+    ui.brightness.setEnabled(false);
+    ui.auto.setEnabled(false);
+}

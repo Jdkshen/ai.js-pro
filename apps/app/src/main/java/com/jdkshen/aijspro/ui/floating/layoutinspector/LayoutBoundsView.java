@@ -9,9 +9,7 @@ import android.graphics.Point;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Region;
-import android.os.Build;
 import androidx.annotation.Nullable;
-import androidx.annotation.RequiresApi;
 import android.util.AttributeSet;
 import android.view.MotionEvent;
 import android.view.View;
@@ -36,6 +34,12 @@ import java.util.function.Consumer;
 public class LayoutBoundsView extends View {
 
     private NodeInfo mTouchedNode;
+    private InspectorSession session;
+    void setInspectorSession(InspectorSession value) { session = value; }
+
+    private Rect displayBounds(NodeInfo node) {
+        return session == null ? node.getBoundsInScreen() : session.bounds(node);
+    }
     private Paint mBoundsPaint;
     private Paint mFillingPaint;
     private OnNodeInfoSelectListener mOnNodeInfoSelectListener;
@@ -72,7 +76,6 @@ public class LayoutBoundsView extends View {
         init();
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.LOLLIPOP)
     public LayoutBoundsView(Context context, @Nullable AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
         init();
@@ -99,7 +102,7 @@ public class LayoutBoundsView extends View {
         while (!pending.isEmpty()) {
             NodeInfo node = pending.removeFirst();
             if (mGeometry.containsKey(node)) continue;
-            Rect bounds = node.getBoundsInScreen();
+            Rect bounds = displayBounds(node);
             InspectorHitIndex.Item<NodeInfo> item = new InspectorHitIndex.Item<>(node,
                     bounds.left, bounds.top, bounds.right, bounds.bottom);
             mGeometry.put(node, item); entries.add(item);
@@ -135,7 +138,7 @@ public class LayoutBoundsView extends View {
             canvas.save();
             canvas.clipRect(mTouchedNodeBounds, Region.Op.DIFFERENCE);
         }
-        canvas.drawRect(0, 0, canvas.getWidth(), canvas.getHeight(), mFillingPaint);
+        canvas.drawRect(0, 0, getWidth(), getHeight(), mFillingPaint);
         if (mTouchedGeometry != null) {
             canvas.restore();
         }
@@ -227,7 +230,7 @@ public class LayoutBoundsView extends View {
         mTouchedNode = selectedNode;
         mTouchedGeometry = mGeometry.get(selectedNode);
         if (selectedNode != null && mTouchedGeometry == null) {
-            Rect bounds = selectedNode.getBoundsInScreen();
+            Rect bounds = displayBounds(selectedNode);
             mTouchedGeometry = new InspectorHitIndex.Item<>(selectedNode,
                     bounds.left, bounds.top, bounds.right, bounds.bottom);
         }

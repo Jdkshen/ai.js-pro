@@ -9,6 +9,11 @@
             .forEngine(Number(g.engines.myEngine().id)));
     }
     const runtime = () => bridge().getRuntime();
+    const displayShell = typeof __aiDisplayShell !== 'undefined' && __aiDisplayShell === true;
+    if (displayShell) {
+        g.Shell = function () { throw new Error('VD_SHELL_UNSUPPORTED：虚拟屏不支持交互 Shell，请用 shell(command)'); };
+        g.RootAutomator = function () { throw new Error('VD_SHELL_UNSUPPORTED：虚拟屏不支持直接写入触摸设备'); };
+    }
     function extend(base, additions) {
         const descriptors = Object.getOwnPropertyDescriptors(base || {});
         Object.assign(descriptors, Object.getOwnPropertyDescriptors(additions));
@@ -80,6 +85,7 @@
     g.automator = extend(g.automator, delegate(() => runtime().automator,
         'headsetHook switchToInputMethod switchToInputMethodWithId takeScreenshot'));
     g.RootAutomator2 = function RootAutomator2(opts = {}) {
+        if (displayShell) throw new Error('VD_SHELL_UNSUPPORTED：虚拟屏不支持直接写入触摸设备');
         if (opts.adb && opts.root) throw new Error('adb 和 root 不能同时启用');
         if (!opts.adb && opts.root === false) throw new Error('必须指定 adb 或 root');
         const target = new (g.Java.type('com.stardust.autojs.core.inputevent.RootAutomator2'))(runtime(),g.context,!!opts.adb);
@@ -94,11 +100,23 @@
                 });
             };
         }
-        for (const name of ['setScreenMetrics','isAdb','tap','press','longPress','swipe','exit','close']) {
+        for (const name of ['setScreenMetrics','isAdb','tap','press','longPress','swipe','flush','exit','close']) {
             this[name] = (...args) => target[name](...args);
         }
     };
     g.RootAutomator2.liveCount = () => g.Java.type('com.stardust.autojs.core.inputevent.RootAutomator2').liveCount();
+    if (!displayShell && typeof g.RootAutomator === 'function') {
+        const nativeAutomator = g.RootAutomator;
+        g.RootAutomator = function RootAutomator(device, nonBlocking) {
+            if (device && typeof device === 'object' && device.adb === true) {
+                if (device.inputDevice != null || nonBlocking != null)
+                    throw new Error('adb 通道不支持设备路径或 nonBlockingForReady');
+                return new g.RootAutomator2(device);
+            }
+            return nativeAutomator.apply(this, arguments);
+        };
+        g.RootAutomator.prototype = nativeAutomator.prototype;
+    }
     function config(options = {}) {
         const c = new (g.Java.type('com.stardust.autojs.execution.ExecutionConfig'))();
         const paths = [].concat(options.path || g.files.cwd()).map(String);
@@ -110,11 +128,40 @@
         for (const key of Object.keys(options.arguments || {})) c.setArgument(key,options.arguments[key]);
         return c;
     }
+    function startFloatingController(path, c, opts) {
+        if (typeof path !== 'string' || !path.trim()) {
+            throw new TypeError('engines.startFloatingController(path)：path 必须是非空字符串');
+        }
+        if (c != null && (typeof c !== 'object' || Array.isArray(c))) {
+            throw new TypeError('engines 配置必须是对象');
+        }
+        c = c || {};
+        const args = c.arguments;
+        if (args != null && (typeof args !== 'object' || Array.isArray(args))) {
+            throw new TypeError('engines 配置的 arguments 必须是对象');
+        }
+        // Resolve against the original directory in Java, before folding '..' in staging.
+        const cwd = c.workingDirectory == null ? '' : String(c.workingDirectory);
+        const paths = [].concat(c.path).filter(p => p != null && String(p)).map(String);
+        const data = {path:paths, arguments:args, delay:c.delay, interval:c.interval, loopTimes:c.loopTimes};
+        return bridge().startFloatingController(path, JSON.stringify(data), cwd, !!(opts && opts.runImmediately));
+    }
     g.engines = extend(g.engines, {
-        execAutoFile: (path,c) => runtime().engines.execAutoFile(path,config(c)),
-        startFloatingController: (path,c,opts = {}) =>
-            runtime().engines.startFloatingController(g.files.path(path),config(c),!!opts.runImmediately)
+        execAutoFile: (path,c) => {
+            if (c && c.adb === true) {
+                if (c.root) throw new Error('root 与 adb 不能同时启用');
+                return runtime().engines.execAutoFileAdb(path,config(c));
+            }
+            return runtime().engines.execAutoFile(path,config(c));
+        },
+        startFloatingController
     });
+    // require('engines') has its own modern API; preserve its engine and event semantics.
+    if (modules.engines) {
+        modules.engines.startFloatingController = startFloatingController;
+        const coverage = g.__aiModernModuleCoverage && g.__aiModernModuleCoverage.engines;
+        if (coverage) coverage.exports = Object.keys(modules.engines);
+    }
     if (g.auto) {
         g.auto.clearCache = () => runtime().accessibilityBridge.clearCache();
         g.auto.getWindowRoot = window => {
@@ -321,8 +368,54 @@
             if (out.root && out.shizuku == null) out.shizuku = false;
             return out;
         }
+        if (!displayShell && g.rawInput) {
+            // Only these numeric commands can use the selected provider automatically.
+            // Once sent they must never be retried through su (including on timeout).
+            const nativeKey = g.KeyCode, raw = g.rawInput;
+            const rawKey = raw.keyevent, rawRoll = raw.roll;
+            const codes = new Set([...Object.values(keyCodes),66,67]);
+            function useAdb() {
+                if (defaults.root || !g.shizuku) return false;
+                if (defaults.shizuku) return true;
+                if (defaults.shizuku === false || defaults.root === false) return false;
+                if (g.shizuku.hasPermission()) return true;
+                const state = g.shizuku.getState();
+                return state.provider === 'internal-adb' && state.selected && state.backendOnDemand;
+            }
+            function input(command) {
+                const prefix = g.device.sdkInt >= 29 ? 'input -d 0 ' : 'input ';
+                return original(prefix + command, {root:false,shizuku:true});
+            }
+            g.KeyCode = function (value) {
+                const code = Number(value);
+                if (defaults.shizuku && !codes.has(code)) throw new TypeError('ADB 快捷键不支持此键码');
+                if (!codes.has(code) || !useAdb()) return nativeKey(value);
+                const result = input('keyevent ' + code);
+                if (!result || result.code !== 0) throw new Error(result && result.error || 'ADB 按键发送失败');
+                return result;
+            };
+            g.Menu = () => g.KeyCode(keyCodes.Menu);
+            raw.key = raw.keyevent = function (value) {
+                const code = Number(value);
+                if (defaults.shizuku && !codes.has(code)) return false;
+                if (!codes.has(code) || !useAdb()) return rawKey(value);
+                const result = input('keyevent ' + code);
+                return !!result && result.code === 0;
+            };
+            raw.roll = function (x,y) {
+                const dx = Math.round(Number(x)), dy = Math.round(Number(y));
+                if (!Number.isSafeInteger(dx) || !Number.isSafeInteger(dy)) return false;
+                if (!useAdb()) return rawRoll(dx,dy);
+                const result = input('roll ' + dx + ' ' + dy);
+                return !!result && result.code === 0;
+            };
+        }
         g.shell = Object.assign(function (cmd, opts) {
-            return original(cmd, Object.assign({}, defaults, normalize(opts)));
+            const options = Object.assign({}, defaults, normalize(opts));
+            if (displayShell && (options.display != null || options.displayId != null || options.shell || options.cwd || options.env)) {
+                throw new Error('VD_SHELL_UNSUPPORTED：虚拟屏使用脚本工作目录和目标屏');
+            }
+            return original(cmd, options);
         }, original, {
             setDefaultOptions(opts) { defaults = normalize(opts); },
             checkAccess(opts) {
@@ -334,6 +427,22 @@
                 return backend.root ? uid === '0' : backend.shizuku ? uid === '2000' || uid === '0' : /^\d+$/.test(uid);
             }
         });
+    }
+    if (displayShell) {
+        // The native bootstrap checks for su before invoking these shortcuts. No su is needed here.
+        function run(command) {
+            const result = g.shell(command);
+            if (result.code !== 0) throw new Error(result.error);
+            return result;
+        }
+        g.KeyCode = key => run('input keyevent ' + key);
+        g.Tap = (x, y) => run('input tap ' + Math.round(x) + ' ' + Math.round(y));
+        g.Swipe = (x, y, tx, ty, duration) => run('input swipe ' + [x, y, tx, ty].map(Math.round).join(' ') +
+            (duration == null ? '' : ' ' + Math.round(duration)));
+        g.Screencap = path => run('screencap -p "' + String(path) + '"');
+        g.Text = text => run('input text "' + String(text) + '"');
+        modules.shell = g.shell;
+        modules.shizuku = g.shizuku;
     }
     const zip = {open: path => runtime().zips.open(path)};
     for (const name of ['zipFile','zipFiles','zipDir','unzip']) {
@@ -574,6 +683,7 @@
         }
     });
     g.sensors = extend(g.sensors,{on(name, callback, delay) {
+        if (typeof callback !== 'function') throw new TypeError('listener must be a function');
         const sensor = g.sensors.register(name,delay);
         if (!sensor) throw new Error('设备不支持传感器: ' + name);
         sensor.on('change',callback);
@@ -595,7 +705,11 @@
             return text === undefined ? String(value) : text;
         }
     });
-    const loaders = {loadJar:path=>runtime().loadJar(g.files.path(path)), loadDex:path=>runtime().loadDex(g.files.path(path))};
+    let runtimeConsole;
+    const loaders = {
+        loadJar:path=>runtime().loadJar(g.files.path(path)), loadDex:path=>runtime().loadDex(g.files.path(path)),
+        get console() { return runtimeConsole || (runtimeConsole = runtime().console); }
+    };
     // The native bootstrap assigns its frozen runtime immediately after evaluating these assets.
     if (g.runtime === undefined) Object.defineProperty(g,'runtime',{
         configurable:true, set(value) {
@@ -659,5 +773,11 @@
             cancel: function () { if (id != null) service.cancel(id); }
         };
     }};
+    // The bootstrap built-in table captured the original objects before this
+    // compatibility layer extended them. Publish the final instances to both
+    // global require() and the local require() of CommonJS child modules.
+    for (const name of ['automator', 'rawInput', 'util', 'crypto']) {
+        if (g[name] != null) modules[name] = g[name];
+    }
     if (g.opencv) modules.opencv = modules['@autojs/opencv'] = g.opencv;
 })(globalThis);

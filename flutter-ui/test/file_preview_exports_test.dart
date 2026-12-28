@@ -101,6 +101,57 @@ void main() {
     });
   }
 
+  testWidgets('failed text switch keeps the current hex page', (tester) async {
+    final requests = <int>[];
+    mockBridge((method, args) {
+      final start = args['offset'] as int;
+      requests.add(start);
+      final bytes = List<int>.filled(1024, 0)..[512] = 65;
+      return {
+        'version': 'binary',
+        'size': bytes.length,
+        'bytes': base64Encode(bytes.sublist(start)),
+      };
+    });
+    await tester.pumpWidget(
+      const MaterialApp(home: FilePreviewPage(path: '/scripts/blob')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('下一页'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('00000200  41 00'), findsOneWidget);
+    await tester.tap(find.text('切换文本'));
+    await tester.pumpAndSettle();
+    expect(requests, [0, 512, 0]);
+    expect(find.text('第 2 / 2 页'), findsOneWidget);
+    expect(find.textContaining('00000200  41 00'), findsOneWidget);
+  });
+
+  testWidgets('large type leaves room for the file name and retry', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(260, 340));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    var failed = true;
+    mockBridge((_, _) => failed
+        ? {'bytes': '!'}
+        : {'version': 'text', 'size': 2, 'bytes': base64Encode([65, 66])});
+    await tester.pumpWidget(MaterialApp(
+      theme: ThemeData.dark(),
+      home: const MediaQuery(
+        data: MediaQueryData(size: Size(260, 340), textScaler: TextScaler.linear(1.5)),
+        child: FilePreviewPage(path: '/scripts/文件预览与错误处理测试.log', allowEdit: true),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.byTooltip('编辑完整文件'), findsOneWidget);
+    failed = false;
+    await tester.ensureVisible(find.text('从头重新读取'));
+    await tester.tap(find.text('从头重新读取'));
+    await tester.pumpAndSettle();
+    expect(find.text('AB'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('binary falls back to hex with offset and no editor', (
     tester,
   ) async {

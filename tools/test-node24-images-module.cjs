@@ -413,7 +413,7 @@ test('sizeOf/write/recycle 转发到宿主', () => {
 // ---------------------------------------------------------------------------
 // 5. 截图（kind:"projection"）
 // ---------------------------------------------------------------------------
-test('captureScreen 同步返回 Image，请求 {fresh:true, timeoutMillis:5000}', () => {
+test('captureScreen 同步返回最新可用 Image，默认不等新帧', () => {
   resetCalls();
   const captured = images.captureScreen();
   assert.equal(captured instanceof Promise, false, 'captureScreen 必须同步（Auto.js 语义）');
@@ -421,8 +421,18 @@ test('captureScreen 同步返回 Image，请求 {fresh:true, timeoutMillis:5000}
   assert.equal(captured.height, 1280);
   assert.equal(typeof captured.recycle, 'function');
   const request = lastCall('projection', 'capture');
-  assert.equal(request.fresh, true);
+  assert.equal(request.fresh, false);
   assert.equal(request.timeoutMillis, 5000);
+});
+
+test('captureScreen 显式等待新帧并拒绝错误的 fresh 类型', () => {
+  resetCalls();
+  assert.throws(() => images.captureScreen({fresh: 'false'}), /fresh/);
+  assert.equal(calls('projection').length, 0);
+  images.captureScreen({fresh: true, timeoutMillis: 120});
+  const request = lastCall('projection', 'capture');
+  assert.equal(request.fresh, true);
+  assert.equal(request.timeoutMillis, 120);
 });
 
 test('captureScreen options：{fresh:false, timeout:2000} 原样下发', () => {

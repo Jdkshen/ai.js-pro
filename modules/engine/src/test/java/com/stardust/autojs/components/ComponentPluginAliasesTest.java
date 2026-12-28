@@ -5,9 +5,11 @@ import static org.junit.Assert.*;
 
 public class ComponentPluginAliasesTest {
     @Test public void builtInPackagesAndShortNamesResolveToTheSameFileComponent() {
-        for (String id : new String[]{"ocr", "apkbuilder", "xiangqi"}) {
+        for (String id : new String[]{"ocr", "apkbuilder", "xiangqi", "ffmpeg"}) {
             String packageName = ComponentPluginAliases.packageForId(id);
             assertNotNull(packageName);
+            assertTrue(ComponentPluginAliases.isKnownId(id));
+            assertFalse(ComponentPluginAliases.isKnownId(packageName));
             assertEquals(id, ComponentPluginAliases.idForPackage(packageName));
             assertEquals(id, ComponentPluginAliases.idForPackage(id));
         }
@@ -15,10 +17,22 @@ public class ComponentPluginAliasesTest {
 
     @Test public void thirdPartyPackagesAreNotHijackedByPrefixOrSubstring() {
         for (String name : new String[]{null, "", "com.other.ocr", "com.hraps.ocr",
-                "org.autojs.autojspro.plugin.mlkit.ocr", "com.jdkshen.xiangqi.plugin.extra"}) {
+                "org.autojs.autojspro.plugin.mlkit.ocr", "com.jdkshen.xiangqi.plugin.extra",
+                "org.autojs.plugin.ffmpeg.extra", "com.other.ffmpeg", "FFmpeg"}) {
             assertNull(ComponentPluginAliases.idForPackage(name));
         }
         assertNull(ComponentPluginAliases.packageForId("other"));
+    }
+
+    @Test public void ffmpegNamesAndVersionFloor() {
+        assertEquals("org.autojs.plugin.ffmpeg", ComponentPluginAliases.packageForId("ffmpeg"));
+        for (String name : new String[]{"ffmpeg", "org.autojs.plugin.ffmpeg"}) {
+            assertEquals(1, ComponentPluginAliases.minimumFileContextSdkVersionCode(name));
+            assertFalse(ComponentPluginAliases.supportsFileContextSdk(name, 0));
+            assertTrue(ComponentPluginAliases.supportsFileContextSdk(name, 1));
+        }
+        assertFalse(ComponentPluginAliases.isKnownId(null));
+        assertFalse(ComponentPluginAliases.isKnownId("apk-template"));
     }
 
     @Test public void fileContextSdkVersionFloorsApplyToBothPublicNames() {

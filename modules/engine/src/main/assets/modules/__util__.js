@@ -84,23 +84,18 @@ exports.format = function(f) {
 // Returns a modified function which warns once by default.
 // If --no-deprecation is set, then it is a no-op.
 exports.deprecate = function(fn, msg) {
-  // Allow for deprecating things in the process of starting up.
-  if (isUndefined(global.process)) {
-    return function() {
-      return exports.deprecate(fn, msg).apply(this, arguments);
-    };
-  }
-
-  if (process.noDeprecation === true) {
+  // Rhino can run without Node's process for the entire script lifetime.
+  var options = typeof process === 'object' && process || {};
+  if (options.noDeprecation === true) {
     return fn;
   }
 
   var warned = false;
   function deprecated() {
     if (!warned) {
-      if (process.throwDeprecation) {
+      if (options.throwDeprecation) {
         throw new Error(msg);
-      } else if (process.traceDeprecation) {
+      } else if (options.traceDeprecation && typeof console.trace === "function") {
         console.trace(msg);
       } else {
         console.error(msg);
@@ -114,15 +109,17 @@ exports.deprecate = function(fn, msg) {
 };
 
 
-var debugs = {};
+var debugs = Object.create(null);
 var debugEnviron;
 exports.debuglog = function(set) {
+  var host = typeof process === 'object' && process || {};
   if (isUndefined(debugEnviron))
-    debugEnviron = process.env.NODE_DEBUG || '';
-  set = set.toUpperCase();
+    debugEnviron = host.env && host.env.NODE_DEBUG || '';
+  set = String(set).toUpperCase();
   if (!debugs[set]) {
-    if (new RegExp('\\b' + set + '\\b', 'i').test(debugEnviron)) {
-      var pid = process.pid;
+    var category = set.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp('\\b' + category + '\\b', 'i').test(debugEnviron)) {
+      var pid = host.pid;
       debugs[set] = function() {
         var msg = exports.format.apply(exports, arguments);
         console.error('%s %d: %s', set, pid, msg);

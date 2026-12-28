@@ -97,7 +97,7 @@ internal object McpDeviceTools {
                             addProperty("layer", window.layer); addProperty("packageName", root?.packageName?.toString())
                             addProperty("rawChildren", root?.childCount ?: 0)
                             addProperty("displayId", entry.address.displayId)
-                            addProperty("title", if (Build.VERSION.SDK_INT >= 24) window.title?.toString() else null)
+                            addProperty("title", window.title?.toString())
                         })
                     } catch (error: RuntimeException) { diagnostic.add(error.message.orEmpty()) }
                 }
@@ -129,7 +129,8 @@ internal object McpDeviceTools {
                     // Root ownership stays here; the serializer owns child handles only.
                     McpUiTree.capture(AndroidNode(selected, false), maxNodes, maxDepth, timeoutMillis,
                         includeXml = includeXml,
-                        snapshotByteLimit = pageSize?.let { McpUiSnapshotPages.MAX_CAPTURE_BYTES }).apply {
+                        snapshotByteLimit = pageSize?.let { McpUiSnapshotPages.MAX_CAPTURE_BYTES },
+                        captureAttrs = if (pageSize != null && classes.isNullOrEmpty()) attrs else null).apply {
                         if (explicitRoot != null) {
                             explicitRoot.addMetadata(this)
                         } else {

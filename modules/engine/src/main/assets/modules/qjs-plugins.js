@@ -3,12 +3,12 @@
  * `$plugins.load(packageName)`。
  *
  * 加载链路与宿主 Java 的 Plugins.java 一致：
- *   1. Java 侧 createPackageContext + 反射注册类 `loadDefault(宿主Context, 插件Context, runtime, scope)`，
- *      并把插件 `assets/scripts/` 拷到宿主 `cache/plugin-scripts/<包名>/`；
+ *   1. Java 侧优先加载文件组件。普通 APK 插件及只有旧 APK 的 FFmpeg 使用插件注册类，
+ *      把 APK 内的入口脚本复制到缓存目录；
  *   2. 这里 `require` 入口 `index.js`，用插件对象调用它，**它的返回值就是 plugins.load() 的返回值**。
  *
- * 与 Rhino 的差异只有一处：Rhino 把 `plugin.unwrap()` 直接传给入口脚本，这里给的是官方文档
- * 描述的插件对象（unwrap/getVersion/getAssetsScriptDir/getMainScriptPath），入口脚本两种都能吃。
+ * 与 Rhino 一致，入口既可使用 unwrap/getVersion/getAssetsScriptDir/getMainScriptPath，
+ * 也可直接调用插件实例的公开方法。
  */
 (function (g) {
     'use strict';
@@ -35,20 +35,54 @@
     /** 官方文档里的「插件对象」形状（入口脚本按它写，就能同时跑在官方 Pro 上）。 */
     function wrap(handle) {
         var instance = handle.unwrap();
-        return {
+        var api = {
+            getScriptDisplayInfo: plugins.getDisplayInfo,
+            mainScriptPath: text(handle.getMainScriptPath()),
             getMainScriptPath: function () { return text(handle.getMainScriptPath()); },
             getAssetsScriptDir: function () { return text(handle.getAssetsScriptDir()); },
             getVersion: function () { return versionOf(handle, instance); },
             unwrap: function () { return instance; }
         };
+        // 旧入口直接调用 SDK 方法，新入口仍可通过 unwrap() 取得原实例。
+        // 旧打包模板没有方法列表，仍可使用原有的 handle 和 unwrap() 接口。
+        if (typeof handle.getPluginMethodNames !== 'function') return api;
+        var names = handle.getPluginMethodNames();
+        function forward(name) {
+            if (name in api || name === 'then') return;
+            api[name] = function () {
+                return instance[name].apply(instance, arguments);
+            };
+        }
+        for (var i = 0; i < names.length; ++i) forward(String(names[i]));
+        return api;
     }
 
     function plugins() {
     }
 
+    plugins.getDisplayInfo = function () {
+        return JSON.parse(String(host().pluginDisplayInfoJson()));
+    };
+
+    plugins.launch = function (packageName) {
+        if (typeof packageName !== 'string' || !packageName.trim()) {
+            throw new TypeError('plugins.launch(packageName)：必须是非空字符串');
+        }
+        return host().launchPlugin(packageName);
+    };
+    plugins.open = plugins.launch;
+
+    plugins.isInstalled = function (packageName) {
+        var name = text(packageName);
+        if (!name.trim()) {
+            throw new TypeError('plugins.isInstalled(packageName)：必须是非空字符串');
+        }
+        return host().isPluginInstalled(name);
+    };
+
     /**
      * 加载并初始化一个插件。
-     * @param packageName 插件 APK 的包名
+     * @param packageName 组件别名或插件 APK 的包名
      * @returns 插件入口脚本 `index.js` 导出函数的返回值
      */
     plugins.load = function (packageName) {

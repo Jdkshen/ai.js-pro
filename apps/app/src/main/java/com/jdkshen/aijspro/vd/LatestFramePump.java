@@ -19,6 +19,10 @@ public final class LatestFramePump<F extends AutoCloseable> {
     byte[] encode(T frame) throws Exception;
   }
 
+  interface PendingReader<T, R> {
+    R read(T frame, long sequence, long observedUptimeMillis);
+  }
+
   public interface Errors {
     void report(String code, Throwable error);
   }
@@ -38,13 +42,16 @@ public final class LatestFramePump<F extends AutoCloseable> {
     private final byte[] jpeg;
 
     private Snapshot(String epoch, long sequence, long observed, long source, long encoded,
-        byte[] bytes) {
+        byte[] bytes, Snapshot previous) {
       this.epoch = epoch;
       this.sequence = sequence;
       this.observedUptimeMillis = observed;
       this.sourceTimestampNanos = source;
       this.encodedUptimeMillis = encoded;
-      this.jpeg = bytes.clone();
+      // This storage never leaves the snapshot. Even an encoder reusing or
+      // modifying the same byte[] cannot mutate an earlier observation.
+      this.jpeg = previous != null && java.util.Arrays.equals(previous.jpeg, bytes)
+          ? previous.jpeg : bytes.clone();
     }
 
     public byte[] copyJpeg() { return jpeg.clone(); }
@@ -121,6 +128,16 @@ public final class LatestFramePump<F extends AutoCloseable> {
     }
   }
 
+  /**
+   * Owner-only, synchronous borrow. The reader must neither retain nor release the frame.
+   * In particular it must leave the trailing JPEG and its original deadline intact.
+   */
+  <R> R readPending(PendingReader<F, R> reader) {
+    loop.checkOwner();
+    if (invalidated || pending == null) return null;
+    return reader.read(pending, pendingSequence, pendingObserved);
+  }
+
   /** Explicit screenshot bypasses JPEG throttle, but does not manufacture a new source buffer. */
   public void flush() {
     loop.checkOwner();
@@ -144,7 +161,7 @@ public final class LatestFramePump<F extends AutoCloseable> {
         fail(seq, "VD_FRAME_ENCODE_FAILED", null);
         return;
       }
-      Snapshot completed = new Snapshot(epoch, seq, observed, source, loop.uptimeMillis(), bytes);
+      Snapshot completed = new Snapshot(epoch, seq, observed, source, loop.uptimeMillis(), bytes, latest);
       // invalidate() may race with encoding on another Binder thread. Readers also check it.
       if (!invalidated) {
         latest = completed;

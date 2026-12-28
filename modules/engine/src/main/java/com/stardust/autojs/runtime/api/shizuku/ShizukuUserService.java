@@ -33,28 +33,90 @@ import java.util.regex.Pattern;
 public final class ShizukuUserService extends IShizukuUserService.Stub {
     private final Set<Job> jobs = Collections.newSetFromMap(new ConcurrentHashMap<Job, Boolean>());
     private final ScheduledExecutorService idle = Executors.newSingleThreadScheduledExecutor();
-    private volatile long lastUse = System.nanoTime();
+    private final ShellIdleGate usage = new ShellIdleGate();
     private final AtomicBoolean closing = new AtomicBoolean();
     private final int allowedAppUid;
-    @Keep public ShizukuUserService() {
-        this(-1, false);
-    }
-    /** Internal mode persists until the main-process owner dies or explicitly stops it. */
-    ShizukuUserService(int allowedAppUid, boolean persistent) {
+    private boolean continuous;
+    private FutureTask<IBinder> virtualDisplay;
+    @Keep public ShizukuUserService() { this(-1); }
+
+    ShizukuUserService(int allowedAppUid) {
         this.allowedAppUid = allowedAppUid;
-        if (!persistent) idle.scheduleWithFixedDelay(() -> {
-            synchronized (ShizukuUserService.this) {
-                if (jobs.isEmpty() && System.nanoTime() - lastUse > 30_000_000_000L) destroy();
-            }
-        }, 30, 10, TimeUnit.SECONDS);
+        if (allowedAppUid == -1) startExpiry(null);
     }
+
+    /** Start the internal deadline only after the ownership handshake. */
+    void startExpiry(android.os.ResultReceiver notice) {
+        idle.scheduleWithFixedDelay(() -> {
+            synchronized (ShizukuUserService.this) {
+                if (closing.get() || !jobs.isEmpty() || !usage.retireIfIdle()) return;
+                try {
+                    if (notice != null) notice.send(0, null);
+                } finally { destroy(); }
+            }
+        }, ShellIdleGate.TIMEOUT_MS, 1000, TimeUnit.MILLISECONDS);
+    }
+
+    @Override public synchronized void configureKeepAlive(String mode, boolean taskActive) {
+        enforceCaller();
+        if (allowedAppUid < 10000 || closing.get())
+            throw new IllegalStateException("仅运行中的内置 ADB 支持保活");
+        usage.configure(mode, taskActive);
+        continuous = com.jdkshen.aijspro.adbkeepalive.KeepAliveMode.CONTINUOUS.id.equals(mode);
+    }
+
     private void enforceCaller() {
         if (!InternalAdbPolicy.allowsCaller(allowedAppUid, Binder.getCallingUid(), Binder.getCallingPid(), android.os.Process.myPid()))
             throw new SecurityException("内置ADB仅服务启动应用UID");
     }
+    /** The app owns the display interface. Never accept a class name, code path or UID over IPC. */
+    @Override public IBinder virtualDisplay() {
+        enforceCaller();
+        if (allowedAppUid < 10_000 || android.os.Process.myUid() != InternalAdbPolicy.SHELL_UID)
+            throw new SecurityException("虚拟屏需要已激活的内置 ADB 服务");
+        final FutureTask<IBinder> task;
+        synchronized (this) {
+            if (closing.get()) throw new IllegalStateException("内置 ADB 服务正在停止");
+            if (virtualDisplay == null) {
+                if (!usage.acquire()) throw new IllegalStateException("服务正在释放");
+                // ActivityThread and display services must be initialized on the broker's main looper.
+                FutureTask<IBinder> create = new FutureTask<>(() -> {
+                    try {
+                        Class<?> type = Class.forName("com.jdkshen.aijspro.vd.VdVirtualDisplayService");
+                        return (IBinder) type.getMethod("forInternalAdb", int.class, ShellIdleGate.class)
+                                .invoke(null, allowedAppUid, usage);
+                    } finally { usage.release(); }
+                });
+                if (!new android.os.Handler(android.os.Looper.getMainLooper()).post(create)) {
+                    usage.release();
+                    throw new IllegalStateException("内置 ADB 主线程不可用");
+                }
+                virtualDisplay = create;
+            }
+            task = virtualDisplay;
+        }
+        try {
+            IBinder result = task.get(8, TimeUnit.SECONDS);
+            if (closing.get() || result == null) throw new IllegalStateException("内置 ADB 虚拟屏不可用");
+            return result;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("内置 ADB 虚拟屏绑定已取消");
+        } catch (java.util.concurrent.TimeoutException e) {
+            throw new IllegalStateException("内置 ADB 虚拟屏初始化超时");
+        } catch (java.util.concurrent.ExecutionException e) {
+            synchronized (this) { if (virtualDisplay == task) virtualDisplay = null; }
+            Throwable cause = e.getCause();
+            if (cause instanceof java.lang.reflect.InvocationTargetException && cause.getCause() != null)
+                cause = cause.getCause();
+            android.util.Log.w("InternalAdb", "Virtual display initialization failed", cause);
+            throw new IllegalStateException("内置 ADB 虚拟屏初始化失败 (" + cause.getClass().getSimpleName() + ")");
+        }
+    }
     private void admit(Job job) throws IOException {
         if (closing.get() || jobs.size() >= 16) throw new IOException("Shizuku执行任务已满或服务正在停止");
-        jobs.add(job); lastUse = System.nanoTime();
+        if (!usage.acquire()) throw new IOException("服务正在释放");
+        jobs.add(job);
     }
     @Override public synchronized IShizukuProcess start(String[] argv, String[] environment, String directory, boolean merge, IBinder owner) {
         enforceCaller();
@@ -84,14 +146,37 @@ public final class ShizukuUserService extends IShizukuUserService.Stub {
     }
     @Override public synchronized void destroy() {
         enforceCaller();
+        shutdown(null);
+    }
+
+    /** Only the in-process owner death callback can supply this action. A stop,
+     * normal idle expiry or interactive cancellation always terminates directly. */
+    synchronized void ownerGone(Runnable replace) {
+        shutdown(continuous ? replace : null);
+    }
+
+    private void shutdown(Runnable replace) {
         if (!closing.compareAndSet(false, true)) return;
         idle.shutdownNow();
         for (Job job : jobs) job.destroy();
+        FutureTask<IBinder> displays = virtualDisplay;
         new Thread(() -> {
             long deadline = System.nanoTime() + 10_000_000_000L;
+            // Cleanup must not block the broker's main looper or the calling binder.
+            if (displays != null) {
+                try {
+                    IBinder root = displays.get(2, TimeUnit.SECONDS);
+                    // Same-process service, no remotely supplied implementation.
+                    root.getClass().getMethod("destroy").invoke(root);
+                } catch (Exception ignored) { /* Process exit also releases owned displays. */ }
+            }
             while (!jobs.isEmpty() && System.nanoTime() < deadline) try { Thread.sleep(25); } catch (InterruptedException ignored) { break; }
-            // This is the dedicated UserService process, not Application/Node/MCP.
-            System.exit(0);
+            try {
+                if (replace != null && jobs.isEmpty()) replace.run();
+            } finally {
+                // This is the dedicated UserService process, not Application/Node/MCP.
+                System.exit(0);
+            }
         }, "shizuku-service-destroy").start();
     }
     private abstract class Job extends IShizukuProcess.Stub {
@@ -121,7 +206,10 @@ public final class ShizukuUserService extends IShizukuUserService.Stub {
                         android.util.Log.w("ShizukuUserService", "cleanup failed (files/process may linger)", ignored);
                     }
                     close(output); close(error); try { owner.unlinkToDeath(death, 0); } catch (Throwable ignored) /* 可吞：进程即将销毁，对 owner 解除死亡通知失败无实际后果（有意留空）。 */ { }
-                    exit = cancelled.get() ? 130 : code; complete.countDown(); lastUse = System.nanoTime(); jobs.remove(this);
+                    exit = cancelled.get() ? 130 : code;
+                    complete.countDown();
+                    jobs.remove(this);
+                    usage.release();
                 }
             }, "shizuku-owned-job").start();
         }

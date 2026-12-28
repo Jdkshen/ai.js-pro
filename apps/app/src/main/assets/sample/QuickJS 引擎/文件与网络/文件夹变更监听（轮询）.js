@@ -2,7 +2,7 @@
 // 文件夹变更监听（轮询）
 // 用途：监听一个目录里的文件新增 / 修改 / 删除（不依赖 FileObserver 的轮询实现；
 //      引擎已支持 files.observe，基于 FileObserver 的版本见同目录「文件夹变更监听.js」）
-// 前置：无；目录会自动创建在内置存储根目录 quickjs-watch-demo/
+// 前置：请确保内置存储根目录可写，脚本会创建 quickjs-watch-demo/。
 // 覆盖：files / Java 互操作
 
 importClass('java.io.File');
@@ -13,7 +13,7 @@ console.log('监听目录 = ' + dir);
 
 /** 拍一张快照：文件名 -> 类型/大小/最后修改时间 */
 function snapshot() {
-    var map = {};
+    var map = Object.create(null);
     var names = files.listDir(dir);
     for (var i = 0; i < names.length; i++) {
         var file = new File(files.join(dir, names[i]));
@@ -52,17 +52,21 @@ function report(step) {
     last = now;
 }
 
-files.write(files.join(dir, 'a.txt'), 'hello');
-sleep(1100);
-report('新建 a.txt');
+var target = files.join(dir, 'poll-' + Date.now() + '.txt');
+if (!files.create(target)) throw new Error('未创建测试文件：' + target);
+try {
+    files.write(target, 'hello');
+    sleep(1100);
+    report('新建文件');
 
-files.write(files.join(dir, 'a.txt'), 'hello quickjs');
+    files.write(target, 'hello quickjs');
+    sleep(1100);
+    report('改写文件');
+} finally {
+    if (!files.remove(target)) console.warn('请检查测试文件是否已移除：' + target);
+}
 sleep(1100);
-report('改写 a.txt');
-
-files.remove(files.join(dir, 'a.txt'));
-sleep(1100);
-report('删除 a.txt');
+report('删除文件');
 
 // ---------------- 2) 真实监听：10 秒内盯着目录 ----------------
 console.log('--- 开始实时监听 10 秒，可以自己去这个目录里丢个文件 ---');

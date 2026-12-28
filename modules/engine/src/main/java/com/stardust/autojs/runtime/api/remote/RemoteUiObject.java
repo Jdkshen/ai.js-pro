@@ -25,6 +25,8 @@ public final class RemoteUiObject {
     private final int mGeneration;
     /** R07：由宿主快照字段派生的可比较身份 token（path+id/class/pkg/text/desc/bounds/深度…）。 */
     private final String mToken;
+    /** SEC-03: host run owning this node's display; a coordinate click sends it with the provider call. */
+    private final String mAuthRunId;
 
     RemoteUiObject(RemoteAutomationBridge.Backend backend, String selectorJson, int index,
                    JSONObject node, boolean proxyableSelector) {
@@ -33,6 +35,11 @@ public final class RemoteUiObject {
 
     RemoteUiObject(RemoteAutomationBridge.Backend backend, String selectorJson, int index,
                    JSONObject node, boolean proxyableSelector, int generation) {
+        this(backend, selectorJson, index, node, proxyableSelector, generation, null);
+    }
+
+    RemoteUiObject(RemoteAutomationBridge.Backend backend, String selectorJson, int index,
+                   JSONObject node, boolean proxyableSelector, int generation, String authRunId) {
         mBackend = backend;
         mSelectorJson = selectorJson == null ? "{}" : selectorJson;
         mIndex = index;
@@ -40,6 +47,7 @@ public final class RemoteUiObject {
         mProxyableSelector = proxyableSelector;
         mGeneration = generation;
         mToken = tokenOf(mNode);
+        mAuthRunId = authRunId;
     }
 
     // ---- 节点属性（与 UiObject 同名，脚本直接调用） --------------------------
@@ -156,10 +164,17 @@ public final class RemoteUiObject {
     }
 
     /** Match the original identity, never retry an action against a different path/old coordinates. */
+    int boundDisplayId() { return mNode.optInt("displayId", 0); }
+    int boundWindowId() { return mNode.optInt("windowId", -1); }
+
     private JSONObject identity(boolean strictContent) throws Exception {
         JSONArray path = mNode.optJSONArray("path");
         if (path == null) return null;
         JSONObject selector = new JSONObject().put("path", new JSONArray(path.toString()));
+        if (boundDisplayId() > 0) {
+            if (boundWindowId() < 0) return null;
+            selector.put("displayId", boundDisplayId()).put("windowId", boundWindowId());
+        }
         for (String key : new String[]{"id", "className", "packageName"})
             if (!mNode.optString(key, "").isEmpty()) selector.put(key, mNode.getString(key));
         if (strictContent || mNode.optString("id", "").isEmpty())
@@ -173,6 +188,8 @@ public final class RemoteUiObject {
         String raw = mBackend.getNodeInfo(selector == null ? mSelectorJson : selector.toString(), selector == null ? mIndex : 0);
         if (raw == null || raw.isEmpty() || "null".equals(raw)) return null;
         JSONObject value = new JSONObject(raw);
+        if (boundDisplayId() > 0 && (boundDisplayId() != value.optInt("displayId", -1)
+                || boundWindowId() != value.optInt("windowId", -1))) return null;
         return value.length() == 0 ? null : value;
     }
     boolean action(String name, Object... values) {
@@ -205,7 +222,16 @@ public final class RemoteUiObject {
             if (bounds == null || bounds.length() != 4) return false;
             int left = bounds.getInt(0), top = bounds.getInt(1), right = bounds.getInt(2), bottom = bounds.getInt(3);
             if (left < 0 || top < 0 || right <= left || bottom <= top) return false;
-            return mBackend.click((int)(((long)left + right) / 2), (int)(((long)top + bottom) / 2));
+            int x = (int) (((long) left + right) / 2), y = (int) (((long) top + bottom) / 2);
+            if (boundDisplayId() > 0) {
+                android.content.Context context = com.stardust.app.GlobalAppContext.get();
+                if (context == null) return false;
+                // The node was produced by a display-bound selector; keep its owning host run
+                // so the provider can verify runId <-> displayId instead of trusting the id.
+                return com.stardust.autojs.execution.ScriptUiDisplay.forDisplay(boundDisplayId(), mAuthRunId)
+                        .tap(context, x, y);
+            }
+            return mBackend.click(x, y);
         } catch (Throwable error) { throw wrap("clickCenter", error); }
     }
     public boolean scrollForward() { return action("scrollForward"); }
@@ -305,14 +331,14 @@ public final class RemoteUiObject {
         try {
             if (live(true) == null) return result;
             JSONArray path = mNode.optJSONArray("path"); if (path == null) return result;
-            JSONArray all = new JSONArray(mBackend.getLatestNodeDump());
+            JSONArray all = RemoteUiSelector.snapshotNodes(mBackend, boundDisplayId(), boundWindowId());
             for (int i = 0; i < all.length(); i++) {
                 JSONObject raw = all.optJSONObject(i); if (raw == null) continue;
                 JSONArray other = raw.optJSONArray("path"); if (other == null) continue;
                 if (direct && other.length() != length || !direct && other.length() <= path.length()) continue;
                 int common = Math.min(path.length(), other.length()); boolean match = true;
                 for (int j = 0; j < common; j++) if (path.getInt(j) != other.getInt(j)) { match = false; break; }
-                if (match) result.add(new RemoteUiObject(mBackend, "{}", 0, raw, false, mGeneration));
+                if (match) result.add(new RemoteUiObject(mBackend, "{}", 0, raw, false, mGeneration, mAuthRunId));
             }
             return result;
         } catch (Throwable error) { throw wrap("遍历", error); }
@@ -342,12 +368,12 @@ public final class RemoteUiObject {
     }
     public java.util.List<RemoteUiObject> findByText(String text) {
         java.util.List<RemoteUiObject> values = new java.util.ArrayList<>();
-        for (RemoteUiObject value : find(new RemoteUiSelector().textContains(text))) values.add(value);
+        for (RemoteUiObject value : find(new RemoteUiSelector(boundDisplayId(), mAuthRunId).textContains(text))) values.add(value);
         return values;
     }
     public java.util.List<RemoteUiObject> findByViewId(String id) {
         java.util.List<RemoteUiObject> values = new java.util.ArrayList<>();
-        for (RemoteUiObject value : find(new RemoteUiSelector().id(id))) values.add(value);
+        for (RemoteUiObject value : find(new RemoteUiSelector(boundDisplayId(), mAuthRunId).id(id))) values.add(value);
         return values;
     }
     boolean isDescendantOf(RemoteUiObject root) {

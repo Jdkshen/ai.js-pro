@@ -1,10 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <RelativeLayout xmlns:android="http://schemas.android.com/apk/res/android"
                 xmlns:app="http://schemas.android.com/apk/res-auto"
+                android:layoutDirection="ltr"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content">
 
+    <!-- The resize gesture is anchored at the physical bottom right. Mirror only the content. -->
     <LinearLayout
+        android:layoutDirection="locale"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:layout_margin="12dp"
@@ -20,10 +23,10 @@
                 android:id="@+id/title"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
-                android:layout_marginLeft="16dp"
+                android:layout_marginStart="16dp"
                 android:layout_weight="1"
                 android:ellipsize="end"
-                android:gravity="center_vertical|left"
+                android:gravity="center_vertical|start"
                 android:maxLines="1"
                 android:text="@string/text_console"
                 android:textColor="@android:color/white"
@@ -31,10 +34,10 @@
 
             <LinearLayout
                 android:layout_width="wrap_content"
-                android:layout_height="match_parent"
-                android:layout_alignParentRight="true">
+                android:layout_height="match_parent">
 
                 <ImageView
+                    android:contentDescription="@string/a11y_minimize_console"
                     android:id="@+id/minimize"
                     android:layout_width="40dp"
                     android:layout_height="40dp"
@@ -47,6 +50,7 @@
                     android:src="@drawable/ic_remove_white_24dp"/>
 
                 <ImageView
+                    android:contentDescription="@string/a11y_toggle_console_handles"
                     android:id="@+id/move_or_resize"
                     android:layout_width="40dp"
                     android:layout_height="40dp"
@@ -57,6 +61,7 @@
                     app:tint="@android:color/white"/>
 
                 <ImageView
+                    android:contentDescription="@string/text_close"
                     android:id="@+id/close"
                     android:layout_width="40dp"
                     android:layout_height="40dp"
@@ -78,11 +83,12 @@
 
 
     <ImageView
+        android:contentDescription="@string/a11y_resize_console"
         android:id="@+id/resizer"
         android:layout_width="25dp"
         android:layout_height="25dp"
         android:layout_alignParentBottom="true"
-        android:layout_alignParentRight="true"
+        android:layout_alignParentEnd="true"
         android:background="@drawable/circle_cool_black"
         android:padding="6dp"
         android:scaleType="fitXY"
@@ -91,10 +97,11 @@
         android:visibility="gone"/>
 
     <ImageView
+        android:contentDescription="@string/a11y_move_console"
         android:id="@+id/move_cursor"
         android:layout_width="25dp"
         android:layout_height="25dp"
-        android:layout_alignParentLeft="true"
+        android:layout_alignParentStart="true"
         android:layout_alignParentTop="true"
         android:background="@drawable/circle_cool_black"
         android:padding="5dp"

@@ -109,17 +109,20 @@ var ROUNDS = 10;
 var WARMUP_ROUNDS = 3;
 
 var frame = null;
+var captureStarted = false;
 try {
     if (!requestScreenCapture('portrait')) {
         throw new Error('用户取消了屏幕捕获授权');
     }
+    captureStarted = true;
 
     // 预热
     console.log('[YOLO] 预热 ' + WARMUP_ROUNDS + ' 帧...');
     for (var w = 0; w < WARMUP_ROUNDS; w++) {
         var wf = captureScreen(CAPTURE_OPTIONS);
-        try { detector.detect(wf, { confidence: 0.25, nms: 0.45 }); } catch (e) { /* ignore */ }
-        wf.recycle();
+        try { detector.detect(wf, { confidence: 0.25, nms: 0.45 }); } finally {
+            wf.recycle();
+        }
     }
 
     var captureMs = [];
@@ -183,6 +186,10 @@ try {
     toastLog(backend + ' YOLO 单帧 ' + ROUNDS + ' 次完成，errors=' + errors);
 
 } finally {
-    if (frame) frame.recycle();
-    detector.close();
+    try {
+        if (frame) frame.recycle();
+        detector.close();
+    } finally {
+        if (captureStarted) images.stopScreenCapture();
+    }
 }

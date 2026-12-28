@@ -1,5 +1,6 @@
 package com.jdkshen.aijspro.ui.terminal;
 
+import com.jdkshen.aijspro.R;
 import android.app.Activity;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
@@ -81,6 +82,9 @@ public final class EmbeddedTerminalActivity extends Activity {
     private static final int CONSOLE_MAX_CHARS = 200_000;
     private static final String HISTORY_PREFS = "terminal_history";
     private final android.os.Handler mStatusHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable mRefreshAfterIdle = () -> {
+        if (!mRunning && BACKEND_ADB.equals(selectedBackend())) refreshBackendStatus();
+    };
     private long mRunStartedAt;
     private java.lang.Runnable mStatusTick;
     private final AppThemeRepository.ThemeListener mThemeListener = this::applyThemePalette;
@@ -122,8 +126,9 @@ public final class EmbeddedTerminalActivity extends Activity {
         help.setOnClickListener(view -> new android.app.AlertDialog.Builder(this)
                 .setTitle("终端使用")
                 .setMessage("应用（app）适合文件和构建命令。外部 Shizuku（shizuku）需启动外部服务并授权。"
-                        + "内置 ADB（adb）需在组件页完成无线调试配对并启动，使用 shell UID 2000。\n\n"
-                        + "三种后端独立选择；内置 ADB 未启动时会报错，不会改走外部服务或应用身份。\n\n"
+                        + "内置 ADB（adb）需在组件页完成无线调试配对。开启自动重连后，执行命令时会尝试连接，空闲后释放。\n\n"
+                        + "手机上选择内置 ADB 或已授权的外部 Shizuku 后，直接输入设备命令，例如 id -u。电脑命令开头的 adb shell 不用输入。应用 UID 无法代替 ADB 授权。\n\n"
+                        + "三种后端独立选择。内置 ADB 连接失败时不会改用外部服务或应用身份。\n\n"
                         + "每次执行创建独立命令环境，cd 的目录会保留；其他环境变量请与命令写在同一次执行中。\n\n"
                         + "运行时输入框用于发送标准输入；结束输入会发送 EOF。停止只结束当前命令及其子进程。\n\n"
                         + "历史可重新填入命令；长按输入框可以粘贴，长按输出可以选择复制。")
@@ -134,7 +139,7 @@ public final class EmbeddedTerminalActivity extends Activity {
         mBackendStatus = new TextView(this);
         mBackendStatus.setTextColor(mPalette.textSecondary);
         mBackendStatus.setTextSize(12f);
-        mBackendStatus.setText("应用后端（app）");
+        mBackendStatus.setText(R.string.host_terminal_app_label);
         mBackendStatus.setPadding(0, 0, 0, Math.max(4, padding / 2));
         root.addView(mBackendStatus, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -432,33 +437,51 @@ public final class EmbeddedTerminalActivity extends Activity {
             mRunStartedAt = System.currentTimeMillis();
             postTerminal(() -> { mStop.setEnabled(true); startStatusTicker(); });
             long offset = 0;
+            boolean hasOutput = false;
             do {
                 state = mTerminal.read(mJobId, offset, 16384, 1000);
                 mExecutionBackend = firstJsonString(state, "executionBackend");
                 if (state.get("truncated").getAsBoolean()) postTerminal(() -> appendLine("[旧输出已截断；完整编译日志请重定向到文件]"));
                 String text = state.get("output").getAsString();
-                if (!text.isEmpty()) postTerminal(() -> appendOutput(text));
+                if (!text.isEmpty()) {
+                    hasOutput = true;
+                    postTerminal(() -> appendOutput(text));
+                }
                 offset = state.get("nextOffset").getAsLong();
                 if (state.get("processActive").getAsBoolean() && !text.isEmpty()) Thread.sleep(50);
             } while (state.get("processActive").getAsBoolean() || state.get("hasMore").getAsBoolean());
             String status = state.get("status").getAsString();
-            final int exitCode = state.has("exitCode") ? state.get("exitCode").getAsInt() : -1;
+            final JsonElement exit = state.get("exitCode");
+            final int exitCode = exit != null && exit.isJsonPrimitive() ? exit.getAsInt() : -1;
             final long elapsedMs = System.currentTimeMillis() - mRunStartedAt;
             final boolean ok = "SUCCEEDED".equals(status) && exitCode <= 0;
             final String executed = mExecutionBackend;
             postTerminal(() -> {
                 stopStatusTicker();
                 if (mRunStatus != null) {
-                    mRunStatus.setText("上次命令 · " + (ok ? "成功" : (exitCode > 0 ? "非零退出" : "失败 " + status))
-                            + (exitCode >= 0 ? " · exit=" + exitCode : "")
-                            + " · " + (executed == null ? "未启动（请求 " + backend + "）" : "后端 " + executed)
-                            + " · " + String.format(java.util.Locale.US, "%.2f s", elapsedMs / 1000.0)
-                            + " · cwd " + mWorkingDirectory.getAbsolutePath());
+                    String outcome = ok ? getString(R.string.host_terminal_ok) : exitCode > 0
+                            ? getString(R.string.host_terminal_nonzero) : getString(R.string.host_terminal_failed, status);
+                    String runner = executed == null ? getString(R.string.host_terminal_unstarted, backend)
+                            : getString(R.string.host_terminal_backend, executed);
+                    String elapsed = String.format(java.util.Locale.US, "%.2f", elapsedMs / 1000.0);
+                    String cwd = mWorkingDirectory.getAbsolutePath();
+                    mRunStatus.setText(exitCode >= 0
+                            ? getString(R.string.host_terminal_last_exit, outcome, exitCode, runner, elapsed, cwd)
+                            : getString(R.string.host_terminal_last, outcome, runner, elapsed, cwd));
                 }
             });
+            if (ok && exitCode == 0) {
+                String hint = TerminalGrantHint.afterSuccess(command, getPackageName(), hasOutput,
+                        android.os.Process.myUid() / 100000, this::hasSecureSettingsPermission);
+                if (!hint.isEmpty()) postTerminal(() -> appendLine(hint));
+            } else if (!ok) {
+                String hint = TerminalGrantHint.afterFailure(command, getPackageName(), BACKEND_APP.equals(backend),
+                        this::declaresSecureSettings);
+                if (!hint.isEmpty()) postTerminal(() -> appendLine(hint));
+            }
             if (!"SUCCEEDED".equals(status)) {
-                String message = "\n[" + status + (state.has("exitCode") ? " 退出码 " + state.get("exitCode").getAsInt() : "")
-                        + (state.has("error") ? " " + state.get("error").getAsString() : "") + "]";
+                String message = "\n[" + status + (exitCode >= 0 ? " 退出码 " + exitCode : "")
+                        + (state.has("error") && state.get("error").isJsonPrimitive() ? " " + state.get("error").getAsString() : "") + "]";
                 postTerminal(() -> appendLine(message));
             }
         } catch (Exception error) {
@@ -486,6 +509,26 @@ public final class EmbeddedTerminalActivity extends Activity {
         });
     }
 
+    private Boolean hasSecureSettingsPermission() {
+        try {
+            return checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        } catch (SecurityException unavailable) {
+            return null;
+        }
+    }
+
+    private Boolean declaresSecureSettings() {
+        try {
+            String[] permissions = getPackageManager().getPackageInfo(getPackageName(),
+                    android.content.pm.PackageManager.GET_PERMISSIONS).requestedPermissions;
+            return permissions != null && java.util.Arrays.asList(permissions)
+                    .contains(android.Manifest.permission.WRITE_SECURE_SETTINGS);
+        } catch (android.content.pm.PackageManager.NameNotFoundException | SecurityException unavailable) {
+            return null;
+        }
+    }
+
     private String selectedBackend() {
         if (mBackend == null) return BACKEND_APP;
         return backendForPosition(mBackend.getSelectedItemPosition());
@@ -502,20 +545,20 @@ public final class EmbeddedTerminalActivity extends Activity {
     private void updateBackendHint() {
         if (mCommand == null) return;
         String backend = selectedBackend();
-        mCommand.setHint(BACKEND_ADB.equals(backend) ? "输入内置 ADB 命令（需配对并启动）…"
+        mCommand.setHint(BACKEND_ADB.equals(backend) ? "输入内置 ADB 命令…"
                 : BACKEND_SHIZUKU.equals(backend) ? "输入外部 Shizuku 命令（需启动并授权）…" : "输入应用命令…");
     }
 
     private void refreshBackendStatus() {
         if (mBackendStatus == null) return;
+        mStatusHandler.removeCallbacks(mRefreshAfterIdle);
         final String backend = selectedBackend();
         final int generation = ++mBackendStatusGeneration;
         if (BACKEND_APP.equals(backend)) {
-            mBackendStatus.setText("应用后端（app） · UID " + android.os.Process.myUid()
-                    + "\n文件与编译工具使用应用身份；系统操作请自行选择外部 Shizuku 或内置 ADB。");
+            mBackendStatus.setText(getString(R.string.host_terminal_app_description, android.os.Process.myUid()));
             return;
         }
-        mBackendStatus.setText(backendLabel(backend) + "（" + backend + "）：检测中…");
+        mBackendStatus.setText(getString(R.string.host_terminal_detecting, backendLabel(backend), backend));
         try {
             mStatusExecutor.execute(() -> {
                 try {
@@ -528,8 +571,8 @@ public final class EmbeddedTerminalActivity extends Activity {
                 } catch (Exception error) {
                     postTerminal(() -> {
                         if (generation == mBackendStatusGeneration && backend.equals(selectedBackend()))
-                            mBackendStatus.setText(backendLabel(backend) + "：状态不可用（"
-                                    + error.getClass().getSimpleName() + "）\n当前后端 " + backend + "，不会切换身份。");
+                            mBackendStatus.setText(getString(R.string.host_terminal_state_error, backendLabel(backend),
+                                    error.getClass().getSimpleName(), backend));
                     });
                 }
             });
@@ -545,12 +588,24 @@ public final class EmbeddedTerminalActivity extends Activity {
             // An installed/paired component or an external Shizuku service is not proof
             // of an internal shell connection. Require this provider's verified status.
             available = available && "internal-adb".equals(firstJsonString(state, "provider")) && "2000".equals(uid);
-            String error = firstJsonString(state, "lastError", "error");
-            String text = "内置 ADB（adb）：" + (available ? "已启动 · UID " + uid
-                    : jsonBoolean(state, "starting", false) ? "启动中…" : "未激活，请在组件页配对并启动")
-                    + (TextUtils.isEmpty(error) ? "" : " · " + error)
-                    + "\n当前后端 adb；未连接时直接报错，不会转用外部 Shizuku 或应用身份。";
-            mBackendStatus.setText(text);
+            boolean onDemand = jsonBoolean(state, "backendOnDemand", false);
+            boolean starting = jsonBoolean(state, "starting", false);
+            boolean stopping = jsonBoolean(state, "stopping", false);
+            String error = firstJsonString(state, "stopError", "lastError", "error");
+            String status = available ? "已连接 · UID " + uid
+                    : starting ? "连接中…" : stopping ? "释放中…"
+                    : onDemand ? "待机 · 执行命令时连接" : "未连接 · 请在组件页配对并启动";
+            mBackendStatus.setText("内置 ADB（adb） · " + status
+                    + (TextUtils.isEmpty(error) ? "" : "\n" + error));
+            // An idle service may close while the terminal remains visible. Only read its state.
+            if (!mRunning && hasWindowFocus()) {
+                JsonElement idle = state.get("idleTimeoutMs");
+                if (available && idle != null && idle.isJsonPrimitive() && idle.getAsLong() > 0) {
+                    mStatusHandler.postDelayed(mRefreshAfterIdle, idle.getAsLong() + 1_000L);
+                } else if (starting || stopping) {
+                    mStatusHandler.postDelayed(mRefreshAfterIdle, 2_000L);
+                }
+            }
             return;
         }
         boolean sdkSupported = jsonBoolean(state, "sdkSupported", true);
@@ -711,10 +766,11 @@ public final class EmbeddedTerminalActivity extends Activity {
             @Override public void run() {
                 if (!mRunning || mRunStatus == null) return;
                 long ms = System.currentTimeMillis() - mRunStartedAt;
-                mRunStatus.setText("运行中 · job=" + (mJobId == null ? "启动中" : mJobId)
-                        + " · " + (mExecutionBackend == null ? "请求后端 " + mSubmittedBackend : "后端 " + mExecutionBackend)
-                        + " · " + String.format(java.util.Locale.US, "%.1f s", ms / 1000.0)
-                        + " · " + mWorkingDirectory.getAbsolutePath());
+                String runner = mExecutionBackend == null ? getString(R.string.host_terminal_requested, mSubmittedBackend)
+                        : getString(R.string.host_terminal_backend, mExecutionBackend);
+                mRunStatus.setText(getString(R.string.host_terminal_job,
+                        mJobId == null ? getString(R.string.host_terminal_starting) : mJobId, runner,
+                        String.format(java.util.Locale.US, "%.1f", ms / 1000.0), mWorkingDirectory.getAbsolutePath()));
                 mStatusHandler.postDelayed(this, 200L);
             }
         };
@@ -727,7 +783,7 @@ public final class EmbeddedTerminalActivity extends Activity {
 
     private void showIdleStatus() {
         if (mRunStatus != null) {
-            mRunStatus.setText("空闲 · 后端 " + selectedBackend() + " · cwd " + mWorkingDirectory.getAbsolutePath());
+            mRunStatus.setText(getString(R.string.host_terminal_idle, selectedBackend(), mWorkingDirectory.getAbsolutePath()));
         }
     }
 
@@ -814,6 +870,8 @@ public final class EmbeddedTerminalActivity extends Activity {
     }
 
     @Override protected void onPause() {
+        mBackendStatusGeneration++;
+        mStatusHandler.removeCallbacks(mRefreshAfterIdle);
         AppThemeRepository.get(this).removeListener(mThemeListener);
         super.onPause();
     }
@@ -829,22 +887,19 @@ public final class EmbeddedTerminalActivity extends Activity {
         // 从「不隐藏系统栏」的干净状态起步（残留的 FULLSCREEN/IMMERSIVE 会让状态栏永不显示）
         int flags = com.jdkshen.aijspro.theme.AppThemePalette.withoutHiddenSystemBars(
                 getWindow().getDecorView().getSystemUiVisibility());
-        if (android.os.Build.VERSION.SDK_INT >= 23) {
-            flags = mPalette.isDark
-                    ? flags & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-                    : flags | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-        }
-        if (android.os.Build.VERSION.SDK_INT >= 26) {
-            flags = mPalette.isDark
-                    ? flags & ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-                    : flags | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-        }
+        flags = mPalette.isDark
+                ? flags & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                : flags | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+        flags = mPalette.isDark
+                ? flags & ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                : flags | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
         getWindow().getDecorView().setSystemUiVisibility(flags);
     }
 
     @Override
     protected void onDestroy() {
         stopStatusTicker();
+        mStatusHandler.removeCallbacks(mRefreshAfterIdle);
         if (mTerminal != null) mTerminal.close();
         mExecutor.shutdownNow();
         mStatusExecutor.shutdownNow();

@@ -2,6 +2,11 @@ package com.stardust.autojs.core.ui;
 
 import android.util.Log;
 import android.view.View;
+import android.widget.CheckBox;
+
+import org.mozilla.javascript.Callable;
+import org.mozilla.javascript.NativeObject;
+import org.mozilla.javascript.ScriptableObject;
 
 import com.stardust.autojs.R;
 import com.stardust.autojs.core.ui.attribute.ViewAttributes;
@@ -18,6 +23,51 @@ public class ViewExtras {
     private NativeView mNativeView;
 
     private ViewAttributes mViewAttributes;
+
+    // Legacy chooser rows use checkable + checked and keep a separate selection
+    // index. A recycled CheckBox must not fire that listener for a different row.
+    public interface ChoiceListener {
+        void onChange(CheckBox box, NativeObject item, boolean checked);
+    }
+    private ChoiceListener mChoiceListener;
+    private NativeObject mChoiceItem;
+    private boolean mBindingChoice;
+
+    private static boolean writableChoice(NativeObject item) {
+        return item != null && !item.isSealed() && item.has("checked", item)
+                && (item.getAttributes("checked") & ScriptableObject.READONLY) == 0
+                && !(item.getGetterOrSetter("checked", 0, false) instanceof Callable)
+                && !(item.getGetterOrSetter("checked", 0, true) instanceof Callable)
+                && item.get("checked", item) instanceof Boolean;
+    }
+
+    public void beginListChoice(NativeObject item, ChoiceListener listener) {
+        mChoiceItem = null;
+        mChoiceListener = null;
+        if (!writableChoice(item) || !item.has("fileName", item) || !item.has("isDir", item)
+                || !item.has("checkable", item)
+                || item.getGetterOrSetter("checkable", 0, false) instanceof Callable) return;
+        Object checkable = item.get("checkable", item);
+        if (!(checkable instanceof Boolean)) return;
+        mBindingChoice = true;
+        if (Boolean.TRUE.equals(checkable)) {
+            mChoiceItem = item;
+            mChoiceListener = listener;
+        }
+    }
+
+    public void endListChoice() {
+        mBindingChoice = false;
+    }
+
+    public boolean acceptListCheck(android.widget.CompoundButton view, boolean checked) {
+        if (mBindingChoice) return false;
+        if (view instanceof CheckBox && mChoiceListener != null && writableChoice(mChoiceItem)) {
+            mChoiceItem.put("checked", mChoiceItem, checked);
+            mChoiceListener.onChange((CheckBox) view, mChoiceItem, checked);
+        }
+        return true;
+    }
 
     public static ViewExtras get(View view) {
         ViewExtras extras;

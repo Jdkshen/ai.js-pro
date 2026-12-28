@@ -3,8 +3,8 @@ package com.jdkshen.aijspro.tool;
 import android.Manifest;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
+import com.jdkshen.aijspro.automation.AutomationConnectionState;
 import android.content.pm.PackageManager;
-import android.os.Build;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.TextUtils;
@@ -20,6 +20,7 @@ import com.stardust.autojs.core.accessibility.AccessibilityService;
 import com.google.android.accessibility.selecttospeak.SelectToSpeakService;
 import com.stardust.autojs.core.util.ProcessShell;
 import com.stardust.autojs.runtime.api.ShizukuShell;
+import com.stardust.autojs.runtime.api.shizuku.InternalAdbBroker;
 import com.stardust.view.accessibility.AccessibilityServiceUtils;
 
 import java.util.Locale;
@@ -73,7 +74,7 @@ public class AccessibilityServiceTool {
     }
 
     public static void enableAccessibilityService() {
-        if (hasSecureSettingsPermission() || ShizukuShell.isAvailable()) {
+        if (isFastEnableAvailable()) {
             enableAccessibilityServiceByShizukuInBackground();
             return;
         }
@@ -136,13 +137,8 @@ public class AccessibilityServiceTool {
         return String.format(Locale.US, ENABLE_COMMAND, serviceName);
     }
 
-    private static String grantAndEnableCommand(
-            Class<? extends android.accessibilityservice.AccessibilityService> accessibilityService) {
-        String packageName = GlobalAppContext.get().getPackageName();
-        return "pm grant '" + packageName + "' android.permission.WRITE_SECURE_SETTINGS " +
-                ">/dev/null 2>&1 || true; " + enableCommand(accessibilityService);
-    }
-
+    // Enabling accessibility is not consent to persist a secure-settings grant.
+    // Only use the permission if the user has already granted it separately.
     public static boolean hasSecureSettingsPermission() {
         return ContextCompat.checkSelfPermission(GlobalAppContext.get(),
                 Manifest.permission.WRITE_SECURE_SETTINGS)
@@ -150,7 +146,8 @@ public class AccessibilityServiceTool {
     }
 
     public static boolean isFastEnableAvailable() {
-        return hasSecureSettingsPermission() || ShizukuShell.isAvailable();
+        return hasSecureSettingsPermission() || ShizukuShell.isAvailable()
+                || InternalAdbBroker.status(GlobalAppContext.get()).optBoolean("backendOnDemand");
     }
 
     private static boolean enableAccessibilityServiceDirectly(
@@ -161,18 +158,8 @@ public class AccessibilityServiceTool {
         try {
             String enabled = Settings.Secure.getString(context.getContentResolver(),
                     Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-            boolean alreadyPresent = false;
-            if (!TextUtils.isEmpty(enabled) && !"null".equals(enabled)) {
-                for (String component : enabled.split(":")) {
-                    if (serviceName.equals(component)) {
-                        alreadyPresent = true;
-                        break;
-                    }
-                }
-            }
-            if (!alreadyPresent) {
-                enabled = TextUtils.isEmpty(enabled) || "null".equals(enabled)
-                        ? serviceName : serviceName + ":" + enabled;
+            if (!AccessibilityServiceUtils.INSTANCE.settingsContainsComponent(enabled, serviceName)) {
+                enabled = AccessibilityServiceComponents.enable(enabled, serviceName);
                 if (!Settings.Secure.putString(context.getContentResolver(),
                         Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, enabled)) return false;
             }
@@ -191,7 +178,7 @@ public class AccessibilityServiceTool {
     public static boolean enableAccessibilityServiceByRoot(Class<? extends android.accessibilityservice.AccessibilityService> accessibilityService) {
         try {
             return TextUtils.isEmpty(ProcessShell.execCommand(
-                    grantAndEnableCommand(accessibilityService), true).error);
+                    enableCommand(accessibilityService), true).error);
         } catch (Exception e) {
             return false;
         }
@@ -205,22 +192,68 @@ public class AccessibilityServiceTool {
         return ShizukuShell.hasPermission();
     }
 
-    /**
-     * Enables the service through Shizuku's shell identity. This avoids Xiaomi's
-     * accessibility confirmation countdown after Shizuku permission is granted.
-     * Must be called from a worker thread when requestPermission is true.
-     */
+    /** Read only. The selected backend has already been paired and opted in on this device. */
+    public static boolean accessibilityAdbOnDemand(Context context) {
+        return ShizukuShell.isInternalSelected()
+                && InternalAdbBroker.status(context).optBoolean("backendOnDemand");
+    }
+
+    /** Only an explicit user decision may reconnect an already paired backend. */
+    public static boolean enableAfterConfirmation(Context context, long timeout,
+            java.util.function.BooleanSupplier active) {
+        long end = SystemClock.uptimeMillis() + timeout;
+        if (!active.getAsBoolean()) return false;
+        if (!hasSecureSettingsPermission() && !ShizukuShell.isAvailable() && accessibilityAdbOnDemand(context)) {
+            try {
+                InternalAdbBroker.connect(context, Math.min(remaining(end), 30000L));
+            } catch (java.io.IOException | RuntimeException error) {
+                sFastEnableError = "无法连接已配对的内置 ADB，请检查无线调试";
+                return false;
+            }
+            if (!ShizukuShell.isInternalSelected()) {
+                sFastEnableError = "连接方式已切换，请重试";
+                return false;
+            }
+        }
+        if (!active.getAsBoolean() || remaining(end) <= 0) {
+            sFastEnableError = "本次申请已结束";
+            return false;
+        }
+        return enableAccessibilityServiceByShizukuAndWaitFor(Math.min(8000L, remaining(end)), false)
+                && isConnected(context);
+    }
+
+    /** Existing explicit settings action. Automatic status reads must never call this. */
     public static boolean enableAccessibilityServiceByShizukuAndWaitFor(
             long timeOut, boolean requestPermission) {
         sFastEnableError = "";
         Context context = GlobalAppContext.get();
-        if (com.jdkshen.aijspro.automation.AutomationConnectionState.isReady(context)) return true;
+        if (isConnected(context)) return true;
         if (hasSecureSettingsPermission()) {
             boolean enabled = enableAccessibilityServiceDirectlyAndWaitFor(timeOut);
             if (!enabled) sFastEnableError = "系统设置已请求启用，但无障碍服务尚未连接";
             return enabled;
         }
-        if (!ShizukuShell.isAvailable()) { sFastEnableError = "Shizuku 未运行或 Binder 未连接"; return false; }
+        final boolean internal = ShizukuShell.isInternalSelected();
+        // Only a user-initiated request may wake a paired backend. Polling and
+        // reading status must never create a shell process.
+        if (internal && requestPermission && !ShizukuShell.isAvailable()
+                && InternalAdbBroker.status(context).optBoolean("backendOnDemand")) {
+            try {
+                InternalAdbBroker.connect(context, 30_000L);
+            } catch (java.io.IOException | RuntimeException error) {
+                sFastEnableError = "内置 ADB 连接失败，请检查无线调试和配对状态";
+                return false;
+            }
+        }
+        if (internal != ShizukuShell.isInternalSelected()) {
+            sFastEnableError = "连接方式已切换，请重试";
+            return false;
+        }
+        if (!ShizukuShell.isAvailable()) {
+            sFastEnableError = internal ? "内置 ADB 未连接，请检查连接设置" : "Shizuku 未运行或 Binder 未连接";
+            return false;
+        }
         if (!ShizukuShell.hasPermission()) {
             if (!requestPermission || !ShizukuShell.requestPermission(60_000)) {
                 sFastEnableError = "尚未授予 AI.js Pro 的 Shizuku 权限";
@@ -228,29 +261,48 @@ public class AccessibilityServiceTool {
             }
         }
         long deadline = SystemClock.uptimeMillis() + Math.max(1L, timeOut);
+        if (internal != ShizukuShell.isInternalSelected()) {
+            sFastEnableError = "连接方式已切换，请重试";
+            return false;
+        }
+        if (internal) {
+            // ShizukuSettingsCommand is tied to the external Shizuku Binder.
+            // Keep this request on the user's selected route; don't grant additional permissions.
+            ShizukuShell.Result result = ShizukuShell.execute(
+                    enableCommand(sAccessibilityServiceClass), (int) Math.min(5000L, remaining(deadline)), 8192);
+            if (result.code != 0) {
+                sFastEnableError = "内置 ADB 启用无障碍失败，" + commandError(result);
+                return false;
+            }
+            if (com.jdkshen.aijspro.automation.AutomationConnectionState.awaitReady(context, remaining(deadline))) return true;
+            sFastEnableError = "系统已接受启用请求，但无障碍服务尚未连接";
+            return false;
+        }
         String component = componentNameFor(context, sAccessibilityServiceClass);
         String binderError = "";
         boolean written = false;
-        if (Build.VERSION.SDK_INT >= 24) {
-            try {
-                String before = Settings.Secure.getString(context.getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-                String enabled = AccessibilityServiceComponents.enable(before, component);
-                String user = Integer.toString(android.os.Process.myUid() / 100000);
-                ShizukuSettingsCommand.Result result = ShizukuSettingsCommand.execute(context, Math.min(2500L, remaining(deadline)),
-                        "--user", user, "put", "secure", "enabled_accessibility_services", enabled);
-                if (result.code == 0) result = ShizukuSettingsCommand.execute(context, Math.min(2500L, remaining(deadline)),
-                        "--user", user, "put", "secure", "accessibility_enabled", "1");
-                written = result.code == 0;
-                if (!written) binderError = "exit=" + result.code + " " + (result.error + " " + result.output).trim();
-            } catch (RuntimeException error) {
-                binderError = error.toString();
-            }
+        try {
+            String before = Settings.Secure.getString(context.getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            String enabled = AccessibilityServiceComponents.enable(before, component);
+            String user = Integer.toString(android.os.Process.myUid() / 100000);
+            ShizukuSettingsCommand.Result result = ShizukuSettingsCommand.execute(context, Math.min(2500L, remaining(deadline)),
+                    "--user", user, "put", "secure", "enabled_accessibility_services", enabled);
+            if (result.code == 0) result = ShizukuSettingsCommand.execute(context, Math.min(2500L, remaining(deadline)),
+                    "--user", user, "put", "secure", "accessibility_enabled", "1");
+            written = result.code == 0;
+            if (!written) binderError = "exit=" + result.code + " " + (result.error + " " + result.output).trim();
+        } catch (RuntimeException error) {
+            binderError = error.toString();
         }
         // Compatibility for systems without settings shellCommand. The primary
         // path above does not depend on Shizuku's app_process/UserService startup.
         if (!written && remaining(deadline) > 0) {
+            if (ShizukuShell.isInternalSelected()) {
+                sFastEnableError = "连接方式已切换，请重试";
+                return false;
+            }
             ShizukuShell.Result result = ShizukuShell.execute(
-                    grantAndEnableCommand(sAccessibilityServiceClass), (int)Math.min(5000L, remaining(deadline)), 8192);
+                    enableCommand(sAccessibilityServiceClass), (int)Math.min(5000L, remaining(deadline)), 8192);
             written = result.code == 0;
             if (!written) {
                 sFastEnableError = "写入无障碍系统设置失败: " + binderError + "; " + commandError(result);
@@ -278,11 +330,45 @@ public class AccessibilityServiceTool {
         return false;
     }
 
-    public static void enableAccessibilityServiceByRootIfNeeded() {
-        if (!com.jdkshen.aijspro.automation.AutomationConnectionState.isReady(GlobalAppContext.get()))
-            if (Pref.shouldEnableAccessibilityServiceByRoot()) {
-                AccessibilityServiceTool.enableAccessibilityServiceByRoot(sAccessibilityServiceClass);
+    /** 授权与服务绑定是两件事。已关闭的设置优先于进程间的短时连接缓存。 */
+    public static boolean isConnected(Context context) {
+        return isAccessibilityServiceEnabled(context)
+                && com.jdkshen.aijspro.automation.AutomationConnectionState.isReady(context);
+    }
+
+    /** Explicit OFF from the host. Never start ADB, open Settings, or write the global master flag. */
+    public static boolean disableAndConfirm(Context context) {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+            throw new IllegalStateException("Worker required");
+        String component = getAccessibilityServiceComponentName(context);
+        boolean requested = AutomationConnectionState.requestDisableSelf(context);
+        if (!requested && hasSecureSettingsPermission() && AutomationConnectionState.confirmedDisconnected(context)) {
+            String current = readEnabledAccessibilityServices(context);
+            String remaining = AccessibilityServiceComponents.disable(current, component);
+            if (!TextUtils.equals(remaining, current)) {
+                // A dangling setting can outlive its service. Only remove our exact component.
+                if (!TextUtils.equals(current, readEnabledAccessibilityServices(context))) return false;
+                if (!Settings.Secure.putString(context.getContentResolver(),
+                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, remaining)) return false;
             }
+        }
+        long deadline = SystemClock.elapsedRealtime() + 4000L;
+        do {
+            if (!AccessibilityServiceUtils.INSTANCE.settingsContainsComponent(
+                    readEnabledAccessibilityServices(context), component)
+                    && AutomationConnectionState.confirmedDisconnected(context)) {
+                Pref.setAccessibilityUserEnabled(false);
+                return true;
+            }
+            if (!requested) return false;
+            try {
+                Thread.sleep(80L);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        } while (SystemClock.elapsedRealtime() < deadline);
+        return false;
     }
 
     public static boolean isAccessibilityServiceEnabled(Context context) {
@@ -293,9 +379,6 @@ public class AccessibilityServiceTool {
     public static boolean canDrawOverlays(Context context) {
         if (context == null) {
             return false;
-        }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
-            return true;
         }
         try {
             return Settings.canDrawOverlays(context);
@@ -341,20 +424,5 @@ public class AccessibilityServiceTool {
             }
         }
         return false;
-    }
-
-    /**
-     * task-54：后台无提示地尝试用 Shizuku 恢复无障碍（不触发授权对话框；未授权直接返回 false）。
-     * 调用方负责放到工作线程。
-     */
-    public static boolean restoreAccessibilityByShizukuIfAuthorized(long waitTimeout) {
-        if (!ShizukuShell.isAvailable() || !ShizukuShell.hasPermission()) {
-            return false;
-        }
-        try {
-            return enableAccessibilityServiceByShizukuAndWaitFor(waitTimeout, false);
-        } catch (Throwable error) {
-            return false;
-        }
     }
 }

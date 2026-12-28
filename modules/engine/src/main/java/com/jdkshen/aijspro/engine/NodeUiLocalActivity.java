@@ -2,6 +2,7 @@ package com.jdkshen.aijspro.engine;
 
 import android.annotation.SuppressLint;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
@@ -19,7 +20,9 @@ import com.stardust.autojs.execution.HostedSpinnerDialog;
 import org.autojs.source.engine.android.Node24GeneratedClasses;
 
 /** Activity components reuse the three Node service processes, with no additional runtime. */
-public class NodeUiLocalActivity extends AppCompatActivity implements HostedSpinnerDialog.Host {
+public class NodeUiLocalActivity extends AppCompatActivity implements HostedSpinnerDialog.Host, com.stardust.autojs.runtime.api.HostedAlertDialog.Owner {
+    @Override public android.widget.FrameLayout alertPlane() { return NodeHostedWindow.alertPlane(this); }
+    @Override public void alertChanged() { NodeHostedWindow.alertChanged(this); }
     @Override public boolean showHostedSpinner(android.widget.Spinner spinner) {
         return NodeHostedWindow.showSpinner(this, spinner);
     }
@@ -35,6 +38,10 @@ public class NodeUiLocalActivity extends AppCompatActivity implements HostedSpin
     public static final class Slot1 extends NodeUiLocalActivity {}
     public static final class Slot2 extends NodeUiLocalActivity {}
     public static final class Slot3 extends NodeUiLocalActivity {}
+    @Override public Object getSystemService(String name) {
+        Context isolated = ViewHostActivityOwner.autofillContextFor(this, name);
+        return isolated == null ? super.getSystemService(name) : isolated.getSystemService(name);
+    }
     @Override public Resources getResources() {
         return projectResources != null ? projectResources : super.getResources();
     }
@@ -74,6 +81,12 @@ public class NodeUiLocalActivity extends AppCompatActivity implements HostedSpin
             if (projectTheme != 0) projectThemeValues.applyStyle(projectTheme, true);
         }
         if (projectTheme != 0) setTheme(projectTheme);
+        else if (projectResources == null && getParent() instanceof ViewHostActivityOwner) {
+            // LocalActivityManager can leave the application theme on the child.
+            // Match the slot's manifest so Material dialogs inherit a real
+            // AppCompat dialog theme, even with no project resource table.
+            setTheme(com.stardust.autojs.R.style.ScriptTheme_Translucent);
+        }
         super.onCreate(state);
         try {
             // 必须在任何 WebView 创建前设置本进程独立的数据目录后缀。

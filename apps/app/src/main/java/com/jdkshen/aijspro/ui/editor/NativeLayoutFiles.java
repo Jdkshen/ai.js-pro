@@ -135,7 +135,6 @@ public final class NativeLayoutFiles {
             }
         } catch(IOException e) { throw new IllegalArgumentException("写入布局失败，"+e.getMessage(),e); }
     }
-    @android.annotation.SuppressLint("NewApi") // java.nio.file also exists on the Windows JVM used for local tests.
     private static void atomic(File dest,String source,String expected) throws IOException {
         File tmp=File.createTempFile(".studio-",".tmp",dest.getParentFile());
         try {
@@ -146,10 +145,8 @@ public final class NativeLayoutFiles {
             if (expected!=null) requireVersion(text(dest),expected);
             // renameTo replaces on Android, but refuses an existing destination on Windows.
             if(!tmp.renameTo(dest)) {
-                if (android.os.Build.VERSION.SDK_INT>=26 || File.separatorChar=='\\') {
-                    java.nio.file.Files.move(tmp.toPath(),dest.toPath(),
-                            java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                } else throw new IOException("无法原子替换文件");
+                java.nio.file.Files.move(tmp.toPath(),dest.toPath(),
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             }
         } finally { if (tmp.exists()) tmp.delete(); }
     }

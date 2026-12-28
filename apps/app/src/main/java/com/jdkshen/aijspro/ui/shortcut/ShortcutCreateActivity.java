@@ -7,11 +7,8 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.drawable.Icon;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Bundle;
-import android.os.PersistableBundle;
 import androidx.annotation.Nullable;
-import androidx.annotation.RequiresApi;
 import androidx.appcompat.app.AppCompatActivity;
 import android.util.Log;
 import android.view.View;
@@ -21,7 +18,6 @@ import android.widget.TextView;
 
 import com.jdkshen.aijspro.R;
 import com.jdkshen.aijspro.external.ScriptIntents;
-import com.jdkshen.aijspro.external.shortcut.Shortcut;
 import com.jdkshen.aijspro.external.shortcut.ShortcutActivity;
 import com.jdkshen.aijspro.external.shortcut.ShortcutManager;
 import com.jdkshen.aijspro.model.script.ScriptFile;
@@ -62,8 +58,7 @@ public class ShortcutCreateActivity extends AppCompatActivity {
         mIcon = view.findViewById(R.id.icon);
         mUseAndroidNShortcut = view.findViewById(R.id.use_android_n_shortcut);
         view.findViewById(R.id.icon).setOnClickListener(v -> selectIcon());
-        mUseAndroidNShortcut.setVisibility(Build.VERSION.SDK_INT >= Build.VERSION_CODES.N ?
-                View.VISIBLE : View.GONE);
+        mUseAndroidNShortcut.setVisibility(View.VISIBLE);
         mName.setText(mScriptFile.getSimplifiedName());
         new ThemeColorMaterialDialogBuilder(this)
                 .customView(view, false)
@@ -83,28 +78,7 @@ public class ShortcutCreateActivity extends AppCompatActivity {
     }
 
 
-    @SuppressLint("NewApi") //for fool android studio
     private void createShortcut() {
-        if ((Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1 && mUseAndroidNShortcut.isChecked())
-                || Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            createShortcutByShortcutManager();
-            return;
-        }
-        Shortcut shortcut = new Shortcut(this);
-        if (mIsDefaultIcon) {
-            shortcut.iconRes(R.drawable.ic_node_js_black);
-        } else {
-            Bitmap bitmap = BitmapTool.drawableToBitmap(mIcon.getDrawable());
-            shortcut.icon(bitmap);
-        }
-        shortcut.name(mName.getText().toString())
-                .targetClass(ShortcutActivity.class)
-                .extras(new Intent().putExtra(ScriptIntents.EXTRA_KEY_PATH, mScriptFile.getPath()))
-                .send();
-    }
-
-    @RequiresApi(api = Build.VERSION_CODES.N_MR1)
-    private void createShortcutByShortcutManager() {
         Icon icon;
         if (mIsDefaultIcon) {
             icon = Icon.createWithResource(this, R.drawable.ic_file_type_js);
@@ -112,18 +86,11 @@ public class ShortcutCreateActivity extends AppCompatActivity {
             Bitmap bitmap = BitmapTool.drawableToBitmap(mIcon.getDrawable());
             icon = Icon.createWithBitmap(bitmap);
         }
-        PersistableBundle extras = new PersistableBundle(1);
-        extras.putString(ScriptIntents.EXTRA_KEY_PATH, mScriptFile.getPath());
         Intent intent = new Intent(this, ShortcutActivity.class)
                 .putExtra(ScriptIntents.EXTRA_KEY_PATH, mScriptFile.getPath())
                 .setAction(Intent.ACTION_MAIN);
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            ShortcutManager.getInstance(this).addPinnedShortcut(mName.getText(), mScriptFile.getPath(), icon, intent);
-        } else {
-            ShortcutManager.getInstance(this).addDynamicShortcut(mName.getText(), mScriptFile.getPath(), icon, intent);
-        }
-
+        ShortcutManager.getInstance(this).addPinnedShortcut(mName.getText(), mScriptFile.getPath(), icon, intent);
     }
 
 

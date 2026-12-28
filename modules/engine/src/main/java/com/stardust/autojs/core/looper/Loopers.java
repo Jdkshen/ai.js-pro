@@ -62,6 +62,7 @@ public class Loopers implements MessageQueue.IdleHandler {
     private ScriptRuntime mScriptRuntime;
     private LooperQuitHandler mMainLooperQuitHandler;
     private Handler mMainHandler;
+    private volatile boolean mKeepAliveForWindows;
     private Looper mMainLooper;
     private Threads mThreads;
     private MessageQueue mMainMessageQueue;
@@ -187,6 +188,7 @@ public class Loopers implements MessageQueue.IdleHandler {
         if (l == mMainLooper) {
             Log.d(LOG_TAG, "main looper queueIdle");
             if (shouldQuitLooper() && !mThreads.hasRunningThreads() &&
+                    !waitingForWindowClose() &&
                     mMainLooperQuitHandler != null && mMainLooperQuitHandler.shouldQuit()) {
                 Log.d(LOG_TAG, "main looper quit");
                 l.quit();
@@ -204,6 +206,22 @@ public class Loopers implements MessageQueue.IdleHandler {
         if (Looper.myLooper() == null)
             LooperHelper.prepare();
         Looper.myQueue().addIdleHandler(this);
+    }
+
+    // 独立 APK 的普通 Rhino 没有 Activity 宿主，最后一个浮窗关闭时再检查脚本能否退出。
+    public void keepAliveForWindows() {
+        mKeepAliveForWindows = true;
+    }
+
+    private boolean waitingForWindowClose() {
+        return mKeepAliveForWindows && !Thread.currentThread().isInterrupted()
+                && mScriptRuntime.floaty != null && mScriptRuntime.floaty.hasOpenWindows();
+    }
+
+    public void onLastWindowClosed() {
+        if (mKeepAliveForWindows && mMainLooper.getThread().isAlive()) {
+            mMainHandler.post(EMPTY_RUNNABLE);
+        }
     }
 
     public void notifyThreadExit(TimerThread thread) {

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Exact host resources outside the sample icon browser:
+     * buildHostUiR in modules/__ui__.js resolves the extra drawable names at runtime.
+     * The custom splash sample resolves @mipmap/ic_launcher.
+     * Node UI bundles expect the flutter_main_entry ID to remain stable.
+     * ConsoleFloaty, ScriptEngineService and accessibility_service_config in
+       modules/engine use app overlays after Android resource merging. -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@bool/flutter_main_entry,
+        @layout/floating_console_expand,
+        @mipmap/ic_launcher,
+        @string/text_accessibility_service_description,
+        @string/text_already_stop_n_scripts,
+        @drawable/ic_add_white_48dp,
+        @drawable/ic_clear_white_48dp,
+        @drawable/ic_close_white_48dp,
+        @drawable/ic_date_range_white_48dp,
+        @drawable/ic_done_white_48dp,
+        @drawable/ic_insert_photo_white_48dp,
+        @drawable/ic_remove_circle_outline_white_48dp,
+        @drawable/ic_remove_shopping_cart_white_48dp,
+        @drawable/ic_remove_white_48dp,
+        @drawable/ic_settings_ethernet_white_48dp"/>

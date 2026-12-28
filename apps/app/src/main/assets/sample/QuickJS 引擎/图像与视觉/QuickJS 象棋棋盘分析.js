@@ -53,57 +53,60 @@ if (!requestScreenCapture('portrait')) {
     throw new Error('截图授权被拒绝');
 }
 
-// 全分辨率 + 等新帧：棋盘定位对整幅画面敏感，不拿半更新的缓存帧
-var frame = captureScreen({ mode: 'full', fresh: true, timeout: 200 });
-console.log('帧 ' + frame.width + 'x' + frame.height);
+var frame = null;
+try {
+    // 全分辨率 + 等新帧：棋盘定位对整幅画面敏感，不拿半更新的缓存帧
+    frame = captureScreen({ mode: 'full', fresh: true, timeout: 200 });
+    console.log('帧 ' + frame.width + 'x' + frame.height);
 
-var analysis = images.analyzeXiangqiBoard(frame);
-if (!analysis.ok) {
-    console.log('⚠ 没找到棋盘：' + (analysis.reason || '未知原因'));
-    console.log('   检查：① 棋局页在前台且棋盘完整可见 ② 棋盘是木色皮肤 ③ 屏幕没被悬浮窗大面积遮挡');
-    frame.recycle();
-    console.log('=== XIANGQI_BOARD_ANALYZE_DONE ===');
-} else {
-    var grid = analysis.grid;
-    console.log('定位成功：外框 ' + JSON.stringify(analysis.outer));
-    console.log('  原点 (' + grid.originX.toFixed(1) + ', ' + grid.originY.toFixed(1) + ')' +
-        '，格距 (' + grid.stepX.toFixed(1) + ', ' + grid.stepY.toFixed(1) + ')' +
-        '，线分 横 ' + fixedOrDash(analysis.lineScoreX) + ' / 竖 ' + fixedOrDash(analysis.lineScoreY));
-    console.log('  交点圆 ' + analysis.circles.length + ' 枚（analyzeXiangqiBoard 顺带给出）');
-    // 每格中心 = (originX + col*stepX, originY + row*stepY)；col 0..8 从左到右，row 0..9 从上到下
+    var analysis = images.analyzeXiangqiBoard(frame);
+    if (!analysis.ok) {
+        console.log('⚠ 没找到棋盘：' + (analysis.reason || '未知原因'));
+        console.log('   检查：① 棋局页在前台且棋盘完整可见 ② 棋盘是木色皮肤 ③ 屏幕没被悬浮窗大面积遮挡');
+    } else {
+        var grid = analysis.grid;
+        console.log('定位成功：外框 ' + JSON.stringify(analysis.outer));
+        console.log('  原点 (' + grid.originX.toFixed(1) + ', ' + grid.originY.toFixed(1) + ')' +
+            '，格距 (' + grid.stepX.toFixed(1) + ', ' + grid.stepY.toFixed(1) + ')' +
+            '，线分 横 ' + fixedOrDash(analysis.lineScoreX) + ' / 竖 ' + fixedOrDash(analysis.lineScoreY));
+        console.log('  交点圆 ' + analysis.circles.length + ' 枚（analyzeXiangqiBoard 顺带给出）');
+        // 每格中心 = (originX + col*stepX, originY + row*stepY)；col 0..8 从左到右，row 0..9 从上到下
 
-    // 用已定位的几何再检测一遍「交点上的棋子圆」
-    var circles = images.detectXiangqiCircles(frame, grid);
-    var box = {};                      // 圆心就近归到交点（容忍 0.3 格）
-    var radii = [];
-    for (var i = 0; i < circles.length; i++) {
-        var c = circles[i];
-        radii.push(c.radius);
-        var col = Math.round((c.x - grid.originX) / grid.stepX);
-        var row = Math.round((c.y - grid.originY) / grid.stepY);
-        if (col < 0 || col > 8 || row < 0 || row > 9) continue;
-        if (Math.abs(c.x - (grid.originX + col * grid.stepX)) > grid.stepX * 0.3) continue;
-        if (Math.abs(c.y - (grid.originY + row * grid.stepY)) > grid.stepY * 0.3) continue;
-        box[row * 9 + col] = c;
-    }
-    var onCrossing = 0;
-    for (var key in box) {
-        if (Object.prototype.hasOwnProperty.call(box, key)) onCrossing++;
-    }
-    console.log('detectXiangqiCircles：找到 ' + circles.length + ' 个圆；落在交点上的 ' + onCrossing + ' 个');
-    if (radii.length > 0) {
-        console.log('  半径 ' + Math.min.apply(null, radii).toFixed(1) + ' ~ ' +
-            Math.max.apply(null, radii).toFixed(1) + ' 逻辑像素');
-    }
+        // 用已定位的几何再检测一遍「交点上的棋子圆」
+        var circles = images.detectXiangqiCircles(frame, grid);
+        var box = {};                      // 圆心就近归到交点（容忍 0.3 格）
+        var radii = [];
+        for (var i = 0; i < circles.length; i++) {
+            var c = circles[i];
+            radii.push(c.radius);
+            var col = Math.round((c.x - grid.originX) / grid.stepX);
+            var row = Math.round((c.y - grid.originY) / grid.stepY);
+            if (col < 0 || col > 8 || row < 0 || row > 9) continue;
+            if (Math.abs(c.x - (grid.originX + col * grid.stepX)) > grid.stepX * 0.3) continue;
+            if (Math.abs(c.y - (grid.originY + row * grid.stepY)) > grid.stepY * 0.3) continue;
+            box[row * 9 + col] = c;
+        }
+        var onCrossing = 0;
+        for (var key in box) {
+            if (Object.prototype.hasOwnProperty.call(box, key)) onCrossing++;
+        }
+        console.log('detectXiangqiCircles：找到 ' + circles.length + ' 个圆；落在交点上的 ' + onCrossing + ' 个');
+        if (radii.length > 0) {
+            console.log('  半径 ' + Math.min.apply(null, radii).toFixed(1) + ' ~ ' +
+                Math.max.apply(null, radii).toFixed(1) + ' 逻辑像素');
+        }
 
-    if (SHOW_OVERLAY) {
-        drawPreview(grid, circles);
-        if (KEEP_MS > 0) {
-            sleep(KEEP_MS);
-            try { drawing.hide(); } catch (error) { /* 没画过 */ }
-            console.log('画板已收起（KEEP_MS=' + KEEP_MS + '）');
+        if (SHOW_OVERLAY) {
+            drawPreview(grid, circles);
+            if (KEEP_MS > 0) {
+                sleep(KEEP_MS);
+                try { drawing.hide(); } catch (error) { /* 没画过 */ }
+                console.log('画板已收起（KEEP_MS=' + KEEP_MS + '）');
+            }
         }
     }
-    frame.recycle();
-    console.log('=== XIANGQI_BOARD_ANALYZE_DONE ===');
+} finally {
+    if (frame) frame.recycle();
+    images.stopScreenCapture();
 }
+console.log('=== XIANGQI_BOARD_ANALYZE_DONE ===');

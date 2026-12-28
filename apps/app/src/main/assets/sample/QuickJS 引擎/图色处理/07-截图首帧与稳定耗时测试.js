@@ -2,7 +2,7 @@
 // 截图首帧与稳定耗时测试
 // 用途：测量首帧、稳定帧与 fresh 模式的耗时分布
 // 前置：截图授权
-// 覆盖：—
+// 覆盖：requestScreenCapture / captureScreen / images
 
 if (!requestScreenCapture('portrait')) {
     throw new Error('需要先授权屏幕捕获');
@@ -14,10 +14,13 @@ function captureOnce(options) {
     const startedAt = performance.now();
     const frame = captureScreen(options);
     const elapsedMs = performance.now() - startedAt;
-    const dimensions = frame.width + 'x' + frame.height +
-        '（Native ' + frame.pixelWidth + 'x' + frame.pixelHeight + '）';
-    frame.recycle();
-    return { elapsedMs: elapsedMs, dimensions: dimensions };
+    try {
+        const dimensions = frame.width + 'x' + frame.height +
+            '（Native ' + frame.pixelWidth + 'x' + frame.pixelHeight + '）';
+        return { elapsedMs: elapsedMs, dimensions: dimensions };
+    } finally {
+        frame.recycle();
+    }
 }
 
 function percentile(sorted, ratio) {
@@ -55,22 +58,26 @@ function benchmark(name, options, paced) {
     summarize(name, values, dimensions);
 }
 
-console.log('========== 截图首帧测试 ==========');
-const cold = captureOnce({ mode: 'full', fresh: false });
-console.log('[首次截图] ' + cold.dimensions + '，耗时: ' + cold.elapsedMs.toFixed(3) + ' ms');
+try {
+    console.log('========== 截图首帧测试 ==========');
+    const cold = captureOnce({ mode: 'full', fresh: false });
+    console.log('[首次截图] ' + cold.dimensions + '，耗时: ' + cold.elapsedMs.toFixed(3) + ' ms');
 
-console.log('========== 缓存帧/业务调用测试 ==========');
-benchmark('全分辨率-缓存帧', { mode: 'full', fresh: false }, true);
-benchmark('720p-缓存帧', { mode: 'fast', size: 720, fresh: false }, true);
-benchmark('640p-缓存帧', { mode: 'fast', size: 640, fresh: false }, true);
+    console.log('========== 缓存帧/业务调用测试 ==========');
+    benchmark('全分辨率-缓存帧', { mode: 'full', fresh: false }, true);
+    benchmark('720p-缓存帧', { mode: 'fast', size: 720, fresh: false }, true);
+    benchmark('640p-缓存帧', { mode: 'fast', size: 640, fresh: false }, true);
 
-console.log('========== 连续截图吞吐测试 ==========');
-benchmark('全分辨率-连续', { mode: 'full', fresh: false }, false);
-benchmark('720p-连续', { mode: 'fast', size: 720, fresh: false }, false);
-benchmark('640p-连续', { mode: 'fast', size: 640, fresh: false }, false);
+    console.log('========== 连续截图吞吐测试 ==========');
+    benchmark('全分辨率-连续', { mode: 'full', fresh: false }, false);
+    benchmark('720p-连续', { mode: 'fast', size: 720, fresh: false }, false);
+    benchmark('640p-连续', { mode: 'fast', size: 640, fresh: false }, false);
 
-console.log('========== 等待新帧测试（最多 100ms） ==========');
-benchmark('全分辨率-新帧', { mode: 'full', fresh: true, timeout: 100 }, false);
-benchmark('720p-新帧', { mode: 'fast', size: 720, fresh: true, timeout: 100 }, false);
+    console.log('========== 等待新帧测试（最多 100ms） ==========');
+    benchmark('全分辨率-新帧', { mode: 'full', fresh: true, timeout: 100 }, false);
+    benchmark('720p-新帧', { mode: 'fast', size: 720, fresh: true, timeout: 100 }, false);
 
-console.log('测试完成：默认模式立即复用最新缓存；fresh 模式最多等待 timeout 毫秒，超时自动回退最近有效帧。');
+    console.log('测试完成：默认模式立即复用最新缓存；fresh 模式最多等待 timeout 毫秒，超时自动回退最近有效帧。');
+} finally {
+    images.stopScreenCapture();
+}

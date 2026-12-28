@@ -51,9 +51,14 @@ public class GlassFlutterActivity extends FlutterActivity {
     private Handler mBackHandler;
     private MethodChannel mBackChannel;
     private BasicMessageChannel<String> mLocalChannel;
+    private FlutterBridgeProtocol mBridgeProtocol;
     private ConsoleLogEvents mLogEvents;
     /** F2（task-48）：原生→Dart 的状态推送（5 个事件，150ms 合并，只在 Flutter 存活时发）。 */
     private FlutterBridgeEvents mBridgeEvents;
+    private final McpTaskEventSink.Listener taskListener = (reason, path, state) -> {
+        FlutterBridgeEvents events = mBridgeEvents;
+        if (events != null) events.taskChanged(reason, path, state);
+    };
     private SharedPreferences mPrefs;
     private SharedPreferences.OnSharedPreferenceChangeListener mPrefsListener;
     private ScriptExecutionListener mScriptListener;
@@ -90,10 +95,80 @@ public class GlassFlutterActivity extends FlutterActivity {
         themes.addListener(mWindowThemeListener);
         updateWindowBackground(themes.isDark());
         sVisible = new java.lang.ref.WeakReference<>(this);
+        if (!(this instanceof UnifiedLogFlutterActivity)) {
+            com.jdkshen.aijspro.vd.VdFloatingPreview.hostVisible(this);
+            com.jdkshen.aijspro.privilege.InternalAdbController.onHostVisible(this);
+        }
+        com.jdkshen.aijspro.vd.VdFloatingPreview.INSTANCE.setOnCollapsedChanged((displayId, collapsed) -> {
+            GlassFlutterActivity current = sVisible.get();
+            if (current != null && !current.isFinishing() && current.mLocalChannel != null) {
+                current.mLocalChannel.send("{\"event\":\"vdPreviewHidden\",\"displayId\":" + displayId
+                        + ",\"collapsed\":" + collapsed + "}");
+            }
+            return kotlin.Unit.INSTANCE;
+        });
+        com.jdkshen.aijspro.vd.VdFloatingPreview.INSTANCE.setOnShown(displayId -> {
+            GlassFlutterActivity current = sVisible.get();
+            if (current != null && !current.isFinishing() && current.mLocalChannel != null) {
+                current.mLocalChannel.send("{\"event\":\"vdPreviewHidden\",\"shown\":true,\"displayId\":" + displayId + "}");
+            }
+            return kotlin.Unit.INSTANCE;
+        });
+        com.jdkshen.aijspro.vd.VdFloatingPreview.INSTANCE.setOnHidden(displayId -> {
+            GlassFlutterActivity current = sVisible.get();
+            if (current != null && !current.isFinishing() && current.mLocalChannel != null) {
+                current.mLocalChannel.send("{\"event\":\"vdPreviewHidden\",\"displayId\":" + displayId + "}");
+            }
+            return kotlin.Unit.INSTANCE;
+        });
+        if (!(this instanceof UnifiedLogFlutterActivity)) McpTaskEventSink.setListener(taskListener);
         if (!isFinishing()) PocFloatingBar.resumePermission(this);
         // F2：进程回到前台 + 无障碍状态（用户可能刚从系统设置回来）——都只在变化时发。
         if (mBridgeEvents != null) mBridgeEvents.processResumed();
+        if (!(this instanceof UnifiedLogFlutterActivity)) observeAccessibility();
+        scheduleAccessibilityRefresh();
+    }
+
+    private android.database.ContentObserver accessibilityObserver;
+    private final Runnable accessibilityRecheck = this::emitAccessibilityIfChanged;
+
+    private void scheduleAccessibilityRefresh() {
+        mMain.removeCallbacks(accessibilityRecheck);
         emitAccessibilityIfChanged();
+        // Secure settings can change before :script binds or the cross-process cache expires.
+        mMain.postDelayed(accessibilityRecheck, 350L);
+        mMain.postDelayed(accessibilityRecheck, 1200L);
+    }
+
+    private void observeAccessibility() {
+        if (accessibilityObserver != null) return;
+        accessibilityObserver = new android.database.ContentObserver(mMain) {
+            @Override public void onChange(boolean selfChange) {
+                if (this == accessibilityObserver) scheduleAccessibilityRefresh();
+            }
+        };
+        try {
+            getContentResolver().registerContentObserver(android.net.Uri.parse(
+                    "content://" + getPackageName() + ".automation.state/connection"), false, accessibilityObserver);
+            for (String name : new String[] { android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                    android.provider.Settings.Secure.ACCESSIBILITY_ENABLED }) {
+                getContentResolver().registerContentObserver(android.provider.Settings.Secure.getUriFor(name),
+                        false, accessibilityObserver);
+            }
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Accessibility settings observer unavailable", error);
+        }
+    }
+
+    private void stopObservingAccessibility() {
+        mMain.removeCallbacks(accessibilityRecheck);
+        if (accessibilityObserver == null) return;
+        try {
+            getContentResolver().unregisterContentObserver(accessibilityObserver);
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Accessibility observer cleanup failed", error);
+        }
+        accessibilityObserver = null;
     }
 
     /** F2：无障碍状态变化（判据**复用** AccessibilityCheck，不另写一套）。 */
@@ -116,7 +191,14 @@ public class GlassFlutterActivity extends FlutterActivity {
                 settingsContains = failure.getSettingsContainsComponent();
                 elapsedMs = failure.getElapsedMs();
             }
-            String key = connected + "|" + reason;
+            boolean listed = com.jdkshen.aijspro.tool.AccessibilityServiceTool.isAccessibilityServiceEnabled(this);
+            if (!listed && connected) {
+                connected = false;
+                reason = AccessibilityCheck.REASON_NOT_ENABLED;
+            }
+            settingsContains = listed;
+            String key = connected + "|" + reason + "|" + listed + "|"
+                    + com.jdkshen.aijspro.automation.AutomationConnectionState.isReady(this);
             if (key.equals(mLastAccessibilityKey)) return;
             mLastAccessibilityKey = key;
             mBridgeEvents.accessibilityState(connected, reason, connected ? "enabled" : "disabled",
@@ -126,9 +208,18 @@ public class GlassFlutterActivity extends FlutterActivity {
         }
     }
 
+    @Override protected void onStop() {
+        com.jdkshen.aijspro.vd.VdFloatingPreview.hostStopped(this);
+        super.onStop();
+    }
+
     @Override protected void onPause() {
+        stopObservingAccessibility();
         AppThemeRepository.get(this).removeListener(mWindowThemeListener);
-        if (sVisible.get() == this) sVisible.clear();
+        if (sVisible.get() == this) {
+            sVisible.clear();
+            com.jdkshen.aijspro.privilege.InternalAdbController.onHostHidden();
+        }
         super.onPause();
     }
     private final Handler mMain = new Handler(Looper.getMainLooper());
@@ -215,7 +306,10 @@ public class GlassFlutterActivity extends FlutterActivity {
         BasicMessageChannel<String> channel = new BasicMessageChannel<>(
                 flutterEngine.getDartExecutor().getBinaryMessenger(),
                 PocBridge.CHANNEL, StringCodec.INSTANCE);
+        detachLocalChannel();
         mLocalChannel = channel;
+        FlutterBridgeProtocol protocol = new FlutterBridgeProtocol();
+        mBridgeProtocol = protocol;
         mLogEvents = new ConsoleLogEvents(flutterEngine.getDartExecutor().getBinaryMessenger());
         // F2（task-48）：状态推送分发器。存活守卫 = 通道存在 + 未 finishing/destroyed（没有 Flutter 界面就零开销）。
         mBridgeEvents = new FlutterBridgeEvents(new FlutterBridgeEvents.Sender() {
@@ -236,14 +330,20 @@ public class GlassFlutterActivity extends FlutterActivity {
         });
         registerPrefsEvents();
         registerScriptEvents();
-        registerMcpTaskEvents();
         registerTimedTaskEvents();
-        channel.setMessageHandler((message, reply) ->
-                PocBridge.handle(this, message, json -> {
-                    if (reply != null) {
-                        reply.reply(json);
+        channel.setMessageHandler((message, reply) -> {
+            FlutterBridgeReply guard = new FlutterBridgeReply();
+            protocol.handle(message, json -> {
+                Runnable deliver = () -> {
+                    if (!guard.deliver(() -> mLocalChannel == channel && !isFinishing() && !isDestroyed(),
+                            reply::reply, json)) {
+                        Log.d(TAG, "Dropped late or duplicate bridge reply");
                     }
-                }));
+                };
+                if (Looper.myLooper() == Looper.getMainLooper()) deliver.run();
+                else mMain.post(deliver);
+            }, (request, response) -> PocBridge.handle(this, request, response));
+        });
         Log.i(TAG, "glass bridge registered on " + PocBridge.CHANNEL);
         mBackHandler = new Handler(Looper.getMainLooper());
         mBackChannel = new MethodChannel(flutterEngine.getDartExecutor().getBinaryMessenger(), BACK_CHANNEL);
@@ -297,16 +397,6 @@ public class GlassFlutterActivity extends FlutterActivity {
     }
 
     /**
-     * task-50（①）：MCP 的脚本执行走自己的 runner（不经过引擎全局监听）——它在开始/结束/异常时
-     * 通过 {@link McpTaskEventSink} 报出来，这里转成同一条 taskChanged（同一 codec/分发器）。
-     */
-    private void registerMcpTaskEvents() {
-        McpTaskEventSink.setListener((reason, path, state) -> {
-            if (mBridgeEvents != null) mBridgeEvents.taskChanged(reason, path, state);
-        });
-    }
-
-    /**
      * task-50（②）：TimedTask 增删改 → task_added/task_updated/task_removed。
      * 复用既有的 ModelChange 流（TimedTaskManager.getTimeTaskChanges），不改 TimedTaskManager；
      * 拿不到 path 就传 null（codec 会**省略字段**）。
@@ -348,7 +438,23 @@ public class GlassFlutterActivity extends FlutterActivity {
     }
 
     @Override
+    public void cleanUpFlutterEngine(FlutterEngine flutterEngine) {
+        detachLocalChannel();
+        super.cleanUpFlutterEngine(flutterEngine);
+    }
+
+    private void detachLocalChannel() {
+        if (mBridgeProtocol != null) mBridgeProtocol.close();
+        mBridgeProtocol = null;
+        BasicMessageChannel<String> channel = mLocalChannel;
+        mLocalChannel = null;
+        if (channel != null) channel.setMessageHandler(null);
+    }
+
+    @Override
     protected void onDestroy() {
+        com.jdkshen.aijspro.vd.own.OwnDisplayControl.detach(this);
+        detachLocalChannel();
         PocFloatingBar.forgetPermission(this);
         if (mLogEvents != null) mLogEvents.dispose();
         if (mBridgeEvents != null) mBridgeEvents.dispose();
@@ -367,7 +473,7 @@ public class GlassFlutterActivity extends FlutterActivity {
         }
         // task-50：撤掉 MCP/TimedTask 两条来源，避免界面销毁后还往旧引用发事件。
         try {
-            McpTaskEventSink.clearListener();
+            McpTaskEventSink.clearListener(taskListener);
         } catch (Throwable ignored) {
         }
         if (mTimedTaskSubscription != null) {
@@ -378,12 +484,21 @@ public class GlassFlutterActivity extends FlutterActivity {
             mTimedTaskSubscription = null;
         }
         mBridgeEvents = null;
-        mLocalChannel = null;
         if (guestTexture != null) {
             guestTexture.close();
             guestTexture = null;
         }
         super.onDestroy();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == PocDrawerPermissions.REQUEST_CODE) {
+            PocDrawerPermissions.rememberResult(this, permissions, grantResults);
+            // Some vendor dialogs do not pause the Activity. Refresh from the system either way.
+            if (mBridgeEvents != null) mBridgeEvents.processResumed();
+        }
     }
 
     @Override

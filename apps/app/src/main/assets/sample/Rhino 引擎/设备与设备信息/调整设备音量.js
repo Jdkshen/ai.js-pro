@@ -2,6 +2,7 @@
 "rhino";
 ui.layout(
     <vertical padding="16">
+        <text text="虚拟屏只读 · 音量由手机共享" id="displayTip" visibility="gone"/>
         <text textColor="black" textSize="16sp">媒体音量</text>
         <seekbar id="music"/>
 
@@ -42,3 +43,11 @@ ui.alarm.setOnSeekBarChangeListener({
         }
     }
 });
+
+// 虚拟屏与手机共享设备设置，展示实测值但不修改全局设置。
+if ($plugins.getDisplayInfo()) {
+    ui.displayTip.setVisibility(0);
+    ui.music.setEnabled(false);
+    ui.notification.setEnabled(false);
+    ui.alarm.setEnabled(false);
+}

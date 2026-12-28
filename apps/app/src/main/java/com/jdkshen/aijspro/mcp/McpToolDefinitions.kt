@@ -16,6 +16,10 @@ internal object McpToolDefinitions {
         "continue_result", "list_executions", "get_execution", "wait_execution",
         "list_engines", "search_api_docs", "read_api_doc", "get_ui_layout", "app_freeform", "ui_find",
         "terminal_stop", "terminal_list", "toolkit_status", "apk_continue", "apk_read_text",
+        "skills_list", "skill_read", "privilege_control",
+        "file_search_text", "file_append_text",
+        "workspace_open", "workspace_read", "workspace_edit_file", "workspace_write", "workspace_write_files",
+        "workspace_diff", "workspace_request_apply", "workspace_cancel", "workspace_list", "workspace_mkdir",
     )
 
     /** Counts describe advertised definitions; dispatch-only spellings have their own counter. */
@@ -47,6 +51,9 @@ internal object McpToolDefinitions {
 
     /** Only reliable introduction evidence is recorded; no synthetic history for the old catalog. */
     private fun sinceBuild(name: String): Int? = when (name) {
+        "run_test" -> 1871
+        "file_transfer_guide" -> 1824
+        "file_upload", "file_download", "file_resume" -> 1823
         "execution_archive", "execution_artifacts", "execution_artifact_read",
         "workspace_edit_file", "workspace_write_files", "skills_list", "skill_read",
         "apk_install_status", "apk_install_list", "apk_install_cancel", "apk_install_clear",

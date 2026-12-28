@@ -54,6 +54,7 @@ class _GuestParametersState extends State<_GuestParametersPage> {
   late String resolution = widget.options.resolution;
   late String graphics = widget.options.graphics;
   late Map<String, dynamic> guest = widget.state;
+  late final Object? _connectionId;
   Map<String, dynamic>? service, diagnostic;
   String? problem, serviceError;
   bool busy = false;
@@ -66,12 +67,10 @@ class _GuestParametersState extends State<_GuestParametersPage> {
       !paused &&
       guest['active'] != true &&
       guest['state'] != 'IMPORTING';
-  Future<dynamic> _vmosControl(String action) =>
-      LocalBridge.call('androidVmosControl', {'action': action});
-
   @override
   void initState() {
     super.initState();
+    _connectionId = widget.state['connectionId'];
     unawaited(_refreshService());
   }
 
@@ -114,18 +113,27 @@ class _GuestParametersState extends State<_GuestParametersPage> {
       diagnostic = null;
     });
     try {
+      final id = _connectionId;
+      if (id is! String || id.trim().isEmpty) {
+        throw StateError('缺少 VMOS+ 连接标识，请返回刷新状态。');
+      }
       final current = Map<String, dynamic>.from(
-        await _vmosControl('status') as Map,
+        await LocalBridge.call('androidVmosControl', {'action': 'status'})
+            as Map,
       );
       if (!mounted) return;
-      if (current['instanceId'] != guest['instanceId'] ||
-          current['port'] != guest['port']) {
+      if (current['connectionId'] != id ||
+          current['instanceId'] != widget.state['instanceId'] ||
+          current['port'] != widget.state['port']) {
         throw StateError('实例已切换，请返回虚拟机页面重新选择。');
       }
       setState(() => guest = current);
       if (!live) throw StateError('客体尚未运行，请返回查看启动状态。');
       final result = Map<String, dynamic>.from(
-        await _vmosControl(action) as Map,
+        await LocalBridge.call('androidVmosControl', {
+          'action': action,
+          'connectionId': id,
+        }) as Map,
       );
       if (!mounted) return;
       if (action == 'diagnose') {

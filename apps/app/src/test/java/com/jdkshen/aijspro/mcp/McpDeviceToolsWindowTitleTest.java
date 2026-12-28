@@ -26,11 +26,16 @@ public class McpDeviceToolsWindowTitleTest {
     }
 
     @Test
-    public void windowsJsonAddsTitleWithApiGuard() throws Exception {
+    public void windowsJsonUsesNullableTitleOnSupportedAndroid() throws Exception {
         String source = read("src/main/java/com/jdkshen/aijspro/mcp/McpDeviceTools.kt");
-        assertTrue("title 必须带 API>=24 守卫（低版本访问 window.title 会 NoSuchMethodError）",
-                source.contains("addProperty(\"title\", if (Build.VERSION.SDK_INT >= 24) window.title?.toString() else null)"));
-        assertTrue("低版本给 null，绝不能伪造字符串", !source.contains("\"title\", \"\""));
+        // 两个引擎变体都使用 miuix 渠道。若重新支持 API 23，必须先恢复 title 的版本判断。
+        String gradle = read("build.gradle");
+        java.util.regex.Matcher flavor = java.util.regex.Pattern.compile(
+                "(?s)productFlavors\\s*\\{.*?miuix\\s*\\{[^}]*?minSdkVersion\\s+(\\d+)").matcher(gradle);
+        assertTrue("窗口标题依赖 API 24", flavor.find() && Integer.parseInt(flavor.group(1)) >= 24);
+        assertTrue("title 必须保留平台返回的 null",
+                source.contains("addProperty(\"title\", window.title?.toString())"));
+        assertTrue("无标题时给 null，绝不能伪造字符串", !source.contains("\"title\", \"\""));
     }
 
     @Test
@@ -45,7 +50,7 @@ public class McpDeviceToolsWindowTitleTest {
                 "addProperty(\"packageName\", root?.packageName?.toString())",
                 "addProperty(\"rawChildren\", root?.childCount ?: 0)",
                 "addProperty(\"displayId\", entry.address.displayId)",
-                "addProperty(\"title\", if (Build.VERSION.SDK_INT >= 24) window.title?.toString() else null)",
+                "addProperty(\"title\", window.title?.toString())",
         };
         int previous = -1;
         for (String field : ordered) {

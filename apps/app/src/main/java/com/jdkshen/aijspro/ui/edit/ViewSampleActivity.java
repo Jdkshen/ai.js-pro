@@ -21,6 +21,8 @@ import com.stardust.autojs.engine.JavaScriptEngine;
 import com.stardust.autojs.execution.ScriptExecution;
 
 import com.jdkshen.aijspro.R;
+import com.jdkshen.aijspro.mcp.ManualViewHost;
+import com.jdkshen.runtime.contract.RunRequest;
 import com.jdkshen.aijspro.autojs.AutoJs;
 import com.jdkshen.aijspro.model.sample.SampleFile;
 import com.jdkshen.aijspro.model.sample.SampleFiles;
@@ -62,6 +64,7 @@ public class ViewSampleActivity extends AppCompatActivity implements OnActivityR
     }
 
     private View mView;
+    private io.reactivex.disposables.Disposable mSampleImport;
     private SampleFile mSample;
     private CodeEditor mEditor;
     private ScriptExecution mScriptExecution;
@@ -101,7 +104,7 @@ public class ViewSampleActivity extends AppCompatActivity implements OnActivityR
         ThemeColorManager.addActivityStatusBar(this);
         setUpToolbar();
         initMenuItem();
-        findViewById(R.id.run).setOnClickListener(v -> run());
+        findViewById(R.id.run).setOnClickListener(v -> run(false));
         findViewById(R.id.edit).setOnClickListener(v -> edit());
         mEditor = findViewById(R.id.editor);
         try {
@@ -117,10 +120,14 @@ public class ViewSampleActivity extends AppCompatActivity implements OnActivityR
         BaseActivity.setToolbarAsBack(this, R.id.toolbar, mSample.getSimplifiedName());
     }
 
-    void run() {
+    private void run(boolean hosted) {
         File file = SampleFiles.materialize(this, mSample.getPath());
         if (file == null) {
             Snackbar.make(mView, R.string.text_file_not_exists, Snackbar.LENGTH_LONG).show();
+            return;
+        }
+        if (hosted) {
+            ManualViewHost.launch(this, file, RunRequest.Origin.FILE);
             return;
         }
         Snackbar.make(mView, R.string.text_start_running, Snackbar.LENGTH_SHORT).show();
@@ -128,14 +135,20 @@ public class ViewSampleActivity extends AppCompatActivity implements OnActivityR
     }
 
     void edit() {
-        new ScriptOperations(this, mView)
+        importSample(true);
+    }
+
+    private void importSample(boolean openEditor) {
+        if (mSampleImport != null && !mSampleImport.isDisposed()) return;
+        mSampleImport = new ScriptOperations(this, mView)
                 .importSample(mSample)
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(path -> {
+                    if (!openEditor || isFinishing() || isDestroyed()) return;
                     startActivity(ProCodeEditorActivity.intent(
                             ViewSampleActivity.this, new java.io.File(path)));
                     finish();
-                });
+                }, com.jdkshen.aijspro.tool.Observers.toastMessage());
     }
 
     private void initMenuItem() {
@@ -154,26 +167,30 @@ public class ViewSampleActivity extends AppCompatActivity implements OnActivityR
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
         getMenuInflater().inflate(R.menu.menu_view_sample, menu);
+        menu.add("托管运行").setOnMenuItemClickListener(item -> {
+            run(true);
+            return true;
+        });
         return true;
     }
 
     @Override
     public boolean onOptionsItemSelected(MenuItem item) {
-        switch (item.getItemId()) {
-            case R.id.action_console:
-                showConsole();
-                return true;
-            case R.id.action_log:
-                showLog();
-                return true;
-            case R.id.action_help:
-
-                return true;
-            case R.id.action_import:
-                new ScriptOperations(this, mView)
-                        .importSample(mSample)
-                        .subscribe();
-                return true;
+        final int id = item.getItemId();
+        if (id == R.id.action_console) {
+            showConsole();
+            return true;
+        }
+        if (id == R.id.action_log) {
+            showLog();
+            return true;
+        }
+        if (id == R.id.action_help) {
+            return true;
+        }
+        if (id == R.id.action_import) {
+            importSample(false);
+            return true;
         }
         return super.onOptionsItemSelected(item);
     }
@@ -191,6 +208,7 @@ public class ViewSampleActivity extends AppCompatActivity implements OnActivityR
 
     @Override
     protected void onDestroy() {
+        if (mSampleImport != null) mSampleImport.dispose();
         super.onDestroy();
         if (mRunFinishedReceiverRegistered) {
             unregisterReceiver(mOnRunFinishedReceiver);

@@ -5,6 +5,10 @@ require('rhino').install();
 const KeyEvent = android.view.KeyEvent;
 
 async function main() {
+    if (require('plugins').getDisplayInfo()) {
+        console.log('虚拟屏无法独立监听按键，请使用界面内的事件回调。');
+        return;
+    }
     await accessibility.enableService({
         toast: true
     });
@@ -37,8 +41,8 @@ async function main() {
         }
     });
     // 直接使用key_ + 按键名的事件监听
-    accessibility.on('key_volumn_up', (event) => {
-        if (event.getAction() === KeyEvent.ACTION_UP) {
+    accessibility.on('key_volume_up', (event) => {
+        if (event.getAction() === KeyEvent.ACTION_DOWN) {
             console.log("音量上键被按下");
         }
     });

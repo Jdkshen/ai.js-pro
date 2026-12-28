@@ -101,10 +101,9 @@ public class TimedTaskScheduler {
     private static void runTask(Context context, TimedTask task) {
         Log.d(LOG_TAG, "run task: task = " + task);
         if (!runInHostProcess(context, task)) {
-            // 旧路径（flag 保护）：非 flutterPoc 构建、:script 路由开关关闭、宿主同步绑定失败，
-            // 或任务带非默认 delay/loop 配置（宿主 RUN 协议暂不携带 ExecutionConfig）时仍在主进程引擎执行。
+            // ScriptIntents 保留完整 ExecutionConfig；Flutter 构建仍可经 execution transport 进 :script。
             Intent intent = task.createIntent();
-            ScriptIntents.handleIntent(context, intent);
+            ScriptIntents.execute(context, intent, com.jdkshen.runtime.contract.RunRequest.Origin.SCHEDULE);
         }
         TimedTaskManager.getInstance().notifyTaskFinished(task.getId());
     }
@@ -123,14 +122,17 @@ public class TimedTaskScheduler {
         if (task == null || !HostScripts.isAvailable()) {
             return false;
         }
-        if (task.getDelay() > 0 || task.getLoopTimes() > 1 || task.getInterval() > 0) {
-            // 定时任务设置页目前恒用默认 ExecutionConfig；只有历史数据库里可能留着非默认的
-            // 延迟/循环配置。宿主 RUN 协议表达不了这些参数，宁可回退主进程也不要悄悄丢配置。
-            Log.i(LOG_TAG, "任务带 delay/loop 配置，回退主进程执行：" + task);
+        if (!canRunByPath(task)) {
+            Log.i(LOG_TAG, "任务带 delay/loop 配置，保留完整执行参数：" + task);
             return false;
         }
         String path = task.getScriptPath();
-        return path != null && !path.isEmpty() && HostScripts.runScript(context, path);
+        return path != null && !path.isEmpty() && HostScripts.runScriptWithToken(context, path, com.jdkshen.runtime.contract.RunRequest.Origin.SCHEDULE) != null;
+    }
+
+    static boolean canRunByPath(TimedTask task) {
+        // 仅路径协议固定运行一次。0 表示一直循环，不能当作“没有设置”。
+        return task.getDelay() == 0 && task.getLoopTimes() == 1 && task.getInterval() == 0;
     }
 
     private static class TimedTaskJob extends Job {

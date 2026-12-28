@@ -276,6 +276,10 @@ public final class RemoteAutomationBridge {
         return action("recents", Backend::recents, false);
     }
 
+    public static boolean splitScreen() {
+        return action("splitScreen", backend -> backend.performGlobalAction(7), false);
+    }
+
     public static boolean notifications() {
         return action("notifications", Backend::notifications, false);
     }

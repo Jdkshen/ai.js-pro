@@ -34,4 +34,42 @@ public class UpdateDownloadSourcesTest {
         }).test().assertError(IOException.class);
         assertEquals(1, attempts.size());
     }
+    @Test public void directFirstAddsOnlyThePublicDownloadProxy() {
+        String url = "https://github.com/Jdkshen/ai.js-pro/releases/download/dev-1874/app.apk";
+        String secretQuery = url + "?token=local";
+        String privateRepo = url.replace("ai.js-pro", "private");
+        List<String> attempts = new ArrayList<>();
+        GitHubUpdateProxy.downloadFromSources(Arrays.asList(url, GitHubUpdateProxy.PREFIX + url), route -> {
+            attempts.add(route);
+            return route.equals(url) ? Observable.error(new java.net.SocketTimeoutException())
+                    : Observable.just("ok");
+        }).test().assertResult("ok");
+        assertEquals(Arrays.asList(url, GitHubUpdateProxy.PREFIX + url), attempts);
+        assertEquals(Arrays.asList(secretQuery, privateRepo),
+                GitHubUpdateProxy.routes(Arrays.asList(secretQuery, privateRepo)));
+    }
+
+    @Test public void onlySameDigestAssetsCanBeUsedForFailover() throws Exception {
+        String hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        String json = "{'versionCode':1874,'assets':["
+                + "{'name':'app.apk','url':'slow.apk','sha256':'sha256:" + hash + "'},"
+                + "{'name':'app.apk','url':'another.apk','sha256':'" + hash + "'},"
+                + "{'name':'app.apk','url':'different.apk','sha256':'bad'},"
+                + "{'name':'app.apk','url':'missing.apk'}]}";
+        assertEquals(Arrays.asList("http://lan/slow.apk", "http://lan/another.apk"),
+                VersionService.fromManifest(json, "http://lan/update.json", true, new String[]{"arm64-v8a"})
+                        .downloadCandidates());
+    }
+
+    @Test public void validationFailureInsideAttemptSwitchesToVerifiedMirror() {
+        List<String> attempts = new ArrayList<>();
+        GitHubUpdateProxy.downloadFromSources(Arrays.asList("bad", "good"), url -> {
+            attempts.add(url);
+            return Observable.just(url).map(value -> {
+                if ("bad".equals(value)) throw new IOException("bad SHA-256");
+                return value;
+            });
+        }).test().assertResult("good");
+        assertEquals(Arrays.asList("bad", "good"), attempts);
+    }
 }

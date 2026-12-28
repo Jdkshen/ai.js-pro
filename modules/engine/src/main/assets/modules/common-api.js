@@ -79,6 +79,15 @@
         Object.keys(g.files).forEach(function (name) { quickFiles[name] = g.files[name]; });
         Object.keys(files).forEach(function (name) { quickFiles[name] = files[name]; });
         files = quickFiles;
+        var quickStat = files.stat;
+        files.stat = function (path) {
+            var value = quickStat(path);
+            value.readable = value.isReadable();
+            value.writable = value.isWritable();
+            value.executable = value.isExecutable();
+            value.hidden = value.isHidden();
+            return value;
+        };
         ['read', 'write', 'append', 'open'].forEach(function (name) { forward(files, name, nativeFiles); });
         ['writeBytes', 'appendBytes'].forEach(function (name) {
             files[name] = function (path, bytes) {
@@ -100,9 +109,16 @@
         };
         files.stat = function (path) {
             var value = nativeFiles().stat(String(path));
-            return {path: value.getPath(), size: Number(value.getSize()), lastModified: Number(value.getLastModified()),
+            var snapshot = {path: value.getPath(), size: Number(value.getSize()), lastModified: Number(value.getLastModified()),
                 readable: value.isReadable(), writable: value.isWritable(), executable: value.isExecutable(), hidden: value.isHidden(),
                 exists: files.exists(path), isFile: files.isFile(path), isDirectory: files.isDir(path)};
+            Object.defineProperties(snapshot, {
+                isReadable: {value: function () { return snapshot.readable; }},
+                isWritable: {value: function () { return snapshot.writable; }},
+                isExecutable: {value: function () { return snapshot.executable; }},
+                isHidden: {value: function () { return snapshot.hidden; }}
+            });
+            return snapshot;
         };
         files.observe = function (path) {
             var absolute = files.path(String(path));
@@ -167,6 +183,45 @@
     });
     // Named storage has the same JSON contract and persistent namespace in all engines.
     // Node's older flat string API is kept on require('storages')/$autojs.storages.
+    var spannedClass;
+    function isStyledText(item) {
+        // Rhino converts Spanned in __json2__ before invoking the replacer.
+        // Java proxies in QuickJS and Node would otherwise persist only handles.
+        if (!(quick && typeof item.__javaHandle === 'number') &&
+                !(node && item.__ajsJavaObject__ === true)) return false;
+        if (typeof item.getClass !== 'function') return false;
+        if (!spannedClass) spannedClass = quick
+            ? type('java.lang.Class').forName('android.text.Spanned')
+            : type('android.text.Spanned');
+        return spannedClass.isInstance(item);
+    }
+
+    // Old Rhino builds stored Gson snapshots of Android text. Recognize only
+    // the concrete shapes we can restore without guessing. Never rewrite on read.
+    function restoreStyledText(key, item) {
+        if (!item || !Array.isArray(item.mSpans)) return item;
+        var count = item.mSpanCount;
+        if (typeof count !== 'number' || count < 0 || count > item.mSpans.length ||
+                Math.floor(count) !== count) return item;
+        var text = item.mText;
+        if (typeof text === 'string' && Array.isArray(item.mSpanData) &&
+                item.mSpanData.length >= count * 3 && Object.keys(item).length === 4) return text;
+        if (!Array.isArray(text) || !Array.isArray(item.mSpanStarts) ||
+                !Array.isArray(item.mSpanEnds) || !Array.isArray(item.mSpanFlags) ||
+                item.mSpanStarts.length < count || item.mSpanEnds.length < count ||
+                item.mSpanFlags.length < count || Object.keys(item).length !== 8) return item;
+        var start = item.mGapStart, gap = item.mGapLength;
+        if (typeof start !== 'number' || typeof gap !== 'number' ||
+                Math.floor(start) !== start || Math.floor(gap) !== gap ||
+                start < 0 || gap < 0 || start + gap > text.length) return item;
+        // SpannableStringBuilder stores the live UTF-16 units on either side of a gap.
+        for (var i = 0; i < text.length; i++) {
+            if (i >= start && i < start + gap) continue;
+            if (typeof text[i] !== 'string' || text[i].length !== 1) return item;
+        }
+        return text.slice(0, start).join('') + text.slice(start + gap).join('');
+    }
+
     function createStorage(name) {
         if (typeof name !== 'string' || !name) throw new TypeError('storage name must be a non-empty string');
         var LocalStorage = type('com.stardust.autojs.core.storage.LocalStorage');
@@ -177,6 +232,7 @@
                 var parents = [];
                 var json = JSON.stringify(value, function (key, item) {
                     if (item !== null && typeof item === 'object') {
+                        if (isStyledText(item)) return String(item);
                         while (parents.length && parents[parents.length - 1] !== this) parents.pop();
                         if (parents.indexOf(item) >= 0) throw new TypeError('cyclic storage value');
                         if (parents.length >= 256) throw new RangeError('storage value is too deeply nested');
@@ -189,7 +245,9 @@
             },
             get: function (key, fallback) {
                 var value = storage.getString(String(key), null);
-                return value === null ? fallback : JSON.parse(String(value));
+                if (value === null) return fallback;
+                var json = String(value);
+                return json.indexOf('"mSpanCount"') < 0 ? JSON.parse(json) : JSON.parse(json, restoreStyledText);
             },
             contains: function (key) { return Boolean(storage.contains(String(key))); },
             remove: function (key) { storage.remove(String(key)); },
@@ -219,9 +277,19 @@
         deviceMethods.forEach(function (name) {
             if (node || typeof device[name] === 'undefined') forward(device, name, nativeDevice);
         });
-        ['width', 'height', 'buildId', 'buildDisplay', 'product', 'board', 'brand', 'device', 'model',
+        if (quick) {
+            // The frozen JNI facade converts null Java strings to "". Shadow only
+            // this method so optional identifiers agree with the Java-backed APIs.
+            var getIMEI = g.device.getIMEI;
+            if (typeof getIMEI === 'function') Object.defineProperty(device, 'getIMEI', {
+                configurable: true, enumerable: true, writable: true,
+                value: function () { return getIMEI() || null; }
+            });
+        }
+        var deviceFields = ['width', 'height', 'buildId', 'buildDisplay', 'product', 'board', 'brand', 'device', 'model',
             'bootloader', 'hardware', 'fingerprint', 'sdkInt', 'incremental', 'release', 'baseOS',
-            'securityPatch', 'codename', 'serial'].forEach(function (name) {
+            'securityPatch', 'codename', 'serial'];
+        deviceFields.forEach(function (name) {
             if (node || typeof device[name] === 'undefined') Object.defineProperty(device, name, {
                 enumerable: true, configurable: true, get: function () {
                     nativeDevice(); // Refresh dynamic screen dimensions before reading static fields.
@@ -265,6 +333,7 @@
         io.files = files;
         io.open = function () { return files.open.apply(files, arguments); };
         g.io = io;
+        if (g.$io !== undefined) g.$io = io;
         if (quick) g.__aiModernModules.io = io;
     }
     // This lists adapters only, never claims full Pro conformance.

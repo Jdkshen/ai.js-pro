@@ -1,22 +1,34 @@
 "rhino";
-// 加载OCR插件，需要先在Auto.js Pro的插件商店中下载官方MLKitOCR插件
+// 请先在「组件」安装 OCR。旧版插件名称会映射到 ML Kit。
 let MLKitOCR = $plugins.load('org.autojs.autojspro.plugin.mlkit.ocr');
 let ocr = new MLKitOCR();
 
-requestScreenCapture();
-
-for (let i = 0; i < 5; i++) {
-    let capture = captureScreen();
-
-    // 检测截图文字并计算检测时间，首次检测的耗时比较长
-    // 检测时间取决于图片大小、内容、文字数量
-    let start = Date.now();
-    let result = ocr.detect(capture);
-    let end = Date.now();
-    console.log(result);
-
-    toastLog(`第${i + 1}次检测: ${end - start}ms`);
-    sleep(3000);
+let captureStarted = false;
+try {
+    captureStarted = requestScreenCapture();
+    if (!captureStarted) {
+        toastLog("未授予截图权限，已取消识别");
+    } else {
+        // 留出系统授权框退场的时间，避免第一轮识别到确认文字。
+        sleep(550);
+        for (let i = 0; i < 5; i++) {
+            let capture = images.captureScreen({ fresh: true, timeout: 200 });
+            if (!capture) throw new Error("未取得截图");
+            try {
+                // 首次检测包含初始化耗时。
+                let start = Date.now();
+                let result = ocr.detect(capture);
+                let elapsed = Date.now() - start;
+                console.log("第 " + (i + 1) + " 帧，识别到 " + result.length + " 块文字");
+                // 仅演示数量和耗时。若要读取内容，可查看 result 中各项的 text 属性。
+                toastLog(`第${i + 1}次检测: ${elapsed}ms`);
+            } finally {
+                capture.recycle();
+            }
+            if (i < 4) sleep(3000);
+        }
+    }
+} finally {
+    try { ocr.release(); }
+    finally { if (captureStarted) images.stopScreenCapture(); }
 }
-
-ocr.release();

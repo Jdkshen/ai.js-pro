@@ -1,5 +1,17 @@
 # OCR 文件组件：PPocr 与 ML Kit 完整载荷
 
+## OCR 1.0.4（versionCode 5）
+
+本版保留原有模型与两套后端。PP-OCR 先截取选区再转换色彩，检测框按旋转后在图像中的实际宽高校验，修复窄条选区整行文字被误滤。更新组件后需重新启动应用，原生版本应为 `PPOCR ncnn 1.1 (ppocrv5/v6)`。
+
+本次候选包基于核验过的 1.0.3 组件，沿用同版加载入口，未重编 DEX。用 NDK r27c 及 OpenCV 5 编译 `modules/engine/src/main/cpp` 的 `ppocr` 目标（Release、arm64-v8a、android-21、c++_static），替换 `lib/arm64-v8a/libppocr.so` 并更新组件清单，另 34 项资源字节未变。工程内原生载荷放在 `plugins/ocr-plugin/payload/lib/arm64-v8a/`，执行 `node tools/plugins/sync-ocr-plugin-payload.mjs` 同步锁文件和插件目录，再构建插件用于后续版本。
+
+三个脚本引擎共用宿主会话。PP-OCR 对不超过 262144 像素的 ARGB_8888 输入只保留最近一次成功结果，逐像素相同且 `max` 一致才可复用。返回的坐标按当前选区重新计算，`release()` 清除缓存。旧版 1.0 原生库仅在窄条有候选框却没有任何识别线程时尝试补边一次，限长边 1536 像素以内。ML Kit 对小于 32 像素的边补色，避免读入相邻文字。
+
+在安装好组件的手机上用 Rhino 运行 `tools/pro-api/ocr-region-contract.js`，可验证合成图的识别框、重复调用、移动选区、修改像素和空白边缘，不需要录屏。结果将相同画面和变化画面的耗时分开报告。
+
+## 1.0.2 历史记录
+
 更新：2026-11-17。本轮修复补齐旧 OCR 1.0.1 ZIP 缺少的 ML Kit pipeline 与中文模型。当前 **OCR 1.0.2 / VC3 / minAppVersion 1620** 已完成 LAN staging 与 K40 下载校验。内置 OCR 以 ZIP 文件组件分发，不安装组件 APK；主 APK 与独立应用模板不重新内置这些大载荷。普通工程打包产物仍是 APK。
 
 ## 新版组件内容与来源
@@ -33,7 +45,8 @@ fa41d509a661e8aa8b3e3ac1a28541f8823f308414fcad733fe26d61feea2646
 ```powershell
 $ocrCommonAar = '<本机缓存>/text-recognition-bundled-common-17.0.0.aar'
 $ocrChineseAar = '<本机缓存>/text-recognition-chinese-16.0.1.aar'
-node tools/components/build-ocr-component.mjs --source apk --apk plugins/ocr-plugin/build/outputs/apk/release/ocr-plugin-release.apk --version 1.0.2 --version-code 3 --min-app-version 1620 --mlkit-common-aar $ocrCommonAar --mlkit-chinese-aar $ocrChineseAar --out <任务目录>/ocr-component-pack-20261117 --json
+$versions = Get-Content -Raw project-versions.json | ConvertFrom-Json
+node tools/components/build-ocr-component.mjs --source apk --apk plugins/ocr-plugin/build/outputs/apk/release/ocr-plugin-release.apk --version $versions.ocrPluginVersionName --version-code $versions.ocrPluginVersionCode --min-app-version 1620 --mlkit-common-aar $ocrCommonAar --mlkit-chinese-aar $ocrChineseAar --out '<任务目录>/ocr-component-pack' --json
 node tools/components/verify-component.mjs <输出ZIP> --id ocr --selftest
 ```
 

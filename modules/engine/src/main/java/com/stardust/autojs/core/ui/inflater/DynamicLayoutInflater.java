@@ -20,6 +20,7 @@ import android.widget.TextView;
 import android.widget.TimePicker;
 
 import com.google.android.material.appbar.AppBarLayout;
+import com.google.android.material.bottomnavigation.BottomNavigationView;
 import com.google.android.material.slider.Slider;
 import com.stardust.autojs.core.ui.ViewExtras;
 import com.stardust.autojs.core.ui.attribute.ProgressBarAttributes;
@@ -636,9 +637,7 @@ public class DynamicLayoutInflater {
             if (name.equals("View")) {
                 return new View(mContext);
             }
-            if (!name.contains(".")) {
-                name = "android.widget." + name;
-            }
+            name = resolveViewClassName(name);
             ViewCreator<?> creator = mViewCreators.get(name);
             if (creator != null) {
                 return creator.create(mContext, attrs);
@@ -659,6 +658,16 @@ public class DynamicLayoutInflater {
         } catch (Exception e) {
             throw new InflateException(e);
         }
+    }
+
+    // Keep the original tag until beforeCreateView has given script widgets
+    // first refusal. Pro 9.3.11 registers both spellings, including the one
+    // used in the bundled console examples.
+    static String resolveViewClassName(String tag) {
+        if ("bottomnaviagtion".equals(tag) || "bottomnavigation".equals(tag)) {
+            return BottomNavigationView.class.getName();
+        }
+        return tag.contains(".") ? tag : "android.widget." + tag;
     }
 
     /** 取属性值（含带命名空间写法，如 android:style / app:style）。 */

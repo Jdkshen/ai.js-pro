@@ -15,6 +15,8 @@ import android.view.KeyEvent;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewTreeObserver;
 
 import com.stardust.autojs.ScriptEngineService;
 import com.stardust.autojs.core.console.ScriptRunLog;
@@ -42,7 +44,8 @@ import org.mozilla.javascript.ContinuationPending;
  * Created by Stardust on 2017/2/5.
  */
 
-public class ScriptExecuteActivity extends AppCompatActivity implements HostedSpinnerDialog.Host {
+public class ScriptExecuteActivity extends AppCompatActivity implements HostedSpinnerDialog.Host, com.stardust.autojs.runtime.api.HostedAlertDialog.Owner {
+    @Override public android.widget.FrameLayout alertPlane() { return hostedDialogPlane; }
     private android.widget.FrameLayout hostedDialogPlane;
 
     private android.view.View externalHostedPage;
@@ -67,6 +70,7 @@ public class ScriptExecuteActivity extends AppCompatActivity implements HostedSp
     private static final String EXTRA_EXECUTION_ID = ScriptExecuteActivity.class.getName() + ".execution_id";
     private Object mResult;
     private ScriptEngine mScriptEngine;
+    private ViewTreeObserver.OnPreDrawListener mWindowReady;
     private ScriptRunLog mRunLog;
     private ScriptExecutionListener mExecutionListener;
     private ScriptSource mScriptSource;
@@ -97,7 +101,10 @@ public class ScriptExecuteActivity extends AppCompatActivity implements HostedSp
                 .addFlags(task.getConfig().getIntentFlags());
         try {
             if (debugger != null) debugger.attach(execution, false);
-            if (debugger == null && activityClass == ScriptExecuteActivity.class
+            ScriptUiDisplay display = task.getConfig().getUiDisplay();
+            if (display != null) {
+                display.launch(context, i);
+            } else if (debugger == null && activityClass == ScriptExecuteActivity.class
                     && ViewHostScriptExecuteActivity.requested(task.getConfig())) {
                 ViewHostScriptExecuteActivity.launchLocal(context, i, task.getConfig(),
                         error -> execution.reportResult(null, error));
@@ -157,6 +164,8 @@ public class ScriptExecuteActivity extends AppCompatActivity implements HostedSp
         mScriptSource = mScriptExecution.getSource();
         mExecutionListener = mScriptExecution.getListener();
         try {
+            ScriptUiDisplay display = mScriptExecution.getConfig().getUiDisplay();
+            if (display != null) display.verify(this);
             mScriptEngine = mScriptExecution.createEngine(this);
         } catch (Throwable error) {
             // 引擎创建/注册失败也要走脚本错误回调，不能让 Activity 启动异常把主进程带崩。
@@ -217,7 +226,10 @@ public class ScriptExecuteActivity extends AppCompatActivity implements HostedSp
     public android.view.View getHostedDialogRoot() {
         if (!(getParent() instanceof ViewHostActivityOwner) || mRuntime == null
                 || isFinishing() || isDestroyed()) return null;
+        android.view.View popup = com.stardust.autojs.runtime.api.HostedPopup.top(hostedDialogPlane);
+        if (popup != null) return popup;
         android.view.View spinner = HostedSpinnerDialog.top(hostedDialogPlane);
+        if (spinner == null) spinner = com.stardust.autojs.runtime.api.HostedAlertDialog.top(hostedDialogPlane);
         return spinner != null ? spinner : mRuntime.dialogs.topDialogRoot();
     }
 
@@ -258,7 +270,11 @@ public class ScriptExecuteActivity extends AppCompatActivity implements HostedSp
     public void setHostedDialogContainer(android.widget.FrameLayout container) {
         if (!(getParent() instanceof ViewHostActivityOwner) || mRuntime == null) return;
         if (container != null && (isFinishing() || isDestroyed())) return;
-        if (hostedDialogPlane != container) HostedSpinnerDialog.dismiss(hostedDialogPlane);
+        if (hostedDialogPlane != container) {
+            com.stardust.autojs.runtime.api.HostedPopup.closeAll(hostedDialogPlane);
+            HostedSpinnerDialog.dismiss(hostedDialogPlane);
+            com.stardust.autojs.runtime.api.HostedAlertDialog.closeAll(hostedDialogPlane);
+        }
         hostedDialogPlane = container;
         mRuntime.dialogs.setHostedDialogContainer(container);
     }
@@ -272,6 +288,8 @@ public class ScriptExecuteActivity extends AppCompatActivity implements HostedSp
             String engine = mScriptEngine instanceof QuickJsJavaScriptEngine ? "quickjs" :
                     mScriptEngine instanceof Node24JavaScriptEngine ? "node" : "rhino";
             StudioLiveRoot.activity(this, content.getChildAt(0), engine, mScriptSource.toString());
+            ScriptUiDisplay display = mScriptExecution == null ? null : mScriptExecution.getConfig().getUiDisplay();
+            if (display != null) display.confirm(this, content.getChildAt(0));
         }
     }
 
@@ -359,17 +377,7 @@ public class ScriptExecuteActivity extends AppCompatActivity implements HostedSp
         mScriptEngine.setTag(ScriptEngine.TAG_SOURCE, mScriptSource);
         listener.onStart(execution);
         if (mScriptEngine instanceof LoopBasedJavaScriptEngine) {
-            ((LoopBasedJavaScriptEngine) mScriptEngine).execute(mScriptSource, new LoopBasedJavaScriptEngine.ExecuteCallback() {
-                @Override
-                public void onResult(Object r) {
-                    mResult = r;
-                }
-
-                @Override
-                public void onException(Exception e) {
-                    ScriptExecuteActivity.this.onException(e);
-                }
-            });
+            startRhinoUi((LoopBasedJavaScriptEngine) mScriptEngine);
             return;
         }
         // QuickJS：同步执行，native 事件循环在脚本存活期间继续派发定时器/回调；
@@ -379,6 +387,47 @@ public class ScriptExecuteActivity extends AppCompatActivity implements HostedSp
         } catch (Exception e) {
             onException(e);
         }
+    }
+
+    private void startRhinoUi(LoopBasedJavaScriptEngine engine) {
+        // ViewHost has no Activity window traversal. It measures the script content itself.
+        if (this instanceof ViewHostScriptExecuteActivity) {
+            executeRhinoUi(engine);
+            return;
+        }
+        View decor = getWindow().getDecorView();
+        if (decor.getWidth() > 0 && decor.getHeight() > 0) {
+            executeRhinoUi(engine);
+            return;
+        }
+        // Scripts can size a Dialog from decorView before ever calling ui.layout().
+        // A Handler.post from onCreate can still run before the first window layout.
+        mWindowReady = () -> {
+            if (decor.getWidth() == 0 || decor.getHeight() == 0) return true;
+            removeWindowReadyListener();
+            if (isFinishing() || isDestroyed() || mScriptExecution == null
+                    || mScriptExecution.mResultReported || engine.isDestroyed()
+                    || engine.executionLifecycle().stopRequested()) return true;
+            // execute queues the script on the main looper. Skip the empty first draw.
+            executeRhinoUi(engine);
+            decor.postInvalidateOnAnimation();
+            return false;
+        };
+        decor.getViewTreeObserver().addOnPreDrawListener(mWindowReady);
+    }
+
+    private void removeWindowReadyListener() {
+        if (mWindowReady == null) return;
+        ViewTreeObserver observer = getWindow().getDecorView().getViewTreeObserver();
+        if (observer.isAlive()) observer.removeOnPreDrawListener(mWindowReady);
+        mWindowReady = null;
+    }
+
+    private void executeRhinoUi(LoopBasedJavaScriptEngine engine) {
+        engine.execute(mScriptSource, new LoopBasedJavaScriptEngine.ExecuteCallback() {
+            @Override public void onResult(Object r) { mResult = r; }
+            @Override public void onException(Exception e) { ScriptExecuteActivity.this.onException(e); }
+        });
     }
 
     /**
@@ -448,6 +497,7 @@ public class ScriptExecuteActivity extends AppCompatActivity implements HostedSp
 
     @Override
     protected void onDestroy() {
+        removeWindowReadyListener();
         detachExternalDialogs(hostedDialogPlane);
         setHostedDialogContainer(null);
         StudioLiveRoot.release(this);
@@ -523,6 +573,7 @@ public class ScriptExecuteActivity extends AppCompatActivity implements HostedSp
             } finally {
                 if (mRunLog != null) {
                     try {
+                        if (mScriptExecution != null) failure = mScriptExecution.runLogFailure(failure);
                         mRunLog.finish(failure);
                     } catch (Throwable error) {
                         Log.w(LOG_TAG, "finish run log failed, ignored", error);
@@ -680,6 +731,7 @@ public class ScriptExecuteActivity extends AppCompatActivity implements HostedSp
         private final Debugger mDebugger;
         private ScriptExecuteActivity mActivity;
         private boolean mResultReported;
+        private Throwable mReportedFailure;
         volatile boolean viewHostStopRequested;
 
         ActivityScriptExecution(ScriptEngineManager manager, ScriptExecutionTask task, Debugger debugger) {
@@ -700,6 +752,15 @@ public class ScriptExecuteActivity extends AppCompatActivity implements HostedSp
             if (!mResultReported) reportResult(null, new ScriptInterruptedException());
         }
 
+        // UI execution callbacks can report a failure without ever setting the
+        // engine's uncaught slot. A synthetic stop must not mask either error.
+        Throwable runLogFailure(Throwable uncaught) {
+            if (mReportedFailure == null) return uncaught;
+            if (uncaught != null && ScriptInterruptedException.causedByInterrupted(mReportedFailure)
+                    && !ScriptInterruptedException.causedByInterrupted(uncaught)) return uncaught;
+            return mReportedFailure;
+        }
+
         private void stopDebugExecution() {
             if (mResultReported) return;
             if (mActivity != null) {
@@ -716,9 +777,16 @@ public class ScriptExecuteActivity extends AppCompatActivity implements HostedSp
         void reportResult(Object result, Throwable failure) {
             if (mResultReported) return;
             mResultReported = true;
-            // forceStop() finishes the UI asynchronously. A normal finish callback
-            // following an explicit hosted stop must not turn it into a success.
-            if (failure == null && viewHostStopRequested) failure = new ScriptInterruptedException();
+            // Rhino exit() on the main looper calls forceStop(), which can re-enter
+            // finish() before the interrupt exception unwinds the callback stack.
+            // Check the execution's own stop request, never the shared UI thread.
+            ScriptEngine engine = mScriptEngine;
+            if (failure == null && (viewHostStopRequested ||
+                    (engine instanceof ScriptEngine.AbstractScriptEngine &&
+                     ((ScriptEngine.AbstractScriptEngine<?>) engine).executionLifecycle().stopRequested()))) {
+                failure = new ScriptInterruptedException();
+            }
+            mReportedFailure = failure;
             try {
                 if (failure == null) getListener().onSuccess(this, result);
                 else getListener().onException(this, failure);

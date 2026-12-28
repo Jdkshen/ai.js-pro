@@ -20,6 +20,23 @@ class McpToolResultShapesTest {
         structured?.let { add("structuredContent", it) }
     }
 
+    @Test fun selectedApiExampleIsWholeInDataWithinTheMirrorLimit() {
+        val markdown = "图".repeat(768) + "return result"
+        val payload = JsonObject().apply {
+            addProperty("content", markdown)
+            addProperty("testStatus", "found")
+            addProperty("hasMore", false)
+        }
+        val result = JsonObject().apply { add("structuredContent", payload) }
+        McpToolResultShapes.mirrorFlatResult(result, "read_api_doc")
+        assertEquals(markdown, payload.getAsJsonObject("data").get("content").asString)
+        payload.remove("data")
+        payload.addProperty("content", "图".repeat(20000))
+        McpToolResultShapes.mirrorFlatResult(result, "read_api_doc")
+        assertFalse(payload.has("data"))
+        assertTrue(payload.has("dataOmitted"))
+    }
+
     @Test
     fun smallFlatPayloadGetsDataMirrorAndKeepsFlatTopLevel() {
         val flat = ToolkitIo.json("tool" to "shell_capabilities", "items" to JsonArray().apply { add("grep") })

@@ -1,12 +1,10 @@
 package com.jdkshen.aijspro.ui.widget;
 
-import android.annotation.TargetApi;
 import android.content.Context;
 import android.content.res.TypedArray;
 import android.graphics.Color;
 import android.graphics.PorterDuff;
 import android.graphics.drawable.Drawable;
-import android.os.Build;
 import androidx.core.content.ContextCompat;
 import android.util.AttributeSet;
 import android.widget.ImageView;
@@ -41,7 +39,6 @@ public class ToolbarMenuItem extends LinearLayout {
         init(attrs);
     }
 
-    @TargetApi(Build.VERSION_CODES.LOLLIPOP)
     public ToolbarMenuItem(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);
         mColorDisabled = ContextCompat.getColor(context, R.color.toolbar_disabled);

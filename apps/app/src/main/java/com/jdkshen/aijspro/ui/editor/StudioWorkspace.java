@@ -1,5 +1,6 @@
 package com.jdkshen.aijspro.ui.editor;
 
+import com.jdkshen.aijspro.R;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
@@ -144,24 +145,27 @@ final class StudioWorkspace implements StudioBoard.Listener {
     @Override public void select(Layer l) {
         host.drag(null);
         design.selected=l;
-        pageName.setText((l.page.index+1)+"/"+design.pages.size()+"   "+l.page.name()+"  ▾");
+        pageName.setText(activity.getString(R.string.host_studio_page, l.page.index + 1, design.pages.size(), l.page.name()));
         if (selection!=null) {
-            String state=l.hidden?"隐藏 · ":l.locked?"已锁定 · ":design.linked(l)?"模板 · ":"";
+            String label = activity.getString(R.string.host_studio_layer, l.id);
+            if (l.hidden) label = activity.getString(R.string.host_studio_layer_hidden, label);
+            else if (l.locked) label = activity.getString(R.string.host_studio_layer_locked, label);
+            else if (design.linked(l)) label = activity.getString(R.string.host_studio_layer_template, label);
             String help;
-            if (l.parent==null) help="拖动控件 · 右下角调大小";
-            else if (l.parent.flow()) help=design.linked(l)?"在图层调整顺序":
-                    "row".equals(l.parent.node.optString("layout"))?"左右拖动排序":"上下拖动排序";
-            else help="X "+l.resolved.optInt("x")+"   Y "+l.resolved.optInt("y");
-            selection.setText(host.liveState(l)+state+"#"+l.id+"   "+l.w()+" × "+l.h()+"   "+help);
+            if (l.parent == null) help = activity.getString(R.string.host_studio_layer_resize);
+            else if (l.parent.flow()) help = activity.getString(design.linked(l) ? R.string.host_studio_layer_order :
+                    "row".equals(l.parent.node.optString("layout")) ? R.string.host_studio_layer_order_h : R.string.host_studio_layer_order_v);
+            else help = activity.getString(R.string.host_studio_position, l.resolved.optInt("x"), l.resolved.optInt("y"));
+            selection.setText(activity.getString(R.string.host_studio_selection, host.liveState(l), label, l.w(), l.h(), help));
         }
         board.invalidate();
     }
     @Override public void preview(StudioDesign.Drag d) {
         host.drag(d);
         if (selection==null) return;
-        String info=d.flow ? (d.row?"横排":"纵排")+"   第 "+(d.target+1)+" 位" :
-                d.width+" × "+d.height+"   X "+d.x+"   Y "+d.y;
-        selection.setText(host.liveState(d.item)+"#"+d.item.id+"   "+info);
+        String info = d.flow ? activity.getString(d.row ? R.string.host_studio_drag_h : R.string.host_studio_drag_v, d.target + 1)
+                : activity.getString(R.string.host_studio_drag_position, d.width, d.height, d.x, d.y);
+        selection.setText(activity.getString(R.string.host_studio_drag, host.liveState(d.item), d.item.id, info));
     }
     @Override public void reorder(Layer l,int index) {
         if (!change(() -> design.move(l,l.parent,index),false)) host.refresh(false);

@@ -115,12 +115,11 @@ final class LiveUpdateSupport {
         JSONObject result = new JSONObject();
         try {
             result.put("active", false);
-            if (Build.VERSION.SDK_INT < 23) return result.put("queryAvailable", false);
             NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
             for (StatusBarNotification posted : manager.getActiveNotifications()) {
                 if (posted.getTag() != null || posted.getId() != ForegroundService.NOTIFICATION_ID) continue;
                 Notification n = posted.getNotification();
-                if (Build.VERSION.SDK_INT >= 26 && !ForegroundService.CHANEL_ID.equals(n.getChannelId())) continue;
+                if (!ForegroundService.CHANEL_ID.equals(n.getChannelId())) continue;
                 Bundle extras = n.extras;
                 String payload = extras.getString("miui.focus.param");
                 result.put("active", true).put("id", posted.getId()).put("flags", n.flags)
@@ -138,11 +137,9 @@ final class LiveUpdateSupport {
                         .put("liveUpdateRequested", extras.getBoolean(REQUEST, false))
                         .put("promoted", hasFlag(n, "FLAG_PROMOTED_ONGOING"))
                         .put("silent", hasFlag(n, "FLAG_SILENT"));
-                if (Build.VERSION.SDK_INT >= 26) {
-                    result.put("channelId", n.getChannelId());
-                    android.app.NotificationChannel channel = manager.getNotificationChannel(n.getChannelId());
-                    if (channel != null) result.put("channelImportance", channel.getImportance());
-                }
+                result.put("channelId", n.getChannelId());
+                android.app.NotificationChannel channel = manager.getNotificationChannel(n.getChannelId());
+                if (channel != null) result.put("channelImportance", channel.getImportance());
                 if (Build.VERSION.SDK_INT >= 36) try {
                     result.put("hasPromotableCharacteristics", n.getClass().getMethod("hasPromotableCharacteristics").invoke(n));
                 } catch (Exception failure) { result.put("promotionQueryError", failure.getClass().getSimpleName()); }

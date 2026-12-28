@@ -194,9 +194,9 @@ class GuestTransfer internal constructor(private val connection: Connection) {
             }
         }
 
-        fun bind(context: Context, backend: String): Connection = when (backend) {
+        fun bind(context: Context, backend: String, connectionId: String? = null): Connection = when (backend) {
             "vmos" -> object : Connection {
-                private val instance = VmosGuestVm.instance()
+                private val instance = VmosGuestVm.instance(connectionId)
                 override fun <T> use(seconds: Long, task: (GuestAdb) -> T) =
                     VmosGuestVm.withAdb(context, instance, seconds, task)
             }

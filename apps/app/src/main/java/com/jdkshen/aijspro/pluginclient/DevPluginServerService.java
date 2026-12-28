@@ -7,12 +7,10 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
-import android.os.Build;
 import android.os.IBinder;
 import android.util.Log;
 
 import androidx.annotation.Nullable;
-import androidx.annotation.RequiresApi;
 import androidx.core.app.NotificationCompat;
 
 import com.jdkshen.aijspro.R;
@@ -35,11 +33,7 @@ public class DevPluginServerService extends Service {
 
     public static void start(Context context) {
         Intent intent = new Intent(context, DevPluginServerService.class);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(intent);
-        } else {
-            context.startService(intent);
-        }
+        context.startForegroundService(intent);
     }
 
     public static void stop(Context context) {
@@ -87,9 +81,7 @@ public class DevPluginServerService extends Service {
     }
 
     private Notification buildNotification() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            createNotificationChannel();
-        }
+        createNotificationChannel();
         // The LAN address is what the extension asks for in "输入设备IP地址",
         // so keep it visible without opening the drawer.
         String address = DevPluginServer.localIpv4Address();
@@ -114,7 +106,6 @@ public class DevPluginServerService extends Service {
                 .build();
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.O)
     private void createNotificationChannel() {
         NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (manager == null) {

@@ -5,6 +5,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.os.Bundle;
+import com.jdkshen.runtime.contract.RunRequest;
+import com.jdkshen.runtime.contract.RunState.Phase;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -23,6 +25,7 @@ import com.stardust.autojs.script.JavaScriptSource;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -46,7 +49,7 @@ import java.util.Map;
  *   <li>客户端 -> 服务：{@code what=1 RUN}，data {@code path}/{@code workDir}/{@code token}
  *       （均为 String）及可选 {@code preferredEngine}（项目首选引擎），
  *       {@link Message#replyTo} 指向本类的客户端 Messenger；
- *       {@code what=2 STOP}，data 只有 {@code token}。</li>
+ *       {@code what=2 STOP}，data 包含 {@code token} 和 {@code runId}。</li>
  *   <li>服务 -> 客户端：{@code what=100 STARTED}（data {@code token}/{@code name}/可选 {@code engine}）、
  *       {@code what=101 FINISHED}（data {@code token}）、
  *       {@code what=102 ERROR}（data {@code token}/{@code message}）；
@@ -152,10 +155,13 @@ public final class PocScriptHost {
     private static final long RECONNECT_DELAY_MS = 400L;
 
     private static final Object LOCK = new Object();
+    // 串行化发布任务、连接补发与停止。Messenger 是单向 IPC，发送时不持有任务表 LOCK，
+    // 以免阻塞查询和回执。锁顺序固定 OUTBOUND -> LOCK，不能在 LOCK 内反向获取。
+    private static final Object OUTBOUND = new Object();
     /** 运行中（含已提交给服务、等待 STARTED）的任务，key=协议 token。LinkedHashMap 保证列表顺序稳定。 */
     private static final Map<String, Task> TASKS = new LinkedHashMap<>();
-    /** 服务尚未连上时先攒着的 RUN/STOP 消息，连上后按顺序补发。 */
-    private static final List<Message> PENDING = new ArrayList<>();
+    /** 按提交顺序补发。停止目标在提交时固定，STOP_ALL 不得把排在它后面的 RUN 标成停止。 */
+    private static final Map<Message, List<Task>> PENDING = new LinkedHashMap<>();
 
     /**
      * 总开关：默认 true（Phase1 起脚本默认在 :script 里跑）。
@@ -180,7 +186,23 @@ public final class PocScriptHost {
     private static int connectAttempt;
     /** 当前连接尝试的 ServiceConnection（每次 ensureConnected 新建，回调自带 attempt 世代）。 */
     private static Connection connection;
+    private static void clearLostRuns(String failure, String submitting) {
+        boolean displayChanged = false;
+        for (Task lost : TASKS.values()) {
+            lost.run.disconnected();
+            if (!lost.token.equals(submitting)) {
+                RemoteScriptExecution actor = ACTORS.get(lost.token);
+                // Defer the sink callbacks until after the task registry is unlocked.
+                MAIN.post(() -> reportFailure(lost, actor, failure, null));
+            }
+            displayChanged |= lost.displayId > 0;
+        }
+        TASKS.clear();
+        if (displayChanged) notifyDisplayChanged("script_failed", "failed");
+    }
+
     private static int nextToken;
+    private static final String TOKEN_EPOCH = java.util.UUID.randomUUID().toString();
     private static int consecutiveDeaths;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -194,14 +216,22 @@ public final class PocScriptHost {
         final String path;
         /** 提交给服务端的原始工作目录，回退主进程执行时还原执行环境。 */
         final String workDir;
-        final long startedAt=System.currentTimeMillis();
+        long startedAt=System.currentTimeMillis();
         String engine;
         String name;
         String state = "starting";
+        final HostRun run;
+        final ScriptFailureLog failures = new ScriptFailureLog();
+        int displayId = -1;
         /** 是否已收到 STARTED 回执；用于区分「启动前失败」与运行期错误（后者引擎侧已 Toast）。 */
         boolean started;
 
         Task(String token, String name, String path, String workDir) {
+            this(token, name, path, workDir, new RunRequest(path, RunRequest.Origin.FILE, ""));
+        }
+
+        Task(String token, String name, String path, String workDir, RunRequest request) {
+            run = new HostRun(request, TOKEN_PREFIX + token);
             this.token = token;
             this.name = name;
             this.path = path;
@@ -251,6 +281,16 @@ public final class PocScriptHost {
      * @param preferredEngine 原项目根 + 相对入口路径解析出的首选引擎；null 表示按脚本自身规则
      */
     public static String run(Context context, File scriptFile, File workDir, String preferredEngine) throws IOException {
+        return run(context, scriptFile, workDir, preferredEngine, RunRequest.Origin.FILE);
+    }
+
+    public static String run(Context context, File scriptFile, File workDir,
+                             String preferredEngine, RunRequest.Origin origin) throws IOException {
+        return run(context, scriptFile, workDir, preferredEngine, origin, null);
+    }
+
+    public static String run(Context context, File scriptFile, File workDir,
+                             String preferredEngine, RunRequest.Origin origin, String floatingOptions) throws IOException {
         if (scriptFile == null) {
             throw new IOException("脚本文件不存在");
         }
@@ -261,29 +301,31 @@ public final class PocScriptHost {
         final String path = scriptFile.getAbsolutePath();
         final File directory = workDir != null ? workDir : scriptFile.getParentFile();
         final String workDirPath = directory == null ? "" : directory.getAbsolutePath();
+        final String predictedEngine = previewEngineLabel(scriptFile, preferredEngine);
         final String token;
         synchronized (LOCK) {
-            token = String.valueOf(++nextToken);
-            // 先入列表再发消息：桥方法立即返回，任务页随后就能看到「脚本进程」这一条。
-            Task task = new Task(token, displayName(scriptFile), path, workDirPath);
-            task.engine = previewEngineLabel(scriptFile, preferredEngine);
-            TASKS.put(token, task);
+            token = TOKEN_EPOCH + "-" + (++nextToken);
         }
+        Task task = new Task(token, displayName(scriptFile), path, workDirPath, new RunRequest(path, origin, preferredEngine));
+        task.engine = predictedEngine;
         Message message = Message.obtain(null, WHAT_RUN);
         Bundle data = new Bundle();
         data.putString("path", path);
         data.putString("workDir", workDirPath);
+        if (floatingOptions != null) data.putString("floatingOptions", floatingOptions);
         data.putString("token", token);
+        task.run.writeTo(data);
         if (preferredEngine != null && !preferredEngine.trim().isEmpty()) {
             data.putString(KEY_PREFERRED_ENGINE, preferredEngine);
         }
         message.setData(data);
         message.replyTo = CLIENT;
-        if (dispatch(message)) {
+        if (submit(task, message, null)) {
             return TOKEN_PREFIX + token;
         }
         // 连不上服务：把刚插入的任务和排队的 RUN 撤回，让调用方能立刻回退旧路径。
         synchronized (LOCK) {
+            task.run.disconnected();
             TASKS.remove(token);
             PENDING.remove(message);
         }
@@ -291,6 +333,14 @@ public final class PocScriptHost {
     }
 
     public static com.stardust.autojs.execution.ScriptExecution execute(Context context,
+            com.stardust.autojs.script.ScriptSource source,
+            com.stardust.autojs.execution.ScriptExecutionListener listener,
+            com.stardust.autojs.execution.ExecutionConfig config) throws IOException {
+        return ScriptFailureLog.submit(source == null ? null : source.getName(),
+                () -> submitExecution(context, source, listener, config));
+    }
+
+    private static com.stardust.autojs.execution.ScriptExecution submitExecution(Context context,
             com.stardust.autojs.script.ScriptSource source,
             com.stardust.autojs.execution.ScriptExecutionListener listener,
             com.stardust.autojs.execution.ExecutionConfig config) throws IOException {
@@ -302,17 +352,19 @@ public final class PocScriptHost {
         catch (Exception error) { throw new IOException("无法创建隔离执行请求",error); }
         String token="actor-"+java.util.UUID.randomUUID();
         RemoteScriptExecution execution=new RemoteScriptExecution(token,packet,source,config,listener);
-        synchronized (LOCK) {
-            ACTORS.put(token,execution);
-            Task task=new Task(token,source.getName(),source.toString(),config.getWorkingDirectory());
-            task.engine=engineLabel(source.getEngineName());
-            TASKS.put(token,task);
-        }
+        Task task=new Task(token,source.getName(),source.toString(),config.getWorkingDirectory(),
+                config.claimRun(source.getName(), source.getEngineName()));
+        task.engine=engineLabel(source.getEngineName());
+        if (config.getUiDisplay() != null) task.displayId = config.getUiDisplay().getId();
         Message message=Message.obtain(null,WHAT_RUN); Bundle data=new Bundle();
         data.putString("token",token); data.putString("requestFile",packet.getPath());
+        if (task.displayId > 0) data.putInt("scriptDisplayId", task.displayId);
+        task.run.writeTo(data);
+        execution.getEngine().setTag("host.runId", task.run.id());
+        execution.getEngine().setTag("host.runOrigin", task.run.origin());
         message.setData(data); message.replyTo=CLIENT;
-        if (dispatch(message)) return execution;
-        synchronized (LOCK) { TASKS.remove(token); PENDING.remove(message); }
+        if (submit(task, message, execution)) return execution;
+        synchronized (LOCK) { task.run.disconnected(); TASKS.remove(token); PENDING.remove(message); }
         ACTORS.remove(token); ScriptHostRequest.discard(packet);
         throw new IOException("隔离执行宿主无法连接");
     }
@@ -323,6 +375,12 @@ public final class PocScriptHost {
      * @param id 协议 token（任务列表 token 去掉 {@link #TOKEN_PREFIX} 前缀后的部分）
      */
     public static boolean stop(String id) {
+        synchronized (OUTBOUND) {
+            return stopOrdered(id);
+        }
+    }
+
+    private static boolean stopOrdered(String id) {
         if (id == null || id.isEmpty()) {
             return false;
         }
@@ -330,27 +388,30 @@ public final class PocScriptHost {
         Bundle data = new Bundle();
         data.putString("token", id);
         message.setData(data);
+        Task task;
         RemoteScriptExecution actor;
         boolean cancelledPending;
         Messenger target;
         int attempt = 0;
         synchronized (LOCK) {
-            Task task = TASKS.get(id);
+            task = TASKS.get(id);
             actor = ACTORS.get(id);
-            if (task == null && actor == null) return false;
-            if (actor != null) actor.markStopRequested();
-            cancelledPending = PENDING.removeIf(queued ->
+            if (task == null) return false;
+            data.putString("runId", task.run.id());
+            cancelledPending = PENDING.keySet().removeIf(queued ->
                     queued.what == WHAT_RUN && id.equals(queued.getData().getString("token")));
+            if (!cancelledPending && service == null && !binding && !bound) return false;
             if (cancelledPending) {
+                if (actor != null) actor.markStopRequested();
+                task.run.cancelPending();
                 TASKS.remove(id);
+                if (task.displayId > 0) notifyDisplayFinished();
                 ACTORS.remove(id);
-            } else if (task != null) {
-                task.state = "stopping";
             }
             target = service;
             attempt = connectAttempt;
             if (!cancelledPending && target == null && (binding || bound)) {
-                PENDING.add(message);
+                PENDING.put(message, Collections.singletonList(task));
                 return true;
             }
         }
@@ -359,33 +420,51 @@ public final class PocScriptHost {
             return true;
         }
         if (target == null) return false;
-        send(target, message, attempt);
-        return true;
+        return send(target, message, attempt, Collections.singletonList(task));
     }
 
     /** 停止 :script 进程里所有脚本（「停止全部」/悬浮控制条 ⏹ 用）。 */
     public static void stopAll() {
+        requestStopAll();
+    }
+
+    /** 返回是否已提交，终态等任务回执或连接关闭。 */
+    public static boolean requestStopAll() {
+        synchronized (OUTBOUND) {
+            boolean verified = !MONITOR.reconciling();
+            return stopAllOrdered() && verified;
+        }
+    }
+
+    private static boolean stopAllOrdered() {
         Messenger target;
         int attempt = 0;
         Message stop = Message.obtain(null, WHAT_STOP_ALL);
+        List<Task> targets;
         synchronized (LOCK) {
-            for (Task task:TASKS.values()) task.state="stopping";
-            java.util.Iterator<Message> iterator = PENDING.iterator();
+            boolean displayChanged = false;
+            java.util.Iterator<Message> iterator = PENDING.keySet().iterator();
             while (iterator.hasNext()) {
                 Message queued=iterator.next();
                 if (queued.what!=WHAT_RUN) continue;
                 String token=queued.getData().getString("token");
-                TASKS.remove(token);
+                Task pending = TASKS.remove(token);
+                if (pending != null) {
+                    pending.run.cancelPending();
+                    displayChanged |= pending.displayId > 0;
+                }
                 RemoteScriptExecution actor=ACTORS.remove(token);
                 if (actor!=null) { actor.markStopRequested(); actor.failed(null,STOP_MESSAGE); }
                 iterator.remove();
             }
+            if (displayChanged) notifyDisplayFinished();
             target = service;
             attempt = connectAttempt;
-            if (target == null && (binding || bound)) PENDING.add(stop);
+            if (target == null && !binding && !bound) return TASKS.isEmpty() && ACTORS.isEmpty();
+            targets = new ArrayList<>(TASKS.values());
+            if (target == null) PENDING.put(stop, targets);
         }
-        for (RemoteScriptExecution actor:ACTORS.values()) actor.markStopRequested();
-        if (target != null) send(target, stop, attempt);
+        return target == null || send(target, stop, attempt, targets);
     }
 
     /**
@@ -424,10 +503,25 @@ public final class PocScriptHost {
                 }
             }
         }
-        for (String id : ids) {
-            stop(id);
+        boolean stopped = false;
+        for (String id : ids) stopped |= stop(id);
+        return stopped;
+    }
+
+    /**
+     * Match the live script:actor- rows without serializing every task twice per frame.
+     * A restored run may have no local actor, and a stop request is not a terminal receipt.
+     * Use the same registry and lock as runningTasks(), never a cached authorization.
+     */
+    public static boolean ownsVirtualDisplayRun(int displayId, String runId) {
+        if (displayId <= 0 || runId == null || runId.isEmpty() || runId.length() > 128) return false;
+        synchronized (LOCK) {
+            for (Task task : TASKS.values()) {
+                if (task.displayId == displayId && task.token != null && task.token.startsWith("actor-")
+                        && runId.equals(task.run.id())) return true;
+            }
         }
-        return !ids.isEmpty();
+        return false;
     }
 
     /**
@@ -444,6 +538,12 @@ public final class PocScriptHost {
                 try {
                     result.put(new JSONObject()
                             .put("token", TOKEN_PREFIX + task.token)
+                            .put("runId", task.run.id())
+                            .put("displayId", task.displayId)
+                            .put("trigger", task.run.origin())
+                            .put("eventStream", "host")
+                            .put("eventSequence", task.run.snapshot().eventSequence)
+                            .put("runState", task.run.snapshot().phase.name())
                             .put("kind", "script")
                             .put("name", task.name)
                             .put("path", task.path)
@@ -466,8 +566,19 @@ public final class PocScriptHost {
     private static final Handler REPLY_HANDLER = new Handler(Looper.getMainLooper()) {
         @Override
         public void handleMessage(Message msg) {
+            if (msg.what != WHAT_CONSOLE && MONITOR.receive(msg)) return;
             Bundle data = msg.getData();
             String token = data == null ? null : data.getString("token");
+            if (msg.what == WHAT_STARTED || msg.what == WHAT_FINISHED || msg.what == WHAT_ERROR) {
+                synchronized (LOCK) {
+                    Task task = TASKS.get(token);
+                    Phase phase = msg.what == WHAT_STARTED ? Phase.RUNNING :
+                            msg.what == WHAT_FINISHED ? Phase.SUCCEEDED :
+                            data.getBoolean("interrupted") ? Phase.CANCELLED : Phase.FAILED;
+                    if (task == null || !task.run.accept(data, phase)) return;
+                    MONITOR.accepted(token, data, phase.terminal());
+                }
+            }
             switch (msg.what) {
                 case WHAT_STARTED:
                     onStarted(token, data == null ? null : data.getString("name"),
@@ -496,12 +607,56 @@ public final class PocScriptHost {
     };
 
     private static final Messenger CLIENT = new Messenger(REPLY_HANDLER);
+    private static final HostMonitor<Task> MONITOR = new HostMonitor<>(LOCK, MAIN, CLIENT, TASKS,
+            task -> task.run, PocScriptHost::restore,
+            (token, data) -> onError(token, data.getString("message"), data), () -> { });
+
+    private static Task restore(Bundle data) {
+        String path = data.getString("path", "");
+        Task task = new Task(data.getString("token"), data.getString("name", "脚本"), path,
+                "", HostRun.restored(data));
+        task.displayId = data.getInt("scriptDisplayId", -1);
+        task.startedAt = data.getLong("startedAt", task.startedAt);
+        task.run.submitting();
+        if (data.getBoolean("stopping")) {
+            task.state = "stopping";
+            task.run.stopping();
+        }
+        return task;
+    }
+
+    public static void recover(Context context) {
+        synchronized (OUTBOUND) {
+            attach(context);
+            synchronized (LOCK) {
+                if (service != null || binding || bound) return;
+                MONITOR.recovering();
+            }
+            ensureConnected();
+        }
+    }
+
+    private static long retryAfter;
+
+    public static boolean reconciling() {
+        synchronized (LOCK) {
+            if (!MONITOR.reconciling()) return false;
+            long now = android.os.SystemClock.uptimeMillis();
+            if (service == null && !binding && !bound && now >= retryAfter) {
+                retryAfter = now + CONNECT_TIMEOUT_MS;
+                MAIN.post(PocScriptHost::ensureConnected);
+            }
+            return true;
+        }
+    }
 
     private static void onStarted(String token, String name, String engine, Bundle data) {
         if (token == null) {
             return;
         }
         RemoteScriptExecution actor;
+        boolean stopping;
+        boolean onDisplay;
         synchronized (LOCK) {
             Task task = TASKS.get(token);
             if (task == null) {
@@ -519,12 +674,29 @@ public final class PocScriptHost {
             String receivedEngine = engineLabel(engine);
             if (!receivedEngine.isEmpty()) task.engine = receivedEngine;
             task.started = true;
-            if (!"stopping".equals(task.state)) task.state="running";
+            stopping = "stopping".equals(task.state);
+            onDisplay = task.displayId > 0;
+            if (!stopping) task.state="running";
             // 服务能正常回消息，说明这一轮连接是好的：只对命中存活任务时恢复自动重连预算。
             consecutiveDeaths = 0;
             actor = ACTORS.get(token);
         }
         if (actor!=null && data!=null) actor.started(new Bundle(data));
+        if (onDisplay)
+            com.jdkshen.aijspro.vd.VdFloatingPreview.refreshScripts();
+        if (!stopping) com.jdkshen.aijspro.mcp.McpTaskEventSink.emit("script_started", null, "running");
+    }
+
+    private static void notifyDisplayFinished() {
+        notifyDisplayChanged("script_finished", "finished");
+    }
+
+    private static void notifyDisplayChanged(String reason, String state) {
+        // Never call a page or acquire the window lock while holding the task registry lock.
+        MAIN.post(() -> {
+            com.jdkshen.aijspro.mcp.McpTaskEventSink.emit(reason, null, state);
+            com.jdkshen.aijspro.vd.VdFloatingPreview.refreshScripts();
+        });
     }
 
     private static void onFinished(String token,Bundle data) {
@@ -532,7 +704,9 @@ public final class PocScriptHost {
             return;
         }
         synchronized (LOCK) {
-            if (TASKS.remove(token) != null) {
+            Task finished = TASKS.remove(token);
+            if (finished != null) {
+                if (finished.displayId > 0) notifyDisplayFinished();
                 // 只有命中存活任务时才清零：迟到的旧 FINISHED 不能重置自动重连预算。
                 consecutiveDeaths = 0;
             }
@@ -549,10 +723,12 @@ public final class PocScriptHost {
      */
     private static boolean onError(String token, String message,Bundle data) {
         boolean startupFailure = false;
+        Task task = null;
         if (token != null) {
             synchronized (LOCK) {
-                Task task = TASKS.remove(token);
+                task = TASKS.remove(token);
                 if (task != null) {
+                    if (task.displayId > 0) notifyDisplayFinished();
                     // 只有命中存活任务时才清零：迟到的旧 ERROR 不能重置自动重连预算。
                     consecutiveDeaths = 0;
                     // 未知 engine / staging 失败等启动前异常：引擎还没创建，引擎侧的「错误:」Toast
@@ -564,7 +740,10 @@ public final class PocScriptHost {
             }
         }
         RemoteScriptExecution actor=token==null ? null : ACTORS.remove(token);
+        // A remote caller can have no listener at all (e.g. a VS Code run).
+        if (task != null) reportFailure(task, actor, message, data);
         if (actor!=null) { actor.failed(data==null ? null : new Bundle(data),message); return false; }
+        if (data != null && data.getBoolean("interrupted")) return false;
         if (message == null || message.isEmpty()) {
             return false;
         }
@@ -579,6 +758,15 @@ public final class PocScriptHost {
             showToast("脚本启动失败：" + message);
         }
         return startupFailure;
+    }
+
+    private static void reportFailure(Task task, RemoteScriptExecution actor, String message, Bundle data) {
+        String detail = task.failures.missing(task.name, task.started, "stopping".equals(task.state),
+                message, data);
+        if (detail == null) return;
+        long time = System.currentTimeMillis();
+        appendConsole(TOKEN_PREFIX + task.token, task.name, detail, Log.ERROR, time);
+        if (actor != null) actor.log(detail, Log.ERROR, time);
     }
 
     /**
@@ -607,9 +795,10 @@ public final class PocScriptHost {
     private static void onConsole(String token, String line, int level,
                                   String[] texts, int[] levels, long[] times) {
         String name = "";
+        Task task = null;
         if (token != null) {
             synchronized (LOCK) {
-                Task task = TASKS.get(token);
+                task = TASKS.get(token);
                 if (task != null) {
                     name = task.name == null ? "" : task.name;
                 }
@@ -622,12 +811,14 @@ public final class PocScriptHost {
             for (int i = 0; i < texts.length; i++) {
                 long time = times != null && times.length == texts.length && times[i] > 0
                         ? times[i] : System.currentTimeMillis();
+                if (task != null) task.failures.observe(levels[i], texts[i]);
                 appendConsole(logToken, name, texts[i], levels[i], time);
                 if (actor!=null) actor.log(texts[i],levels[i],time);
             }
             return;
         }
         // 旧服务端 / 畸形 metadata：回退整批 text + 最高 level，保持修复前行为。
+        if (task != null) task.failures.observe(level, line);
         appendConsole(logToken, name, line, level);
         RemoteScriptExecution actor=token==null ? null : ACTORS.get(token);
         if (actor!=null) actor.log(line,level,System.currentTimeMillis());
@@ -713,9 +904,15 @@ public final class PocScriptHost {
     }
 
     private static void handleConnected(Connection conn, IBinder binder) {
+        synchronized (OUTBOUND) {
+            flushConnected(conn, binder);
+        }
+    }
+
+    private static void flushConnected(Connection conn, IBinder binder) {
         final int attempt = conn.attempt;
         Messenger connected = null;
-        List<Message> flush = new ArrayList<>();
+        Map<Message, List<Task>> flush = new LinkedHashMap<>();
         synchronized (LOCK) {
             if (attempt != connectAttempt || !binding) {
                 // 超时解绑后迟到、或旧连接迟到的回调：状态已经不属于这次连接，直接忽略。
@@ -727,6 +924,10 @@ public final class PocScriptHost {
             remoteBinder = binder;
             if (binder != null) {
                 connected = new Messenger(binder);
+                if (!MONITOR.connect(connected)) {
+                    MAIN.post(() -> onRemoteLost(attempt));
+                    return;
+                }
                 service = connected;
                 try {
                     binder.linkToDeath(conn, 0);
@@ -734,7 +935,7 @@ public final class PocScriptHost {
                     // 绑定的一瞬间对端就没了：按掉线兜底，onServiceDisconnected 也会来一次。
                     Log.w(TAG, "监听脚本进程退出失败", error);
                 }
-                flush.addAll(PENDING);
+                flush.putAll(PENDING);
                 PENDING.clear();
             }
         }
@@ -744,8 +945,8 @@ public final class PocScriptHost {
             return;
         }
         Log.i(TAG, "已连接脚本宿主进程，补发 " + flush.size() + " 条待处理消息");
-        for (Message message : flush) {
-            send(connected, message, attempt);
+        for (Map.Entry<Message, List<Task>> queued : flush.entrySet()) {
+            if (!send(connected, queued.getKey(), attempt, queued.getValue())) return;
         }
     }
 
@@ -769,6 +970,10 @@ public final class PocScriptHost {
      *         调用方应回退；true 表示已连接或正在连接（消息已排队，连上后补发）
      */
     private static boolean ensureConnected() {
+        return ensureConnected(null);
+    }
+
+    private static boolean ensureConnected(String submitting) {
         Context context;
         final Connection conn;
         int attempt;
@@ -809,7 +1014,8 @@ public final class PocScriptHost {
                 if (connectAttempt == attempt) {
                     connection = null;
                     // 连不上：把排队/已登记的任务清掉，别让任务页永远显示在运行。
-                    TASKS.clear();
+                    // The synchronous caller reports the thrown startup error.
+                    clearLostRuns("脚本执行进程已断开或未能启动", submitting);
                     failActorsLocked("脚本执行进程已断开或未能启动");
                     PENDING.clear();
                 }
@@ -837,7 +1043,7 @@ public final class PocScriptHost {
                     if (timedOut) {
                         binding = false;
                         connection = null;
-                        TASKS.clear();
+                        clearLostRuns("脚本进程连接超时", null);
                         failActorsLocked("脚本执行进程已断开或未能启动");
                         PENDING.clear();
                         needUnbind = bound;
@@ -869,7 +1075,14 @@ public final class PocScriptHost {
      * 主进程继续活着，下一次运行重新绑定即可。
      */
     private static void failActorsLocked(String message) {
-        for (RemoteScriptExecution actor:ACTORS.values()) actor.failed(null,message);
+        for (RemoteScriptExecution actor : ACTORS.values()) {
+            if (MONITOR.reconciling()) {
+                Bundle failure = HostMonitor.unknownOutcome();
+                actor.failed(failure, failure.getString("message"));
+            } else {
+                actor.failed(null, message);
+            }
+        }
         ACTORS.clear();
     }
 
@@ -890,14 +1103,22 @@ public final class PocScriptHost {
                 // binderDied 与 onServiceDisconnected 可能都回调：先到的处理，后到的直接返回。
                 return;
             }
+            MONITOR.disconnect();
             binder = remoteBinder;
             remoteBinder = null;
             context = appContext;
             // 只有「真的有过连接」或「有正在跑的任务」才值得弹「进程已退出」：
             // 连接建立失败（binder 为空）这种还没跑过脚本的情况不打扰用户。
             notifyUser = service != null || !TASKS.isEmpty();
-            TASKS.clear();
-            failActorsLocked("脚本执行进程已断开或未能启动");
+            MONITOR.recovering();
+            // A rejected transaction can leave a live service and cached results. Rebind and query
+            // those requests, retaining the original callback without ever enqueuing another RUN.
+            boolean canReconcile = service != null && binder != null && binder.isBinderAlive()
+                    && consecutiveDeaths < MAX_AUTO_RECONNECT;
+            if (!canReconcile) {
+                clearLostRuns("脚本执行进程已断开", null);
+                failActorsLocked("脚本执行进程已断开");
+            }
             PENDING.clear();
             service = null;
             binding = false;
@@ -937,19 +1158,30 @@ public final class PocScriptHost {
 
     // ---- 消息收发辅助 ----------------------------------------------------
 
+    private static boolean submit(Task task, Message message, RemoteScriptExecution actor) {
+        synchronized (OUTBOUND) {
+            synchronized (LOCK) {
+                task.run.submitting();
+                TASKS.put(task.token, task);
+                if (actor != null) ACTORS.put(task.token, actor);
+            }
+            return dispatch(task, message);
+        }
+    }
+
     /**
      * 发送一条 RUN/STOP 消息；连不上时按绑定状态排队或直接懒连接。
      *
      * @return false 表示同步确定连不上服务（需要回退旧执行路径）
      */
-    private static boolean dispatch(Message message) {
+    private static boolean dispatch(Task submitting, Message message) {
         Messenger target;
         int attempt = 0;
         boolean needConnect = false;
         synchronized (LOCK) {
             target = service;
             if (target == null) {
-                PENDING.add(message);
+                PENDING.put(message, Collections.emptyList());
                 // 重连计时中（binding/bound）就等回调补发，别重复 bind。
                 needConnect = !binding && !bound;
             } else {
@@ -957,19 +1189,50 @@ public final class PocScriptHost {
             }
         }
         if (target != null) {
-            send(target, message, attempt);
-            return true;
+            return send(target, message, attempt, Collections.emptyList(), submitting);
         }
-        return !needConnect || ensureConnected();
+        return !needConnect || ensureConnected(submitting.token);
     }
 
-    private static void send(Messenger target, Message message, int attempt) {
+    private static boolean send(Messenger target, Message message, int attempt, List<Task> stopTargets) {
+        return send(target, message, attempt, stopTargets, null);
+    }
+
+    private static boolean send(Messenger target, Message message, int attempt, List<Task> stopTargets,
+                                Task submitting) {
         try {
+            MONITOR.outgoing(message);
             target.send(message);
+            // STOPPING is irreversible. A failed send may leave the same script alive after
+            // reconnection, so only commit after Binder accepts the request. No IPC under LOCK.
+            if (!stopTargets.isEmpty()) {
+                boolean displayChanged = false;
+                synchronized (LOCK) {
+                    for (Task task : stopTargets) {
+                        if (TASKS.get(task.token) != task || task.run.snapshot().phase.terminal()
+                                || "stopping".equals(task.state)) continue;
+                        task.run.stopping();
+                        task.state = "stopping";
+                        RemoteScriptExecution actor = ACTORS.get(task.token);
+                        if (actor != null) actor.markStopRequested();
+                        displayChanged |= task.displayId > 0;
+                    }
+                }
+                if (displayChanged) notifyDisplayChanged("script_stopping", "stopping");
+            }
+            return true;
         } catch (RemoteException error) {
             Log.w(TAG, "发送消息到脚本进程失败", error);
+            // Direct submission throws to the caller. Remove it before posting the
+            // disconnect so it cannot also report a second, asynchronous failure.
+            if (submitting != null) {
+                synchronized (LOCK) {
+                    if (TASKS.remove(submitting.token, submitting)) ACTORS.remove(submitting.token);
+                }
+            }
             // 只按发送时这一代连接的 attempt 处理；旧连接迟到的发送失败不影响新连接。
             MAIN.post(() -> onRemoteLost(attempt));
+            return false;
         }
     }
 
@@ -984,7 +1247,7 @@ public final class PocScriptHost {
             @Override
             public void run() {
                 try {
-                    Toast.makeText(context, text, Toast.LENGTH_SHORT).show();
+                    Toast.makeText(context, com.stardust.autojs.ScriptErrorNotice.summary(text), Toast.LENGTH_SHORT).show();
                 } catch (Throwable error) {
                     Log.w(TAG, "Toast 显示失败", error);
                 }

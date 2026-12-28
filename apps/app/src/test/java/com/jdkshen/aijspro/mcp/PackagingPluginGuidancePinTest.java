@@ -10,20 +10,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 
-/**
- * task-119：用户可见文案里**不得再要求/引导安装打包插件**（用户已拍板「不要插件，就在软件里打包」）。
- *
- * <p>入口（本任务只改 res，入口代码不在写作用域 ⇒ 记录在此供复核）：</p>
- * <ul>
- *   <li>MiuixBuildActivity.kt:941/943 ——「缺少打包运行时模板」区块（用 missing / missing_detail）</li>
- *   <li>MiuixBuildActivity.kt:969 —— 一个按钮（旧文案 text_install_packaging_plugin「下载并安装打包插件」）</li>
- *   <li>MiuixBuildActivity.kt:794/808/825/832 —— 失败消息（missing_detail / download_failed）</li>
- * </ul>
- *
- * <p>本测试钉：① 中文与英文 strings 都不含「安装打包插件 / 立即下载 / Download and install the packaging plugin」
- * 这类引导；② 原有键仍存在（代码不破）；③ 自足口径的三条路径（重装/升级主程序、清 files/apk-builder/、
- * 手动放 /sdcard/template.apk）至少出现在 missing_detail 里。</p>
- */
+/** 脚本打包按需下载轻量模板，兼容旧资源键和两种界面语言。 */
 public class PackagingPluginGuidancePinTest {
 
     private static String read(String relative) throws Exception {
@@ -57,7 +44,6 @@ public class PackagingPluginGuidancePinTest {
                 "no_apk_builder_plugin", "text_apk_builder_plugin_unavailable"}) {
             assertTrue("中文缺键：" + key, zh.contains("name=\"" + key + "\""));
         }
-        // 英文侧只有其中 4 个键（后两个从来只在中文里），按实际存在性钉
         for (String key : new String[]{"text_packaging_plugin_missing", "text_packaging_plugin_missing_detail",
                 "text_install_packaging_plugin", "text_packaging_plugin_download_failed"}) {
             assertTrue("英文缺键：" + key, en.contains("name=\"" + key + "\""));
@@ -65,12 +51,27 @@ public class PackagingPluginGuidancePinTest {
     }
 
     @Test
-    public void missingDetailCarriesTheSelfSufficientPaths() throws Exception {
-        String zh = read("src/main/res/values/strings.xml");
-        assertTrue("要说清主程序自带模板", zh.contains("主程序已自带"));
-        assertTrue("要给「重装或升级主程序」", zh.contains("重装或升级主程序"));
-        assertTrue("要给「清 files/apk-builder/」", zh.contains("files/apk-builder/"));
-        assertTrue("要给「手动放 /sdcard/template.apk」", zh.contains("/sdcard/template.apk"));
-        assertTrue("要说明无需插件", zh.contains("无需任何组件"));
+    public void bothLocalesExplainOnDemandTemplateAndOfflineReuse() throws Exception {
+        for (String folder : new String[]{"values", "values-en"}) {
+            String xml = read("src/main/res/" + folder + "/strings.xml");
+            boolean chinese = folder.equals("values");
+            String detail = stringValue(xml, "text_packaging_plugin_missing_detail");
+            assertTrue(detail.contains("apk-template"));
+            assertTrue(detail.contains(chinese ? "下载" : "download"));
+            assertTrue(detail.contains(chinese ? "离线" : "offline"));
+            for (String text : new String[]{detail, stringValue(xml, "text_packaging_plugin_download_failed")}) {
+                assertTrue(text.contains(chinese ? "组件" : "Components"));
+                assertFalse(text.contains("assets/template.apk"));
+                assertFalse(text.contains("/sdcard/template.apk"));
+                assertFalse(text.contains("files/apk-builder/"));
+            }
+        }
+    }
+
+    private static String stringValue(String xml, String name) {
+        String prefix = "<string name=\"" + name + "\">";
+        int start = xml.indexOf(prefix);
+        assertTrue("找不到资源 " + name, start >= 0);
+        return xml.substring(start + prefix.length(), xml.indexOf("</string>", start));
     }
 }

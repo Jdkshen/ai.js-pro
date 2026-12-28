@@ -58,6 +58,9 @@ final class VersionSourceChecks {
         for (Object item : values) {
             Outcome outcome = (Outcome) item;
             if (outcome.info != null && sameArtifact(result, outcome.info)) {
+                if (result.downloadSize <= 0 && outcome.info.downloadSize > 0) {
+                    result.downloadSize = outcome.info.downloadSize;
+                }
                 candidates.addAll(outcome.info.downloadCandidates());
             }
         }
@@ -72,9 +75,9 @@ final class VersionSourceChecks {
                 && digest.equals(normalizeDigest(second.downloadDigest));
     }
 
-    private static String normalizeDigest(String value) {
+    static String normalizeDigest(String value) {
         if (value == null) return "";
-        return value.trim().toLowerCase(java.util.Locale.ROOT).replaceFirst("^sha256:", "");
+        return value.trim().toLowerCase(java.util.Locale.ROOT).replaceFirst("^sha256:", "").trim();
     }
 
     private static VersionInfo copy(VersionInfo source) {
@@ -85,6 +88,7 @@ final class VersionSourceChecks {
         result.deprecated = source.deprecated;
         result.downloadUrl = source.downloadUrl;
         result.downloadDigest = source.downloadDigest;
+        result.downloadSize = source.downloadSize;
         result.downloads = source.downloads == null ? new ArrayList<>() : new ArrayList<>(source.downloads);
         result.oldVersions = source.oldVersions == null ? new ArrayList<>() : new ArrayList<>(source.oldVersions);
         result.fallbackDownloadUrls = source.fallbackDownloadUrls == null

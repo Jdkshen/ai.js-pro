@@ -14,18 +14,52 @@
 
 ## 二、信封与 Dart 侧语义（`LocalBridge.call`）
 
+### 桥 v2 协商和等待
+
+新版 Flutter 在已有的只读 `appearance` 和 `bootstrap` 请求顶层传 `bridgeMaxProtocol: 2`。响应的 `data` 中同时有 `bridgeProtocol: 2`、`bridgeSession`、`bridgeMethods` 才启用 v2。未声明的方法继续发送原有 v1 请求。旧客户端不发协商字段，宿主保留其原有信封。独立日志页使用同一协商流程。MCP JSON-RPC 外层和 `requestFile` 不变。
+
+v2 目前覆盖 19 个方法。
+
+| 范围 | 方法 |
+| --- | --- |
+| 任务与运行 | `tasks`、`run`、`runProject`、`floatRun`、`hostedRun`、`stopTasks`、`stopAllScripts`、`cancelTask` |
+| 日志、目录和状态 | `logs`、`liveLogs`、`logAppearance`、`list`、`mcpState` |
+| 打包 | `projectBuild`、`projectBuildStatus`、`projectBuildList`、`projectBuildInstall`、`projectBuildCancelInstall`、`projectBuildUpdate` |
+
+以上能力表也由 `tools/flutter-bridge-contract.mjs` 与原生声明逐项比对。以下是同一通道的请求、成功应答和排队失败应答示例。实际调用用协商得到的会话 UUID 替换 `SESSION`，序号在该会话内从 1 开始递增。每个请求只接受一次应答。
+
+```json
+{"bridgeProtocol":2,"requestId":"SESSION.1","method":"tasks","args":{}}
+{"bridgeProtocol":2,"requestId":"SESSION.1","ok":true,"data":{"running":[],"scheduled":[]}}
+{"bridgeProtocol":2,"requestId":"SESSION.2","ok":false,"errorCode":"BRIDGE_BUSY","message":"请求队列已满，请稍后重试","error":"请求队列已满，请稍后重试","retryable":true,"retryAfterMs":1000,"unknownOutcome":false}
+```
+
+- 成功时保留 `data`，包括 null。失败时 `callEnvelope` 保留 `errorCode`、`message`、`retryable` 和 `unknownOutcome`。只允许明确未入队的 `BRIDGE_BUSY` 提示重试。页面不会自动重放写请求。
+- `BRIDGE_INVALID_ARGUMENT` 可在入队前拒绝缺失的路径或任务标识。执行阶段出现权限、I/O、未知异常时，分别报 `BRIDGE_PERMISSION_DENIED`、`BRIDGE_IO`、`BRIDGE_FAILED`。执行后报错、超时、断连、应答不匹配时保守标记 `unknownOutcome:true`，先查询任务或产物状态。
+- 任务和日志页面通过 `BridgeReadScope` 释放自己的读取等待。控制帧 `{"bridgeProtocol":2,"requestId":"SESSION.3","method":"cancelBridgeWait","args":{"requestId":"SESSION.2"}}` 在通道层直接处理，应答 `data:true` 表示已释放等待，`false` 表示已完成或找不到。原请求收到 `BRIDGE_CANCELLED`，正在执行的脚本和编译继续运行，停止仍需单独操作。
+- 同一通道的旧序号会被拒绝为 `BRIDGE_DUPLICATE`。Activity 更换后原会话失效，返回 `BRIDGE_SESSION`，Flutter 只重新查询能力。新请求必须使用新会话标识。请求标识仅关联一次桥调用，不能用作脚本停止令牌。
+
+### 调用方式
+
 ```dart
 final data = await LocalBridge.call('方法名', {'参数': 值});   // 返回应答里的 data
 ```
 
-- 应答 `ok != true` 时 **Dart 抛 `StateError(error)`**（把原生错误文本当异常消息）；`reply == null` 抛 `StateError('Android 功能接口尚未连接')`。证据：`bridge.dart:53-57`。
-- 默认超时为 20 秒。`import*`、`shizukuEnableAccessibility`、`toolkitCall`、`share`、`shareFile`、`componentsFileInstall`、`componentsFileDeactivate` 以及两个 Android 客体控制方法使用 5 分钟。系统选择器的等待规则以 `flutter-ui/lib/bridge.dart` 的 `LocalBridge` 实现为准，`androidVmDocument` 不设 Flutter 超时。
+- 应答 `ok != true` 时，Dart 的 `call` 抛 `BridgeRequestError`，兼容 `StateError`，保留 `errorCode`、`requestId` 和 `unknownOutcome`。提示优先使用 `message`，缺失时读 `error`。v2 将空回包标为 `BRIDGE_DISCONNECTED`。在旧宿主上，编译和安装的超时或无效回包也按结果未知处理。
+- 编译页和网页打包页收到结果未知的应答后，只读一次 `projectBuildStatus`。项目路径和 `buildRequestId` 都匹配才接管任务。安装按项目路径和构建 ID 读回，复核 APK 摘要后展示最新安装记录。记录可能来自较早的安装请求，页面仍提示本次结果未确认。两类请求均不自动重发。
+- 默认超时为 20 秒。`import*`、`shizukuEnableAccessibility`、`toolkitCall`、`share`、`shareFile`、`projectBuildShare`、`componentsFileInstall`、`componentsFileDeactivate` 以及两个 Android 客体控制方法使用 5 分钟。系统选择器的等待规则以 `flutter-ui/lib/bridge.dart` 的 `LocalBridge` 实现为准，`androidVmDocument` 不设 Flutter 超时。
 - 原生侧未知方法 → `UnsupportedOperationException('POC 尚未实现集成桥方法：<method>')`，经 `PocBridge` 转成 `{ok:false,error:…}`。
+- 后台队列拒绝入队返回 `ok:false, errorCode:"BRIDGE_BUSY", retryable:true, retryAfterMs:1000`，`message` 与旧 `error` 同步。Dart 的 `call` 抛 `BridgeBusyError`（兼容 StateError），不自动重放操作。旧页面销毁或通道替换后不再投递迟到回包。
+- `tasks` 和 `liveLogs` 在后台读取。任务页订阅 `taskChanged`，空闲时降频，保留运行中及停止确认的回查。实时日志除行数还按 1 MiB 保守估算可变行数据上限；首次或重置读取保留末尾并标 `truncated`，增量读取依次消费，`more:true` 时继续传本批 `version` 为 `since`。
 - `args` 缺省为空对象；参数一律**按名取值**（`getString/getBoolean/getInt/…`），不传就是各自默认（多数是 `null`/`false`/`0`）。
 
 ### Android 客体与异步文件选择
 
 `androidGuestVmControl` 使用内置的控制接口和按需下载的运行组件 ZIP。宿主通过 `com.jdkshen.aijspro.lite.internal` 访问非导出的内容提供者，验证包名、UID 与主应用一致。客体共享宿主内核与应用权限，请仅使用可信镜像和应用。旧独立组件的数据留在原处，不自动迁移。`legacyCount` 仅统计宿主保留的旧数据盘。
+
+内置和 VMOS+ 的 `status` 均提供 `backend`、`state`、`active`、`screenAvailable`、`controlTransport` 和 `capabilities`。Flutter 和 MCP 从同一张能力表读取 `capabilities.supportedActions`。该列表只说明后端支持哪些操作。调用前仍按运行状态、当前会话和权限决定按钮是否可用。
+
+VMOS+ 连接后，`status.connectionId` 标识本次连接。即便使用相同端口，重连也会生成新标识。参数页打开时固定该值。`diagnose`、`display_settings`、`cast_settings` 在预检时核对连接，发命令时仍携带原始 `connectionId`，供后端在访问客体前再次核对。标识缺失或变化时请返回虚拟机页重新选择。
 
 `runtimeIncluded=false` 表示应用不再携带原生库。`runtimeAvailable=true` 表示本机能使用内置控制接口，`runtimeInstalled=true` 表示所需运行库已通过校验。`runtimeVersion` 与 `runtimeLatestVersion` 为宿主支持的运行组件版本 5，系统不兼容或提供者缺失时 `runtimeVersion=0` 并返回 `state=NO_RUNTIME`。未下载运行组件也能导入系统镜像、创建及切换实例，启动须同时满足 `runtimeInstalled=true`、`imageInstalled=true` 和 `instanceId` 非空。
 
@@ -52,6 +86,8 @@ args / 返回列为人工整理；**核对脚本当前只校验方法名/通道/
 |---|---|---|---|
 | `bootstrap` | — | `scripts`, `samples`, `storagePermission`, `dark`, `themeMode`, `frontend`, `runtime` | `PocBridge.java` |
 | `appearance` | — | `themeMode` 为已保存的模式，`dark` 为当前生效的深色状态 | `PocBridge.java` |
+| `virtualDisplayControl` | op 可选 status、apps、authorize、start、launch、appSettings、script、preview、stop。对已建屏的操作传 displayId | 状态、应用列表或启动结果 | VirtualDisplayControl.kt |
+| `ownDisplayControl` | `op` 为 status、select、start、advance、frame、stop。select 传 mode（shell 或 own），advance、frame 和 stop 传本次 sessionId | ok、mode、active。运行时还返回 sessionId、displayId、uid、width、height、dpi 和 step。frame 的 image 是实际预览的 Base64，首帧就绪前为空 | OwnDisplayControl.kt |
 | `scriptsRoot` | 无参读取，`path` 保存，可传 `expectedRoot` 防止覆盖其他更改。单独传 `browse` 浏览目录（空字符串从内部存储开始），可选 `showHidden` 和显式新建的 `newFolder` 名称 | `path`, `saved`。浏览时不改脚本目录，额外返回 `base`, `storage`, `writable`, `folders`, `truncated` | `PocBridge.java` → `ScriptDirectory` |
 | `list` | `owner`, `path`, `query`, `showHidden`, `regex`, `recursive`, `directory`, `name` | `name`, `path`, `relativePath`, `directory`, `project`, `size`, `modified` | `PocBridge.java:209` |
 | `theme` | `themeMode` 接受数字 `0`（跟随系统）、`1`（浅色）、`2`（深色）。省略时兼容 `dark` 布尔值。 | 保存成功返回 `true`。非法 `themeMode` 返回桥错误。 | `PocBridge.java` → `AppThemeRepository` |
@@ -67,6 +103,8 @@ args / 返回列为人工整理；**核对脚本当前只校验方法名/通道/
 | `exitApp` | — | — | `PocBridge.java:303` |
 | `keepScreenOn` | `enabled` | — | `PocBridge.java:306` |
 | `openUrl` | `url` | — | `PocBridge.java:315` |
+| `drawerPermissions` | 无参数，仅主界面可用 | 侧栏各项的当前状态，如 `storage`、`overlay`、`notifications`。读取失败的项返回 `unknown`，未声明的可选权限省略。 | `PocDrawerPermissions.snapshot` |
+| `drawerPermissionOpen` | `key` 为侧栏权限标识，仅主界面可用 | `opened`、`route`、`hint` 描述申请或跳转结果。回到应用后再调用 `drawerPermissions` 确认授权状态。 | `PocDrawerPermissions.open` |
 | `deviceState` | — | `accessibilityEnabled`, `accessibilityUserEnabled`, `accessibilityNeedsAttention`, `floatingWindowShowing`, `floatingUserEnabled`, `overlayGranted`, `shizukuAvailable`, `shizukuAuthorized`, `storageGranted` | `PocBridge.java:329` |
 | `sampleLibrary` | — | — | `PocBridge.java:333` |
 | `toolkitCall` | `arguments`, `name`, `ok` | — | `PocBridge.java:337` |
@@ -86,11 +124,12 @@ args / 返回列为人工整理；**核对脚本当前只校验方法名/通道/
 | `browserPreferences` | `profile`, `value`, `browser.` | — | `PocBridge.java:423` |
 | `importRecords` | — | — | `PocBridge.java:425` |
 
-### 运行 / 任务 / 日志（8）
+### 运行 / 任务 / 日志（9）
 
 | 方法 | args | 返回 `data`（键） | 实现位置 |
 |---|---|---|---|
 | `runProject` | `path` | — | `PocRuntime.java:172` |
+| `hostedRun` | `path`（界面脚本或项目目录） | `true` 表示已提交，实际挂载结果由小窗或错误提示确认 | `PocRuntime.java` → `ManualViewHost.kt` |
 | `floatRun` | `path` | — | `PocRuntime.java:175` |
 | `tasks` | — | `token`, `kind`, `name`, `path`, `engine`, `detail`, `nextTime`, `running`, `scheduled` | `PocRuntime.java:177` |
 | `stopAllScripts` | — | — | `PocRuntime.java:183` |
@@ -148,7 +187,7 @@ args / 返回列为人工整理；**核对脚本当前只校验方法名/通道/
 | `componentsTrim` | `path`, `id`（`ocr`/`opencv`/`nodejs`）, `enabled`, `revision`（可选 CAS） | 与 `componentsList` **同一形状**（写回后重新读出来的最新状态）+ `action`（`id`/`enabled`/`toggleKey`/`previousRevision`） | `PocIntegration.java:120`（处理 `ComponentsBridge.java`，task-145） |
 | `projectLoad` | — | — | `PocIntegration.java:115` |
 | `projectSave` | — | — | `PocIntegration.java:116` |
-| `projectBuild` | `path`, `revision?`, `compileSource?`, `releaseStage?`, `web?` | 构建任务，含 `id`, `status` | 默认试包。网页模式使用独立 Android Java 工程 |
+| `projectBuild` | `path`, `revision?`, `compileSource?`, `releaseStage?`, `web?` | 构建任务含 `id`、`status`，v2 记录含 `buildRequestId` | 默认试包。网页模式使用独立 Android Java 工程。宿主取请求顶层的 `requestId` 关联记录 |
 | `projectBuildStatus` | `path`, `id?` | 当前项目构建任务 | 不传 ID 时读取运行中或最近未归档的任务 |
 | `projectBuildList` | `path` | 项目构建记录数组 | 仅列出仍有文件的成功构建，含归档记录 |
 | `projectBuildUpdate` | `path`, `id`, `action`, `expectedSha256`, `expectedStage`, `expectedArchived` | 更新后的项目构建任务 | `trial` / `final` / `archive` / `restore`，详见[分页预览与网页打包](分页预览与网页打包.md) |
@@ -158,7 +197,7 @@ args / 返回列为人工整理；**核对脚本当前只校验方法名/通道/
 | `prepareSingleFile` | — | — | `PocIntegration.java:122` |
 | `projectBuildInstall` | `id` | `installationId`, `status`, `pending`, `hint?` | 复核构建的文件哈希后提交系统安装，回调状态以 `projectBuildStatus.installation` 为准 |
 | `projectBuildCancelInstall` | `path`, `id`, `installationId` | 安装状态记录 | 仅接受同项目、同构建路径和文件哈希的请求 |
-| `projectBuildShare` | — | — | `PocIntegration.java:124` |
+| `projectBuildShare` | `id` | 已打开系统选择器时返回 `true` | 后台核对文件长度和完整 SHA-256。回主线程核对通道、前台页面和构建身份，校验期间拒绝重复分享 |
 | `nativePackagingRequest` | — | — | `PocIntegration.java:125` |
 | `pendingAction` | — | — | `PocIntegration.java:104` |
 | `importWorkspace` | `path` | — | `PocIntegration.java:143` |
@@ -197,7 +236,7 @@ args / 返回列为人工整理；**核对脚本当前只校验方法名/通道/
 |---|---|---|---|
 | `shizukuState` | — | `running`, `authorized`, `supported`, `installed`, `busy`, `phase`, `hint` | `PocServices.java:77` |
 | `shizukuOpen` | — | — | `PocServices.java:79` |
-| `privilegeControl` | `action=state/install/discover/pair/activate/stop/select`, `host`, `port`, `code`（仅本机配对）, `provider` | 内置 ADB 状态、组件版本、真实 UID、busy、脱敏操作结果；dev1629 增加真实 `deviceIp/localAddresses`、当前唯一 `pairPort/connectPort`、`discovery` 进度及本机 `services`；历史 `host/port` 单列 | `InternalAdbController.java`；后台 reader，配对和启动另起有界任务；MCP 使用不收配对码的独立工具 |
+| `privilegeControl` | `action=state/install/discover/pair/activate/stop/select/autoReconnect/keepAliveMode/pcDirect`，`host`、`port`、`code`（仅本机配对）、`provider`、`mode` 或 `enabled`（终端启动开关仅限本机） | 内置 ADB 组件、UID、busy、操作结果、当前发现的设备地址和端口、记住的 `keepAliveMode`、实际 `effectiveKeepAliveMode`、空闲超时。仅本机界面的 `pcActivation` 提供终端直接启动开关状态及电脑和手机命令。详见[启动与保活](../../modules/adb-keepalive/README.md) | `InternalAdbController.java`，后台 reader。MCP 沿用独立工具 |
 | `wirelessDebugSettings` | — | 打开开发者选项，由用户手动确认无线调试/配对 | `PocBridge.java` |
 | `privilegePairingControl` | `action=start/stop/state` | 通知栏配对助手状态（通知开关、阶段、连接端口；不含配对码） | `InternalAdbPairingService.java`；仅本机入口，手动通知回复后才配对及启动 |
 | `privilegeNotificationSettings` | — | 打开配对通知的系统设置，用户手动确认 | `PocBridge.java` |
@@ -216,7 +255,7 @@ args / 返回列为人工整理；**核对脚本当前只校验方法名/通道/
 | `editorSettings` | `textSize` | `textSize` | `PocAppInfo.java:70` |
 | `aboutInfo` | — | `versionName`, `versionCode`, `author`, `gitCommit`, `gitAuthor`, `gitDate`, `gitSubject`, `flutterUi` | `PocAppInfo.java:67` |
 
-> 总表列出 `PocBridge.java` 登记的 123 个方法，其中包括由系统选择器异步处理的 `androidVmDocument`。另有两个方法只从异步入口分发，分别为 `importAndroidGuestImage` 和 `shizukuEnableAccessibility`。共 125 个可调用方法。其他 9 个内部动作标签不接受 Dart 直接调用。使用 `node tools/flutter-bridge-contract.mjs --strict` 检查当前契约。
+> 总表列出 `PocBridge.java` 登记的 128 个不同方法，其中包括由系统选择器异步处理的 `androidVmDocument`。另有三个方法只从异步入口分发，分别为 `importAndroidGuestImage`、`shizukuEnableAccessibility` 和 `disableAccessibility`。共 131 个可调用方法。其他 9 个内部动作标签不接受 Dart 直接调用。使用 `node tools/flutter-bridge-contract.mjs --strict` 检查当前契约。
 
 ## 四、原生→Dart 事件（`autojs.local.bridge` 上的推送）
 
@@ -228,6 +267,7 @@ args / 返回列为人工整理；**核对脚本当前只校验方法名/通道/
 | `accessibilityState(connected, reason, state, …)` | 无障碍启用状态变化 | **本批新增（W4 task-F2）** | `FlutterBridgeEvents.java:102-104` |
 | `debugConnectionState(state, detail)` | 调试连接（VSCode/PC）状态变化 | **本批新增（W4 task-F2）** | `FlutterBridgeEvents.java:108-109` |
 | `prefsChanged(key)` | 偏好项被外部改动 | **本批新增（W4 task-F2）** | `FlutterBridgeEvents.java:113-114` |
+| `vdPreviewHidden` | 虚拟屏小窗隐藏、收起或恢复 | 隐藏时重新查询 status。状态切换事件带 displayId、collapsed，忽略非当前屏 | GlassFlutterActivity.java |
 | `processResumed()` | 进程回到前台 | **本批新增（W4 task-F2）** | `FlutterBridgeEvents.java:117-118` |
 
 > 新增 5 个事件的**统一语义**（`FlutterBridgeEvents.java:9-17`）：**只在 Flutter 界面存活时发送**（`activity != null && !isFinishing() && mLocalChannel != null`，不存活直接丢弃、零开销）、**150ms 内按 key 合并**、每次发送打一条 logcat `FlutterBridgeEvent: <name> <摘要>`。
@@ -294,8 +334,8 @@ args / 返回列为人工整理；**核对脚本当前只校验方法名/通道/
 | `accessibilitySettings` | 动态调用 | `flutter-ui/lib/permission_guide.dart:151-156`（kind 三元）+ `device_page.dart:397-404`/`service_drawer.dart:349-356`（形参 `method`） | 不需动 |
 | `overlaySettings` | 动态调用 | `permission_guide.dart:151-156`（kind 三元） | 不需动 |
 | `floatingWindow` | 动态调用 | `service_drawer.dart:372-379`（`const action='floatingWindow'`） | 不需动 |
-| `projectBuildInstall` | 动态调用 | `flutter-ui/lib/project_page.dart:1248` → `artifactAction`（`:1137`/`:1142`） | 不需动 |
-| `projectBuildShare` | 动态调用 | `project_page.dart:1242` → 同上 | 不需动 |
+| `projectBuildInstall` | 直接调用 | `flutter-ui/lib/apk_exports.dart` 的 `_submitApkInstall` | 与编译页共用 |
+| `projectBuildShare` | 直接调用 | `project_page.dart` 的 `artifactAction` 和 `apk_exports.dart` 的 `open` | 两个页面均等待校验结果 |
 | `checkUpdate` | 动态调用 | `flutter-ui/lib/settings_page.dart:581` → `aboutAction`（`:257`/`:260`） | 不需动 |
 | `shortcut` | 动态调用 | `browser.dart:1194-1196`（`action=='openWith'||action=='shortcut'` → `LocalBridge.call(action,…)`） | 不需动 |
 | `share` | 未接线（旧名） | Dart 只用 `shareFile`（`browser.dart:1260-1262`）；`share` 仅出现在超时名单 `bridge.dart:97`，**无调用点**（原生 `PocBridge` 有 case） | 保留 case（兼容旧客户端）；可在本文标注「旧名，未接线」 |
@@ -315,3 +355,13 @@ node tools/flutter-bridge-contract.mjs
 
 本次核对得到 `native=123 dart=93 toolkits=10 doc=123 缺口=[]`。严格模式要求方法表与原生登记双向匹配、Dart 直接调用均可达、通道与事件已覆盖；**它不校验 args/返回/事件载荷/错误码**。新增桥方法后请重新执行核对。
 
+### 手机虚拟屏
+
+- `scriptsRoot` 返回脚本目录 path 和内置示例目录 samples。用 list 分别按 scripts 或 samples 浏览，可选 Rhino、QuickJS、Node.js 的普通脚本、界面脚本（.js 或 .mjs）和项目入口。
+- `ownDisplayControl` 是保留的本地单屏验证接口。自 dev-1859 起，虚拟屏页直接显示常规屏幕列表，不提供验证模式切换入口，也不读取旧版模式偏好。该接口仅接受内置卡片验证操作。
+- virtualDisplayControl 的 script 操作需要当前 displayId 和 path。仅在确认界面已挂到目标屏时返回 ATTACHED，页面据此打开或复用小窗。普通脚本返回 STARTED（已启动，仍需查看后续结果）或 COMPLETED（已完成），可点「查看运行日志」，不自动改变小窗显示状态。未知状态或屏幕 ID 变化时不补发运行。
+- 只运行可信脚本。全局点击、手势、启动应用等操作仍可能影响主屏。
+- launch 优先切回当前虚拟屏上匹配的任务。preview 优先使用交互小窗，在应用内无需额外授权，离开应用后需悬浮窗权限才能继续显示。无可用窗口时回退系统画中画。
+- floatingAvailable 表示交互小窗可用，floating 表示已打开。这两个字段都不能用来判断能否点按画面。最小档仅预览，拖动画面可移动小窗，松手贴边，轻点放大。这些手势不传给应用。放大后可操作画面，拖顶部移动，拖底角缩放，点顶部三点展开菜单。缩到最小仍显示预览，收为图标需要单独操作。
+- 同一进程内隐藏再显示时沿用上次的位置和尺寸，按恢复后的尺寸决定是否允许操作。切换宿主时保留小窗状态，触摸和截图仍须确认当前画面已连接。
+- vdPreviewHidden 带 displayId 和布尔值 collapsed 时，仅更新同一屏的收起状态。collapsed 为 true 表示显示可拖动图标，轻点恢复画面。此时 floating 和 previewActive 仍为 true，截图、应用及脚本继续运行。通过 preview 的 on=false 真正隐藏小窗后，事件不带参数，页面重新查询 status。隐藏小窗和停止虚拟屏是两个独立操作。

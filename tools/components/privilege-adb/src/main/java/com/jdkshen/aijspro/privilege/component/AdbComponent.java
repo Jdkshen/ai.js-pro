@@ -18,7 +18,7 @@ public final class AdbComponent {
     private static final int MAX_TIMEOUT = 120000;
     private AdbComponent() {}
 
-    public static String ping() { return "privilege-adb/1.0.1"; }
+    public static String ping() { return "privilege-adb/1.0.2"; }
     /** Probe only loads this component classloader's native library; no socket or identity access. */
     public static boolean nativePing() {
         try {

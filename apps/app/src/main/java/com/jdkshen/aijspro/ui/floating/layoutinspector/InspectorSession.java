@@ -1,12 +1,23 @@
 package com.jdkshen.aijspro.ui.floating.layoutinspector;
 
 import com.jdkshen.aijspro.autojs.AutoJs;
+import android.graphics.Rect;
+import com.jdkshen.aijspro.vd.VdInspectionTarget;
 import com.stardust.view.accessibility.LayoutInspector;
 import com.stardust.view.accessibility.NodeInfo;
 import java.util.*;
 
 final class InspectorSession {
     NodeInfo root, selected;
+    VdInspectionTarget target;
+
+    Rect bounds(NodeInfo node) {
+        Rect src = node.getBoundsInScreen();
+        if (target == null) return new Rect(src);
+        if (!node.getVisibleToUser()) return new Rect();
+        return new Rect(target.xEdge(src.left), target.yEdge(src.top),
+                target.xEdge(src.right), target.yEdge(src.bottom));
+    }
     String source = "当前页面快照";
     final List<LayoutInspector.CapturedWindow> windows = new ArrayList<>();
     final List<NodeInfo> nodes = new ArrayList<>(), matches = new ArrayList<>();

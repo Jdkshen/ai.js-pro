@@ -56,6 +56,13 @@ runtime.init();
      global.JSON = require('__json2__.js');
      global.util = require('__util__.js');
      global.device = runtime.device;
+     if (runtime.scriptDisplay != null) {
+         // Keep dimensions local to this engine. Device.width/height are process-wide.
+         global.device = Object.create(runtime.device, {
+             width: {value: runtime.scriptDisplay.width(runtime.uiHandler.context), enumerable: true},
+             height: {value: runtime.scriptDisplay.height(runtime.uiHandler.context), enumerable: true}
+         });
+     }
      global.sqlite = runtime.sqlite;
      global.crypto = runtime.crypto;
      global.zips = runtime.zips;    // Auto.js Pro 的 $debug（文档 2.9）：内存 dump / 堆栈 / 内存泄露检测
@@ -202,7 +209,11 @@ runtime.init();
     })(global);
 
     importClass(android.view.KeyEvent);
-    importClass(com.stardust.autojs.core.util.Shell);
+    if (runtime.getScriptDisplay()) {
+        global.Shell = function () { throw new Error("VD_SHELL_UNSUPPORTED：虚拟屏不支持交互 Shell，请用 shell(command)"); };
+    } else {
+        importClass(com.stardust.autojs.core.util.Shell);
+    }
     importClass(com.stardust.autojs.runtime.api.ZipFile);
     importClass(android.graphics.Paint);
     Canvas = com.stardust.autojs.core.graphics.ScriptCanvas;

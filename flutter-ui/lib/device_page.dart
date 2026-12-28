@@ -66,19 +66,47 @@ String _mcpLanUrlOf(Map<String, dynamic> value, int port) {
   return _usableMcpUrl('http://$ip:$port/mcp');
 }
 
+// Native replies are JSON-decoded on each poll. Lists and nested objects
+// (e.g. addresses or engine diagnostics) have new identities every time.
+bool _sameBridgeSnapshot(Object? a, Object? b) {
+  if (a == b) return true;
+  if (a is List && b is List && a.length == b.length) {
+    for (var i = 0; i < a.length; i++) {
+      if (!_sameBridgeSnapshot(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (a is Map && b is Map && a.length == b.length) {
+    for (final key in a.keys) {
+      if (!b.containsKey(key) || !_sameBridgeSnapshot(a[key], b[key])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 class DevicePage extends StatefulWidget {
   const DevicePage({Key? key}) : super(key: key);
   @override
   State<DevicePage> createState() => _DevicePageState();
 }
 
-class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
+class _DevicePageState extends State<DevicePage>
+    with WidgetsBindingObserver, _DevicePermissions<DevicePage> {
   Map<String, dynamic> state = {};
-  Map<String, dynamic>? device;
   Map<String, dynamic>? shizuku;
   String? shizukuError;
-  bool requestingShizuku = false;
   Future<void>? refreshingShizuku;
+  int _backendRevision = 0;
+  bool _repairing = false;
+
+  @override
+  bool get observing => foreground;
+  @override
+  bool get accessibilityBusy => super.accessibilityBusy ||
+      _repairing || shizuku?['busy'] == true;
 
   /// 「修复无障碍授权」的结果提示；null 表示还没点过。
   String? repairHint;
@@ -91,7 +119,6 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
   int mcpStateRevision = 0;
   String? error;
   String? operationError;
-  String? deviceError;
   _McpConnectionProfile mcpProfile = _McpConnectionProfile.core;
 
   /// 电脑连接（AI.js Pro VS Code 扩展）：设备页直接给入口和摘要，
@@ -99,9 +126,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
   Map<String, dynamic>? computer;
   String? computerError;
   bool computerLoading = false;
-  final permissionErrors = <String, String>{};
-  final openingPermissions = <String>{};
-  Future<bool>? refreshing, refreshingDevice;
+  Future<bool>? refreshing;
   bool foreground = true;
   @override
   void initState() {
@@ -123,6 +148,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
   @override
   void dispose() {
     timer?.cancel();
+    _heartbeat.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -132,7 +158,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
     foreground = value == AppLifecycleState.resumed;
     if (foreground) {
       refresh();
-      refreshDevice();
+      refreshDevice(fresh: true);
       refreshShizuku();
       refreshComputer();
     }
@@ -166,8 +192,9 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
   }
 
   /// 心跳年龄（后端 mcpState.heartbeatAgeMs）；没有可靠数据时为 null。
-  String? get mcpHeartbeatText {
-    final age = state['heartbeatAgeMs'];
+  final _heartbeat = ValueNotifier<String?>(null);
+
+  String? _heartbeatText(dynamic age) {
     if (age is! num || age < 0) return null;
     final seconds = (age / 1000).clamp(0, 86400).round();
     if (seconds < 1) return '最近心跳 <1 秒前';
@@ -197,7 +224,28 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
     if (!ok) message(context, '刷新 MCP 状态失败，请稍后重试');
   }
 
+  // Only the heartbeat label needs updating every two seconds. The time
+  // the diagnostic snapshot was taken is not displayed by the engine panel.
+  bool _sameMcpDetails(Map<String, dynamic> next) {
+    for (final key in const [
+      'running', 'state', 'stale', 'liveRunning', 'port', 'error',
+      'deviceId', 'deviceModel', 'deviceShortCode', 'localUrl', 'lanIp',
+      'lanUrl', 'requestCount', 'recentEvents',
+    ]) {
+      if (!_sameBridgeSnapshot(state[key], next[key])) return false;
+    }
+    final oldPanel = state['engineDiagnostics'];
+    final newPanel = next['engineDiagnostics'];
+    if (oldPanel is! Map || newPanel is! Map) return oldPanel == newPanel;
+    return _sameBridgeSnapshot(
+      {...oldPanel}..remove('capturedAt'),
+      {...newPanel}..remove('capturedAt'),
+    );
+  }
+
   void acceptMcpState(Map<String, dynamic> value) {
+    _heartbeat.value = _heartbeatText(value['heartbeatAgeMs']);
+    if (error == null && failedTarget == null && _sameMcpDetails(value)) return;
     setState(() {
       state = value;
       error = null;
@@ -216,20 +264,18 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
       acceptMcpState(value);
       return true;
     } catch (e) {
-      if (mounted && revision == mcpStateRevision) {
-        setState(() => error = e.toString());
+      if (mounted && revision == mcpStateRevision && error != BridgeCall.readable(e)) {
+        setState(() => error = BridgeCall.readable(e));
       }
       return false;
     }
   }
 
-  Future<bool> refreshDevice() => refreshingDevice ??=
-      readDevice().whenComplete(() => refreshingDevice = null);
-
   Future<void> refreshShizuku() => refreshingShizuku ??=
       readShizuku().whenComplete(() => refreshingShizuku = null);
 
   Future<void> readShizuku() async {
+    final revision = _backendRevision;
     try {
       final reply = await LocalBridge.call('shizukuState');
       if (reply is! Map ||
@@ -237,32 +283,27 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
           reply['authorized'] is! bool) {
         throw StateError('权限后端状态格式异常');
       }
-      if (!mounted) return;
+      if (!mounted || revision != _backendRevision) return;
+      final next = Map<String, dynamic>.from(reply);
+      if (shizukuError == null && mapEquals(shizuku, next)) return;
       setState(() {
-        shizuku = Map<String, dynamic>.from(reply);
+        shizuku = next;
         shizukuError = null;
       });
-      if (reply['phase'] == 'success') await refreshDevice();
     } catch (error) {
-      if (mounted) setState(() => shizukuError = error.toString());
+      if (mounted && revision == _backendRevision && shizukuError != BridgeCall.readable(error)) {
+        setState(() => shizukuError = BridgeCall.readable(error));
+      }
     }
   }
 
-  Future<void> enableAccessibilityWithShizuku() async {
-    if (requestingShizuku || shizuku?['busy'] == true) return;
+  @override
+  void acceptAccessibilityReply(Map<String, dynamic> reply) {
+    _backendRevision++;
     setState(() {
-      requestingShizuku = true;
+      shizuku = reply;
       shizukuError = null;
     });
-    try {
-      final reply = await LocalBridge.call('shizukuEnableAccessibility');
-      if (reply is! Map) throw StateError('权限后端启动结果格式异常');
-      if (mounted) setState(() => shizuku = Map<String, dynamic>.from(reply));
-    } catch (error) {
-      if (mounted) setState(() => shizukuError = error.toString());
-    } finally {
-      if (mounted) setState(() => requestingShizuku = false);
-    }
   }
 
   /// 打开仓库里的完整 MCP 连接指南（GitHub 页面）。
@@ -272,7 +313,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
         'url': 'file:///android_asset/docs/mcp-guide.html',
       });
     } catch (error) {
-      if (mounted) message(context, '打开指南失败：$error');
+      if (mounted) message(context, '打开指南失败：${BridgeCall.readable(error)}');
     }
   }
 
@@ -280,7 +321,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
     try {
       await LocalBridge.call('shizukuOpen');
     } catch (error) {
-      if (mounted) setState(() => shizukuError = error.toString());
+      if (mounted) setState(() => shizukuError = BridgeCall.readable(error));
     }
   }
 
@@ -296,7 +337,13 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
     final verifiedShell = uid == 2000 || uid == '2000';
     final running = shizuku?['running'] == true && (!internal || verifiedShell);
     final authorized = shizuku?['authorized'] == true;
-    final hint = shizuku?['hint']?.toString() ?? '';
+    final standby = internal &&
+        shizuku?['running'] == false &&
+        shizuku?['backendOnDemand'] == true;
+    // Native phase is the previous request result and persists after a manual
+    // shutdown. The permission row shows the current, verified connection.
+    final hint = shizuku?['phase'] == 'success' || accessibilityConnected
+        ? '' : shizuku?['hint']?.toString() ?? '';
     final lastError = shizuku?['lastError']?.toString() ?? '';
     final status = shizuku == null
         ? '正在读取权限后端状态'
@@ -307,7 +354,9 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
             : internal
                 ? running && authorized
                     ? '内置 ADB 运行中 · UID 2000'
-                    : '内置 ADB 未激活，请在组件页配对并启动'
+                    : standby
+                        ? '内置 ADB 待命 · 按需连接'
+                        : '内置 ADB 未激活，请在组件页配对并启动'
                 : running
                     ? authorized
                         ? '外部 Shizuku 运行中 · 已授权${uid == null ? '' : ' · UID $uid'}'
@@ -323,11 +372,10 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
           Wrap(spacing: 8, children: [
             TextButton.icon(
                 key: const ValueKey('shizuku-accessibility'),
-                onPressed: !pending &&
-                        supported &&
-                        running &&
-                        (!internal || authorized) &&
-                        shizukuError == null
+                onPressed: !accessibilityBusy &&
+                        (secureSettingsGranted || (supported &&
+                        (standby || (running && (!internal || authorized))) &&
+                        shizukuError == null))
                     ? enableAccessibilityWithShizuku
                     : null,
                 icon: pending
@@ -336,7 +384,8 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                         height: 18,
                         child: CircularProgressIndicator(strokeWidth: 2))
                     : const Icon(Icons.bolt, size: 18),
-                label: Text(pending ? '正在启用无障碍…' : '$backendLabel 启动无障碍')),
+                label: Text(pending ? '正在启用无障碍…'
+                    : secureSettingsGranted ? 'ADB 授权启动无障碍' : '$backendLabel 启动无障碍')),
             TextButton(
                 onPressed: externalInstalled && !pending ? openShizuku : null,
                 child: const Text('打开外部 Shizuku')),
@@ -344,7 +393,10 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                 onPressed: () async {
                   await Navigator.of(context).push(MaterialPageRoute<void>(
                       builder: (_) => const PrivilegePage()));
-                  if (mounted) await refreshShizuku();
+                  if (mounted) {
+                    await refreshDevice(fresh: true);
+                    if (mounted) await refreshShizuku();
+                  }
                 },
                 icon: const Icon(Icons.security, size: 18),
                 label: const Text('内置 ADB 组件')),
@@ -370,42 +422,32 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
         ]));
   }
 
-  /// 让应用自己把被系统摘掉的无障碍授权补回来。
-  /// 没授权 WRITE_SECURE_SETTINGS 时桥会返回一次性 adb 命令，原样显示给用户。
+  /// 仅响应主动修复。重新读取连接状态后再显示结果。
   Future<void> repairAccessibility() async {
+    if (!observing || accessibilityBusy) return;
+    setState(() {
+      _repairing = true;
+      repairHint = null;
+      repairRepeats = false;
+    });
     try {
       final reply = await LocalBridge.call('repairAccessibility');
       if (reply is! Map) throw StateError('修复结果格式异常');
       if (!mounted) return;
+      final refreshed = await refreshDevice(fresh: true);
+      if (!mounted) return;
       setState(() {
-        repairRepeats = reply['repaired'] == true;
-        repairHint = reply['hint']?.toString() ??
-            (reply['repaired'] == true ? '已恢复无障碍授权' : '未发生改变');
+        repairRepeats = refreshed && accessibilityConnected;
+        repairHint = repairRepeats
+            ? '已确认无障碍服务连接'
+            : reply['repaired'] == true || reply['hint'] == '无障碍服务已启用'
+                ? '尚未确认无障碍服务已连接，请检查系统设置'
+                : reply['hint']?.toString() ?? '未发生改变';
       });
-      // 修复成功就顺带刷新授权状态，让上面的行立刻反映出来。
-      if (reply['repaired'] == true) await refreshDevice();
     } catch (e) {
-      if (mounted) setState(() => repairHint = e.toString());
-    }
-  }
-
-  Future<bool> readDevice() async {
-    try {
-      final reply = await LocalBridge.call('deviceState');
-      if (reply is! Map ||
-          ['accessibilityEnabled', 'storageGranted', 'overlayGranted']
-              .any((key) => reply[key] is! bool)) {
-        throw StateError('系统授权状态格式异常');
-      }
-      if (!mounted) return false;
-      setState(() {
-        device = Map<String, dynamic>.from(reply);
-        deviceError = null;
-      });
-      return true;
-    } catch (e) {
-      if (mounted) setState(() => deviceError = e.toString());
-      return false;
+      if (mounted) setState(() => repairHint = BridgeCall.readable(e));
+    } finally {
+      if (mounted) setState(() => _repairing = false);
     }
   }
 
@@ -417,6 +459,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
     try {
       final reply = await LocalBridge.call('computerPluginState');
       if (!mounted) return;
+      if (computerError == null && reply is Map && _sameBridgeSnapshot(computer, reply)) return;
       setState(() {
         if (reply is Map) {
           computer = Map<String, dynamic>.from(reply);
@@ -426,7 +469,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
         }
       });
     } catch (failure) {
-      if (mounted) setState(() => computerError = failure.toString());
+      if (mounted) setState(() => computerError = BridgeCall.readable(failure));
     } finally {
       computerLoading = false;
     }
@@ -449,29 +492,15 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
     await refreshComputer();
   }
 
-  Future<void> permission(String method) async {
-    if (openingPermissions.contains(method)) return;
-    setState(() {
-      openingPermissions.add(method);
-      permissionErrors.remove(method);
-    });
-    try {
-      await LocalBridge.call(method);
-      if (mounted && foreground) refreshDevice();
-    } catch (e) {
-      if (mounted) {
-        setState(() => permissionErrors[method] = e.toString());
-        message(context, e.toString());
-      }
-    } finally {
-      if (mounted) setState(() => openingPermissions.remove(method));
-    }
-  }
-
   Widget permissionRow(String key, String method, IconData icon, String title,
       String granted, String missing) {
     final known = device?[key] is bool;
-    final grantStatus = !known
+    final accessibility = key == 'accessibilityEnabled';
+    final locked =
+        accessibility ? accessibilityBusy : openingPermissions.contains(method);
+    final grantStatus = accessibility
+        ? accessibilityLabel
+        : !known
         ? '授权状态未知 · 点击打开系统设置'
         : deviceError != null
             ? '保留上次状态：${device?[key] == true ? '已授权' : '未授权'} · 点击打开系统设置'
@@ -479,7 +508,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                 ? granted
                 : missing;
     final status = permissionErrors.containsKey(method)
-        ? '$grantStatus · 上次打开设置失败，点击重试'
+        ? '$grantStatus · 上次操作未确认'
         : grantStatus;
     return ListTile(
         key: ValueKey('device-permission-$key'),
@@ -487,13 +516,19 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
         leading: Icon(icon),
         title: Text(title),
         subtitle: Text(status),
-        trailing: openingPermissions.contains(method)
+        trailing: accessibility && known
+            ? Switch(
+                key: const ValueKey('device-accessibility-switch'),
+                value: accessibilitySwitchOn,
+                onChanged: locked ? null : changeAccessibility,
+              )
+            : openingPermissions.contains(method)
             ? const SizedBox(
                 width: 16,
                 height: 16,
                 child: CircularProgressIndicator(strokeWidth: 2))
             : null,
-        onTap: openingPermissions.contains(method)
+        onTap: locked
             ? null
             : () => permission(method));
   }
@@ -515,7 +550,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
     } catch (e) {
       if (mounted) {
         setState(() {
-          operationError = e.toString();
+          operationError = BridgeCall.readable(e);
           failedTarget = value;
         });
         if (foreground && ModalRoute.of(context)?.isCurrent != false) {
@@ -541,7 +576,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
       await Clipboard.setData(ClipboardData(text: text));
       if (mounted) message(context, '已复制$label');
     } catch (e) {
-      if (mounted) message(context, '复制$label失败：$e');
+      if (mounted) message(context, '复制$label失败：${BridgeCall.readable(e)}');
     }
   }
 
@@ -685,7 +720,6 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
     final port = mcpPort;
     // 心跳过期但进程仍在时，地址通常仍可用；UI 保留地址但明确标注未确认。
     final endpointsAvailable = running || (stale && mcpLiveRunning);
-    final heartbeat = mcpHeartbeatText;
     final deviceId = state['deviceId']?.toString().trim() ?? '';
     final deviceLabel = [state['deviceModel'], state['deviceShortCode']]
         .whereType<String>().map((s) => s.trim()).where((s) => s.isNotEmpty).join(' · ');
@@ -771,12 +805,15 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                                     : colors.onSurfaceVariant))),
                 if (state['running'] is bool) ...[
                   const SizedBox(height: 2),
-                  Text(
-                      running || stale
-                          ? '$mcpPortText${heartbeat == null ? '' : ' · $heartbeat'}'
-                          : '默认端口 $_mcpDefaultPort，占用时顺延至 $_mcpMaxPort',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                          color: colors.onSurfaceVariant)),
+                  ValueListenableBuilder<String?>(
+                    valueListenable: _heartbeat,
+                    builder: (context, heartbeat, child) => Text(
+                        running || stale
+                            ? '$mcpPortText${heartbeat == null ? '' : ' · $heartbeat'}'
+                            : '默认端口 $_mcpDefaultPort，占用时顺延至 $_mcpMaxPort',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                            color: colors.onSurfaceVariant)),
+                  ),
                 ],
                 Padding(
                     padding: const EdgeInsets.only(top: 8, bottom: 10),
@@ -922,8 +959,8 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                     'storagePermission',
                     Icons.folder_outlined,
                     '存储权限',
-                    '已授权 · 读取和保存本地脚本',
-                    '未授权 · 点击打开系统设置'),
+                    '已授权 · 共享存储',
+                    '点击申请，也可在设置中使用应用专属目录'),
                 permissionRow(
                     'overlayGranted',
                     'overlaySettings',
@@ -938,7 +975,7 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                 Align(
                     alignment: Alignment.centerLeft,
                     child: TextButton(
-                        onPressed: refreshDevice, child: const Text('刷新权限状态'))),
+                        onPressed: () => refreshDevice(fresh: true), child: const Text('刷新权限状态'))),
                 const Divider(height: 18),
                 const Text(
                     '无障碍关闭后会保持关闭，不再后台自动补回。需要控件操作时，'
@@ -948,10 +985,10 @@ class _DevicePageState extends State<DevicePage> with WidgetsBindingObserver {
                 Align(
                     alignment: Alignment.centerLeft,
                     child: TextButton.icon(
-                        onPressed: busy ? null : repairAccessibility,
+                        onPressed: busy || accessibilityBusy ? null : repairAccessibility,
                         icon: const Icon(Icons.build_outlined, size: 18),
                         label: const Text('修复无障碍授权'))),
-                if (repairHint != null)
+                if (repairHint != null && repairRepeats == accessibilityConnected)
                   SelectableText(repairHint!,
                       style: TextStyle(
                           fontSize: 12,

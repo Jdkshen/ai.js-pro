@@ -14,7 +14,6 @@ import java.util.List;
 
 import io.reactivex.Observable;
 import io.reactivex.schedulers.Schedulers;
-import io.reactivex.subjects.PublishSubject;
 import okhttp3.ResponseBody;
 import retrofit2.Retrofit;
 
@@ -90,20 +89,20 @@ public class UserService {
     }
 
     public Observable<Boolean> refreshOnlineStatus() {
-        PublishSubject<Boolean> online = PublishSubject.create();
-        mRetrofit.create(UserApi.class)
-                .me()
+        // Login/logout start the refresh even without a downstream subscriber.
+        // Replay its one result so a fast response cannot outrun a late observer.
+        return mUserApi.me()
                 .subscribeOn(Schedulers.io())
-                .subscribe(user -> {
+                .map(user -> {
                     setUser(user);
-                    online.onNext(true);
-                    online.onComplete();
-                }, error -> {
+                    return true;
+                })
+                .onErrorReturn(error -> {
                     setUser(null);
-                    online.onNext(false);
-                    online.onComplete();
-                });
-        return online;
+                    return false;
+                })
+                .replay(1)
+                .autoConnect(0);
     }
 
     public Observable<ResponseBody> logout() {

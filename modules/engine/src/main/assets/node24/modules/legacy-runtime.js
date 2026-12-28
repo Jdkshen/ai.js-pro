@@ -316,12 +316,17 @@
     return javaClass('androidx.core.content.FileProvider').getUriForFile(androidContext(), currentPackageName() + '.fileprovider', file);
   };
   function pmFlags(options, flags) {
-    if (typeof options === 'number') return options;
+    if (options == null) return flags;
+    if (Number.isInteger(options) && (options | 0) === options) return options;
+    if (typeof options !== 'object' || Array.isArray(options)) throw new TypeError('应用查询选项必须是对象');
+    if (options.get != null) flags = 0;
     ['get', 'match'].forEach(function (prefix) {
-      if (!options || !options[prefix]) return;
-      if (!Array.isArray(options[prefix])) throw new TypeError(prefix + ' 需要数组');
-      options[prefix].forEach(function (name) {
-        var key = (prefix + '_' + name).toUpperCase();
+      if (options[prefix] == null) return;
+      var names = Array.isArray(options[prefix]) ? options[prefix] : [options[prefix]];
+      names.forEach(function (name) {
+        if (Number.isInteger(name) && (name | 0) === name) { flags |= name; return; }
+        var key = String(name).toUpperCase(), start = prefix.toUpperCase() + '_';
+        if (!key.startsWith(start)) key = start + key;
         var value = javaClass('android.content.pm.PackageManager')[key];
         if (!Number.isInteger(value)) throw new TypeError('未知 PackageManager 常量 ' + key);
         flags |= value;
@@ -336,7 +341,7 @@
     return result;
   }
   appModule.getInstalledApps = function (opts) { return asList(appUtils().getInstalledApplicationList(pmFlags(opts, 128))); };
-  appModule.getInstalledPackages = function (opts) { return asList(appUtils().getInstalledPackageList(pmFlags(opts, 0))); };
+  appModule.getInstalledPackages = function (opts) { return asList(appUtils().getInstalledPackageList(pmFlags(opts, 128))); };
   appModule.getApkInfo = function (path, opts) {
     return androidContext().getPackageManager().getPackageArchiveInfo(filePath(path), pmFlags(opts, 0));
   };
@@ -410,14 +415,14 @@
     return pathModule.isAbsolute(text) ? text : pathModule.resolve(baseDirectory(), text);
   }
 
-  function normalizePathList(raw) {
+  function normalizePathList(raw, resolvePath) {
     if (raw === null || raw === undefined) { return []; }
     var values = Array.isArray(raw) ? raw : [raw];
     var result = [];
     for (var i = 0; i < values.length; i++) {
       if (values[i] === null || values[i] === undefined) { continue; }
       var value = String(values[i]);
-      if (value.length > 0) { result.push(resolveFromBase(value)); }
+      if (value.length > 0) { result.push(resolvePath(value)); }
     }
     return result;
   }
@@ -434,21 +439,22 @@
     return integer ? Math.trunc(value) : value;
   }
 
-  function executionOptions(options) {
+  function executionOptions(options, controller) {
     options = options === null || options === undefined ? {} : options;
     if (typeof options !== 'object' || Array.isArray(options)) {
       throw new TypeError('engines 配置必须是对象');
     }
     var result = {};
-    var paths = normalizePathList(options.path);
+    var resolvePath = controller ? controllerPath : resolveFromBase;
+    var paths = normalizePathList(options.path, resolvePath);
     var workingDirectory;
     if (options.workingDirectory !== null && options.workingDirectory !== undefined
         && String(options.workingDirectory).length > 0) {
-      workingDirectory = resolveFromBase(options.workingDirectory);
+      workingDirectory = resolvePath(options.workingDirectory);
     } else if (paths.length > 0) {
       workingDirectory = paths[0];
     } else {
-      workingDirectory = baseDirectory();
+      workingDirectory = controller ? '' : baseDirectory();
     }
     result.workingDirectory = workingDirectory;
     if (paths.length > 0) { result.configPath = paths; }
@@ -743,6 +749,44 @@
     });
   }
 
+  // Same script-relative base as execScriptFile. The Java host maps staging back
+  // to the project before resolving '..', so don't normalize this suffix here.
+  function controllerPath(path) {
+    var value = String(path);
+    if (pathModule.isAbsolute(value)) return value;
+    var base = baseDirectory();
+    return base + (base.endsWith(pathModule.sep) ? '' : pathModule.sep) + value;
+  }
+
+  function startFloatingController(path, config, options) {
+    if (typeof path !== 'string' || !path.trim()) {
+      throw new TypeError('engines.startFloatingController(path)：path 必须是非空字符串');
+    }
+    // Leave an unspecified working directory to the shared controller (target's parent).
+    var request = executionOptions(config, true);
+    request.path = controllerPath(path);
+    request.runImmediately = !!(options && options.runImmediately);
+    request.method = 'open';
+    var handle = callEngine('floatingController', request);
+    if (!Number.isInteger(handle) || handle <= 0) {
+      throw apiError('悬浮控制器创建失败');
+    }
+    var controller = {};
+    ['start', 'stop', 'isRunning', 'getPath', 'toggleLog', 'isLogVisible', 'close'].forEach(function (method) {
+      controller[method] = function () {
+        if (!handle) {
+          if (method === 'close') { return; }
+          throw apiError('悬浮控制器已关闭');
+        }
+        var value = callEngine('floatingController', { handle: handle, method: method });
+        if (method === 'close') { handle = null; return; }
+        return value;
+      };
+    });
+    return controller;
+  }
+
+  enginesModule.startFloatingController = startFloatingController;
   if (typeof enginesModule.execScript !== 'function') {
     enginesModule.execScript = execScript;
   }

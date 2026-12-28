@@ -29,6 +29,9 @@ public final class Node24Client implements AutoCloseable, NodeHostedCommands.Cha
     private static final class Pending {
         final CountDownLatch done=new CountDownLatch(1);volatile JSONObject result;
         boolean sent;volatile boolean cancelled;
+        final long start=System.currentTimeMillis();
+        volatile int pid;
+        volatile String process;
         final String ticket;
         final LiveLogState logs;
         Pending(LogListener listener,String ticket){logs=new LiveLogState(listener);this.ticket=ticket;}
@@ -64,8 +67,17 @@ public final class Node24Client implements AutoCloseable, NodeHostedCommands.Cha
     }
     private final Messenger replies=new Messenger(new Handler(Looper.getMainLooper()) {
         @Override public void handleMessage(Message message) {
+            if(message.sendingUid!=android.os.Process.myUid())return;
+            if(message.what==Node24Service.JOB_STARTED) {
+                Bundle data=message.getData();
+                Pending pending=active.get(data.getString("id",""));
+                if(pending!=null) {
+                    pending.process=data.getString("process");
+                    pending.pid=data.getInt("pid");
+                }
+                return;
+            }
             if(message.what==Node24Service.HOST_READY || message.what==Node24Service.HOST_REPLY) {
-                if(message.sendingUid!=android.os.Process.myUid())return;
                 Bundle data=message.getData();
                 String id=data.getString("id","");
                 String ticket=data.getString(NodeHostedCommands.TICKET,"");
@@ -97,6 +109,7 @@ public final class Node24Client implements AutoCloseable, NodeHostedCommands.Cha
                 if(pending!=null){
                     // 先关实时窗口再发布结果：之后到达/迟到的 LOG 一律丢弃，由 result.logs 回填。
                     pending.logs.close();
+                    if(result.optBoolean("slotRetired",false)) failure="Node24 service retired";
                     pending.result=result;
                     pending.done.countDown();
                 }
@@ -183,7 +196,13 @@ public final class Node24Client implements AutoCloseable, NodeHostedCommands.Cha
                 cancel(id);throw new IOException("Node service response timeout");
             }
             if(isCancelled(id,pending))return cancelledResult(id);
-            if(pending.result==null)throw new IOException(failure==null?"Node service returned no result":failure);
+            if(pending.result==null) {
+                // Exit history can involve Binder I/O. Read it here, never in a main-thread callback.
+                String reason=failure;
+                if(disconnected(reason))
+                    reason=NodeProcessExit.describe(context,reason,pending.pid,pending.process,pending.start);
+                throw new IOException(reason==null?"Node service returned no result":reason);
+            }
             return pending.result;
         }catch(InterruptedException interrupted) {
             // Do this before active.remove: an interrupted outer :script execution must
@@ -195,7 +214,23 @@ public final class Node24Client implements AutoCloseable, NodeHostedCommands.Cha
             pending.logs.close();
             active.remove(id,pending);cancelledIds.remove(id);
             if(pending.ticket!=null)abortHosted(id);
+            // A dead service cannot publish its final state to the task list or UI owner.
+            // Retire this id only, even if another Node slot is still running.
+            if(pending.sent && (pending.result == null ? disconnected(failure)
+                    : pending.result.optBoolean("slotRetired", false))) {
+                try {
+                    context.sendBroadcast(new Intent(Node24Service.ACTION_NODE24_STATE)
+                            .setPackage(context.getPackageName())
+                            .putExtra(Node24Service.EXTRA_ID,id)
+                            .putExtra(Node24Service.EXTRA_STATE,"disconnected"));
+                } catch (RuntimeException unavailable) {
+                    android.util.Log.w("Node24Client","Unable to retire Node task id="+id,unavailable);
+                }
+            }
         }
+    }
+    private static boolean disconnected(String reason) {
+        return "Node24 service disconnected".equals(reason) || "Node24 service binding died".equals(reason);
     }
     private boolean isCancelled(String id,Pending pending) {
         return pending.cancelled||cancelledIds.containsKey(id);

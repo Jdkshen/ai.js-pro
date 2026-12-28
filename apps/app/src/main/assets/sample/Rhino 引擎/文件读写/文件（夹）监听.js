@@ -11,7 +11,7 @@ function cleanup() {
         watcher = null;
     }
     if (files.exists(path)) files.remove(path);
-    if (files.isDir(dir)) files.removeDir(dir);
+    if (files.isDir(dir)) files.remove(dir);
 }
 
 events.on("exit", cleanup);

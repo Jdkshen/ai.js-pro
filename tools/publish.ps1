@@ -9,7 +9,7 @@
     dev-update.ps1 不校验「发出去的版本号是否可以让手机收到更新」。
 
   默认走 -NoServe（不起 HTTP 服务），适用于「PC 上已有常驻服务在服务同一个目录」的场景：
-  PC 的 8080 常由 `python -m http.server 8080 --directory .artifacts\updates` 提供，
+  PC 的 8080 由 `python tools/serve_update_ranges.py 8080 --directory .artifacts\updates` 提供分段下载，
   写完文件即时生效。手机更新源配置为 http://<PcHost>:<Port>/update.json（局域网可达），
   因此跳过 adb reverse 也不影响手机检查更新。
 

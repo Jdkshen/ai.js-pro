@@ -76,9 +76,11 @@ var gameThread = null;
 
 dialogs.rawInput("请输入难度(1~10)", level)
     .then(function(l) {
-        l = parseInt(l);
-        level = Math.max(1, Math.min(10, l));
-        MOVE_INTERVAL = 1000 - level * 100;
+        if (l == null) { ui.finish(); return; }
+        var selected = parseInt(l, 10);
+        if (!isNaN(selected)) level = Math.max(1, Math.min(10, selected));
+        // 最高难度也要给绘制和重力传感器留出时间。
+        MOVE_INTERVAL = Math.max(60, 1000 - level * 100);
         //启动游戏线程
         gameThread = threads.start(game);
         toast("通过重力感应来改变蛇的移动方向");
@@ -92,7 +94,6 @@ function game() {
 }
 
 function move(dx, dy) {
-    log("move: %d, %d", dx, dy);
     direction.x = dx;
     direction.y = dy;
     //蛇前进时把一个新的方块添加到蛇头前面

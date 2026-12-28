@@ -6,7 +6,7 @@ import android.os.ParcelFileDescriptor
 import com.jdkshen.aijspro.network.UpdateSourceSettings
 import org.json.JSONObject
 import java.io.File
-import java.net.HttpURLConnection
+import com.stardust.autojs.components.SegmentedTransfer
 import java.net.URI
 import java.security.MessageDigest
 import java.util.concurrent.Executors
@@ -83,38 +83,24 @@ internal object LiteDownloads {
         val cache = File(app.cacheDir, "updates").apply { mkdirs() }
         val reserve = if (component) 96L * 1024 * 1024 else 5400000000L
         check(cache.usableSpace > pin.size + reserve) { "存储空间不足" }
-        val temp = File.createTempFile(pin.name, ".part", cache)
+        val temp = File(cache, "android-lite-${pin.sha256}.part")
         progress = Progress(component, note, 0, pin.size)
         worker.execute {
+            var complete = false
             try {
-                val connection = URI(url).toURL().openConnection() as HttpURLConnection
+                SegmentedTransfer.downloadLocal(temp, url, pin.size, pin.sha256) { done, total ->
+                    progress = Progress(component, note, done, total)
+                }
+                complete = true
                 val digest = MessageDigest.getInstance("SHA-256")
-                try {
-                    connection.instanceFollowRedirects = false
-                    connection.connectTimeout = 7000
-                    connection.readTimeout = 30000
-                    connection.setRequestProperty("Accept-Encoding","identity")
-                    check(connection.responseCode == 200) { "局域网下载失败 HTTP ${connection.responseCode}" }
-                    val total = connection.contentLengthLong
-                    check(total == pin.size) { "下载文件大小异常" }
-                    connection.inputStream.use { input ->
-                        temp.outputStream().use { output ->
-                            val buffer = ByteArray(256 * 1024)
-                            var done = 0L
-                            while (true) {
-                                val n = input.read(buffer)
-                                if (n < 0) break
-                                done += n
-                                check(done <= total) { "文件超出声明长度" }
-                                digest.update(buffer,0,n)
-                                output.write(buffer,0,n)
-                                progress = Progress(component, note, done, total)
-                            }
-                            check(done == total) { "文件下载不完整" }
-                            output.fd.sync()
-                        }
+                temp.inputStream().use { input ->
+                    val buffer = ByteArray(256 * 1024)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        digest.update(buffer, 0, n)
                     }
-                } finally { connection.disconnect() }
+                }
                 val sha = digest.digest().joinToString("") { (it.toInt() and 255).toString(16).padStart(2,'0') }
                 pin.verify(temp.length(), sha)
                 ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
@@ -130,7 +116,7 @@ internal object LiteDownloads {
                 progress = null
             } catch (e: Exception) {
                 progress = Progress(component, e.message ?: "下载失败", 0, 0, true)
-            } finally { temp.delete() }
+            } finally { if (complete) temp.delete() }
         }
     }
 }

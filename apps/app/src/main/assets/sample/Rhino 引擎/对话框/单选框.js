@@ -1,3 +1,4 @@
 "rhino";
-var sex = dialogs.singleChoice("请选择性别", ["男", "女", "基佬", "女装", "其他"], 2);
-toast("选择了第" + (sex + 1) + "个选项");
+var engineNames = ["Rhino", "QuickJS", "Node.js"];
+var index = dialogs.singleChoice("请选择脚本引擎", engineNames, 0);
+toast(index == null || index < 0 ? "未选择" : "选择了第" + (index + 1) + "个选项：" + engineNames[index]);

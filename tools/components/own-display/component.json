@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "id": "own-display",
+  "version": "1.0.0",
+  "versionCode": 1,
+  "minAppVersion": 1857,
+  "minSdk": 26,
+  "displayName": "自有界面显示组件",
+  "name": "自有界面显示组件",
+  "description": "在应用创建的显示区域中演示自有 Android 界面。",
+  "entry": {
+    "dex": "dex/classes.dex",
+    "class": "com.jdkshen.aijspro.owndisplay.component.OwnDisplayComponent",
+    "method": "loadDefault",
+    "ping": "ping"
+  },
+  "native": {
+    "load": "none",
+    "libraries": []
+  }
+}

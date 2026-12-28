@@ -94,7 +94,7 @@ internal object ToolkitBackendRouting {
             actions.add("改用 backend=" + required + " 重试该命令")
             if (requirement == Requirement.SHELL_ONLY) {
                 actions.add("pm/am/logcat/dumpsys/uiautomator/settings 等 shell 工具应走 backend=shizuku")
-                actions.add("已在组件页激活内置 ADB 时也可显式指定 backend=adb；不会自动回落到其它身份")
+                actions.add("内置 ADB 已启动或已开启自动重连时，也可指定 backend=adb，失联不切换身份")
             } else {
                 actions.add("javac/java/keytool/d8/aapt2/zipalign/apksigner 通常只在 app 后端可达")
             }
@@ -169,7 +169,8 @@ internal object ToolkitBackendRouting {
             add("adb", JsonObject().apply {
                 addProperty("label", "内置 ADB UserService（真实 shell UID 2000）")
                 addProperty("provider", "internal-adb")
-                addProperty("requires", "组件已安装，用户已完成无线调试配对并显式激活内置服务")
+                addProperty("requires", "内置 ADB 已启动，或已配对并开启自动重连且系统无线调试可用")
+                addProperty("onDemand", "privilege_control 的 state 返回 backendOnDemand=true 时，执行命令会尝试连接，查状态不会启动服务")
                 addProperty("fallback", false)
                 add("available", JsonArray().apply {
                     SHELL_ONLY.sorted().filter { it != "su" && it != "shizuku" }.forEach { add(it) }
@@ -212,7 +213,7 @@ internal object ToolkitBackendRouting {
     /** 可直接拼进 terminal_exec 描述/状态返回的一段摘要。 */
     fun capabilitySummary(): String =
         "后端能力：app 后端可用 javac/java/keytool/d8/aapt2/zipalign/apksigner（应用私有 toolchain）；" +
-            "shizuku 为固定外部服务，adb 为用户显式激活的内置服务（真实 UID 2000），均可用 pm/am/logcat/dumpsys/uiautomator/settings/input 等 shell 工具；" +
+            "shizuku 为固定外部服务，adb 为内置服务（UID 2000，可按需连接），均可用 pm/am/logcat/dumpsys/uiautomator/settings/input 等 shell 工具；" +
             "用错时先看提示的 backend，不要误以为工具没装。shell 限制：grep 无 \\b/\\s；cat 无 -n/-A；" +
             "无 zip/jar/7z（只有 tar）；python 链接可能坏，node 可用。autoRoute 默认 false，只对 logcat -d/pm list/dumpsys 等只读命令自动切换。"
 

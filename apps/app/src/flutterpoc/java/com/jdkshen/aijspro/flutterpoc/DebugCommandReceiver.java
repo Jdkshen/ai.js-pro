@@ -141,12 +141,7 @@ public class DebugCommandReceiver extends BroadcastReceiver {
                     Intent stopIntent = new Intent(context,
                             com.jdkshen.aijspro.external.foreground.ForegroundService.class)
                             .setAction(com.jdkshen.aijspro.external.foreground.ForegroundService.ACTION_STOP_ALL_SCRIPTS);
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                        context.startForegroundService(stopIntent);
-                    } else {
-                        context.startService(stopIntent);
-                    }
-                    Log.i(TAG, "debug notificationStop dispatched");
+                    context.startForegroundService(stopIntent);
                 } catch (Throwable error) {
                     Log.e(TAG, "debug notificationStop failed", error);
                 }
@@ -250,7 +245,8 @@ public class DebugCommandReceiver extends BroadcastReceiver {
         }
         String parent = normalized.substring(0, slash);
         String name = normalized.substring(slash + 1);
-        if (!name.toLowerCase().endsWith(".js") && !name.toLowerCase().endsWith(".mjs")) {
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        if (!lower.endsWith(".js") && !lower.endsWith(".mjs")) {
             throw new IOException("assetPath 只支持 .js/.mjs 示例：" + normalized);
         }
         String key = Integer.toHexString(normalized.hashCode());

@@ -29,11 +29,11 @@
   "entries": [
     {
       "target": "jniLibs/arm64-v8a/libppocr.so",
-      "sha256": "f49908886443a1409459d3c8aef52419ef15217c126a7e60dc63083203b91a22",
-      "bytes": 3959048,
+      "sha256": "ba88c15b0b1819716d2b0df1a0caa98148ca014273f07f4b4e220652805f0cda",
+      "bytes": 3958184,
       "source": "plugins/ocr-plugin/payload/lib/arm64-v8a/libppocr.so",
       "sourceKind": "plugin-payload",
-      "regenerate": "插件自带 payload（git 跟踪；第 2 步从宿主搬家而来，字节不变）",
+      "regenerate": "NDK r27c 从 modules/engine/src/main/cpp 编译 ppocr（Release, arm64-v8a, android-21, c++_static, OpenCV 5）后同步到插件 payload",
       "abi": "0xb7 (AArch64)"
     },
     {

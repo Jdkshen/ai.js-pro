@@ -5,19 +5,19 @@ import android.content.res.AssetManager;
 
 import com.stardust.autojs.project.ProjectConfig;
 import com.stardust.pio.PFile;
-import com.stardust.pio.PFiles;
 
 import com.jdkshen.aijspro.Pref;
+import com.jdkshen.aijspro.model.sample.SampleFiles;
+import com.jdkshen.aijspro.model.sample.SampleFileWriter;
 import com.jdkshen.aijspro.model.script.ScriptFile;
 import com.jdkshen.aijspro.model.script.ScriptRepository;
 
 import java.io.File;
 import java.io.FileFilter;
-import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.io.InputStream;
 
 import io.reactivex.Observable;
-import io.reactivex.Scheduler;
 import io.reactivex.Single;
 import io.reactivex.schedulers.Schedulers;
 
@@ -54,7 +54,7 @@ public class WorkspaceFileProvider extends ExplorerFileProvider {
                             p.addChild(new ExplorerDirPage(file, p));
                         }
                     } else {
-                        if (file.getPath().startsWith(mSampleDir.getPath())) {
+                        if (inSampleDir(file)) {
                             p.addChild(new ExplorerSampleItem(file, p));
                         } else {
                             p.addChild(new ExplorerFileItem(file, p));
@@ -65,7 +65,7 @@ public class WorkspaceFileProvider extends ExplorerFileProvider {
     }
 
     private boolean inSampleDir(PFile file) {
-        return file.getPath().startsWith(mSampleDir.getPath());
+        return file.equals(mSampleDir) || file.getPath().startsWith(mSampleDir.getPath() + File.separator);
     }
 
     @Override
@@ -78,7 +78,7 @@ public class WorkspaceFileProvider extends ExplorerFileProvider {
 
     private Observable<PFile> listSamples(PFile directory) {
         String pathOfSample;
-        if (directory.getPath().length() <= mSampleDir.getPath().length() + 1) {
+        if (directory.equals(mSampleDir)) {
             pathOfSample = "";
         } else {
             pathOfSample = directory.getPath().substring(mSampleDir.getPath().length());
@@ -91,25 +91,27 @@ public class WorkspaceFileProvider extends ExplorerFileProvider {
                     if (file.exists()) {
                         return file;
                     }
-                    try {
-                        InputStream stream = mAssetManager.open(pathOfAsset + "/" + child);
-                        PFiles.copyStream(stream, file.getPath());
-                    } catch (FileNotFoundException e) {
-                        file.mkdirs();
+                    String asset = pathOfAsset + "/" + child;
+                    String[] children = mAssetManager.list(asset);
+                    if (children != null && children.length > 0) {
+                        if (!file.mkdirs() && !file.isDirectory()) {
+                            throw new IOException("无法创建示例目录：" + file);
+                        }
+                    } else {
+                        try (InputStream stream = mAssetManager.open(asset)) {
+                            SampleFileWriter.write(file, stream, false);
+                        }
                     }
                     return file;
                 });
     }
 
     public Observable<ScriptFile> resetSample(ScriptFile file) {
-        if (file.getPath().length() <= mSampleDir.getPath().length() + 1) {
-            return null;
-        }
-        String pathOfSample = file.getPath().substring(mSampleDir.getPath().length());
-        String pathOfAsset = SAMPLE_PATH + pathOfSample;
         return Observable.fromCallable(() -> {
-            InputStream stream = mAssetManager.open(pathOfAsset);
-            PFiles.copyStream(stream, file.getPath());
+            if (file.getCanonicalFile().equals(mSampleDir.getCanonicalFile())) {
+                throw new IOException("请选择要重置的示例");
+            }
+            SampleFiles.restore(mContext, file);
             return file;
         })
                 .subscribeOn(Schedulers.io());
@@ -117,14 +119,12 @@ public class WorkspaceFileProvider extends ExplorerFileProvider {
 
     /**
      * 「重置所有示例」：把 APK 内置的整棵 sample/ 目录写回示例文件夹（同名文件直接覆盖），
-     * 返回重置后的 .js 示例文件数量。用户自己放进去的文件不在 sample/ 里，不受影响。
+     * 返回重置后的 .js 文件数量。没有同名内置资源的本地文件会保留。
      */
     public Observable<Integer> resetAllSamples() {
         return Observable.fromCallable(() -> {
-            String target = mSampleDir.getPath();
-            new File(target).mkdirs();
-            PFiles.copyAssetDir(mAssetManager, SAMPLE_PATH, target, null);
-            return countScriptFiles(new File(target));
+            SampleFiles.restore(mContext, mSampleDir);
+            return countScriptFiles(mSampleDir);
         })
                 .subscribeOn(Schedulers.io());
     }
@@ -132,7 +132,7 @@ public class WorkspaceFileProvider extends ExplorerFileProvider {
     private static int countScriptFiles(File dir) {
         // 旧实现语义：递归、目录不计、只数 .js（大小写不敏感）；枚举收进 ScriptRepository。
         return ScriptRepository.countRecursively(dir,
-                (directory, name) -> name.toLowerCase().endsWith(".js"));
+                (directory, name) -> name.toLowerCase(java.util.Locale.ROOT).endsWith(".js"));
     }
 
     @Override

@@ -22,10 +22,8 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.Parcelable;
-import androidx.annotation.RequiresApi;
 import androidx.appcompat.widget.AppCompatEditText;
 import android.text.Editable;
 import android.text.Layout;
@@ -186,12 +184,9 @@ public class CodeEditText extends AppCompatEditText {
             }
             @Override public void afterTextChanged(Editable s) { }
         });
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            setImportantForAutofill(IMPORTANT_FOR_AUTOFILL_NO);
-        }
+        setImportantForAutofill(IMPORTANT_FOR_AUTOFILL_NO);
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.O)
     @Override
     public int getAutofillType() {
         return AUTOFILL_TYPE_NONE;

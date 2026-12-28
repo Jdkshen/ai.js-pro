@@ -2,6 +2,77 @@
 (function(g) {
     'use strict';
     const states = new Map();
+    // UI and floating-window proxies share one dispatcher per engine. A late event
+    // can never call a replacement filter, even when a layout reuses the same id.
+    const logFilters = new Map();
+    let logDispatcher;
+    function filterMethods(target, state) {
+        function current() {
+            if (state && states.get(state.key) !== state) throw new Error('控制台已关闭：' + state.id);
+            return logFilters.get(host().getLogFilterToken(...target));
+        }
+        return {
+            setLogFilter(fn) {
+                if (fn !== null && typeof fn !== 'function') throw new TypeError('setLogFilter 需要函数或 null');
+                const previous = current();
+                if (fn === null) {
+                    if (previous) unbindFilter(previous);
+                    return;
+                }
+                if (!logDispatcher) logDispatcher = g.__aiRegisterCallback(filterReady);
+                const token = host().bindLogFilter(...target, logDispatcher);
+                if (previous) unbindFilter(previous);
+                const owner = state || {};
+                owner.filter = {token, fn};
+                logFilters.set(token, owner);
+            },
+            getLogFilter() {
+                const owner = current();
+                return owner ? owner.filter.fn : null;
+            }
+        };
+    }
+    function wrapNativeConsole(view) {
+        if (!view || !/^com\.stardust\.autojs\.core\.console\.(Global|File)?ConsoleView$/.test(view.__className))
+            return view;
+        const methods = filterMethods([view]);
+        return new Proxy(view, {
+            get(target, key) {
+                return Object.prototype.hasOwnProperty.call(methods, key) ? methods[key] : target[key];
+            }
+        });
+    }
+    function unbindFilter(state) {
+        const binding = state.filter;
+        if (!binding) return;
+        state.filter = null;
+        logFilters.delete(binding.token);
+        host().unbindLogFilter(binding.token);
+    }
+    function filterReady(token) {
+        const state = logFilters.get(token);
+        if (!state) return;
+        const raw = host().pollLogFilter(token);
+        if (raw == null) { unbindFilter(state); return; }
+        if (!raw) return;
+        const batch = JSON.parse(raw);
+        let mask = '';
+        try {
+            const predicate = state.filter.fn;
+            for (const item of batch.items) {
+                const include = predicate(item);
+                if (!logFilters.has(token)) return;
+                if (include && typeof include.then === 'function')
+                    throw new TypeError('setLogFilter 需要同步返回布尔值');
+                mask += include ? '1' : '0';
+            }
+        } catch (error) {
+            host().applyLogFilter(token, batch.batch, '!');
+            console.error('setLogFilter: ' + String(error));
+            return;
+        }
+        host().applyLogFilter(token, batch.batch, mask);
+    }
     const wrappedWindows = new WeakMap();
     let api;
     function host() {
@@ -21,6 +92,7 @@
         state.timer = null;
     }
     function dispose(state) {
+        unbindFilter(state);
         cancel(state);
         state.listeners.length = 0;
         states.delete(state.key);
@@ -78,6 +150,7 @@
             return state.proxy;
         }
         const methods = {
+            ...filterMethods([windowId, id], state),
             on: function(event, fn) { return String(event) === 'draw' ? add(fn, false, false) : fallback('on', arguments); },
             addListener: function(event, fn) { return String(event) === 'draw' ? add(fn, false, false) : fallback('on', arguments); },
             once: function(event, fn) { return String(event) === 'draw' ? add(fn, true, false) : fallback('once', arguments); },
@@ -99,6 +172,7 @@
                 return state.proxy;
             }
         };
+        if (windowId !== 0) methods.reload = () => host().reloadConsole(windowId, id);
         function fallback(name, args) {
             const fn = base[name];
             if (typeof fn !== 'function') throw new Error('不支持的控件事件方法：' + name);
@@ -167,7 +241,14 @@
             get: function(target, prop) {
                 const value = target[prop];
                 if (value && typeof value === 'object' && typeof value.__id === 'string') return wrapView(value, 0, value.__id);
-                if (prop === 'layout' && typeof value === 'function') return function() {
+                if (prop === 'findView' && typeof value === 'function') return function(id) {
+                    const base = value.call(target, id);
+                    return base ? wrapView(base, 0, String(id)) : base;
+                };
+                if ((prop === 'inflate' || prop === 'findByStringId') && typeof value === 'function') return function() {
+                    return wrapNativeConsole(value.apply(target, arguments));
+                };
+                if ((prop === 'layout' || prop === 'close' || prop === 'finish') && typeof value === 'function') return function() {
                     stopWindow(0);
                     return value.apply(target, arguments);
                 };

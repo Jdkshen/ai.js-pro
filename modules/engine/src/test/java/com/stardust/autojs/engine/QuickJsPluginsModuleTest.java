@@ -18,6 +18,10 @@ import static org.junit.Assert.assertEquals;
  * <p>假宿主按 QuickJS bootstrap 的真实样子摆：`globalThis` 上挂 `Java` / `engines` / `require` / `$ocr`。
  */
 public class QuickJsPluginsModuleTest {
+    @Test public void forwardsSdkMethodsWithOriginalReceiver() throws Exception {
+        assertEquals("sdk:18", evaluate("var api = $plugins.load('com.example.plugin'); api.add(7,11);"));
+    }
+
     @Test public void defaultOcrMatchesTheFileComponentsPpocrDefault() throws Exception {
         assertEquals("ppocr", evaluate("String($ocr.create().backend);"));
     }
@@ -88,6 +92,7 @@ public class QuickJsPluginsModuleTest {
         return String.join("\n",
                 "var loaded = [];",
                 "var sdkInstance = { tag: 'sdk', version: '1.2.3' };",
+                "sdkInstance.add = function(a,b){return this.tag + ':' + (a+b);};",
                 "var engines = { myEngine: function () { return { id: 7 }; } };",
                 "var __aiModernModules = {};",
                 "function require(path) {",
@@ -97,7 +102,7 @@ public class QuickJsPluginsModuleTest {
                 "      version: plugin.unwrap().version,",
                 "      assetsScriptDir: plugin.getAssetsScriptDir(),",
                 "      mainScriptPath: plugin.getMainScriptPath(),",
-                "      instance: plugin.unwrap()",
+                "      add: plugin.add, instance: plugin.unwrap()",
                 "    };",
                 "  };",
                 "}",
@@ -107,6 +112,7 @@ public class QuickJsPluginsModuleTest {
                 "      return '/cache/plugin-scripts/' + packageName + '/index.js';",
                 "    },",
                 "    getAssetsScriptDir: function () { return 'scripts'; },",
+                "    getPluginMethodNames: function(){return ['add','unwrap','getAssetsScriptDir','then'];},",
                 "    unwrap: function () { return sdkInstance; }",
                 "  };",
                 "}",

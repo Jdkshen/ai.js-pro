@@ -24,8 +24,7 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li>下载 / 校验 / 解压 / 安装 → {@link ComponentDownloader}（task-155，唯一实现）；
  *       本类只调它的 {@code downloadFromCatalog(Context, catalogUrl, id, appVersionCode, ProgressListener)}
  *       并消费它返回的 {@code Result}（阻塞、永不抛，见那边的类注释）。</li>
- *   <li>「装好了没」的唯一判据 → {@link ComponentRegistry#activeOrNull}（读 {@code <id>/active} + 版本目录 READY），
- *       本类<b>不</b>另立一套「已安装」事实。</li>
+ *   <li>可用性以磁盘 active 为准。按宿主锁定的资源还须匹配 {@link OnDemandAssets} 的版本和文件。</li>
  *   <li>{@code $ocr} 的回落 → {@link ComponentOcrBridge}（本次下载中/失败仍返回 null ⇒ JS 走原 APK 插件路径，
  *       那条路径一行未改，见 {@code assets/modules/__ocr__.js:108-113}）。</li>
  * </ul>
@@ -266,7 +265,7 @@ public final class ComponentAutoProvisioner {
         public String version = "";
         /** 已装版本目录绝对路径（未装为 {@code ""}）。 */
         public String dir = "";
-        /** {@code ComponentRegistry.activeOrNull != null}（读盘真相，不是内存记忆）。 */
+        /** 当前宿主有可用的 active 版本，包含按需资源的版本锁检查。 */
         public boolean installed = false;
         public long progressBytes = 0L;
         /** 期望总字节；{@code <= 0} = 未知（UI 用不确定进度条）。 */
@@ -493,6 +492,12 @@ public final class ComponentAutoProvisioner {
                 session.ownerPid = currentPid();
                 session.catalogUrl = resolvedCatalog;
                 ComponentDescriptor active = activeOrNull(app, key);
+                if (active == null && STATE_READY.equals(session.state)) {
+                    // A previous host's template must not lend its SHA/source to the next download.
+                    session.version = session.dir = session.selectedSource = "";
+                    session.bytes = session.nextRetryAt = 0L;
+                    session.shaVerified = session.fromCache = false;
+                }
                 boolean checkForUpdate = TRIGGER_UI_RETRY.equals(source);
                 if (active != null && !repair && !checkForUpdate) {
                     if (session.code.isEmpty()) {
@@ -611,6 +616,7 @@ public final class ComponentAutoProvisioner {
         ids.add("apk-template");
         ids.add("yolo-sample");
         ids.add("xiangqi");
+        ids.add("ffmpeg");
         ids.add("privilege-adb");
         ids.addAll(SESSIONS.keySet());
         try {
@@ -1073,11 +1079,19 @@ public final class ComponentAutoProvisioner {
     /** 「装好了没」的唯一入口（读盘；任何异常都当没装，绝不抛）。 */
     private static ComponentDescriptor activeOrNull(Context host, String id) {
         try {
-            return ComponentRegistry.activeOrNull(host, id);
+            ComponentDescriptor active = ComponentRegistry.activeOrNull(host, id);
+            if (active == null || !OnDemandAssets.supported(id)) return active;
+            return matchingResource(active, OnDemandAssets.pin(host, id));
         } catch (Throwable error) {
             ComponentLog.w(TAG, "读 active 失败（当作未安装，绝不抛）id=" + id + "：" + error, error);
             return null;
         }
+    }
+
+    // Same descriptor for the pre-download fast path, status and post-install check.
+    // Discovery must not hash a multi-MiB resource or initiate a download.
+    static ComponentDescriptor matchingResource(ComponentDescriptor active, JSONObject pin) throws java.io.IOException {
+        return OnDemandAssets.resolve(active, pin, false) == null ? null : active;
     }
 
     /** 宿主 versionCode（{@code <= 0} = 不判 minAppVersion，由下载器解释）。 */

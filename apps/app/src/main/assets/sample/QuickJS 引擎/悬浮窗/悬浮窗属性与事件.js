@@ -4,6 +4,8 @@
 // 前置：悬浮窗权限
 // 覆盖：floaty / ui / timers
 
+var left = Math.min(80, Math.floor(device.width / 10));
+var top = Math.min(320, Math.floor(device.height / 5));
 var win = floaty.window(
     '<vertical padding="12" bg="#CC202020">' +
     '  <text id="title" text="属性与事件" textSize="16sp" textColor="#FFFFFFFF"/>' +
@@ -12,7 +14,7 @@ var win = floaty.window(
     '  <button id="toggle" text="开合菜单"/>' +
     '  <button id="fade" text="隐藏又显示"/>' +
     '</vertical>',
-    { x: 80, y: 320, visible: false }   // 先不显示：setPosition 生效前不会在 (0,0) 闪现
+    { x: left, y: top, visible: false }   // 先不显示：setPosition 生效前不会在 (0,0) 闪现
 );
 win.exitOnClose();
 win.show();
@@ -60,7 +62,7 @@ win.fade.on('click', function () {
 // 5) 窗口级能力：尺寸 / 位置 / 触摸穿透 / 拖动
 //    注意：窗口宽度/高度在不写单位时按 **dp** 解析，margin 按 **px** 解析（与 Rhino 一致）——
 //    尺寸建议显式写 px，例如 w="600px"，避免 3.25 倍密度下尺寸对不上。
-win.setSize(600, -2);
+win.setSize(Math.min(600, device.width - left * 2), -2);
 setTimeout(function () {
     win.setDraggable(true);            // 可按住拖动
     win.setTouchable(false);           // 触摸穿透：点击落到下层（悬浮球/菜单常用）

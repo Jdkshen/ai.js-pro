@@ -349,10 +349,10 @@ internal object McpEngineApi {
             add("items", enriched)
             addProperty("documentedCount", documentedCount)
             addProperty("undocumentedCount", items.size() - documentedCount)
-            addProperty("build", com.jdkshen.aijspro.BuildConfig.VERSION_NAME)
+            addProperty("build", McpServerMetadata.versionName())
             addProperty(
                 "note",
-                "documented 规则：索引标题/指南标题中的名字（去参数、大小写不敏感、同一 module 优先，找不到再看任意 module），" +
+                "documented 规则：模块速查与别名、索引标题/指南标题中的名字（去参数、大小写不敏感、同一 module 优先，找不到再看任意 module），" +
                     "且记录 engines 含本次 engine；传统 Rhino-only 记录不会把 QuickJS/Node 标成已文档化；" +
                     "指南标题提及不等于逐成员文档，找不到任何标注即 false。",
             )

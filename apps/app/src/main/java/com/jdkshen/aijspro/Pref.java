@@ -213,7 +213,7 @@ public class Pref {
         def().edit().putBoolean(KEY_FLOATING_MENU_SHOWN, checked).apply();
     }
 
-    /** task-54：用户曾开启过无障碍服务（用于启动恢复提示/Shizuku 自动恢复）。 */
+    /** 仅记录过去的手动操作，不作为再次开启的授权。 */
     public static boolean isAccessibilityUserEnabled() {
         return def().getBoolean(KEY_A11Y_USER_ENABLED, false);
     }
@@ -256,8 +256,9 @@ public class Pref {
             try {
                 return ScriptDirectory.resolvePreference(storedPath, Environment.getExternalStorageDirectory(),
                         true).getPath();
-            } catch (IOException error) {
-                // 落回下面的 XML 路径（新机制出问题时不能让「脚本目录」读不出来）。
+            } catch (IOException | SecurityException error) {
+                // 已保存的绝对路径可能因临时撤权或卷离线而无法规范化。保留原路径用于提示及恢复。
+                if (isSavedAbsolutePath(storedPath)) return storedPath;
             }
         }
         SharedPreferences prefs = scriptDirectoryPreferences();
@@ -266,7 +267,8 @@ public class Pref {
         try {
             return ScriptDirectory.resolvePreference(dir, Environment.getExternalStorageDirectory(),
                     prefs.getBoolean(KEY_SCRIPT_DIR_ABSOLUTE, false)).getPath();
-        } catch (IOException error) {
+        } catch (IOException | SecurityException error) {
+            if (prefs.getBoolean(KEY_SCRIPT_DIR_ABSOLUTE, false) && isSavedAbsolutePath(dir)) return dir;
             return new File(Environment.getExternalStorageDirectory(),
                     getString(R.string.default_value_script_dir_path)).getPath();
         }
@@ -281,9 +283,26 @@ public class Pref {
                 Context.MODE_PRIVATE);
     }
 
+    private static boolean isSavedAbsolutePath(String path) {
+        return path != null && path.indexOf('\0') < 0 && !path.contains("://") && new File(path).isAbsolute();
+    }
+
+    private static final String KEY_PREVIOUS_SHARED_ROOT = "scriptDirectory.previousSharedRoot";
+
+    public static String getPreviousScriptDir() {
+        return scriptDirectoryPreferences().getString(KEY_PREVIOUS_SHARED_ROOT, null);
+    }
+
     public static void setScriptDirPath(String canonicalPath) throws IOException {
-        if (!scriptDirectoryPreferences().edit().putString(getString(R.string.key_script_dir_path), canonicalPath)
-                .putBoolean(KEY_SCRIPT_DIR_ABSOLUTE, true).commit())
+        setScriptDirPath(canonicalPath, null);
+    }
+
+    public static void setScriptDirPath(String canonicalPath, String previousSharedRoot) throws IOException {
+        SharedPreferences.Editor changes = scriptDirectoryPreferences().edit()
+                .putString(getString(R.string.key_script_dir_path), canonicalPath)
+                .putBoolean(KEY_SCRIPT_DIR_ABSOLUTE, true);
+        if (previousSharedRoot != null) changes.putString(KEY_PREVIOUS_SHARED_ROOT, previousSharedRoot);
+        if (!changes.commit())
             throw new IOException("脚本目录保存失败，请重试");
         // task-66：双写跨进程 store（:script/编辑器进程下一次读就能看到，不用重启进程）。
         MultiProcessPrefs.putString(GlobalAppContext.get(), getString(R.string.key_script_dir_path), canonicalPath);

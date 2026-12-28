@@ -8,6 +8,8 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.widget.FrameLayout;
 import com.stardust.autojs.execution.HostedSpinnerDialog;
+import com.stardust.autojs.runtime.api.HostedAlertDialog;
+import com.stardust.autojs.runtime.api.HostedPopup;
 
 import org.json.JSONObject;
 
@@ -34,7 +36,9 @@ final class NodeHostedDialogs {
     // Access the stack only from the main looper. A pending modal must never
     // redirect a tap to the underlying page while its decor is being measured.
     View surface(View page) {
-        View top = HostedSpinnerDialog.top(plane);
+        View top = HostedPopup.top(plane);
+        if (top == null) top = HostedSpinnerDialog.top(plane);
+        if (top == null) top = HostedAlertDialog.top(plane);
         if (top == null) {
             if (stack.isEmpty()) return page;
             top = stack.get(stack.size() - 1).root();
@@ -46,7 +50,9 @@ final class NodeHostedDialogs {
     }
 
     boolean current(View page, View expected) {
-        View spinner = HostedSpinnerDialog.top(plane);
+        View spinner = HostedPopup.top(plane);
+        if (spinner == null) spinner = HostedSpinnerDialog.top(plane);
+        if (spinner == null) spinner = HostedAlertDialog.top(plane);
         if (spinner != null) return spinner == expected;
         return stack.isEmpty() ? expected == page : stack.get(stack.size() - 1).root() == expected;
     }
@@ -60,8 +66,15 @@ final class NodeHostedDialogs {
         return shown;
     }
 
+    void syncFocus() {
+        if (focus != null) focus.modal(!stack.isEmpty() || HostedAlertDialog.top(plane) != null
+                || HostedSpinnerDialog.top(plane) != null);
+    }
+
     void closeAll() {
+        HostedPopup.closeAll(plane);
         HostedSpinnerDialog.dismiss(plane);
+        HostedAlertDialog.closeAll(plane);
         plane = null;
         focus = null;
         while (!stack.isEmpty()) stack.remove(stack.size() - 1).close();
@@ -128,7 +141,7 @@ final class NodeHostedDialogs {
         void finish() {
             if (dialog != null && stack.remove(dialog)) {
                 dialog.close();
-                if (focus != null && stack.isEmpty()) focus.modal(false);
+                syncFocus();
             }
         }
     }

@@ -1,16 +1,19 @@
 package com.jdkshen.aijspro.ui.editor;
 
 /** A small JS lexer for static module references. Never evaluates an expression. */
-final class StudioProjectImports {
-    interface Visitor {
+public final class StudioProjectImports {
+    public interface Visitor {
         /** Null denotes a dynamic or incomplete expression. False stops the scan. */
         boolean visit(String path);
+        /** Optional observation of real code tokens, excluding comments and whitespace. */
+        default void token(String token) { }
     }
 
-    static void scan(String text, Visitor visitor) {
+    public static void scan(String text, Visitor visitor) {
         StudioProjectImports lexer = new StudioProjectImports(text);
         String last = "";
         for (String token = lexer.next(); token != null; token = lexer.next()) {
+            visitor.token(token);
             boolean load = token.equals("require"), esm = token.equals("import");
             if (!last.equals(".") && (load || esm || token.equals("export"))) {
                 int saved = lexer.pos;
@@ -87,7 +90,7 @@ final class StudioProjectImports {
         return null;
     }
 
-    private static String literal(String token) {
+    public static String literal(String token) {
         if (token == null || token.length() < 2 || "'\"\u0060".indexOf(token.charAt(0)) < 0) return null;
         if (token.charAt(0) == '`' && token.contains("${")) return null;
         String path = token.substring(1, token.length() - 1);

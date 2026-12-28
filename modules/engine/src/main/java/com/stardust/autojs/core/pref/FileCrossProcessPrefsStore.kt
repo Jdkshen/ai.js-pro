@@ -6,6 +6,9 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.channels.FileLock
 import java.nio.channels.OverlappingFileLockException
+import java.nio.file.AccessDeniedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
 /**
@@ -15,7 +18,7 @@ import java.security.MessageDigest
  *   rename 失败（跨文件系统/被占用）时抛异常，**绝不**留下半份正式文件。
  * - 跨进程互斥：对 sidecar 锁文件用 FileChannel.tryLock() 轮询；**锁超时策略**见 [lockTimeoutMillis]：
  *   超时**不抛异常、也不假装成功**——记 [lockTimeouts] 计数后**无锁继续**（写仍是「读盘→合并」，
- *   最坏退化成本次写与另一个进程的写撞在同一个 key 上，不会像 SharedPreferences 那样整份覆盖丢键），
+ *   降级期间两个写入方若读到同一个旧快照，后一次替换可能覆盖前一次改动），
  *   并把降级事实暴露成计数供上层诊断。
  * - 指纹：长度 + 最后修改时间 + 内容 SHA-256 前 8 字节（读前比对，变了才重载）。
  */
@@ -50,13 +53,37 @@ class FileCrossProcessPrefsStore(
                 output.flush()
                 output.fd.sync()
             }
-            if (!tmp.renameTo(target)) {
-                // 少数文件系统不允许 rename 覆盖：删旧再改名（互斥由文件锁保证）。
-                if (target.exists() && !target.delete()) throw IOException("无法替换 " + target)
-                if (!tmp.renameTo(target)) throw IOException("无法改名 " + tmp)
+            if (File.separatorChar == '\\') {
+                WindowsReplace.move(tmp, target)
+            } else if (!tmp.renameTo(target)) {
+                // Android uses rename(2). Keep the existing file intact on failure.
+                throw IOException("无法原子替换 " + target)
             }
         } finally {
             if (tmp.exists()) tmp.delete()
+        }
+    }
+
+    // Only the Windows JVM enters this class. Keep java.nio.file out of the Android 21 path.
+    @Suppress("NewApi")
+    private object WindowsReplace {
+        fun move(tmp: File, target: File) {
+            for (attempt in 0..6) {
+                try {
+                    Files.move(tmp.toPath(), target.toPath(),
+                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                    return
+                } catch (e: AccessDeniedException) {
+                    // A reader may still have the previous snapshot open on Windows.
+                    if (attempt == 6 || !target.isFile) throw e
+                    try {
+                        Thread.sleep(1L shl attempt)
+                    } catch (interrupted: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw IOException("替换设置文件时被中断", interrupted)
+                    }
+                }
+            }
         }
     }
 

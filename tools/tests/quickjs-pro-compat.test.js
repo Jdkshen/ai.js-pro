@@ -26,6 +26,10 @@ test('real bootstrap and asset order expose compatibility APIs without loading J
     assert.equal(typeof env.runtime.cwd, 'function');
     assert.equal(Object.isFrozen(env.runtime), true);
     assert.equal(env.requestScreenCaptureAsync, env.images.requestScreenCaptureAsync);
+    let sensorRegistrations = 0;
+    env.__aiNativeSensorsRegister = () => { sensorRegistrations++; return -1; };
+    assert.throws(() => env.sensors.on('light', null), /listener must be a function/);
+    assert.equal(sensorRegistrations, 0);
     assert.equal(typeof env.ui.bindStudioSlider, 'function');
     assert.equal(typeof env.ui.registerWidget, 'function');
     assert.equal(typeof env.$notifications.build, 'function');
@@ -37,7 +41,64 @@ test('real bootstrap and asset order expose compatibility APIs without loading J
     assert.equal(typeof env.$http.postMultipart, 'function');
     assert.equal(typeof env.rawInput, 'function');
     assert.equal(typeof env.rawInput.tap, 'function');
+    for (const name of ['automator','rawInput','util','crypto','zips','sqlite','context','io','web','continuation']) {
+        assert.ok(env[name], name);
+        assert.equal(env.require(name), env[name], name);
+    }
     assert.equal(env.require('@autojs/opencv'), env.opencv);
+    assert.equal(env.$engines, env.engines);
+    assert.equal(env.require('engines').startFloatingController, env.engines.startFloatingController);
+    assert.equal(typeof env.require('engines').broadcast, 'function');
+    assert.equal(typeof env.$engines.startFloatingController, 'function');
+});
+
+test('virtual stream uses ordinary native frames and only releases owned handles', () => {
+    const env = {}, sent = [], released = [];
+    for (const name of bootstrap.match(/__aiNative\w+/g)) env[name] = () => 0;
+    env.__aiNativeJavaContextHandle = () => 1;
+    env.__aiNativeModernModulesScript = () => assets.map(file => read('assets/' + file)).join('\n;\n');
+    env.__aiNativeFrameStream = json => {
+        const query = JSON.parse(json);
+        sent.push(query);
+        if (query.op === 'open') return '{"id":8}';
+        assert.equal(query.id, 8);
+        if (query.op === 'stats') return '{"copies":1}';
+        if (query.op === 'close') return '{}';
+        if (query.options.after) return '{"status":"unchanged","ref":"a","cursor":"v2"}';
+        return '{"status":"frame","ref":"a","cursor":"v1","image":{"id":7,"width":23,"height":32}}';
+    };
+    env.__aiNativeFramePixel = (id, x, y) => { assert.deepEqual([id, x, y], [7, 9, 10]); return 0xff336699; };
+    env.__aiNativeFindColor = (...args) => {
+        assert.deepEqual(args, [7, 0xff336699, 0, 0, 0, 23, 32]);
+        return {x:9, y:10};
+    };
+    env.__aiNativeReleaseFrame = id => { released.push(id); return true; };
+    vm.runInNewContext(bootstrap, env);
+    assert.equal(env.images.openFrameStream, env.$images.openFrameStream);
+    assert.throws(() => env.images.openFrameStream({displayId: -1}), /displayId/);
+    const stream = env.images.openFrameStream({displayId: 72});
+    const first = stream.read({region: [60, 70, 23, 32], waitMs: 180, compare:'exact'});
+    assert.ok(first.image instanceof env.NativeFrame);
+    assert.equal(first.image.getWidth(), 23);
+    assert.equal(first.image.getHeight(), 32);
+    assert.equal(env.images.pixel(first.image, 9, 10), 0xff336699);
+    assert.equal(env.images.findColor(first.image, '#336699', {threshold:0}).x, 9);
+    const next = stream.read({after:first.cursor});
+    assert.equal(next.status, 'unchanged');
+    assert.equal(next.image, undefined);
+    assert.equal(next.ref, first.ref);
+    assert.equal(stream.stats().copies, 1);
+    assert.equal(stream.close(), true);
+    assert.equal(stream.close(), false);
+    assert.throws(() => stream.read(), /CLOSED/);
+    assert.equal(first.image.pixel(9, 10), 0xff336699);
+    first.image.recycle();
+    first.image.recycle();
+    assert.deepEqual(released, [7]);
+    assert.throws(() => first.image.pixel(9, 10), /recycled/);
+    assert.deepEqual(sent[0], {op:'open',displayId:72});
+    assert.deepEqual(sent[1].options, {region:[60,70,23,32],waitMs:180,compare:'exact'});
+    assert.equal(sent[2].options.after, 'v1');
 });
 
 function load(fields) {
@@ -45,6 +106,34 @@ function load(fields) {
     vm.runInNewContext(read('assets/modules/qjs-pro-compat.js'), env);
     return env;
 }
+
+test('floating controller leaves default directory to host and preserves custom paths and arguments', () => {
+    const calls = [], controller = {};
+    const bridge = {startFloatingController(file, data, cwd, run) {
+        calls.push({file, data: JSON.parse(data), cwd, run});
+        return controller;
+    }};
+    const env = load({
+        engines: {myEngine: () => ({id:7})},
+        Java: {type: () => ({forEngine: id => {assert.equal(id, 7); return bridge;}})},
+        files: {path: p => path.posix.resolve('/project', p)}
+    });
+    assert.throws(() => env.engines.startFloatingController(123), /path/);
+    assert.throws(() => env.engines.startFloatingController(' '), /path/);
+    assert.throws(() => env.engines.startFloatingController('x', {arguments: []}), /arguments/);
+    assert.equal(env.$engines.startFloatingController('sub/child.js', null, null), controller);
+    assert.deepEqual(calls[0], {file:'sub/child.js', data:{path:[]}, cwd:'', run:false});
+    const config = {path:['lib','/shared'], workingDirectory:'work', delay:1, interval:2, loopTimes:3,
+        arguments:{nested:{values:['yes',null]}}};
+    assert.equal(env.engines.startFloatingController('./child.js', config, {runImmediately:true}), controller);
+    assert.deepEqual(calls[1], {
+        file:'./child.js', cwd:'work', run:true,
+        data:{path:['lib','/shared'], delay:1, interval:2, loopTimes:3, arguments:config.arguments}
+    });
+    assert.deepEqual(config.path, ['lib','/shared']);
+    env.engines.startFloatingController('../sibling.js', {path:'../lib', workingDirectory:'../work'});
+    assert.deepEqual(calls[2], {file:'../sibling.js', data:{path:['../lib']}, cwd:'../work', run:false});
+});
 
 test('root and adb must use their own backends and validate the uid', () => {
     let permission = false, uid = '10123\n';

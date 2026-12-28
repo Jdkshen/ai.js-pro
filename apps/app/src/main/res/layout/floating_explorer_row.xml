@@ -23,6 +23,7 @@
         android:layout_height="38dp"
         android:importantForAccessibility="no">
         <ImageView
+            android:contentDescription="@null"
             android:id="@+id/icon"
             android:layout_width="20dp"
             android:layout_height="20dp"
@@ -54,6 +55,7 @@
     </LinearLayout>
 
     <ImageView
+        android:contentDescription="@string/text_edit"
         android:id="@+id/floating_file_edit"
         android:layout_width="48dp"
         android:layout_height="48dp"
@@ -63,6 +65,7 @@
         android:clickable="true"
         android:focusable="true" />
     <ImageView
+        android:contentDescription="@string/text_run"
         android:id="@+id/run"
         android:layout_width="48dp"
         android:layout_height="48dp"
@@ -72,6 +75,7 @@
         android:clickable="true"
         android:focusable="true" />
     <ImageView
+        android:contentDescription="@string/text_more"
         android:id="@+id/more"
         android:layout_width="48dp"
         android:layout_height="48dp"

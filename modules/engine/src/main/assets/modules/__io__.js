@@ -18,5 +18,5 @@ module.exports = function(__runtime__, scope){
              return files.open(path, mode, encoding, bufferSize);
          }
     };
-
+    return { files: files, open: scope.open };
 }

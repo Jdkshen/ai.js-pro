@@ -102,6 +102,9 @@ public class CrashHandler extends CrashReport.CrashHandleCallback implements Unc
             try (FileWriter writer = new FileWriter(file, true)) {
                 writer.append("════════ 应用崩溃 ")
                         .append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(new Date()))
+                        .append(" 进程 ").append(Build.VERSION.SDK_INT >= 28
+                                ? android.app.Application.getProcessName() : "Android")
+                        .append(" pid=").append(String.valueOf(android.os.Process.myPid()))
                         .append(" 线程 ").append(String.valueOf(thread.getName()))
                         .append(" ════════\n");
                 ex.printStackTrace(new PrintWriter(writer));

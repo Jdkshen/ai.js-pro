@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import '../lib/app_theme.dart';
 import '../lib/bridge.dart';
@@ -14,6 +15,9 @@ void main() {
   late List<Map> installs;
   late bool nativeProject;
   late String engine;
+  Map<String, dynamic>? snapshot;
+  var breakdownReads = 0;
+  Map<String, dynamic> dependencies = {};
   setUp(() {
     GlassRefraction.preference = false;
     config = {
@@ -28,6 +32,9 @@ void main() {
     installs = [];
     nativeProject = false;
     engine = 'node';
+    snapshot = null;
+    breakdownReads = 0;
+    dependencies = {};
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockDecodedMessageHandler<String>(
       LocalBridge.channel, (message) async {
         final request = jsonDecode(message!) as Map;
@@ -42,17 +49,20 @@ void main() {
               ? {'path': '/scripts/demo', 'revision': 'native-r1',
                  'projectKind': 'android', 'name': 'Java 演示',
                  'nativeBuildKind': 'java', 'buildToolsNote': '请安装 JDK 17。'}
-              : {'path': '/scripts/demo', 'revision': 'r${writes.length}', 'config': config, 'engine': engine};
+              : {'path': '/scripts/demo', 'revision': 'r${writes.length}', 'config': config, 'engine': engine, ...dependencies};
         } else if (request['method'] == 'projectBuild') {
           builds.add(args);
           data = {'id': 'job1', 'projectPath': '/scripts/demo', 'status': 'success',
                   'stage': 'verify', 'path': '/storage/emulated/0/demo.apk',
                   'size': 5120, 'sha256': List.filled(64, 'a').join(), 'warnings': []};
         } else if (request['method'] == 'apkBreakdown') {
+          breakdownReads++;
           data = {'buckets': []};
         } else if (request['method'] == 'projectBuildInstall') {
           installs.add(args);
-        } else if (request['method'] != 'projectBuildStatus') {
+        } else if (request['method'] == 'projectBuildStatus') {
+          data = snapshot;
+        } else {
           throw StateError('Unexpected request: ${request['method']}');
         }
         return jsonEncode({'ok': true, 'data': data});
@@ -61,6 +71,82 @@ void main() {
   tearDown(() {
     GlassRefraction.reset();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockDecodedMessageHandler<String>(LocalBridge.channel, null);
+  });
+
+  testWidgets('build log keeps its reading position and follows from the bottom', (tester) async {
+    final rows = List.generate(70, (i) => 'Gradle task $i');
+    snapshot = {'id': 'job', 'projectPath': '/scripts/demo',
+      'status': 'running', 'events': rows, 'stage': 'compile'};
+    await tester.pumpWidget(MaterialApp(theme: AppTheme.create(true),
+        home: const ProjectPage(path: '/scripts/demo')));
+    Future<void> advance() async {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+    }
+    await advance();
+    final title = find.text('编译日志（70）');
+    await tester.ensureVisible(title);
+    await advance();
+    await tester.tap(title);
+    await advance();
+    final list = find.byKey(const ValueKey('project-log-list'));
+    await tester.ensureVisible(list);
+    await advance();
+    final controller = tester.widget<ListView>(list).controller!;
+    expect(controller.position.extentAfter, lessThan(1));
+    rows.add('签名 APK');
+    await tester.pump(const Duration(seconds: 2));
+    await advance();
+    expect(find.text('签名 APK'), findsOneWidget);
+    expect(controller.position.extentAfter, lessThan(1));
+    controller.jumpTo(120);
+    await advance();
+    rows.add('校验 APK');
+    await tester.pump(const Duration(seconds: 2));
+    await advance();
+    expect(controller.offset, 120);
+    await tester.ensureVisible(find.byTooltip('跳到最新日志'));
+    await advance();
+    await tester.tap(find.byTooltip('跳到最新日志'));
+    await advance();
+    expect(controller.position.extentAfter, lessThan(1));
+    final oldList = tester.widget<ListView>(list);
+    await tester.pump(const Duration(seconds: 2));
+    await advance();
+    expect(tester.widget<ListView>(list), same(oldList));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('old truncated log includes the failure when copied on narrow screens', (tester) async {
+    String? copied;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') copied = call.arguments['text'] as String;
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    await tester.binding.setSurfaceSize(const Size(320, 600));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    snapshot = {'id': 'job', 'projectPath': '/scripts/demo', 'status': 'failed',
+      'events': ['开始编译', '… 中间省略 8 条构建日志 …', '检查签名'], 'error': '证书不可用'};
+    await tester.pumpWidget(const MaterialApp(home: ProjectPage(path: '/scripts/demo')));
+    await tester.pumpAndSettle();
+    final title = find.text('编译日志（4）');
+    await tester.ensureVisible(title);
+    await tester.pumpAndSettle();
+    await tester.tap(title);
+    await tester.pumpAndSettle();
+    final copy = find.byTooltip('复制编译日志');
+    await tester.ensureVisible(copy);
+    await tester.pumpAndSettle();
+    await tester.tap(copy);
+    await tester.pumpAndSettle();
+    expect(copied, '开始编译\n… 中间省略 8 条构建日志 …\n检查签名\n构建失败：证书不可用');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
   });
 
   Future<void> show(WidgetTester tester, {bool dark = false, bool openConfiguration = false}) async {
@@ -73,6 +159,55 @@ void main() {
       await tester.pumpAndSettle();
     }
   }
+
+  testWidgets('manual component selection is seeded from code and can return to inference', (tester) async {
+    dependencies = {
+      'dependencies': {'scriptCount': 3, 'resourceCount': 1, 'components': ['ocr']},
+      'installedPlugins': [
+        {'id': 'ocr', 'packageName': 'org.autojs.autojspro.plugin.ocr', 'installed': true},
+        {'id': 'ffmpeg', 'packageName': 'org.autojs.plugin.ffmpeg', 'installed': false},
+      ],
+    };
+    await show(tester);
+    expect(find.text('入口依赖 · 3 个脚本 · 1 个资源'), findsOneWidget);
+    expect(find.text('自动识别 · ocr'), findsOneWidget);
+    await tester.tap(find.text('项目配置'));
+    await tester.pumpAndSettle();
+    final section = find.byKey(const ValueKey('project-section-运行库与资源'));
+    await tester.ensureVisible(section);
+    await tester.pumpAndSettle();
+    await tester.tap(section);
+    await tester.pumpAndSettle();
+    final mode = find.byKey(const ValueKey('project-auto-components'));
+    await tester.ensureVisible(mode);
+    await tester.pumpAndSettle();
+    await tester.tap(mode);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('添加'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('添加'));
+    await tester.pumpAndSettle();
+    expect(find.text('编译时下载'), findsOneWidget);
+    await tester.tap(find.text('ffmpeg'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('保存配置'));
+    await tester.pumpAndSettle();
+    expect(writes.single['value'], {'components': ['ocr', 'ffmpeg']});
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+    expect(find.text('手动指定 · ocr、ffmpeg'), findsOneWidget);
+    await tester.tap(find.text('项目配置'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(mode);
+    await tester.pumpAndSettle();
+    await tester.tap(mode);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('保存配置'));
+    await tester.pumpAndSettle();
+    expect(writes.last['value'], {'components': null});
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets('saving basic information preserves collapsed permissions and runtime options', (tester) async {
     await show(tester, openConfiguration: true);
@@ -108,6 +243,9 @@ void main() {
     expect(writes, isEmpty);
     expect(find.byKey(const ValueKey('project-main')), findsOneWidget);
     expect(find.text('请输入相对路径'), findsOneWidget);
+    expect(tester.getRect(find.byType(ListView).first)
+        .contains(tester.getCenter(find.text('请输入相对路径'))), isTrue);
+    expect(find.byKey(const ValueKey('project-abi')), findsNothing);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
@@ -157,6 +295,33 @@ void main() {
     expect(writes.single['value'], {'name': '新版项目'});
     expect(builds.single, {'path': '/scripts/demo', 'revision': 'r1', 'compileSource': true});
     expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('system back honors cancel, discard and save in configuration', (tester) async {
+    await show(tester, openConfiguration: true);
+    final name = find.byKey(const ValueKey('project-name'));
+    Future<void> choose(String label) async {
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.text('保存项目配置？'), findsOneWidget);
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+
+    await tester.enterText(name, '继续修改');
+    await choose('继续编辑');
+    expect(find.text('继续修改'), findsOneWidget);
+    await choose('放弃修改');
+    expect(find.text('项目演示'), findsOneWidget);
+    expect(writes, isEmpty);
+    await tester.tap(find.text('项目配置'));
+    await tester.pumpAndSettle();
+    await tester.enterText(name, '返回保存');
+    await choose('保存');
+    expect(find.text('返回保存'), findsOneWidget);
+    expect(writes.single['value'], {'name': '返回保存'});
+    expect(find.text('编译 APK'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -212,6 +377,7 @@ void main() {
     await tester.tap(install);
     await tester.pumpAndSettle();
     expect(installs.single, {'id': 'job1'});
+    expect(breakdownReads, 1, reason: 'Installing the same package should not read its ZIP again');
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });

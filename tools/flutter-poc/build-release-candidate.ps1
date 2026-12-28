@@ -19,7 +19,8 @@
   产物体积/签名/清单检查：
     - 拒绝 *-unsigned.apk
     - apksigner 校验签名；测试签名会明确标注
-    - aapt2 检查 release 清单不含 DebugCommandReceiver / DEBUG_RUN / WRITE_SECURE_SETTINGS
+    - aapt2 检查 release 清单不含 DebugCommandReceiver / DEBUG_RUN
+    - 默认移除 WRITE_SECURE_SETTINGS。局域网开发包显式加 -LanSecureSettings 仅保留声明，供用户手动授权。
     - 可选跑 tools/check-android-16kb.py 与 tools/audit-apk-size.py
     - 复制候选到 .artifacts/flutter-release-candidate（或 -OutDir），写 SHA-256 sidecar
 
@@ -45,6 +46,8 @@ param(
     [switch]$OptimizeR8,
     # 仅本地验收：用本机 debug keystore 给 release 签名。绝不会自动启用。
     [switch]$TestSigning,
+    # 仅限测试签名的 dev-<versionCode> 主程序，安装本身不授予该权限。
+    [switch]$LanSecureSettings,
     # 与真 Auto.js Pro 同机安装时去掉 USB 自动发现 provider（LAN/MCP 不受影响）。
     [switch]$NoUsbDiscovery,
     # 显式重建 AOT；默认复用已锁定的 output/flutter-poc/payload。
@@ -122,6 +125,10 @@ $effectiveVersionName = if ([string]::IsNullOrWhiteSpace($VersionName)) {
     $VersionName
 }
 
+if ($LanSecureSettings -and (-not $TestSigning -or $effectiveVersionName -cne "dev-$effectiveVersionCode")) {
+    throw '-LanSecureSettings 仅允许 -TestSigning 且版本名为 dev-<versionCode> 的局域网开发主程序。'
+}
+
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $defaultOutDir = Join-Path $repo '.artifacts\flutter-release-candidate'
 $outRoot = if ([string]::IsNullOrWhiteSpace($OutDir)) { $defaultOutDir } else { $OutDir }
@@ -165,6 +172,7 @@ if ($R8) { $gradleArgs += '-PreleaseR8=true' }
 if ($OptimizeR8) { $gradleArgs += '-PreleaseR8Optimize=true' }
 if ($ShrinkResources) { $gradleArgs += '-PreleaseShrinkResources=true' }
 if ($TestSigning) { $gradleArgs += '-PflutterReleaseTestSigning=true' }
+$gradleArgs += '-PlanSecureSettings=' + ([bool]$LanSecureSettings).ToString().ToLowerInvariant()
 
 Write-Host "[2/5] Gradle release（signing=$signingLabel, R8=$([bool]$R8), shrink=$([bool]$ShrinkResources)）" -ForegroundColor Cyan
 Write-Host ("版本: {0} / {1}" -f $effectiveVersionCode, $effectiveVersionName) -ForegroundColor DarkGray
@@ -340,8 +348,9 @@ if ($LASTEXITCODE -ne 0) {
 if ($manifestTree -match 'DebugCommandReceiver|DEBUG_RUN') {
     throw 'release 清单仍包含 DebugCommandReceiver/DEBUG_RUN；拒绝交付。'
 }
-if ($manifestTree -match 'WRITE_SECURE_SETTINGS') {
-    throw 'release 清单仍包含 WRITE_SECURE_SETTINGS；拒绝交付。'
+$hasSecureSettings = $manifestTree -cmatch 'android\.permission\.WRITE_SECURE_SETTINGS\b'
+if ($hasSecureSettings -ne [bool]$LanSecureSettings) {
+    throw "WRITE_SECURE_SETTINGS 声明与构建选择不符，预期声明=$([bool]$LanSecureSettings)。"
 }
 $badging = & $aapt2 dump badging $apk.FullName 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0) {
@@ -350,7 +359,7 @@ if ($LASTEXITCODE -ne 0) {
 if ($badging -match 'application-debuggable') {
     throw 'release APK 仍标记为 debuggable；拒绝交付。'
 }
-Write-Host '清单: 无调试广播、无 WRITE_SECURE_SETTINGS、非 debuggable' -ForegroundColor Green
+Write-Host "清单: 无调试广播、非 debuggable，声明 WRITE_SECURE_SETTINGS=$hasSecureSettings" -ForegroundColor Green
 
 # ---- 16 KB / 体积审计 --------------------------------------------------------
 $python = Get-Command python -ErrorAction SilentlyContinue
@@ -410,6 +419,7 @@ $sidecar = [ordered]@{
     versionCode = $effectiveVersionCode
     versionName = $effectiveVersionName
     signing = $signingLabel
+    lanSecureSettings = $hasSecureSettings
     r8 = [bool]$R8
     r8Optimize = [bool]$OptimizeR8
     shrinkResources = [bool]$ShrinkResources

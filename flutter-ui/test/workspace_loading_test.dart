@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import '../lib/app_theme.dart';
 import '../lib/bridge.dart';
@@ -145,6 +146,52 @@ void main() {
     await close(tester);
   });
 
+  testWidgets('host back delegates to the child route guard', (tester) async {
+    await tester.pumpWidget(MaterialApp(home: Home(onTheme: (_) {})));
+    await tester.pumpAndSettle();
+    final dynamic state = tester.state(find.byType(Home));
+    var blocked = 0;
+    unawaited(Navigator.of(tester.element(find.byType(Home))).push(
+      MaterialPageRoute<void>(
+        builder: (_) => PopScope<void>(
+          canPop: false,
+          onPopInvokedWithResult: (didPop, result) {
+            if (!didPop) blocked++;
+          },
+          child: const Scaffold(body: Text('未保存的配置')),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(state.handleBackPressed(), isTrue);
+    await tester.pumpAndSettle();
+    expect(blocked, 1);
+    expect(find.text('未保存的配置'), findsOneWidget);
+    await close(tester);
+  });
+
+  testWidgets('back closes the drawer before leaving the workspace', (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var exits = 0;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'SystemNavigator.pop') exits++;
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    await tester.pumpWidget(const GlassApp());
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('打开菜单'));
+    await tester.pumpAndSettle();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('drawer-header')), findsNothing);
+    expect(exits, 0);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(exits, 1);
+    await close(tester);
+  });
+
   testWidgets('tab data loads after the animation and skips intermediate pages', (tester) async {
     await tester.pumpWidget(MaterialApp(home: Home(onTheme: (_) {})));
     await tester.pumpAndSettle();
@@ -159,6 +206,44 @@ void main() {
     await tester.pumpAndSettle();
     expect(calls.where((x) => x == 'localCatalog').length, 1);
     expect(calls.where((x) => x == 'list'), isEmpty);
+    await close(tester);
+  });
+
+  testWidgets('long jumps never mount intervening tabs, including rapid retargets',
+      (tester) async {
+    await tester.pumpWidget(MaterialApp(home: Home(onTheme: (_) {})));
+    await tester.pumpAndSettle();
+    final browser = tester.state(find.byType(FileBrowser));
+    calls.clear();
+    await tester.tap(find.byKey(const ValueKey('workspace-tab-4')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 64));
+    expect(find.byType(TaskPage), findsOneWidget);
+    expect(find.byType(CatalogPage, skipOffstage: false), findsNothing);
+    expect(find.byType(FileBrowser, skipOffstage: false), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('workspace-tab-0')));
+    await tester.pumpAndSettle();
+    expect(tester.state(find.byType(FileBrowser)), same(browser));
+    expect(tester.widget<FileBrowser>(find.byType(FileBrowser)).active, isTrue);
+    expect(calls, isNot(contains('tasks')));
+    expect(calls, isNot(contains('localCatalog')));
+    await tester.tap(find.byKey(const ValueKey('workspace-tab-4')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TaskPage>(find.byType(TaskPage)).active, isTrue);
+    expect(calls.where((x) => x == 'tasks'), hasLength(1));
+    await close(tester);
+  });
+
+  testWidgets('dragging the navigation track settles and activates one page',
+      (tester) async {
+    await tester.pumpWidget(MaterialApp(home: Home(onTheme: (_) {})));
+    await tester.pumpAndSettle();
+    final track = find.byKey(const ValueKey('workspace-navigation'));
+    await tester.drag(track, Offset(tester.getSize(track).width / 5, 0));
+    await tester.pumpAndSettle();
+    final sample = tester.widget<FileBrowser>(find.byType(FileBrowser));
+    expect(sample.readOnly && sample.active, isTrue);
+    expect(calls.where((x) => x == 'sampleLibrary'), hasLength(1));
     await close(tester);
   });
 

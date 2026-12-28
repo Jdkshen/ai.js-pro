@@ -1,0 +1,18 @@
+{
+  "package.json": "27dec892744398da5c13d8ef68db311fc73eb4bd31b42191d908a97e733979c1",
+  "public/favicon.ico": "3d10f7da6c603178340081668c4ac5b3ae9743ca9a262ab0fcd312fbb9f48bdd",
+  "public/index.html": "20afc17b6358bfdf5d74513225cd4a73443fa0bd15b944af71e143f694a5cf7c",
+  "public/logo192.png": "c386396ec70db3608075b5fbfaac4ab1ccaa86ba05a68ab393ec551eb66c3e00",
+  "public/logo512.png": "9ea4f4da7050c0cc408926f6a39c253624e9babb1d43c7977cd821445a60b461",
+  "public/manifest.json": "50b3d8c3903af3f78d871b94557ab14f4e39ca192eaca3d2cfa863c867279a14",
+  "public/robots.txt": "90d24bc3bf698ac1e173739502298ccca72adf1f564fab05f484b8c48d1cadd2",
+  "src/App.css": "c5ac42e56bf8c34eb741d752bc879144f186d7ca0a48fcbb73b967177f7a9240",
+  "src/App.js": "bfedd747e0cfea95d77ac1cc6c111b3217a467fe9971a80cc23e14e34b27eb71",
+  "src/App.test.js": "383d852df557aa5c209b5d84b5c853ef859848cbd115daa85195ab5eb99350f9",
+  "src/index.css": "daf22c296c801d3d533083361cc59fbdc22e5bfe528aa4bad1973b54cc5448a4",
+  "src/index.js": "c719b1220449b813c91a027c773e52703373aa53dffde26b3331f102ab18cf3c",
+  "src/logo.svg": "6000b0e9b0b05b3f112de04f0d039768a1db63588ff9b6ef7099dbd71632f383",
+  "src/reportWebVitals.js": "78584ecad9a92ad28508060082cb3f7abdfd561959a1f495369d48a37301353c",
+  "src/setupTests.js": "01a4d9a89510a37de21d6909de241f7a970464e3e871c2a5d41f8bebd4e58fa5",
+  "webpack.config.js": "8db00c982448ece26f6bf3d5635f564a90aab553e38eb4f9eedff437ece6481c"
+}

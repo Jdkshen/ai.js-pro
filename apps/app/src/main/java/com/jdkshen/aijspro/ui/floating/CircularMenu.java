@@ -54,6 +54,8 @@ import com.jdkshen.aijspro.ui.common.NotAskAgainDialog;
 import com.jdkshen.aijspro.ui.floating.layoutinspector.LayoutBoundsFloatyWindow;
 import com.jdkshen.aijspro.ui.floating.layoutinspector.LayoutInspectorDiagnostics;
 import com.jdkshen.aijspro.ui.floating.layoutinspector.InspectorFloatyWindow;
+import com.jdkshen.aijspro.vd.VdFloatingPreview;
+import com.jdkshen.aijspro.vd.VdInspectionTarget;
 import com.jdkshen.aijspro.ui.main.MainActivity;
 import com.jdkshen.aijspro.ui.explorer.ExplorerView;
 import com.jdkshen.aijspro.ui.editor.ProCodeEditorActivity;
@@ -101,6 +103,7 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
     private GlobalActionRecorder mRecorder;
     private MaterialDialog mSettingsDialog;
     private MaterialDialog mTaskDialog;
+    private MaterialDialog mInspectionPicker;
     private MaterialDialog mLogDialog;
     private FloatingGraphicsPanel mGraphicsPanel;
     private Runnable mCaptureHold;
@@ -341,7 +344,7 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
         title.setTypeface(null, Typeface.BOLD);
         titles.addView(title, new LinearLayout.LayoutParams(-1, -2));
         TextView subtitle = new TextView(mContext);
-        subtitle.setText("选择脚本运行，返回键先回上级目录");
+        subtitle.setText("点脚本运行，长按运行键托管界面脚本");
         subtitle.setTextSize(FloatingUiStyle.SECONDARY_SP);
         subtitle.setPadding(0, FloatingUiStyle.dp(mContext, 4), 0, 0);
         if (!manageFiles) titles.addView(subtitle, new LinearLayout.LayoutParams(-1, -2));
@@ -412,21 +415,29 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
                 if (keyboard != null) keyboard.hideSoftInputFromWindow(searchText.getWindowToken(), 0);
                 return true;
             });
+            Runnable closeSearch = () -> {
+                if (searchRow.getVisibility() != View.VISIBLE) return;
+                if (keyboard != null) keyboard.hideSoftInputFromWindow(searchText.getWindowToken(), 0);
+                searchText.setText("");
+                searchText.clearFocus();
+                searchRow.setVisibility(View.GONE);
+                search.setSelected(false);
+                search.setContentDescription("搜索当前目录");
+                repaint.run();
+            };
+            explorerView.setOnFloatingSearchReset(closeSearch);
             search.setOnClickListener(view -> {
-                boolean active = searchRow.getVisibility() != View.VISIBLE;
-                searchRow.setVisibility(active ? View.VISIBLE : View.GONE);
-                search.setSelected(active);
-                search.setContentDescription(active ? "关闭搜索" : "搜索当前目录");
-                if (active) {
-                    searchText.requestFocus();
-                    if (keyboard != null) searchText.post(() -> {
-                        if (searchText.hasFocus() && searchText.isShown()) keyboard.showSoftInput(searchText, InputMethodManager.SHOW_IMPLICIT);
-                    });
-                } else {
-                    if (keyboard != null) keyboard.hideSoftInputFromWindow(searchText.getWindowToken(), 0);
-                    searchText.setText("");
-                    searchText.clearFocus();
+                if (searchRow.getVisibility() == View.VISIBLE) {
+                    closeSearch.run();
+                    return;
                 }
+                searchRow.setVisibility(View.VISIBLE);
+                search.setSelected(true);
+                search.setContentDescription("关闭搜索");
+                searchText.requestFocus();
+                if (keyboard != null) searchText.post(() -> {
+                    if (searchText.hasFocus() && searchText.isShown()) keyboard.showSoftInput(searchText, InputMethodManager.SHOW_IMPLICIT);
+                });
                 repaint.run();
             });
         }
@@ -676,6 +687,7 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
                 cancelSettingsLookup();
             }
             if (mFileActionDialog == dialog) mFileActionDialog = null;
+            if (mInspectionPicker == dialog) mInspectionPicker = null;
             release.run();
         });
         try {
@@ -689,7 +701,47 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
     }
 
     void inspectLayout() {
-        if (mClosed) return;
+        if (mClosed || mInspectionPicker != null) return;
+        List<VdInspectionTarget> targets = VdFloatingPreview.inspectionTargets();
+        if (targets.isEmpty()) {
+            inspectTarget(null);
+            return;
+        }
+        int[] ids = new int[targets.size() + 1];
+        String[] labels = new String[ids.length];
+        labels[0] = "手机主屏";
+        for (int i = 1; i < ids.length; i++) {
+            VdInspectionTarget target = targets.get(i - 1);
+            ids[i] = i;
+            labels[i] = "虚拟屏 " + target.getSlot() + "\n" + target.getWidth() + " × "
+                    + target.getHeight() + "  ·  ID " + target.getDisplayId();
+        }
+        mInspectionPicker = showNativeActionMenu("选择分析屏幕", ids, new int[ids.length], labels, index -> {
+            // Dismiss the picker before sampling the host window.
+            mActionViewIcon.postOnAnimation(() -> inspectTarget(index == 0 ? null : targets.get(index - 1)));
+        });
+    }
+
+    private com.stardust.autojs.core.accessibility.AccessibilityRequest.Session inspectionConsent;
+
+    private void inspectTarget(VdInspectionTarget target) {
+        if (mClosed || inspectionConsent != null) return;
+        if (target == null && !AccessibilityServiceTool.isConnected(mContext)) {
+            inspectionConsent = com.jdkshen.aijspro.tool.AccessibilityConsentHost.forTool(mContext,
+                    "悬浮窗布局分析", () -> {
+                        inspectionConsent = null;
+                        if (!mClosed) captureTarget(null);
+                    }, () -> inspectionConsent = null);
+            return;
+        }
+        captureTarget(target);
+    }
+
+    private void captureTarget(VdInspectionTarget target) {
+        if (target != null && !target.equals(VdFloatingPreview.inspectionTarget(target.getDisplayId()))) {
+            Toast.makeText(mContext, "小窗已变化，请重新选择屏幕", Toast.LENGTH_SHORT).show();
+            return;
+        }
         refreshMenuPalette();
         cancelCaptureWait();
         Runnable release = holdTool();
@@ -705,7 +757,12 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
                     LayoutInspectorDiagnostics.showCaptureFailure(mContext, inspector, release);
                     return;
                 }
-                InspectorFloatyWindow window = new LayoutBoundsFloatyWindow(capture);
+                if (target != null && !target.equals(VdFloatingPreview.inspectionTarget(target.getDisplayId()))) {
+                    release.run();
+                    Toast.makeText(mContext, "小窗已变化，请重新分析", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                InspectorFloatyWindow window = new LayoutBoundsFloatyWindow(capture, target);
                 window.setOnSessionClosedListener(release);
                 if (!FloatyWindowManger.addWindow(mContext, window)) release.run();
             } catch (RuntimeException error) {
@@ -716,7 +773,8 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
         // The radial window does not take focus. Start sampling the app underneath
         // immediately, and only show progress if its node tree takes time to read.
         try {
-            mCaptureRequest = inspector.captureCurrentWindowRequest(listener);
+            mCaptureRequest = target == null ? inspector.captureCurrentWindowRequest(listener)
+                    : inspector.captureDisplayRequest(target.getDisplayId(), listener);
             if (mCaptureRequest == null) listener.onCaptureAvailable(null);
         } catch (RuntimeException error) {
             cancelCaptureWait();
@@ -807,7 +865,7 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
 
     void enableAccessibilityService() {
         dismissSettingsDialog();
-        AccessibilityServiceTool.enableAccessibilityService();
+        AccessibilityServiceTool.goToAccessibilitySetting();
     }
 
 
@@ -863,8 +921,10 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
     private void onWindowClosed() {
         if (mClosed) return;
         mClosed = true;
+        if (inspectionConsent != null) inspectionConsent.cancel();
         cancelSettingsLookup();
         if (mTaskDialog != null) { mTaskDialog.dismiss(); mTaskDialog = null; }
+        if (mInspectionPicker != null) { mInspectionPicker.dismiss(); mInspectionPicker = null; }
         if (mLogDialog != null) { mLogDialog.dismiss(); mLogDialog = null; }
         if (mGraphicsPanel != null) { mGraphicsPanel.close(); mGraphicsPanel = null; }
         if (mScriptDialog != null) { mScriptDialog.dismiss(); mScriptDialog = null; }
@@ -880,25 +940,18 @@ public class CircularMenu implements Recorder.OnStateChangedListener, OperationI
 
     @Override
     public void onOperationItemClick(int id) {
-        switch (id) {
-            case R.id.accessibility_service:
-                enableAccessibilityService();
-                break;
-            case R.id.package_name:
-                copyPackageName();
-                break;
-            case R.id.class_name:
-                copyActivityName();
-                break;
-            case R.id.open_launcher:
-                openLauncher();
-                break;
-            case R.id.pointer_location:
-                togglePointerLocation();
-                break;
-            case R.id.floating_menu_exit:
-                close();
-                break;
+        if (id == R.id.accessibility_service) {
+            enableAccessibilityService();
+        } else if (id == R.id.package_name) {
+            copyPackageName();
+        } else if (id == R.id.class_name) {
+            copyActivityName();
+        } else if (id == R.id.open_launcher) {
+            openLauncher();
+        } else if (id == R.id.pointer_location) {
+            togglePointerLocation();
+        } else if (id == R.id.floating_menu_exit) {
+            close();
         }
     }
 

@@ -99,7 +99,7 @@ public class LevelBeamView extends View {
                 LINE_X += lvl * mLinesOffset;
             }
             mLinePaint.setColor(mCompact ? 0xffaaaaaa : getColorForLevel(lvl));
-            canvas.drawLine(LINE_X, 0, LINE_X, canvas.getHeight(), mLinePaint);
+            canvas.drawLine(LINE_X, 0, LINE_X, getHeight(), mLinePaint);
         }
     }
 

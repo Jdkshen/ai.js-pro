@@ -128,6 +128,7 @@ public class FloatingActionMenu extends FrameLayout implements View.OnClickListe
             mFabs[i].setTag(i);
             mLabels[i] = (TextView) mFabContainers[i].findViewById(R.id.label);
             mLabels[i].setText(labels[i]);
+            mFabs[i].setContentDescription(mLabels[i].getText());
             addView(mFabContainers[i]);
         }
     }

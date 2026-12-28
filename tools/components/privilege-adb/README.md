@@ -6,7 +6,7 @@
 
 类：`com.jdkshen.aijspro.privilege.component.AdbComponent`
 
-标准 `loadDefault(Context, Context, Object, Object)` 返回本组件实例；`ping()` 返回组件版本；`nativePing()` 从本组件 ClassLoader 的 native 搜索路径加载 `libadb.so`，调用真实 JNI 协议版本探针，不启动网络、创建密钥或弹出权限。旧宿主最低版本限制为 1627，当前组件 1.0.1 / `versionCode=2`。
+标准 `loadDefault(Context, Context, Object, Object)` 返回本组件实例；`ping()` 返回组件版本；`nativePing()` 从本组件 ClassLoader 的 native 搜索路径加载 `libadb.so`，调用真实 JNI 协议版本探针，不启动网络、创建密钥或弹出权限。旧宿主最低版本限制为 1627，当前组件 1.0.2 / `versionCode=3`。
 
 ```java
 public static String pair(String host, int port, String code,
@@ -47,7 +47,7 @@ C:/Python314/python.exe tools/components/build-privilege-adb.py
 
 主机回归：`C:/Python314/python.exe tools/components/privilege-adb/tests/run-host-tests.py`。需要 MSYS2 MinGW g++（可用 `--cxx` 覆盖）；测试直接编译生产 `ShellDecoder`，检查 WRTE 任意分片、stdout/stderr/exit 分流、协议错误和输出上限，并检查公开 Java ABI、13 项输入/错误/脱敏边界及仓库组件 ZIP/DEX/ELF 契约。仅测试时下载锁定 SHA 的 org.json jar，不会装进组件或主包。
 
-输出：`.artifacts/privilege-adb-component/privilege-adb-1.0.1-arm64-v8a.zip`。内部包括：
+输出：`.artifacts/privilege-adb-component/privilege-adb-1.0.2-arm64-v8a.zip`。内部包括：
 
 ```text
 component.json

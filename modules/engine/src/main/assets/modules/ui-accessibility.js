@@ -81,10 +81,11 @@
             if (!Java || typeof Java.type !== 'function') {
                 throw new Error('ui.inflate 需要 QuickJS Java 桥（当前宿主不可用）');
             }
-            var id = 0;
-            try {
-                id = Number(scope.engines.myEngine().id);
-            } catch (ignored) {
+            // 0 是首个脚本的有效 ID，取值失败时绝不能借用它的宿主。
+            var rawId = scope.engines.myEngine().id;
+            var id = Number(rawId);
+            if (rawId == null || rawId === '' || !isFinite(id) || id < 0 || Math.floor(id) !== id) {
+                throw new Error('ui.inflate 无法定位当前脚本引擎');
             }
             return Java.type('com.stardust.autojs.engine.QuickJsHostBridge').forEngine(id);
         }

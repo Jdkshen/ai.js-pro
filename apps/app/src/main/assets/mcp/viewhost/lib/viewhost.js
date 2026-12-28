@@ -39,7 +39,8 @@ vhCheckStartupDeadline();
         var raw=String(java.lang.System.getProperty("aijs.viewhost.v1.active")||"");
         var r=JSON.parse(raw||"null");
         if(r && r.sessionId===VH_CONFIG.sessionId && r.generation===VH_CONFIG.generation) {
-            java.lang.System.setProperty(VH_CONFIG.namespace+"terminal", JSON.stringify({closed:true,restored:false,startFailure:String(startupError),startFailureCode:startupError.viewhostCode||"SERVICE_START_FAILED",at:Date.now()}));
+            java.lang.System.setProperty(VH_CONFIG.namespace+"terminal", JSON.stringify({closed:true,restored:false,
+                lifecycle:"CLOSED",generation:VH_CONFIG.generation,startFailure:String(startupError),startFailureCode:startupError.viewhostCode||"SERVICE_START_FAILED",at:Date.now()}));
             java.lang.System.getProperties().remove("aijs.viewhost.v1.active",raw);
         }
         if(typeof win!=="undefined")ui.post(function(){win.close();});

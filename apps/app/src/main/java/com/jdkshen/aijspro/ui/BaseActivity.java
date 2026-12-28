@@ -2,12 +2,10 @@ package com.jdkshen.aijspro.ui;
 
 import android.graphics.PorterDuff;
 import android.graphics.drawable.Drawable;
-import android.os.Build;
 import android.os.Bundle;
 import androidx.annotation.CallSuper;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
-import androidx.annotation.RequiresApi;
 import androidx.core.content.ContextCompat;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.appcompat.widget.Toolbar;
@@ -20,11 +18,9 @@ import com.jdkshen.aijspro.Pref;
 import com.jdkshen.aijspro.R;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 
 import static android.content.pm.PackageManager.PERMISSION_DENIED;
-import static android.content.pm.PackageManager.PERMISSION_GRANTED;
 
 /**
  * Created by Stardust on 2017/1/23.
@@ -58,14 +54,12 @@ public abstract class BaseActivity extends AppCompatActivity {
             int surface = palette.windowBackground;
             getWindow().setStatusBarColor(surface);
             getWindow().setNavigationBarColor(surface);
-            if (Build.VERSION.SDK_INT >= 23) {
-                int flags = com.jdkshen.aijspro.theme.AppThemePalette
-                        .withoutHiddenSystemBars(getWindow().getDecorView().getSystemUiVisibility());
-                if (palette.isDark) {
-                    getWindow().getDecorView().setSystemUiVisibility(flags & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
-                } else {
-                    getWindow().getDecorView().setSystemUiVisibility(flags | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
-                }
+            int flags = com.jdkshen.aijspro.theme.AppThemePalette
+                    .withoutHiddenSystemBars(getWindow().getDecorView().getSystemUiVisibility());
+            if (palette.isDark) {
+                getWindow().getDecorView().setSystemUiVisibility(flags & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+            } else {
+                getWindow().getDecorView().setSystemUiVisibility(flags | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
             }
         }
     }
@@ -84,23 +78,15 @@ public abstract class BaseActivity extends AppCompatActivity {
     }
 
     protected boolean checkPermission(String... permissions) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            String[] requestPermissions = getRequestPermissions(permissions);
-            if (requestPermissions.length > 0) {
-                requestPermissions(requestPermissions, PERMISSION_REQUEST_CODE);
-                return false;
-            }
-            return true;
-        } else {
-            int[] grantResults = new int[permissions.length];
-            Arrays.fill(grantResults, PERMISSION_GRANTED);
-            onRequestPermissionsResult(PERMISSION_REQUEST_CODE, permissions, grantResults);
+        String[] requestPermissions = getRequestPermissions(permissions);
+        if (requestPermissions.length > 0) {
+            requestPermissions(requestPermissions, PERMISSION_REQUEST_CODE);
             return false;
         }
+        return true;
     }
 
 
-    @RequiresApi(api = Build.VERSION_CODES.M)
     private String[] getRequestPermissions(String[] permissions) {
         List<String> list = new ArrayList<>();
         for (String permission : permissions) {

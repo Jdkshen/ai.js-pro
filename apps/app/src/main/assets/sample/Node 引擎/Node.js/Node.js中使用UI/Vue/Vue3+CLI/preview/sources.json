@@ -1,0 +1,13 @@
+{
+  "babel.config.js": "ddb194a0acb8c656b6046fa2aeb4abc97bc4df4108ff78ca07b41d34f23790c6",
+  "jsconfig.json": "da25c8b03e216e46ef3d009d08ee52cc18c5f41d8b5f0e3fe1230c3c9b3cb629",
+  "package.json": "02f7fa838ead02a63ce0ebf6e2471220ab11febcc6c56e0cba2687eca1bb8d0c",
+  "public/favicon.ico": "db74ab0b78338c1f778f8398c45f4103c99aea0e845a3118a7750b4eeafd3445",
+  "public/index.html": "ecff41961a1beb6e80606978af9aeb13658ebecff4390a68040cb14e001176c7",
+  "src/App.vue": "f45dc84bbad3b5b30fe2f3f8f913e9ef57a1b0e18909ee38d92d2c12417afce7",
+  "src/assets/logo.png": "03d6d6da2545d3b3402855b8e721b779abaa87d113e69d9329ea6ea6325a83ce",
+  "src/components/HelloWorld.vue": "26b4225c087ecf1ae149192a1630fb52e50aa47d8bf782bf85a2f1ef4f418d70",
+  "src/main.js": "593ceb69451f867f304bca853a9cdddb1712f28031f1c48366304e5580ba7168",
+  "vue.config.js": "2fddc77a9758dfc32333ea2cb50ece250f615dfba86f0be0e287e47df0e8b147",
+  "webpack.config.js": "8db00c982448ece26f6bf3d5635f564a90aab553e38eb4f9eedff437ece6481c"
+}

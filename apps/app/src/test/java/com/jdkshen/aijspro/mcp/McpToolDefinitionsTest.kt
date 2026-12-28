@@ -86,6 +86,9 @@ class McpToolDefinitionsTest {
         assertTrue(names.containsAll(listOf(
             "tool_schema", "search_api_docs", "read_api_doc", "continue_result", "apk_continue",
             "get_execution", "wait_execution", "read_apk_logs", "get_mcp_log", "app_freeform", "ui_find",
+            "skills_list", "skill_read", "privilege_control", "file_search_text", "file_edit_text", "file_append_text",
+            "workspace_open", "workspace_read", "workspace_edit_file", "workspace_write", "workspace_write_files",
+            "workspace_diff", "workspace_request_apply", "workspace_cancel", "workspace_list", "workspace_mkdir",
         )))
         assertTrue(names.none { it in McpToolCatalog.aliases })
         for (tool in result.getAsJsonArray("tools")) {
@@ -102,13 +105,34 @@ class McpToolDefinitionsTest {
         assertEquals(0, result.getAsJsonObject("toolCatalog").get("returnedAliasCount").asInt)
     }
 
+    @Test fun temporaryTestInstructionsSurviveSummaryAndCoreFiltering() {
+        for (profile in McpDiscoveryProfile.values()) {
+            val result = listing(listOf("run_test", "run_script", "runScript"))
+            val tools = result.getAsJsonArray("tools")
+            tools[0].asJsonObject.addProperty("description", McpTestWorkspace.TEST_HINT)
+            tools[1].asJsonObject.addProperty("description", McpTestWorkspace.RUN_HINT)
+            tools[2].asJsonObject.addProperty("description", "高级版兼容名称：" + McpTestWorkspace.RUN_HINT)
+            McpToolDefinitions.applyListing(result, options("detail" to "summary", "category" to "script"), profile)
+            assertTrue(names(result).containsAll(listOf("run_test", "run_script")))
+            assertTrue("run_test" in McpToolCategories.coreToolNames)
+            for (tool in result.getAsJsonArray("tools").map { it.asJsonObject }) {
+                val brief = tool.get("description").asString
+                assertTrue(brief, "testMode:true" in brief)
+                if (tool.get("name").asString == "run_test") {
+                    assertTrue(brief, "自动" in brief && "清理" in brief)
+                    assertEquals(1871, tool.get("sinceBuild").asInt)
+                } else assertTrue(brief, "run_test" in brief)
+            }
+        }
+    }
+
     @Test fun coreEndpointFiltersStayInsideTheProfile() {
         val result = listing()
         McpToolDefinitions.applyListing(result, options("category" to "device", "tier" to "core"), McpDiscoveryProfile.CORE)
-        assertEquals(listOf("get_ui_layout", "capture_screen", "android_vm", "app_freeform", "ui_find"), names(result))
+        assertEquals(listOf("get_ui_layout", "capture_screen", "vd_control", "android_vm", "app_freeform", "ui_find"), names(result))
         val filter = result.getAsJsonObject("toolFilter")
         assertEquals(McpToolDefinitions.coreEndpointToolNames.size, filter.get("profileCount").asInt)
-        assertEquals(5, filter.get("returned").asInt)
+        assertEquals(6, filter.get("returned").asInt)
     }
 
     @Test fun categoryAndLegacyFiltersIntersectWithoutAddingDispatchAliases() {

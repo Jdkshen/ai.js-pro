@@ -47,6 +47,7 @@ class ComponentsPage extends StatefulWidget {
   /// project.json 所在目录；空串 = 还没选工程（只读默认口径）。
   final String projectPath;
   final bool embedded;
+  final bool asSliver;
   final bool showPackaging;
   final bool showFiles;
   final bool unified;
@@ -60,6 +61,7 @@ class ComponentsPage extends StatefulWidget {
     Key? key,
     this.projectPath = '',
     this.embedded = false,
+    this.asSliver = false,
     this.showPackaging = true,
     this.showFiles = true,
     this.unified = false,
@@ -68,7 +70,8 @@ class ComponentsPage extends StatefulWidget {
     this.hasOtherMatches = false,
     this.focusedToolkitIds = const {},
     this.focusedToolkitTitle = '工具组件',
-  }) : super(key: key);
+  }) : assert(!asSliver || (embedded && !showPackaging && showFiles && unified)),
+       super(key: key);
 
   @override
   State<ComponentsPage> createState() => _ComponentsPageState();
@@ -90,6 +93,31 @@ class _ComponentsPageState extends State<ComponentsPage> {
   String? fileActionNote;
   bool fileBusy = false;
   bool fileLoading = false;
+  int _fileRequest = 0;
+  Map<String, dynamic>? _fileData, _autoData;
+  bool _zipVisited = false;
+
+  // Reuse the lazy row builders when only a toolkit reply, another tab or a
+  // bridge timestamp changed. Theme and MediaQuery still reach each Builder.
+  (FileComponentSnapshot?, AutoProvisionSnapshot?, bool, bool, bool, bool,
+      String?, String)? _rowsKey;
+  List<Widget> _rows = const [];
+
+  List<Widget> _scriptRows() {
+    final key = (fileSnapshot, autoSnapshot, widget.unified, fileBusy,
+        fileLoading, autoBusy, autoActionId, widget.query);
+    if (key != _rowsKey) {
+      _rowsKey = key;
+      _rows = [
+        for (final item in visibleFileItems)
+          Builder(
+            key: ValueKey('file-row-${item.id}'),
+            builder: (context) => _fileComponentCard(context, item),
+          ),
+      ];
+    }
+    return _rows;
+  }
 
   /// 自动下载状态（task-156）：快照 / 读取失败 / 重试请求反馈 / 忙碌标记。
   ///
@@ -112,6 +140,33 @@ class _ComponentsPageState extends State<ComponentsPage> {
   String? toolkitError;
   bool toolkitLoading = false;
   bool toolkitLoaded = false;
+  Future<void>? _initialToolkitRead;
+
+  // The combined hub may have dozens of local entries before the toolkit.
+  // Do not initialize that provider on first paint for an offscreen section.
+  bool get _deferToolkit => widget.asSliver && !toolkitLoaded &&
+      toolkitError == null && componentCategory != 'toolkit' &&
+      widget.query.trim().isEmpty;
+
+  void _requestToolkitIfNeeded() {
+    if (!mounted || !widget.active || !widget.unified || toolkitLoaded ||
+        toolkitLoading || toolkitError != null || componentCategory == 'scripts') return;
+    _initialToolkitRead = loadToolkitComponents();
+  }
+
+  Widget _toolkitPlaceholder(BuildContext context) {
+    // SliverList mounts this row when it reaches the viewport's cache extent.
+    // Reserve the header space until the first response; never start a download.
+    if (!toolkitLoading) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (context.mounted) _requestToolkitIfNeeded();
+      });
+    }
+    return const SizedBox(height: 48, child: Align(
+      alignment: Alignment.centerLeft, child: Text('正在读取 MCP 工具组件…'),
+    ));
+  }
+
   int toolkitRequest = 0;
   Timer? toolkitPoll;
   bool toolkitPolling = false;
@@ -121,7 +176,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
 
   bool get toolkitFocused => widget.focusedToolkitIds.isNotEmpty;
 
-  List<ToolkitComponentEntry> get visibleToolkitItems => toolkitFocused
+  List<ToolkitComponentEntry> get visibleToolkitItems => toolkitFocused || widget.query.trim().isEmpty
       ? toolkitItems
       : toolkitItems.where((item) => item.matches(widget.query)).toList();
 
@@ -151,6 +206,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
         }),
       );
     }
+    if (widget.query.trim().isEmpty) return byId.values.toList();
     return byId.values.where((item) => matchesComponentQuery(widget.query, [
       item.id, item.displayName, unifiedComponentName(item), item.version, item.abi,
       fileComponentSearchAliases(item.id),
@@ -169,7 +225,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
     if (widget.showFiles) {
       loadFiles();
       if (widget.active) loadAutoStatus();
-      if (widget.unified && widget.active) loadToolkitComponents();
+      if (widget.unified && widget.active && !_deferToolkit) loadToolkitComponents();
     }
   }
 
@@ -180,11 +236,16 @@ class _ComponentsPageState extends State<ComponentsPage> {
       autoPoll?.cancel();
       toolkitPoll?.cancel();
     } else if (!oldWidget.active && widget.showFiles) {
+      if (widget.asSliver && !fileBusy) loadFiles(background: true);
       loadAutoStatus();
       // Resume observation only; downloads are owned by the isolated worker and are never replayed.
-      if (widget.unified) loadToolkitComponents().then((_) {
-        if (mounted && widget.active && toolkitJobs.values.any((job) => job.unresolved)) pollToolkitJobs();
-      });
+      if (widget.unified && !_deferToolkit && !toolkitLoading) {
+        loadToolkitComponents(background: widget.asSliver).then((_) {
+          if (mounted && widget.active && toolkitJobs.values.any((job) => job.unresolved)) pollToolkitJobs();
+        });
+      }
+    } else if (widget.query.trim().isNotEmpty && oldWidget.query != widget.query) {
+      _requestToolkitIfNeeded();
     }
   }
 
@@ -346,16 +407,26 @@ class _ComponentsPageState extends State<ComponentsPage> {
   }
 
   /// Read-only inventory. Only an explicit update/download action starts a network job.
-  Future<void> loadToolkitComponents() async {
+  Future<void> loadToolkitComponents({bool background = false}) async {
     if (!widget.active) return;
     final request = ++toolkitRequest;
-    if (mounted) setState(() => toolkitLoading = true);
+    final silent = background && toolkitLoaded && !toolkitLoading && toolkitError == null;
+    if (mounted && !silent) setState(() => toolkitLoading = true);
     try {
       final data = await callToolkitComponent('status');
       final items = toolkitComponentEntries(data)
           .where((item) => !toolkitFocused || widget.focusedToolkitIds.contains(item.id))
           .toList();
       if (!mounted || request != toolkitRequest) return;
+      if (silent && items.length == toolkitItems.length &&
+          !toolkitJobs.values.any((job) => job.unresolved) &&
+          !items.any((item) => item.job?.unresolved == true) &&
+          _sameBridgeSnapshot(
+            [for (final item in toolkitItems) item.raw],
+            [for (final item in items) item.raw],
+          )) {
+        return;
+      }
       setState(() {
         toolkitItems = items;
         toolkitLoaded = true;
@@ -372,7 +443,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
     } catch (failure) {
       if (mounted && request == toolkitRequest) setState(() => toolkitError = BridgeCall.readable(failure));
     } finally {
-      if (mounted && request == toolkitRequest) setState(() => toolkitLoading = false);
+      if (!silent && mounted && request == toolkitRequest) setState(() => toolkitLoading = false);
     }
   }
 
@@ -486,6 +557,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
     if (!await confirmComponentRemoval(item.name, file: false) || !mounted) return;
     if (toolkitLoading || toolkitRemovalBusy(item.id)) return;
     setState(() {
+      ++toolkitRequest;
       toolkitSubmitting.add(item.id);
       toolkitRemoving.add(item.id);
       toolkitActionErrors.remove(item.id);
@@ -521,6 +593,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
     autoGeneration++;
     autoPoll?.cancel();
     setState(() {
+      ++_fileRequest;
       fileBusy = true;
       fileActionError = null;
       fileActionNote = null;
@@ -554,17 +627,21 @@ class _ComponentsPageState extends State<ComponentsPage> {
   ///
   /// 容错：宿主契约是「data 是对象」（components 桥），若将来直接回数组也接受
   /// （包成 {items: 数组} 再解析，不为此报错）。
-  Future<void> loadFiles() async {
-    if (fileLoading) return;
-    if (mounted) {
+  Future<void> loadFiles({bool background = false}) async {
+    if (!mounted || fileLoading) return;
+    final request = ++_fileRequest;
+    // When returning to a populated tab, do not flash disabled buttons. A
+    // foreground refresh or mutation always supersedes the outstanding read.
+    final silent = background && fileSnapshot != null && fileError == null;
+    if (!silent) {
       setState(() {
         fileLoading = true;
         fileError = null;
       });
     }
     try {
-      final reply = await LocalBridge.call('componentsFileList');
-      if (!mounted) return;
+      final reply = await LocalBridge.call('componentsFileList', const {'compact': true});
+      if (!mounted || request != _fileRequest) return;
       final Map<String, dynamic> json;
       if (reply is List) {
         json = <String, dynamic>{'items': reply};
@@ -573,21 +650,26 @@ class _ComponentsPageState extends State<ComponentsPage> {
       } else {
         throw StateError('文件形态组件清单格式异常');
       }
-      applyFileSnapshot(FileComponentSnapshot.fromJson(json));
+      final data = {...json}..remove('measuredAt');
+      if (fileSnapshot != null && _sameBridgeSnapshot(data, _fileData)) return;
+      applyFileSnapshot(FileComponentSnapshot.fromJson(json), data: data);
     } catch (failure) {
-      if (!mounted) return;
+      if (!mounted || request != _fileRequest) return;
       setState(() => fileError = BridgeCall.readable(failure));
     } finally {
-      if (mounted) setState(() => fileLoading = false);
-      if (mounted && widget.active && autoFileReloadPending) await reloadAutoFiles();
+      if (mounted && request == _fileRequest) {
+        if (!silent) setState(() => fileLoading = false);
+        if (widget.active && autoFileReloadPending) await reloadAutoFiles();
+      }
     }
   }
 
-  void applyFileSnapshot(FileComponentSnapshot next) {
+  void applyFileSnapshot(FileComponentSnapshot next, {Map<String, dynamic>? data}) {
     setState(() {
       if (next.listError.isNotEmpty) {
         fileError = next.listError;
       } else {
+        _fileData = data;
         fileSnapshot = next;
         fileError = null;
       }
@@ -609,6 +691,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
   }
 
   Future<void> acceptAutoSnapshot(AutoProvisionSnapshot snapshot, {bool merge = false}) async {
+    if (merge) _autoData = null;
     final next = merge ? autoSnapshot?.merge(snapshot) ?? snapshot : snapshot;
     final reload = provisionNeedsInventoryRefresh(autoSnapshot, next);
     setState(() { autoSnapshot = next; autoError = null; });
@@ -634,7 +717,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
     try {
       final reply = await LocalBridge.call(
         'componentsAutoStatus',
-        provisionStatusArguments(),
+        {...provisionStatusArguments(), 'compact': true},
       );
       if (!mounted || generation != autoGeneration) return;
       final Map<String, dynamic> json;
@@ -646,7 +729,10 @@ class _ComponentsPageState extends State<ComponentsPage> {
       } else {
         throw StateError('自动下载状态格式异常');
       }
+      final data = {...json}..remove('checkedAt');
+      if (autoError == null && _sameBridgeSnapshot(data, _autoData)) return;
       final snapshot = AutoProvisionSnapshot.fromJson(json);
+      _autoData = data;
       await acceptAutoSnapshot(snapshot);
     } catch (failure) {
       if (!mounted || generation != autoGeneration) return;
@@ -716,6 +802,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
       return;
     }
     setState(() {
+      ++_fileRequest;
       fileBusy = true;
       fileActionError = null;
       fileActionNote = null;
@@ -784,8 +871,9 @@ class _ComponentsPageState extends State<ComponentsPage> {
         ],
       ),
     );
-    if (confirmed != true || !mounted) return;
+    if (confirmed != true || !mounted || fileLoading || fileBusy) return;
     setState(() {
+      ++_fileRequest;
       fileBusy = true;
       fileActionError = null;
       fileActionNote = null;
@@ -845,7 +933,10 @@ class _ComponentsPageState extends State<ComponentsPage> {
     final colors = Theme.of(context).colorScheme;
     final showScriptComponents = componentCategory != 'toolkit';
     final showToolkitComponents = widget.unified && componentCategory != 'scripts';
-    final scriptMatches = showScriptComponents ? visibleFileItems : const <FileComponentEntry>[];
+    final scriptMatches = showScriptComponents && widget.showFiles
+        ? _scriptRows() : const <Widget>[];
+    final firstRead = widget.asSliver && showScriptComponents &&
+        fileSnapshot == null && fileLoading && scriptMatches.isEmpty;
     final toolkitMatches = showToolkitComponents ? visibleToolkitItems : const <ToolkitComponentEntry>[];
     final loadingSelected = (showScriptComponents && fileLoading) ||
         (showToolkitComponents && toolkitLoading);
@@ -859,7 +950,12 @@ class _ComponentsPageState extends State<ComponentsPage> {
           for (final category in const {'all': '全部', 'scripts': '脚本组件', 'toolkit': 'MCP 工具'}.entries)
             ChoiceChip(key: ValueKey('components-category-' + category.key),
               label: Text(category.value), selected: componentCategory == category.key,
-              onSelected: (_) => setState(() => componentCategory = category.key)),
+              onSelected: (_) {
+                setState(() => componentCategory = category.key);
+                if (category.key == 'toolkit' || widget.query.trim().isNotEmpty) {
+                  _requestToolkitIfNeeded();
+                }
+              }),
         ])),
       if (widget.showFiles) ...[
         if (!widget.unified) _fileComponentsHeader(context),
@@ -868,8 +964,12 @@ class _ComponentsPageState extends State<ComponentsPage> {
               padding: EdgeInsets.only(bottom: 12),
               child: LinearProgressIndicator(
                   minHeight: 2, semanticsLabel: '正在读取脚本组件')),
-        for (final item in scriptMatches) _fileComponentCard(context, item),
-        if (showToolkitComponents) ..._toolkitSection(context, toolkitMatches),
+        ...scriptMatches,
+        if (showToolkitComponents && !firstRead)
+          if (_deferToolkit)
+            Builder(builder: _toolkitPlaceholder)
+          else
+            ..._toolkitSection(context, toolkitMatches),
         if (widget.unified && widget.query.trim().isNotEmpty &&
             !widget.hasOtherMatches && scriptMatches.isEmpty && toolkitMatches.isEmpty &&
             anySourceReadable && !loadingSelected)
@@ -889,16 +989,38 @@ class _ComponentsPageState extends State<ComponentsPage> {
                                 color: colors.onSurfaceVariant)),
                     ])),
               ])),
-        if (widget.unified && componentCategory != 'toolkit') ...[
+        if (widget.unified && !firstRead && componentCategory != 'toolkit') ...[
           if (fileError != null || autoError != null)
             const DegradedLine('组件状态读取失败，请展开来源与诊断查看。', error: true, maxLines: 2),
           _detailsTile(key: const ValueKey('components-file-source-details'),
-            title: '来源与诊断', children: [_fileComponentsHeader(context)]),
+            title: '来源与诊断', children: [Builder(builder: _fileComponentsHeader)]),
         ],
-        if (componentCategory != 'toolkit')
+        if (!widget.asSliver && componentCategory != 'toolkit')
           KeyedSubtree(key: zipInstallAnchor, child: _fileInstallCard(context)),
       ],
     ];
+    if (widget.asSliver) {
+      return SliverPadding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        sliver: SliverMainAxisGroup(slivers: [
+          SliverList.list(children: fileWidgets),
+          // Keep the ZIP shortcut's destination reachable even when it lies
+          // well beyond the list's lazy cache extent.
+          if (!firstRead && componentCategory != 'toolkit')
+            SliverLayoutBuilder(builder: (context, constraints) {
+              // Only create the two editable fields near the end of the list.
+              // Keep them mounted once visited to preserve focus and selection.
+              if (constraints.remainingCacheExtent > 0) _zipVisited = true;
+              return SliverToBoxAdapter(
+                child: KeyedSubtree(
+                  key: zipInstallAnchor,
+                  child: _zipVisited ? _fileInstallCard(context) : const SizedBox.shrink(),
+                ),
+              );
+            }),
+        ]),
+      );
+    }
     // The local component section belongs to its parent's single scroll view.
     if (widget.embedded && !widget.showPackaging) {
       return Padding(
@@ -1051,8 +1173,11 @@ class _ComponentsPageState extends State<ComponentsPage> {
               Padding(
                 padding: const EdgeInsets.only(top: 4),
                 child: Text(
-                  '随包合计 ' +
-                      sizeTextOf(data.packedBytes) +
+                  (data.packedBytes > 0
+                          ? '随包合计 ' + sizeTextOf(data.packedBytes)
+                          : data.hasProject
+                              ? '随包组件合计 0 B'
+                              : '选择工程后查看随包大小') +
                       (data.trimmedBytes > 0
                           ? ' · 已裁剪 ' + sizeTextOf(data.trimmedBytes)
                           : ''),
@@ -1126,9 +1251,14 @@ class _ComponentsPageState extends State<ComponentsPage> {
             label: Text(checking ? '检查中' : job?.state == 'STATUS_UNKNOWN' ? '重读进度' : '检查更新')),
       ]),
       if (job?.busy == true) LinearProgressIndicator(value: job!.percent == null ? null : job.percent! / 100),
-      if (toolkitLoading) const LinearProgressIndicator(
-          key: ValueKey('components-toolkit-loading'),
-          minHeight: 2, semanticsLabel: '正在读取 MCP 工具组件'),
+      SizedBox(
+        height: 2,
+        child: toolkitLoading
+            ? const LinearProgressIndicator(
+                key: ValueKey('components-toolkit-loading'),
+                minHeight: 2, semanticsLabel: '正在读取 MCP 工具组件')
+            : null,
+      ),
       if (toolkitError != null || toolkitActionErrors[''] != null || job?.failed == true)
         _detailsTile(key: const ValueKey('components-toolkit-error'), title: '工具组件读取失败 · 查看详情', children: [
           SelectableText(toolkitError ?? toolkitActionErrors[''] ?? job!.reason),
@@ -1137,7 +1267,11 @@ class _ComponentsPageState extends State<ComponentsPage> {
       if (toolkitLoaded && (toolkitFocused ? matches : toolkitItems).isEmpty &&
           !toolkitLoading && toolkitError == null && widget.query.trim().isEmpty)
         const Padding(padding: EdgeInsets.symmetric(vertical: 8), child: Text('暂无可用工具组件清单')),
-      for (final item in matches) _toolkitComponentCard(context, item),
+      for (final item in matches)
+        Builder(
+          key: ValueKey('toolkit-row-${item.id}'),
+          builder: (context) => _toolkitComponentCard(context, item),
+        ),
       const SizedBox(height: 8),
     ];
   }
@@ -1170,9 +1304,6 @@ class _ComponentsPageState extends State<ComponentsPage> {
     final button = unknown ? '重读进度' : updating ? '处理中'
         : updateAvailable ? '更新' : item.installed ? '检查更新' : '下载';
     final sources = item.raw['sources'];
-    final diagnostic = const JsonEncoder.withIndent('  ').convert({
-      'component': item.raw, if (job != null) 'job': job.raw, if (failure.isNotEmpty) 'error': failure,
-    });
     return _ComponentCard(key: ValueKey('components-toolkit-card-' + item.id),
       icon: Icon(item.builtin ? Icons.code : Icons.build_outlined, size: 22,
           color: colors.onPrimaryContainer),
@@ -1281,6 +1412,11 @@ class _ComponentsPageState extends State<ComponentsPage> {
               key: ValueKey('components-toolkit-copy-' + item.id),
               onPressed: () async {
                 try {
+                  final diagnostic = const JsonEncoder.withIndent('  ').convert({
+                    'component': item.raw,
+                    if (job != null) 'job': job.raw,
+                    if (failure.isNotEmpty) 'error': failure,
+                  });
                   await Clipboard.setData(ClipboardData(text: diagnostic));
                   if (mounted) message(context, '已复制组件诊断');
                 } catch (error) {
@@ -1504,7 +1640,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    '文件形态组件（可选下载）',
+                    '按需下载',
                     style: Theme.of(context).textTheme.titleMedium,
                   ),
                 ),
@@ -1512,9 +1648,8 @@ class _ComponentsPageState extends State<ComponentsPage> {
             ),
             if (!widget.unified) const SizedBox(height: 6),
             if (!widget.unified) const Text(
-              'OCR、打包和象棋使用组件包，可按需下载或从 ZIP 安装。'
-              '打包只携带工程已声明或脚本可识别引用的组件；'
-              '动态加载时请在工程配置 components 中声明。',
+              'OCR、打包和象棋组件可下载或从 ZIP 安装。打包时会识别脚本引用，'
+              '动态加载的组件请在工程配置 components 中声明。',
               style: TextStyle(fontSize: 12),
             ),
             if (fileData != null && fileData.root.isNotEmpty)
@@ -1607,7 +1742,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
               const Padding(
                 padding: EdgeInsets.only(top: 8),
                 child: DegradedLine(
-                  '本机还没有安装任何文件形态组件（可在下方选择 .zip 安装）',
+                  '尚未安装组件包，可从 ZIP 安装',
                   key: ValueKey('components-file-empty'),
                 ),
               ),
@@ -1649,6 +1784,42 @@ class _ComponentsPageState extends State<ComponentsPage> {
   }
 
   /// 单个文件形态组件卡：状态徽标 + 版本/目录/大小 + 模板摘要 + 未装点名原因 + 停用按钮。
+  Future<void> _showZipInstaller() async {
+    // Include the toolkit rows in the scroll extent before targeting the footer.
+    if (_deferToolkit && componentCategory == 'all') {
+      _requestToolkitIfNeeded();
+      await _initialToolkitRead;
+      if (!mounted || !widget.active) return;
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted || !widget.active) return;
+    }
+    final target = zipInstallAnchor.currentContext;
+    if (target == null) return;
+    final scrollable = Scrollable.of(target);
+    final position = scrollable.position;
+    if (widget.asSliver) {
+      // Mixed-height rows keep changing the estimated scroll extent until
+      // SliverList lays out the tail. Scroll once, then use the updated extent
+      // after layout. Never continue across a tab change or a user drag.
+      bool stillActive() => mounted && widget.active && target.mounted &&
+          scrollable.mounted && scrollable.position == position &&
+          !position.isScrollingNotifier.value;
+      final end = position.maxScrollExtent;
+      await position.animateTo(end,
+          duration: const Duration(milliseconds: 250), curve: Curves.easeOutCubic);
+      await WidgetsBinding.instance.endOfFrame;
+      if (!stillActive() || position.pixels + 1 < end.clamp(0.0, position.maxScrollExtent)) return;
+      for (var pass = 0; pass < 4 && position.extentAfter >= 1; pass++) {
+        position.jumpTo(position.maxScrollExtent);
+        await WidgetsBinding.instance.endOfFrame;
+        if (!stillActive()) return;
+      }
+    }
+    await position.ensureVisible(target.findRenderObject()!,
+        alignment: .1,
+        duration: widget.asSliver ? Duration.zero : const Duration(milliseconds: 250));
+  }
+
   Widget _fileComponentCard(BuildContext context, FileComponentEntry item) {
     final colors = Theme.of(context).colorScheme;
     final auto = autoSnapshot?.itemOf(item.id);
@@ -1696,11 +1867,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
               builder: (_) => const PrivilegePage()))),
           if (!item.installed) TextButton(
             key: ValueKey('components-file-local-install-' + item.id),
-            onPressed: () {
-              final target = zipInstallAnchor.currentContext;
-              if (target != null) Scrollable.ensureVisible(target,
-                alignment: .1, duration: const Duration(milliseconds: 250));
-            },
+            onPressed: _showZipInstaller,
             child: const Text('从 ZIP 安装')),
           if (auto != null) FilledButton.tonal(
             key: ValueKey('components-file-auto-retry-' + item.id),
@@ -1726,7 +1893,11 @@ class _ComponentsPageState extends State<ComponentsPage> {
             onPressed: fileRemovalBusy(item.id) ? null : () => removeFileComponent(item),
             icon: const Icon(Icons.delete_outline, size: 18), label: const Text('删除')),
         ]),
-        _fileTechnicalDetails(context, item),
+        _detailsTile(
+          key: ValueKey('components-file-details-' + item.id),
+          title: '技术详情',
+          children: [Builder(builder: (context) => _fileTechnicalDetails(context, item))],
+        ),
       ],
     );
   }
@@ -1735,7 +1906,7 @@ class _ComponentsPageState extends State<ComponentsPage> {
     final colors = Theme.of(context).colorScheme;
     final templateText = fileComponentTemplateText(item);
     final auto = autoSnapshot?.itemOf(item.id);
-    final copied = [
+    String copyText() => [
       '组件：' + item.displayName, 'ID：' + item.id,
       fileComponentVersionText(item), '目录：' + item.dir,
       fileComponentSizeText(item), 'ABI：' + item.abi,
@@ -1752,14 +1923,13 @@ class _ComponentsPageState extends State<ComponentsPage> {
         if (auto.catalogUrls.isNotEmpty) '检查源：' + auto.catalogUrls.join('、'),
       ],
     ].where((line) => line.isNotEmpty).join('\n');
-    return _detailsTile(
-      key: ValueKey('components-file-details-' + item.id),
-      title: '技术详情',
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         TextButton.icon(
           key: ValueKey('components-file-copy-' + item.id),
           onPressed: () async {
-            await Clipboard.setData(ClipboardData(text: copied));
+            await Clipboard.setData(ClipboardData(text: copyText()));
             if (mounted) message(context, '已复制组件详情');
           },
           icon: const Icon(Icons.copy_outlined, size: 16),
@@ -1899,20 +2069,18 @@ class _ComponentsPageState extends State<ComponentsPage> {
       widgets.add(
         Padding(
           padding: const EdgeInsets.only(top: 2),
-          child: Row(
+          child: Wrap(
+            spacing: 8,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Expanded(
-                child: Text(
-                  auto.isBusy
-                      ? '后台任务进行中（可离开本页，装好后 \$ocr 直接用）'
-                      : auto.retriable
-                      ? '自动下载失败/未开始时可手动触发'
-                      : '宿主判定该错误重试无意义（按上面提示处理）',
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: colors.onSurfaceVariant,
-                  ),
-                ),
+              Text(
+                auto.isBusy
+                    ? '正在后台处理，可以离开本页'
+                    : auto.retriable
+                    ? '可手动重新下载'
+                    : '请先按上方提示处理',
+                style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
               ),
               OutlinedButton(
                 key: ValueKey('components-file-auto-retry-' + item.id),
@@ -1933,8 +2101,6 @@ class _ComponentsPageState extends State<ComponentsPage> {
   /// 「从 zip 安装」卡：路径输入框（本机没有可复用的文件选择器 ⇒ 填路径）+ 可选 id + replace。
   Widget _fileInstallCard(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final typed = zipPath.text.trim();
-    final invalid = typed.isEmpty ? null : componentZipPathError(typed);
     return Card(
       key: const ValueKey('components-file-install-card'),
       child: Padding(
@@ -1953,23 +2119,29 @@ class _ComponentsPageState extends State<ComponentsPage> {
               key: const ValueKey('components-file-zip'),
               controller: zipPath,
               enabled: !fileBusy && !fileLoading,
-              onChanged: (_) => setState(() {}),
               decoration: const InputDecoration(
                 labelText: '组件包路径（.zip）',
                 hintText: '/sdcard/Download/ocr-component.zip',
                 border: OutlineInputBorder(),
               ),
             ),
-            if (invalid != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: DegradedLine(
-                  invalid,
-                  key: const ValueKey('components-file-zip-error'),
-                  error: true,
-                  maxLines: 3,
-                ),
-              ),
+            ValueListenableBuilder<TextEditingValue>(
+              valueListenable: zipPath,
+              builder: (context, value, child) {
+                final path = value.text.trim();
+                final invalid = path.isEmpty ? null : componentZipPathError(path);
+                if (invalid == null) return const SizedBox.shrink();
+                return Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: DegradedLine(
+                    invalid,
+                    key: const ValueKey('components-file-zip-error'),
+                    error: true,
+                    maxLines: 3,
+                  ),
+                );
+              },
+            ),
             const SizedBox(height: 8),
             TextField(
               key: const ValueKey('components-file-id'),
@@ -1994,21 +2166,19 @@ class _ComponentsPageState extends State<ComponentsPage> {
                 style: TextStyle(fontSize: 13),
               ),
               subtitle: const Text(
-                '同 version 目录已存在时默认拒绝：已加载的 .so 不能卸载，升级请 bump version',
+                '默认保留已安装的同版本组件。已加载的原生库无法卸载，升级请使用更高版本。',
                 style: TextStyle(fontSize: 11),
               ),
             ),
             const SizedBox(height: 4),
-            Row(
+            Wrap(
+              spacing: 8,
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                Expanded(
-                  child: Text(
-                    '成功后自动刷新上面的列表',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: colors.onSurfaceVariant,
-                    ),
-                  ),
+                Text(
+                  '安装后自动刷新列表',
+                  style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
                 ),
                 FilledButton.icon(
                   key: const ValueKey('components-file-install'),
@@ -2060,6 +2230,8 @@ class _ComponentsPageState extends State<ComponentsPage> {
         return Icons.android_outlined;
       case 'yolo-sample':
         return Icons.center_focus_strong_outlined;
+      case 'ffmpeg':
+        return Icons.movie_filter_outlined;
       case 'xiangqi':
         return Icons.sports_esports_outlined;
       default:

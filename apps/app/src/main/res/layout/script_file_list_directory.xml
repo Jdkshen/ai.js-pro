@@ -16,9 +16,11 @@
         android:gravity="center_vertical"
         android:minHeight="60dp"
         android:orientation="horizontal"
+        android:paddingEnd="0dp"
         android:paddingStart="16dp">
 
         <ImageView
+            android:contentDescription="@null"
             android:id="@+id/icon"
             android:layout_width="44dp"
             android:layout_height="44dp"
@@ -59,6 +61,7 @@
         </LinearLayout>
 
         <ImageView
+            android:contentDescription="@string/text_more"
             android:id="@+id/more"
             android:layout_width="48dp"
             android:layout_height="48dp"

@@ -14,6 +14,10 @@ module.exports = function(__runtime__, scope){
     }
 
     engines.execAutoFile = function(path, config){
+        if (config && config.adb === true) {
+            if (config.root) throw new Error('root 与 adb 不能同时启用');
+            return rtEngines.execAutoFileAdb(path, fillConfig(config));
+        }
         return rtEngines.execAutoFile(path, fillConfig(config));
     }
 
@@ -28,7 +32,8 @@ module.exports = function(__runtime__, scope){
             throw new TypeError('path 必须是字符串');
         }
         options = options || {};
-        return rtEngines.startFloatingController(path, fillConfig(config), !!options.runImmediately);
+        var cfg = fillConfig(config, true);
+        return rtEngines.startFloatingController(path, cfg, !!options.runImmediately);
     }
 
     engines.all = function(){
@@ -49,20 +54,25 @@ module.exports = function(__runtime__, scope){
         return array;
     }
 
-    function fillConfig(c){
+    function fillConfig(c, floating){
         var config = new com.stardust.autojs.execution.ExecutionConfig();
         c = c || {};
-        c.path = c.path || files.cwd();
-        if(c.path){
-           var paths = toPathArray(c.path);
+        var search = c.path || (floating ? null : files.cwd());
+        if(search){
+           var paths = toPathArray(search);
            config.path = paths;
            if(paths.length > 0){
                config.workingDirectory = String(paths[0]);
            }
         }
+        if(floating && c.workingDirectory) config.workingDirectory = String(c.workingDirectory);
         config.delay = c.delay || 0;
         config.interval = c.interval || 0;
         config.loopTimes = (c.loopTimes === undefined)? 1 : c.loopTimes;
+        if(floating && c.arguments){
+            // Convert while the Rhino context is still live, including nested objects.
+            return rtEngines.floatingArguments(config, JSON.stringify(c.arguments));
+        }
         if(c.arguments){
             var arguments = c.arguments;
             for(var key in arguments){

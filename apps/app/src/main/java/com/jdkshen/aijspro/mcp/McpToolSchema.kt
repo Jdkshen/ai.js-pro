@@ -6,6 +6,34 @@ import com.jdkshen.aijspro.vm.GuestHardware
 
 /** Parameter types shared by the public MCP tool definitions. */
 internal object McpToolSchema {
+    fun workspaceEditSchema() = workspaceEditSchema(batch = false)
+    fun workspaceBatchSchema() = workspaceEditSchema(batch = true)
+
+    private fun workspaceEditSchema(batch: Boolean): JsonObject {
+        val edit = if (batch) {
+            objectSchema("path","op","expectedFileRevision","content","mode","matchText","writeText","startLine","endLine",
+                required = arrayOf("path","expectedFileRevision"))
+        } else {
+            objectSchema("workspaceId","path","expectedStagedRevision","expectedFileRevision","mode","matchText","writeText","startLine","endLine",
+                required = arrayOf("workspaceId","path","expectedStagedRevision","expectedFileRevision","writeText"))
+        }
+        val p = edit.getAsJsonObject("properties")
+        p.add("mode", ToolkitIo.json("type" to "string",
+            "enum" to (listOf("replace_match", "insert_before_match", "insert_after_match", "replace_regex", "replace_lines") + McpCodeInsertion.modes),
+            "description" to "匹配按唯一原文定位。按行插入自动分隔整行，prepend/append 原样写入。正则用 RE2，替换为字面文本。"))
+        p.add("startLine", ToolkitIo.json("type" to "integer", "minimum" to 1,
+            "description" to "insert_before_line、insert_after_line、replace_lines 必填，首行为 1。"))
+        p.add("endLine", ToolkitIo.json("type" to "integer", "minimum" to 1, "description" to "仅 replace_lines，包含末行。"))
+        if (!batch) return edit
+        p.add("op", ToolkitIo.json("type" to "string","enum" to listOf("write","edit","delete"),"default" to "write"))
+        return objectSchema("workspaceId","expectedStagedRevision","files",
+            required = arrayOf("workspaceId","expectedStagedRevision","files")).apply {
+            getAsJsonObject("properties").add("files", ToolkitIo.json("type" to "array", "minItems" to 1,
+                "maxItems" to 32, "items" to edit))
+        }
+    }
+
+    fun fileTransferGuideSchema(): JsonObject = McpFileTransferGuide.schema()
     fun uiStudioSchema(): JsonObject = McpUiStudio.schema()
     fun viewhostControlSchema(): JsonObject = McpViewHostProtocol.schema()
     fun privilegeControlSchema(): JsonObject = objectSchema("action", "host", "port", "provider").apply {
@@ -99,11 +127,13 @@ internal object McpToolSchema {
         p.add("reset",ToolkitIo.json("type" to "boolean","default" to false))
     }
 
-    fun androidVmSchema(): JsonObject = objectSchema("action", "backend", "instanceId", "sessionId", "memoryMiB", "graphics", "localeMode",
+    fun androidVmSchema(): JsonObject = objectSchema("action", "backend", "instanceId", "sessionId", "connectionId", "memoryMiB", "graphics", "localeMode",
         "resolution", "x", "y", "endX", "endY", "key", "command", "path", "directory", "name", "offset", "limit",
         "show", required = arrayOf("action")).apply {
         val p = getAsJsonObject("properties")
         p.add("action", ToolkitIo.json("type" to "string", "enum" to McpGuestControls.actions))
+        p.add("connectionId", ToolkitIo.json("type" to "string", "minLength" to 1,
+            "description" to "仅 VMOS+。先查 status，操作时回传本次连接标识，重连后旧标识失效。"))
         p.add("backend", ToolkitIo.json("type" to "string", "enum" to listOf("internal", "vmos"),
             "default" to "internal", "description" to "internal 使用按需下载的 Android 13 ARM64 运行组件 ZIP，无需另装 APK，vmos 使用手机已连接的 VMOS+ Android 15"))
         p.add("memoryMiB", ToolkitIo.json("type" to "integer", "enum" to GuestHardware.memoryOptions, "description" to "内置启动，默认 4096 MiB"))
@@ -144,6 +174,10 @@ internal object McpToolSchema {
             add(ToolkitIo.json("if" to ToolkitIo.json("required" to listOf("sessionId")),
                 "then" to ToolkitIo.json("properties" to ToolkitIo.json(
                     "action" to ToolkitIo.json("enum" to McpGuestControls.scoped), "backend" to ToolkitIo.json("const" to "internal")))))
+            add(ToolkitIo.json("if" to ToolkitIo.json("required" to listOf("connectionId")),
+                "then" to ToolkitIo.json("required" to listOf("backend"), "properties" to ToolkitIo.json(
+                    "action" to ToolkitIo.json("enum" to McpGuestControls.connectionScoped),
+                    "backend" to ToolkitIo.json("const" to "vmos")))))
             // Missing backend defaults to internal, including the explicit session requirement.
             add(ToolkitIo.json("if" to ToolkitIo.json("properties" to ToolkitIo.json(
                 "action" to ToolkitIo.json("enum" to McpGuestControls.transfers),
@@ -164,10 +198,61 @@ internal object McpToolSchema {
     fun vdControlSchema():JsonObject=objectSchema("op","package","component","user","display","action","forceStop",
         "filter","outPath","port","maxWidth","quality","x","y","x1","y1","x2","y2","ms","key","text",required=arrayOf("op")).apply {
         val p=getAsJsonObject("properties")
-        p.add("user",ToolkitIo.json("type" to "integer","minimum" to 0,"default" to 999,
-            "description" to "op=vdmulti：Android 用户 ID"))
-        p.add("display",ToolkitIo.json("type" to "integer","minimum" to 0,
-            "description" to "op=vdmulti：从 vdstatus 读取的目标显示 ID"))
+        p.getAsJsonObject("op").addProperty("description",
+            "内置虚拟屏 vdlist / vdtriple / vdcompare / vdstart / vdstatus / vdfps / vdscript / vdscripts / vdscriptstop / vdfloat / vdmulti / vdtree / vdclick / vdgrab / vdshot / vdtap / vdswipe / vdkey / pip / vdstop。外部服务见指南。")
+        p.add("slot", ToolkitIo.json("type" to "integer", "minimum" to 1,
+            "maximum" to com.jdkshen.aijspro.vd.IVdVirtualDisplay.MAX_SCREENS,
+            "description" to "内置屏 1～3。vdscript、vdscripts、vdscriptstop、vdfloat、vdfps 需指定 slot 或 displayId。其他单屏操作缺省用 1。vdlist、vdtriple、vdcompare 面向全部屏。"))
+        p.add("displayId", ToolkitIo.json("type" to "integer", "minimum" to 1, "maximum" to Int.MAX_VALUE,
+            "description" to "使用 vdlist 或 vdstatus 中的实时屏号。与 slot 同传会核对归属，拒绝已过期 ID 和主屏。"))
+        p.add("path", ToolkitIo.json("type" to "string", "minLength" to 1,
+            "description" to "vdscript 或 vdtriple mode=run 必填。操作目录内的 .js / .mjs 文件或含 project.json 的项目目录，自动选择引擎。"))
+        p.add("mode", ToolkitIo.json("type" to "string",
+            "enum" to McpVdTool.floatModes + "run",
+            "description" to "vdtriple 用 show 并排三窗，run 加 path 在三屏各启动一次。vdfloat 用 tile 打开或重排单窗，show 保留位置，hide 隐藏，collapse 收起，expand 展开。"))
+        val count = com.jdkshen.aijspro.vd.IVdVirtualDisplay.MAX_SCREENS
+        fun sizeField(max: Int) = ToolkitIo.json("type" to "integer", "minimum" to 1, "maximum" to max)
+        val gameRate = ToolkitIo.json("type" to "integer",
+            "enum" to listOf(com.jdkshen.aijspro.vd.IVdVirtualDisplay.GAME_REFRESH_RATE),
+            "description" to "vdstart 或 vdtriple 的 sizes 行可传 30 启用游戏节能（Android 14+）。小窗目标为 30 fps，游戏渲染和虚拟屏 Hz 单独计。省略时沿用默认或现屏策略。")
+        p.add("refreshRate", gameRate)
+        p.add("sizes", ToolkitIo.json("type" to "array", "maxItems" to count,
+            "description" to "仅 vdtriple。每屏最多一项，w*h ≤ ${McpVdPipOptions.MAX_PIXELS}。未列屏沿用现屏或匹配手机。尺寸冲突保留原屏。",
+            "items" to ToolkitIo.json("type" to "object", "additionalProperties" to false,
+                "required" to listOf("slot"),
+                "anyOf" to listOf(ToolkitIo.json("required" to listOf("w", "h", "dpi")),
+                    ToolkitIo.json("required" to listOf("refreshRate"), "maxProperties" to 2)),
+                "properties" to ToolkitIo.json("slot" to sizeField(count), "refreshRate" to gameRate,
+                    "w" to sizeField(McpVdPipOptions.MAX_SIDE),
+                    "h" to sizeField(McpVdPipOptions.MAX_SIDE), "dpi" to sizeField(McpVdPipOptions.MAX_DPI)))))
+        p.add("runId", ToolkitIo.json("type" to "string","minLength" to 1,"maxLength" to 128,
+            "description" to "vdscriptstop 必填，取自 vdscripts.scripts[].runId，不能使用 executionId"))
+        p.add("showPreview", ToolkitIo.json("type" to "boolean","default" to false,
+            "description" to "vdscript、vdmulti 可选。启动前打开或复用指定屏的独立小窗，保持已有大小和收起状态。打开失败不提交启动请求。"))
+        p.add("systemPip", ToolkitIo.json("type" to "boolean","default" to false,
+            "description" to "pip 优先打开该屏独立小窗。true 指定单实例系统画中画，其他屏有小窗时拒绝切换。"))
+        add("allOf", JsonArray().apply {
+            val keys = mapOf("vdscript" to "path", "vdfloat" to "mode", "vdscriptstop" to "runId")
+            for (op in McpVdTarget.explicitTarget) {
+                val rule = ToolkitIo.json("anyOf" to listOf(ToolkitIo.json("required" to listOf("displayId")),
+                    ToolkitIo.json("required" to listOf("slot"))))
+                keys[op]?.let { name -> rule.add("required", JsonArray().apply { add(name) }) }
+                if (op == "vdfloat") rule.add("properties", ToolkitIo.json("mode" to ToolkitIo.json("enum" to McpVdTool.floatModes)))
+                add(ToolkitIo.json("if" to ToolkitIo.json("properties" to ToolkitIo.json("op" to ToolkitIo.json("const" to op))),
+                    "then" to rule))
+            }
+            add(ToolkitIo.json("if" to ToolkitIo.json("properties" to ToolkitIo.json("op" to ToolkitIo.json("const" to "vdtriple"))),
+                "then" to ToolkitIo.json("required" to listOf("mode"), "additionalProperties" to false,
+                    "properties" to ToolkitIo.json("op" to JsonObject(), "sizes" to JsonObject(), "path" to JsonObject(),
+                        "mode" to ToolkitIo.json("enum" to listOf("show", "run"))),
+                    "if" to ToolkitIo.json("properties" to ToolkitIo.json("mode" to ToolkitIo.json("const" to "run"))),
+                    "then" to ToolkitIo.json("required" to listOf("path")),
+                    "else" to ToolkitIo.json("not" to ToolkitIo.json("required" to listOf("path")))),
+                "else" to ToolkitIo.json("not" to ToolkitIo.json("required" to listOf("sizes")))))
+        })
+        p.add("user",ToolkitIo.json("type" to "integer","minimum" to 0,"description" to "vdmulti 默认先解析机主 0，无法解析包名时尝试双开 999。传具体用户则只用该用户。"))
+        p.add("display",ToolkitIo.json("type" to "integer","minimum" to 1,
+            "description" to "vdmulti/vdtree/vdclick 从 vdstatus 读取的目标显示 ID。focusIsolated 为 true 表示系统已启用独立焦点和禁止抢占顶层焦点。trustedDisplay 表示系统确认当前屏受信任，权限弹窗由用户手动处理。vdmulti 在当前虚拟屏内请求铺满画面（Android 9+）。指定非零屏时请求新任务不显示在最近任务中，已有卡片不清除。"))
         p.add("ms",ToolkitIo.json("type" to "integer","description" to "滑动或长按时长，单位毫秒"))
         p.add("forceStop",ToolkitIo.json("type" to "boolean","default" to false,
             "description" to "op=vdmulti：启动前停止明确指定 package 的应用实例"))
@@ -177,9 +262,18 @@ internal object McpToolSchema {
             "description" to "op=vdgrab/vdshot：返回与本次导出对应的帧 ID、显示 ID、来源及缓存状态。"))
         p.add("on",ToolkitIo.json("type" to "boolean","default" to true,"description" to "op=pip：打开或请求关闭窗口。"))
         p.add("fullscreen",ToolkitIo.json("type" to "boolean","default" to false,"description" to "op=pip：新建窗口时以全屏显示；已有PiP窗口保持原模式和尺寸。"))
-        for((key,value)in listOf("w" to McpVdPipOptions.DEFAULT_WIDTH,"h" to McpVdPipOptions.DEFAULT_HEIGHT,"dpi" to McpVdPipOptions.DEFAULT_DPI))
-            p.add(key,ToolkitIo.json("type" to "integer","minimum" to 1,"maximum" to if(key=="dpi")McpVdPipOptions.MAX_DPI else McpVdPipOptions.MAX_SIDE,
-                "default" to value,"description" to "op=pip新建窗口配置；w*h总量不超过${McpVdPipOptions.MAX_PIXELS}像素，实际可用尺寸受设备限制。"))
+        p.add("force", ToolkitIo.json("type" to "boolean", "default" to false,
+            "description" to "仅 pip 开启时有效。明确改变尺寸才重建，会丢失原屏任务。"))
+        p.add("maxNodes", ToolkitIo.json("type" to "integer", "minimum" to 1, "maximum" to 300, "default" to 80,
+            "description" to "vdtree 最多返回多少条可见匹配。先在同一份快照内跨页筛选，再限制输出。"))
+        p.add("withBounds", ToolkitIo.json("type" to "boolean", "default" to true))
+        p.add("outPath", ToolkitIo.json("type" to "string",
+            "description" to "vdshot/vdgrab/vdcompare 保存 JPEG。相对路径以当前项目为基准，也可传操作根内的绝对路径。"))
+        for (key in listOf("w", "h", "dpi")) {
+            p.add(key, ToolkitIo.json("type" to "integer", "minimum" to 1,
+                "maximum" to if (key == "dpi") McpVdPipOptions.MAX_DPI else McpVdPipOptions.MAX_SIDE,
+                "description" to "vdstart/pip 省略时沿用现屏，新屏默认匹配手机像素尺寸与 DPI，w*h 不超过 ${McpVdPipOptions.MAX_PIXELS}。"))
+        }
     }
     fun shellRishSchema(): JsonObject = terminalCommandSchema(includeBackend = false)
 
@@ -201,7 +295,7 @@ internal object McpToolSchema {
                 addProperty("default", 300)
             }
             if (includeBackend) fields.getAsJsonObject("backend").apply {
-                addProperty("description", "app = 应用 UID（默认）；shizuku = 外部 Shizuku；adb = 已激活的内置 ADB（UID 2000），均不回退")
+                addProperty("description", "app = 应用 UID（默认）；shizuku = 外部 Shizuku；adb = 已启动或已配置按需重连的内置 ADB（UID 2000），均不回退")
                 add("enum", JsonArray().apply { add("app"); add("shizuku"); add("adb") })
                 addProperty("default", "app")
             }
@@ -242,7 +336,7 @@ internal object McpToolSchema {
     }
 
     fun runSchema(): JsonObject = objectSchema(
-        "path", "file", "source", "engine", "wait", "timeoutSeconds", "name", "workingDirectory",
+        "path", "file", "source", "code", "engine", "wait", "timeoutSeconds", "name", "workingDirectory",
         "includeLogs", "afterLogId", "logLimit", "maxLogChars"
     ).apply {
         getAsJsonObject("properties").getAsJsonObject("timeoutSeconds").apply {
@@ -252,11 +346,21 @@ internal object McpToolSchema {
             addProperty("description", McpRunInput.WAIT_TIMEOUT_DESCRIPTION)
         }
         getAsJsonObject("properties").apply {
-            getAsJsonObject("path").addProperty("description", "相对操作目录的现有 .js 文件路径；仅支持 .js（.mjs/.auto/.xml 目前只能从手机运行）")
+            getAsJsonObject("path").addProperty("description", "相对操作目录的现有 .js 文件路径；仅支持 .js（虚拟屏 .mjs 或项目目录用 vd_control 的 vdscript）")
             getAsJsonObject("file").addProperty("description", "path 的别名；同样仅支持 .js 文件")
+            val hint = "临时测试首选 run_test 或传 testMode:true。"
+            getAsJsonObject("source").addProperty("description", hint + "内存源码，最多 256 KiB。")
+            getAsJsonObject("code").addProperty("description", hint + "source 的别名，两者只能传一个。")
+            add("testMode", ToolkitIo.json("type" to "boolean", "default" to false,
+                "description" to "临时测试传 true，仅限 source/code，不能指定工作目录或 config.path。相对路径写入应用私有独占目录，脚本结束后自动清理，失败时保留 evidence/。查看 testCleanup.state 确认结果。"))
         }
+        add("if", ToolkitIo.json("required" to listOf("testMode"),
+            "properties" to ToolkitIo.json("testMode" to ToolkitIo.json("const" to true))))
+        add("then", ToolkitIo.json("properties" to ToolkitIo.json(
+            "path" to false, "file" to false, "workingDirectory" to false,
+            "config" to ToolkitIo.json("properties" to ToolkitIo.json("path" to false, "workingDirectory" to false)))))
         add("oneOf", JsonArray().apply {
-            listOf("path", "file", "source").forEach { key ->
+            listOf("path", "file", "source", "code").forEach { key ->
                 add(JsonObject().apply { add("required", JsonArray().apply { add(key) }) })
             }
         })
@@ -282,6 +386,30 @@ internal object McpToolSchema {
             })
             addProperty("additionalProperties", false)
         })
+    }
+
+    fun testRunSchema(): JsonObject = runSchema().apply {
+        remove("if")
+        remove("then")
+        add("oneOf", JsonArray().apply {
+            add(ToolkitIo.json("required" to listOf("source")))
+            add(ToolkitIo.json("required" to listOf("code")))
+        })
+        getAsJsonObject("properties").apply {
+            remove("path")
+            remove("file")
+            remove("workingDirectory")
+            getAsJsonObject("config").getAsJsonObject("properties").apply {
+                remove("path")
+                remove("workingDirectory")
+            }
+            getAsJsonObject("source").addProperty("description", "测试源码，最多 256 KiB。临时文件请写相对路径。")
+            getAsJsonObject("code").addProperty("description", "source 的别名，两者只能传一个。")
+            getAsJsonObject("wait").addProperty("default", true)
+            getAsJsonObject("timeoutSeconds").addProperty("description", "仅限等待时间。超时后用 wait_execution 或 get_execution 查询。")
+            add("testMode", ToolkitIo.json("type" to "boolean", "const" to true, "default" to true,
+                "description" to "固定开启。脚本结束后清理独占目录，失败保留 evidence/。查看 testCleanup.state。"))
+        }
     }
 
     fun uiFindSchema(): JsonObject = uiSelectorSchema("text", "resourceId", "contentDesc", "className", "bounds",

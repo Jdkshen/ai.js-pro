@@ -21,6 +21,99 @@ void main() {
     messenger.setMockMethodCallHandler(SystemChannels.platform, null);
   });
 
+  for (final vmos in [false, true]) {
+    testWidgets('guest status gates controls and frame reads, vmos=$vmos', (
+      tester,
+    ) async {
+      final calls = <String>[];
+      messenger.setMockDecodedMessageHandler<String>(LocalBridge.channel, (
+        message,
+      ) async {
+        final request = jsonDecode(message!);
+        expect(
+          request['method'],
+          vmos ? 'androidVmosControl' : 'androidGuestVmControl',
+        );
+        final action = request['args']['action'] as String;
+        calls.add(action);
+        return jsonEncode({
+          'ok': true,
+          'data': action == 'screen'
+              ? frame
+              : {
+                  'backend': vmos ? 'vmos' : 'internal',
+                  'state': 'RUNNING',
+                  'active': true,
+                  'screenAvailable': true,
+                  'preview': true,
+                  'instanceId': 'vm1',
+                  'sessionId': 's1',
+                  'canPause': true,
+                  'guestAppsAvailable': true,
+                  'capabilities': {
+                    'supportedActions': ['status', if (!vmos) 'stop'],
+                    'manualConnection': vmos,
+                    'sessionPinned': !vmos,
+                    'incrementalPreview': false,
+                    'guestAppManagement': false,
+                  },
+                },
+        });
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          home: vmos
+              ? const AndroidGuestVmPage.vmos()
+              : const AndroidGuestVmPage(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(calls, ['status']);
+      expect(find.text('暂停虚拟机'), findsNothing);
+      expect(find.text('安装应用'), findsNothing);
+      expect(find.text('应用权限'), findsNothing);
+      expect(find.text('文件互传'), findsNothing);
+      expect(find.text('小窗'), findsNothing);
+      expect(find.text('等待 Android 画面'), findsNothing);
+      expect(find.text(vmos ? '断开连接' : '停止虚拟机'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('guest rejects a status that would drop session pinning', (
+    tester,
+  ) async {
+    final calls = <String>[];
+    messenger.setMockDecodedMessageHandler<String>(LocalBridge.channel, (
+      message,
+    ) async {
+      final request = jsonDecode(message!);
+      final action = request['args']['action'] as String;
+      calls.add(action);
+      return jsonEncode({
+        'ok': true,
+        'data': {
+          'backend': 'internal',
+          'state': 'RUNNING',
+          'active': true,
+          'screenAvailable': true,
+          'instanceId': 'vm1',
+          'sessionId': 's1',
+          'capabilities': {
+            'supportedActions': ['status', 'screenshot', 'key', 'stop'],
+            'sessionPinned': false,
+          },
+        },
+      });
+    });
+    await tester.pumpWidget(const MaterialApp(home: AndroidGuestVmPage()));
+    await tester.pumpAndSettle();
+    expect(calls, ['status']);
+    expect(find.textContaining('无法确认虚拟机控制能力'), findsOneWidget);
+    expect(find.text('停止虚拟机'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets(
     'unavailable built-in runtime blocks VM actions without launching an installer',
     (tester) async {
@@ -426,7 +519,7 @@ void main() {
       var statuses = 0;
       var corrupt = false;
       final since = <int>[];
-      const seq = 4294967298;
+      var seq = 4294967298;
       messenger.setMockDecodedMessageHandler<String>(LocalBridge.channel, (
         message,
       ) async {
@@ -450,7 +543,7 @@ void main() {
         expect(args['sessionId'], session);
         since.add(args['sinceSeq']);
         if (corrupt) return ok({'unchanged': true, 'frameSeq': seq - 1});
-        if (since.last == -1)
+        if (since.last != seq)
           return ok({'unchanged': false, 'frameSeq': seq, 'png': frame});
         return ok({'unchanged': true, 'frameSeq': seq});
       });
@@ -464,6 +557,20 @@ void main() {
       expect(since.length, greaterThan(1));
       expect(since.skip(1), everyElement(seq));
       expect(tester.widget<Image>(find.byType(Image)).image, same(first));
+      final toolbar = tester.widget<AppBar>(find.byType(AppBar));
+      seq++;
+      // After three identical frames the guest backs off to 500ms. Wait
+      // for the next request even if pumpAndSettle reached that idle state.
+      final polls = since.length;
+      for (var i = 0; i < 6 && since.length == polls; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      await tester.pump();
+      expect(since.length, greaterThan(polls));
+      expect(statuses, 1);
+      expect(tester.widget<AppBar>(find.byType(AppBar)), same(toolbar));
+      final updated = tester.widget<Image>(find.byType(Image)).image;
+      expect(updated, isNot(same(first)));
       session = 's2';
       since.clear();
       await tester.tap(find.byTooltip('刷新虚拟机状态'));
@@ -471,7 +578,7 @@ void main() {
       expect(since.first, -1);
       expect(
         tester.widget<Image>(find.byType(Image)).image,
-        isNot(same(first)),
+        isNot(same(updated)),
       );
       corrupt = true;
       await tester.pump(const Duration(milliseconds: 510));
@@ -643,6 +750,7 @@ void main() {
         'ok': true,
         'data': {
           'state': port == null ? 'DISCONNECTED' : 'RUNNING',
+          if (port != null) 'connectionId': 'connection-1',
           'active': port != null,
           'screenAvailable': port != null,
           'port': port,
@@ -700,11 +808,18 @@ void main() {
 
     expect(controls, [
       {'action': 'connect', 'port': 15555},
-      {'action': 'tap', 'x': 40, 'y': 24},
-      {'action': 'swipe', 'x': 40, 'y': 24, 'endX': 79, 'endY': 24},
-      {'action': 'key', 'key': 'enter'},
-      {'action': 'key', 'key': 'home'},
-      {'action': 'disconnect'},
+      {'action': 'tap', 'x': 40, 'y': 24, 'connectionId': 'connection-1'},
+      {
+        'action': 'swipe',
+        'x': 40,
+        'y': 24,
+        'endX': 79,
+        'endY': 24,
+        'connectionId': 'connection-1',
+      },
+      {'action': 'key', 'key': 'enter', 'connectionId': 'connection-1'},
+      {'action': 'key', 'key': 'home', 'connectionId': 'connection-1'},
+      {'action': 'disconnect', 'connectionId': 'connection-1'},
     ]);
     expect(find.byType(Image), findsNothing);
     expect(find.text('未连接'), findsOneWidget);
@@ -1100,6 +1215,72 @@ void main() {
     },
   );
 
+  for (final reconnectBeforeCheck in [true, false]) {
+    testWidgets(
+      'VMOS parameters pin commands across same-port reconnect, beforeCheck=$reconnectBeforeCheck',
+      (tester) async {
+        String current = 'A';
+        final requests = <Map>[];
+        final executed = <String>[];
+        messenger.setMockDecodedMessageHandler<String>(LocalBridge.channel, (
+          message,
+        ) async {
+          final req = jsonDecode(message!);
+          String ok(dynamic data) => jsonEncode({'ok': true, 'data': data});
+          if (req['method'] == 'mcpState') return ok({'running': false});
+          final args = req['args'] as Map;
+          if (args['action'] == 'status') {
+            return ok({
+              'state': 'RUNNING',
+              'active': true,
+              'screenAvailable': false,
+              'connectionId': current,
+              'port': 5555,
+            });
+          }
+          requests.add(args);
+          // Simulate the native target switching after the status check.
+          if (args['connectionId'] != null && args['connectionId'] != 'B') {
+            return jsonEncode({'ok': false, 'error': 'VMOS+ 连接已变化'});
+          }
+          executed.add(args['action']);
+          return ok({'opened': true, 'adbReady': true});
+        });
+        await tester.pumpWidget(
+          const MaterialApp(home: AndroidGuestVmPage.vmos()),
+        );
+        await tester.pumpAndSettle();
+        for (final label in [
+          '参数',
+          '客体显示设置',
+          '客体无线投屏设置',
+          'ADB 与 Root',
+          '检测客体',
+        ]) {
+          await tester.ensureVisible(find.text(label));
+          await tester.tap(find.text(label));
+          await tester.pumpAndSettle();
+          if (label == '参数' && reconnectBeforeCheck) current = 'B';
+        }
+        expect(executed, isEmpty);
+        expect(requests, [
+          if (!reconnectBeforeCheck)
+            for (final action in [
+              'display_settings',
+              'cast_settings',
+              'diagnose',
+            ])
+              {'action': action, 'connectionId': 'A'},
+        ]);
+        expect(
+          find.textContaining(reconnectBeforeCheck ? '实例已切换' : '连接已变化'),
+          findsWidgets,
+        );
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+  }
+
   testWidgets(
     'diagnose shows guest UID separately from su and clears previous result on failure',
     (tester) async {
@@ -1112,6 +1293,7 @@ void main() {
         if (req['method'] == 'mcpState') return ok({'running': false});
         final args = req['args'] as Map;
         if (args['action'] == 'diagnose') {
+          expect(args['connectionId'], 'A');
           if (++probes > 1)
             return jsonEncode({'ok': false, 'error': '客体 ADB 未响应'});
           return ok({
@@ -1127,6 +1309,7 @@ void main() {
           'state': 'RUNNING',
           'active': true,
           'screenAvailable': false,
+          'connectionId': 'A',
           'adbStageMessage': '内置 ADB 提示',
         });
       });

@@ -17,12 +17,15 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.regex.Pattern;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -43,26 +46,25 @@ import java.util.concurrent.locks.ReentrantLock;
  *       本类只负责「把正确的字节放到磁盘上，然后交给安装器」。</li>
  * </ol>
  *
- * <p><b>磁盘布局（只新增 3 个 {@code .} 开头的<b>文件</b>，一个既有类都不用改）</b>：
+ * <p><b>磁盘布局</b>：
  * <pre>
  * &lt;filesDir&gt;/components/
  *   .download.lock                     下载锁（FileLock 载体；与安装锁 .install.lock 分开，避免自锁）
  *   .download-&lt;id&gt;-&lt;version&gt;.part      下载中的临时文件（可续传：被打断后下次发 Range 接着下）
+ *   .download-&lt;id&gt;-&lt;version&gt;.part.identity  绑定同一文件的 SHA-256 和长度
+ *   .download-&lt;id&gt;-&lt;version&gt;.part.ranges/   已下载、尚未并入连续前缀的分段
  *   .download-&lt;id&gt;-&lt;version&gt;.zip       已下完且校验通过的包（安装失败时保留 ⇒ 重试不再花流量）
  *   &lt;id&gt;/&lt;version&gt;/…                  安装器最终落地的位置（ComponentInstaller/ComponentStore 的老布局）
  * </pre>
- * 三者都以 {@code .} 开头且是文件 ⇒ {@link ComponentStore#scan}（{@code :221} 只收目录）与 {@link ComponentGc}
- * （{@code :107} 只看目录）都不会把它们当成组件；诊断页也不会把它们显示成坏组件。
+ * {@link ComponentStore#scan} 和 {@link ComponentGc} 跳过点开头的缓存路径。
  *
  * <p><b>锁的层次</b>（与安装器同思路，两级都要）：静态对象 = 同进程串行（FileLock 是「每 JVM」语义，同 JVM
  * 重叠会抛 {@link OverlappingFileLockException}）+ {@link FileLock} = 跨进程（宿主主进程 / {@code :script} /
  * {@code :node24*}）。持下载锁期间调 {@link ComponentInstaller#install} 会再拿安装锁 ⇒ 锁序恒为
  * 「下载锁 → 安装锁」；安装器/GC 从不反向拿下载锁，因此不会死锁。
  *
- * <p><b>未验证边界（照实）</b>：真机联网下载<b>尚未</b>上机跑过 —— 本任务只到「JVM 离线端到端」（本机 HTTP 服务 +
- * 真 OCR 包 14,753,207 B / sha256 通过 / 安装后组件目录 READY+active 可见，见
- * {@code tools/components/verify-downloader-jvm.ps1}）。以下都要等装机后补测：弱网下的断点续传、HTTP 代理/劫持页、
- * 14.7 MB 在 K40 上的实际耗时、{@code :script} 进程里并发下载的锁行为。
+ * <p>大文件由 {@link SegmentedTransfer} 并行下载，最终仍由本类验完整包的大小和 SHA-256。
+ * 已签名依赖组在整组激活后才释放校验通过的 ZIP，重试仍校验每个附件。
  */
 public final class ComponentDownloader {
 
@@ -166,6 +168,8 @@ public final class ComponentDownloader {
         public String version;
         /** Null means the catalog/caller did not declare a versionCode (legacy compatibility). */
         public Integer versionCode;
+        /** Host versionCode, not the catalogue entry's versionCode or minAppVersion. */
+        public int appVersionCode;
         public String url;
         /** 小写十六进制 SHA-256（必填：没指纹就不下载，见 {@link #CODE_BAD_SHA}）。 */
         public String sha256;
@@ -178,6 +182,13 @@ public final class ComponentDownloader {
         public int maxAttempts = DEFAULT_MAX_ATTEMPTS;
         /** 是否续传（{@code .part} 已存在时发 Range）；默认 true。 */
         public boolean resume = true;
+        private boolean hasMirror;
+
+        Request route(boolean hasMirror) {
+            this.hasMirror = hasMirror;
+            return connectTimeoutMs(ComponentTransfer.CONNECT_MS)
+                    .readTimeoutMs(hasMirror ? ComponentTransfer.READ_MS : 15000).maxAttempts(1);
+        }
         /** 同版本目录已存在时是否覆盖安装（默认 false：.so 不可卸载，覆盖请 bump version）。 */
         public boolean allowReplace;
 
@@ -197,6 +208,7 @@ public final class ComponentDownloader {
         }
 
         public Request versionCode(int value) { versionCode=value; return this; }
+        public Request appVersionCode(int value) { appVersionCode=value; return this; }
 
         public Request connectTimeoutMs(int value) {
             this.connectTimeoutMs = value <= 0 ? DEFAULT_CONNECT_TIMEOUT_MS : value;
@@ -380,17 +392,22 @@ public final class ComponentDownloader {
         try {
             ComponentRegistry.installAndroidSink();
             File root = ComponentRegistry.root(host);
+            if (request != null) request.appVersionCode = ComponentRegistry.hostAppVersionCode(host);
             if (request != null && trimToEmpty(request.deviceAbi).isEmpty()) {
                 String abi = safeDeviceAbi(warnings);
                 if (!trimToEmpty(abi).isEmpty()) {
                     request.deviceAbi = abi;
                 }
             }
-            return downloadCore(root, request, listener, warnings, started);
+            return downloadCore(root, root, request, listener, warnings, started);
         } catch (RuntimeException unexpected) {
+            if (unexpected instanceof ComponentException) {
+                ComponentException error = (ComponentException) unexpected;
+                return Result.fail(requestId(request), requestVersion(request), error.code,
+                        error.getMessage(), hintForInstall(error.code), started, warnings);
+            }
             ComponentLog.e(TAG, "download 意外失败：" + unexpected, unexpected);
-            String code = unexpected instanceof ComponentException ? ((ComponentException) unexpected).code : CODE_INTERNAL;
-            return Result.fail(requestId(request), requestVersion(request), code,
+            return Result.fail(requestId(request), requestVersion(request), CODE_INTERNAL,
                     "[DOWNLOAD_INTERNAL_ERROR] 下载入口意外失败：" + unexpected,
                     "这是本类的 bug（不该发生），已记 logcat " + TAG + "；本版应回落 APK 插件路径",
                     started, warnings);
@@ -411,10 +428,16 @@ public final class ComponentDownloader {
     }
 
     public static Result download(File componentsRoot, Request request, ProgressListener listener) {
+        return downloadInto(componentsRoot, componentsRoot, request, listener);
+    }
+
+    // Signed transactions install into a disposable staging root. Keep only checked download
+    // state outside that stage, under the exact same cache lock as ordinary component updates.
+    static Result downloadInto(File componentsRoot, File cacheRoot, Request request, ProgressListener listener) {
         long started = System.currentTimeMillis();
         List<String> warnings = new ArrayList<String>();
         try {
-            return downloadCore(componentsRoot, request, listener, warnings, started);
+            return downloadCore(componentsRoot, cacheRoot, request, listener, warnings, started);
         } catch (RuntimeException error) {
             String code = error instanceof ComponentException ? ((ComponentException) error).code : CODE_INTERNAL;
             return Result.fail(requestId(request), requestVersion(request), code,
@@ -456,12 +479,20 @@ public final class ComponentDownloader {
     /** Pure-Java entry for the same production two-source selection and download path. */
     public static Result downloadFromCatalog(File root,String configured,String id,String deviceAbi,int appVersion,
                                              ProgressListener listener,boolean repair) {
+        return downloadFromCatalog(root,configured,id,deviceAbi,appVersion,listener,repair,ComponentRelease.Trust.HOST);
+    }
+
+    static Result downloadFromCatalog(File root,String configured,String id,String deviceAbi,int appVersion,
+                                      ProgressListener listener,boolean repair,ComponentRelease.Trust trust) {
         long started=System.currentTimeMillis();
         List<String> warnings=new ArrayList<>();
         try {
             ComponentCancellation.check();
+            id = trimToEmpty(id);
+            boolean required = ComponentTransaction.snapshot(root).requiresSignature(id, trust);
             ComponentCatalogSources.Search search=ComponentCatalogSources.query(normalizedConfiguredSource(configured),defaultCatalogUrl(),
-                    trimToEmpty(id),deviceAbi,appVersion,Catalog::fetch);
+                    id,deviceAbi,appVersion,Catalog::fetch,ComponentCatalogSources.QUERY_BUDGET_MS,
+                    required || trust.authorized(id));
             warnings.addAll(search.warnings);
             if(search.candidates.isEmpty()) {
                 String message;
@@ -479,10 +510,17 @@ public final class ComponentDownloader {
             for(ComponentCatalogSources.Candidate candidate:search.candidates) {
                 ComponentCancellation.check();
                 Catalog.Entry entry=candidate.entry;
+                if (entry.release != null || required) {
+                    // A signature or dependency failure must never fall back to an unsigned attachment.
+                    return ComponentTransaction.download(root, candidate, deviceAbi, appVersion, listener,
+                            trust).atSource(candidate.catalogUrl, warnings);
+                }
                 int mirrorIndex=0;
-                for(String attachment:candidate.attachmentUrls()) {
+                List<String> attachments=candidate.attachmentUrls();
+                for(String attachment:attachments) {
                     Request request=Request.of(entry.id,entry.version,attachment,entry.sha256,entry.sizeBytes)
-                            .deviceAbi(deviceAbi).allowReplace(repair).connectTimeoutMs(5000).readTimeoutMs(10000).maxAttempts(1);
+                            .appVersionCode(appVersion)
+                            .deviceAbi(deviceAbi).allowReplace(repair).route(mirrorIndex+1<attachments.size());
                     if(entry.versionCodeDeclared) request.versionCode(entry.versionCode);
                     warnings.add("组件目录候选："+candidate.kind+" "+candidate.catalogUrl+" → "+entry.version+" / "+request.url);
                     last=download(root,request,listener);
@@ -493,10 +531,12 @@ public final class ComponentDownloader {
                         if(!selected) warnings.add("本次保留本地较新组件，未把远端目录误报为原安装来源");
                         return last.atSource(selected?candidate.catalogUrl:"",warnings);
                     }
-                    if("COMPONENT_CANCELLED".equals(last.error)) return last.atSource(candidate.catalogUrl,warnings);
-                    if(CODE_DISK_FULL.equals(last.error)) return last.atSource(candidate.catalogUrl,warnings);
+                    if (!canSwitchRoute(last.error) && !CODE_MIN_APP_VERSION.equals(last.error))
+                        return last.atSource(candidate.catalogUrl, warnings);
                     warnings.add("组件附件源失败："+candidate.catalogUrl+" / "+entry.version+"："+last.error+" "+last.message);
                     attemptIndex++;
+                    // Mirrors are pinned to identical bytes. Try another compatible release instead.
+                    if (CODE_MIN_APP_VERSION.equals(last.error)) break;
                     mirrorIndex++;
                 }
             }
@@ -519,6 +559,13 @@ public final class ComponentDownloader {
                 || CODE_BUSY.equals(code)
                 || CODE_LOCK_FAILED.equals(code)
                 || CODE_DISK_FULL.equals(code);
+    }
+
+    // A route can supply different bytes, but cannot fix the install lock, a signature or local storage.
+    static boolean canSwitchRoute(String code) {
+        return CODE_NETWORK_FAILED.equals(code) || CODE_HTTP_FAILED.equals(code)
+                || CODE_HTTP_REJECTED.equals(code) || CODE_SIZE_MISMATCH.equals(code)
+                || CODE_SHA_MISMATCH.equals(code);
     }
 
     // ------------------------------------------------------------------ 清理
@@ -546,31 +593,32 @@ public final class ComponentDownloader {
     }
 
     /**
-     * 丢弃某个 id@version 的下载残留（{@code .part} + 已校验的 {@code .zip}）。
+     * 丢弃某个 id@version 的下载残留（含旁路分段）。正在下载时拒绝清理。
      *
      * <p>装好的组件目录<b>不</b>在这里删（那是 {@link ComponentRegistry#deactivate} + 启动期 GC 的事）。
      *
      * @return 是否真的删掉了东西
      */
     public static boolean discardPartial(File componentsRoot, String id, String version) {
-        boolean deleted = false;
         File part = partialFile(componentsRoot, id, version);
-        if (part != null && part.exists()) {
-            deleted |= ComponentArchive.deleteRecursively(part);
+        if (part == null || !componentsRoot.isDirectory()) return false;
+        try (ComponentInstaller.RemovalLock lease = acquireRemovalLock(componentsRoot)) {
+            if (lease == null) return false;
+            File zip = verifiedZipFile(componentsRoot, id, version);
+            File identity = new File(part.getPath() + ".identity");
+            checkCacheFile(part);
+            checkCacheFile(zip);
+            checkCacheFile(identity);
+            boolean deleted = Files.exists(new File(part.getPath() + ".ranges").toPath(), LinkOption.NOFOLLOW_LINKS);
+            SegmentedTransfer.clear(part);
+            deleted |= Files.deleteIfExists(part.toPath());
+            deleted |= Files.deleteIfExists(zip.toPath());
+            deleted |= Files.deleteIfExists(identity.toPath());
+            return deleted;
+        } catch (IOException | RuntimeException error) {
+            ComponentLog.w(TAG, "丢弃下载残留失败（id=" + id + " version=" + version + "）：" + error);
+            return false;
         }
-        File zip = verifiedZipFile(componentsRoot, id, version);
-        if (zip != null && zip.exists()) {
-            deleted |= ComponentArchive.deleteRecursively(zip);
-        }
-        if(part!=null) {
-            File identity=new File(part.getPath()+".identity");
-            if(identity.exists()) deleted|=ComponentArchive.deleteRecursively(identity);
-        }
-        if (deleted) {
-            ComponentLog.i(TAG, "丢弃下载残留 id=" + id + " version=" + version
-                    + "（part/zip 已删；已安装的版本目录未动）");
-        }
-        return deleted;
     }
 
     public static boolean discardPartial(Context host, String id, String version) {
@@ -588,7 +636,7 @@ public final class ComponentDownloader {
 
     // ------------------------------------------------------------------ 核心流程
 
-    private static Result downloadCore(File componentsRoot, Request request, ProgressListener listener,
+    private static Result downloadCore(File componentsRoot, File cacheRoot, Request request, ProgressListener listener,
                                        List<String> warnings, long started) {
         String id = requestId(request);
         String version = requestVersion(request);
@@ -638,7 +686,7 @@ public final class ComponentDownloader {
 
         // 3.5) 可用空间预检（缓存命中之后才判：缓存/已装旧版不该被空间不足拦住）。
         //      至少 2×sizeBytes + 64 MiB（下载临时包 + 解压落盘余量）；失败不动旧版本/旧 active。
-        Result spaceShortage = checkDownloadSpace(componentsRoot, request, id, version, started, warnings);
+        Result spaceShortage = checkDownloadSpace(cacheRoot, request, id, version, started, warnings);
         if (spaceShortage != null) {
             return spaceShortage;
         }
@@ -651,7 +699,7 @@ public final class ComponentDownloader {
             }
             IN_PROCESS_LOCK.lock();
             try {
-                File lockFile = lockFile(componentsRoot);
+                File lockFile = lockFile(cacheRoot);
                 RandomAccessFile handle = null;
                 FileLock lock = null;
                 long lockStarted = System.currentTimeMillis();
@@ -675,7 +723,7 @@ public final class ComponentDownloader {
                     if (lateCache != null) {
                         return lateCache;
                     }
-                    return downloadLocked(componentsRoot, request, id, version, listener, warnings, started);
+                    return downloadLocked(componentsRoot, cacheRoot, request, id, version, listener, warnings, started);
                 } catch (IOException error) {
                     ComponentCancellation.check();
                     ComponentLog.w(TAG, "拿下载锁失败：" + lockFile, error);
@@ -706,10 +754,14 @@ public final class ComponentDownloader {
     }
 
     /** 在下载锁内执行：下载（或复用已校验包）→ 校验 → 安装。失败统一走 {@link Failure}。 */
-    private static Result downloadLocked(File root, Request request, String id, String version,
+    private static Result downloadLocked(File root, File cacheRoot, Request request, String id, String version,
                                          ProgressListener listener, List<String> warnings, long started) {
-        File part = partialFile(root, id, version);
-        File zip = verifiedZipFile(root, id, version);
+        File part = partialFile(cacheRoot, id, version);
+        File zip = verifiedZipFile(cacheRoot, id, version);
+        checkCacheFile(part);
+        checkCacheFile(zip);
+        File marker = new File(part.getPath() + ".identity");
+        checkCacheFile(marker);
         Prepared prepared = obtainVerifiedZip(request, zip, part, id, version, listener, warnings);
         long downloadedBytes = prepared.downloadedBytes;
         try {
@@ -719,6 +771,7 @@ public final class ComponentDownloader {
                         .expectedId(id)
                         .expectedVersion(version)
                         .expectedVersionCode(request.versionCode)
+                        .appVersionCode(request.appVersionCode)
                         .preserveNewer(true)
                         .deviceAbi(request.deviceAbi)
                         .replaceExisting(request.allowReplace)
@@ -738,8 +791,8 @@ public final class ComponentDownloader {
                                 + "若反复失败请带 logcat（grep 'C-COMP " + TAG + "'）反馈",
                         downloadedBytes, true, error, false);
             }
-            // 装好了 ⇒ 下载包没用了（组件目录里已经有一份）；装失败才保留（上面已保留）
-            if (!ComponentArchive.deleteRecursively(prepared.zip)) {
+            // A signed group can still fail on a later dependency. Release those ZIPs at commit.
+            if (root.equals(cacheRoot) && !prepared.zip.delete()) {
                 warnings.add("装好了但删不掉下载包（下次会被复用或被 discardPartial 清理）："
                         + prepared.zip.getAbsolutePath());
             }
@@ -768,6 +821,40 @@ public final class ComponentDownloader {
             if (part.isFile()) {
                 deleteQuietly(part, warnings);
             }
+            try {
+                SegmentedTransfer.clear(part);
+                Files.deleteIfExists(marker.toPath());
+            } catch (IOException cleanup) {
+                warnings.add("未能清理组件下载断点：" + cleanup.getMessage());
+            }
+        }
+    }
+
+    private static void checkCacheFile(File file) {
+        if (Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+                && !Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            throw new Failure(CODE_DISK_FAILED, "组件下载缓存不是普通文件：" + file,
+                    "请检查应用私有缓存", 0, false, null, false);
+        }
+    }
+
+    static void releaseCommittedZips(File root, List<Catalog.Entry> entries, List<String> warnings) {
+        try (ComponentInstaller.RemovalLock lock = acquireRemovalLock(root)) {
+            if (lock == null) {
+                warnings.add("下载器正在使用缓存，已保留激活组的 ZIP");
+                return;
+            }
+            for (Catalog.Entry entry : entries) {
+                if (Thread.currentThread().isInterrupted()) return;
+                File zip = verifiedZipFile(root, entry.id, entry.version);
+                if (zip != null && Files.isRegularFile(zip.toPath(), LinkOption.NOFOLLOW_LINKS)
+                        && zip.length() == entry.sizeBytes && entry.sha256.equals(sha256OrNull(zip, warnings))) {
+                    Files.deleteIfExists(zip.toPath());
+                }
+            }
+        } catch (IOException | RuntimeException failure) {
+            // Never turn a completed group commit into a reported activation failure.
+            warnings.add("已激活，清理下载缓存未完成：" + failure);
         }
     }
 
@@ -924,6 +1011,7 @@ public final class ComponentDownloader {
         String previous="";
         try { if(marker.isFile()) previous=ComponentArchive.readText(marker).trim(); }
         catch(IOException unreadable) { warnings.add("断点身份不可读，将重新校验："+unreadable); }
+        if (!request.resume || !expected.equals(previous)) clearRanges(part);
         if(part.isFile()&&part.length()>0&&!expected.equals(previous)) {
             boolean complete=request.sizeBytes>0&&part.length()==request.sizeBytes
                     &&request.sha256.equals(sha256OrNull(part,warnings));
@@ -935,6 +1023,15 @@ public final class ComponentDownloader {
             }
         }
         ComponentAtomicFiles.writeText(marker,expected);
+    }
+
+    private static void clearRanges(File part) {
+        try {
+            SegmentedTransfer.clear(part);
+        } catch (IOException failure) {
+            throw new Failure(CODE_DISK_FAILED, "清理分段缓存失败：" + failure,
+                    "请检查应用私有缓存", 0, false, failure, false);
+        }
     }
 
     // ------------------------------------------------------------------ HTTP
@@ -954,13 +1051,26 @@ public final class ComponentDownloader {
         int attempts = Math.max(1, request.maxAttempts);
         Failure last = null;
         long totalWritten = 0;
+        boolean segmented = SegmentedTransfer.eligible(request.sizeBytes, request.sha256);
+        // At each retry the worker sees a larger cache. Count the original checkpoint once,
+        // even if the first attempt wrote bytes and then failed before returning.
+        long[] retained = {-1};
         for (int attempt = 1; attempt <= attempts; attempt++) {
             ComponentCancellation.check();
             try {
                 long before = part.isFile() ? part.length() : 0;
                 ComponentLog.i(TAG, "download attempt=" + attempt + "/" + attempts + " id=" + request.id
                         + " version=" + request.version + " resumeFrom=" + before + " url=" + request.url);
-                totalWritten += httpToFile(request, part, listener, warnings);
+                if (segmented) {
+                    long written = segmentedToFile(request, part, (done, total) -> {
+                        if (retained[0] < 0) retained[0] = done;
+                        if (listener != null) listener.onProgress(done, total);
+                    }, warnings);
+                    totalWritten = retained[0] < 0 ? written : Math.max(written, request.sizeBytes - retained[0]);
+                } else {
+                    totalWritten += httpToFile(request, part, listener, warnings);
+                }
+                ComponentCancellation.check();
                 long length = part.isFile() ? part.length() : 0;
                 if (request.sizeBytes > 0 && length > request.sizeBytes) {
                     deleteQuietly(part, warnings);
@@ -1000,6 +1110,34 @@ public final class ComponentDownloader {
                 : last;
     }
 
+    private static long segmentedToFile(Request request, File part, ProgressListener listener,
+                                        List<String> warnings) {
+        ProgressReporter reporter = new ProgressReporter(listener, warnings);
+        try {
+            return SegmentedTransfer.download(part, request.url, request.sizeBytes, request.sha256,
+                    request.connectTimeoutMs, request.readTimeoutMs, request.hasMirror, reporter::report);
+        } catch (CancellationException cancelled) {
+            throw new Failure("COMPONENT_CANCELLED", "已停止组件下载，断点已保留",
+                    "重新下载可继续传输", 0, false, cancelled, false);
+        } catch (SegmentedTransfer.HttpFailure error) {
+            ComponentCancellation.check();
+            int code = error.code;
+            boolean retryable = code >= 500 || code == 408 || code == 429 || code == 416;
+            throw new Failure(retryable ? CODE_HTTP_FAILED : CODE_HTTP_REJECTED,
+                    "组件下载 HTTP " + code, "检查下载源后重试", 0, false, error, retryable);
+        } catch (SegmentedTransfer.SizeFailure error) {
+            ComponentCancellation.check();
+            clearRanges(part);
+            deleteQuietly(part, warnings);
+            throw new Failure(CODE_SIZE_MISMATCH, "组件包大小不符：" + error,
+                    "核对目录中的文件大小后重试", 0, false, error, false);
+        } catch (IOException error) {
+            ComponentCancellation.check();
+            throw new Failure(CODE_NETWORK_FAILED, "分段下载中断：" + error,
+                    "检查网络或下载源，重试时继续已完成的分段", 0, false, error, true);
+        }
+    }
+
     private static long httpToFile(Request request, File part, ProgressListener listener,
                                    List<String> warnings) {
         long startOffset = part.isFile() ? part.length() : 0;
@@ -1029,7 +1167,7 @@ public final class ComponentDownloader {
             } else if (code == 206) {
                 String contentRange = connection.getHeaderField("Content-Range");
                 long serverStart = parseContentRangeStart(contentRange);
-                if (serverStart >= 0 && serverStart != startOffset) {
+                if (serverStart != startOffset) {
                     deleteQuietly(part, warnings);
                     throw new Failure(CODE_HTTP_FAILED,
                             "[DOWNLOAD_HTTP_FAILED] 服务器续传起点 " + serverStart + " ≠ 本机已有 "
@@ -1062,6 +1200,7 @@ public final class ComponentDownloader {
             input = connection.getInputStream();
             output = new FileOutputStream(part, startOffset > 0);
             byte[] buffer = new byte[64 * 1024];
+            ComponentTransfer speed = request.hasMirror ? new ComponentTransfer() : null;
             long written = startOffset;
             long sinceCallback = 0;
             int lastPercent = -1;
@@ -1071,6 +1210,7 @@ public final class ComponentDownloader {
                 output.write(buffer, 0, read);
                 written += read;
                 wroteThisAttempt += read;
+                if (speed != null) speed.progress(read, total - written);
                 sinceCallback += read;
                 int percent = total > 0 ? (int) (written * 100L / total) : -1;
                 boolean percentStep = percent >= 0 && percent / 5 != lastPercent / 5;
@@ -1084,6 +1224,7 @@ public final class ComponentDownloader {
             reporter.report(written, total);
             return wroteThisAttempt;
         } catch (IOException error) {
+            ComponentCancellation.check();
             long kept = part.isFile() ? part.length() : 0;
             throw new Failure(CODE_NETWORK_FAILED,
                     "[DOWNLOAD_NETWORK_FAILED] 下载失败：" + error + "（更新源 " + request.url + "）",
@@ -1164,9 +1305,12 @@ public final class ComponentDownloader {
         return ComponentInstaller.withInstallLock(root, new ComponentInstaller.LockedAction<Result>() {
             @Override public Result run() {
                 ComponentCancellation.check();
+                ComponentTransaction.requireLegacy(root, id);
+                ComponentInstaller.recoverActiveLocked(root, id);
                 ComponentDescriptor current = ComponentInstaller.verifiedNewerActive(
                         root,id,version,request.versionCode == null ? 0 : request.versionCode);
                 if (current != null) {
+                    ComponentInstaller.checkAppVersion(current.metadata(), request.appVersionCode, current.versionDir());
                     warnings.add("清单版本 " + version + " 低于已安装 " + current.version()
                             + "（versionCode=" + current.metadata().versionCode() + "），保留当前组件，未下载或降级");
                     return Result.ok(id, current.version(), current.versionDir(), 0, false, true,
@@ -1174,8 +1318,9 @@ public final class ComponentDownloader {
                 }
                 File versionDir = ComponentStore.versionDir(root, id, version);
                 if (!versionDir.exists() || request.allowReplace) return null;
+                ComponentDescriptor descriptor;
                 try {
-                    ComponentDescriptor descriptor = ComponentDescriptor.read(versionDir);
+                    descriptor = ComponentDescriptor.read(versionDir);
                     if (request.versionCode != null && descriptor.metadata().versionCode() != request.versionCode.intValue()) {
                         throw new IOException("Cached versionCode differs from the catalog");
                     }
@@ -1199,6 +1344,8 @@ public final class ComponentDownloader {
                     warnings.add("缓存完整性校验失败，将重新安装 " + id + "@" + version + "：" + invalid);
                     return null;
                 }
+                // An incompatible cached release is not corrupt. Do not redownload or activate it.
+                ComponentInstaller.checkAppVersion(descriptor.metadata(), request.appVersionCode, versionDir);
                 ComponentCancellation.check();
                 ComponentInstaller.switchActive(root, id, version, warnings);
                 ComponentDescriptor active = ComponentStore.requireActive(root, id);
@@ -1281,7 +1428,7 @@ public final class ComponentDownloader {
             return "清单只有别的 ABI：换对应 ABI 的组件包（不会静默降级）";
         }
         if (CODE_MIN_APP_VERSION.equals(code)) {
-            return "宿主版本太低：先升级 App 再下组件（本版回落 APK 插件路径）";
+            return "请先升级 AI.js Pro，或选择支持当前宿主版本的组件包";
         }
         if (CODE_DISK_FULL.equals(code)) {
             return "清理设备存储后重试；已安装的旧版本与用户数据不会被删除";
@@ -1291,6 +1438,7 @@ public final class ComponentDownloader {
 
     /** 安装失败码 → 修法（安装器/清单的 code 原样透传，不吞不改写）。 */
     static String hintForInstall(String code) {
+        if (CODE_MIN_APP_VERSION.equals(code)) return hintFor(code);
         if (code == null) {
             return hintFor(CODE_INSTALL_FAILED);
         }
@@ -1316,6 +1464,8 @@ public final class ComponentDownloader {
         try {
             return ComponentInstaller.sha256(file);
         } catch (RuntimeException error) {
+            // Pausing during final verification must not be mistaken for corrupt bytes.
+            ComponentCancellation.check();
             warnings.add("算文件 SHA-256 失败（" + file.getAbsolutePath() + "）：" + error);
             return null;
         }
@@ -1461,6 +1611,7 @@ public final class ComponentDownloader {
             public final String notes;
             /** At most two alternate attachment URLs, bound to this entry's exact SHA/size. */
             public final List<String> mirrors;
+            final ComponentRelease release;
 
             Entry(String id, String name, String version, int versionCode, int minAppVersion, String abi,
                   String url, String sha256, long sizeBytes, String notes) {
@@ -1474,6 +1625,12 @@ public final class ComponentDownloader {
 
             Entry(String id,String name,String version,int versionCode,int minAppVersion,String abi,String url,
                   String sha256,long sizeBytes,String notes,boolean versionCodeDeclared,List<String> mirrors) {
+                this(id,name,version,versionCode,minAppVersion,abi,url,sha256,sizeBytes,notes,versionCodeDeclared,mirrors,null);
+            }
+
+            private Entry(String id,String name,String version,int versionCode,int minAppVersion,String abi,String url,
+                  String sha256,long sizeBytes,String notes,boolean versionCodeDeclared,List<String> mirrors,ComponentRelease release) {
+                this.release = release;
                 this.id = id;
                 this.name = name;
                 this.version = version;
@@ -1595,10 +1752,11 @@ public final class ComponentDownloader {
                 if (sizeBytes <= 0) {
                     problems.add("components[" + i + "](" + id + ").sizeBytes 缺失/非正数（只能校验 sha256）");
                 }
+                ComponentRelease release = ComponentRelease.declared(item) ? new ComponentRelease(item) : null;
                 entries.add(new Entry(id, item.optString("name", id), version,
                         item.optInt("versionCode", 0), item.optInt("minAppVersion", 0),
                         trimToEmpty(item.optString("abi", "")), url, sha256, sizeBytes,
-                        item.optString("notes", ""), item.has("versionCode"),readMirrors(item.optJSONArray("mirrors"),url)));
+                        item.optString("notes", ""), item.has("versionCode"),readMirrors(item.optJSONArray("mirrors"),url),release));
             }
             if (entries.isEmpty()) {
                 throw new ComponentException(CODE_CATALOG_INVALID,
@@ -1630,6 +1788,21 @@ public final class ComponentDownloader {
         /** HTTP(S) 拉清单（几 KB；<b>不做</b> ETag 条件请求 —— 低频操作，不值得多一套状态）。 */
         public static Catalog fetch(String url, int connectTimeoutMs, int readTimeoutMs) {
             String target = trimToEmpty(url);
+            if (!DEFAULT_CATALOG_URL.equals(target)) {
+                return fetchEndpoint(target, "application/json", connectTimeoutMs, readTimeoutMs);
+            }
+            try {
+                return fetchEndpoint(catalogRequestUrl(target,System.currentTimeMillis()), catalogAcceptHeader(target),
+                        Math.min(1800,connectTimeoutMs),Math.min(2200,readTimeoutMs));
+            } catch (ComponentException first) {
+                ComponentCancellation.check();
+                if (!CODE_CATALOG_FETCH_FAILED.equals(first.code)) throw first;
+                ComponentLog.w(TAG, "GitHub API 不可用，改读官方 raw 组件目录");
+                return fetchEndpoint(target, "application/json", connectTimeoutMs, readTimeoutMs);
+            }
+        }
+
+        private static Catalog fetchEndpoint(String target, String accept, int connectTimeoutMs, int readTimeoutMs) {
             String lower = target.toLowerCase(Locale.ROOT);
             if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
                 throw new ComponentException(CODE_CATALOG_FETCH_FAILED,
@@ -1639,13 +1812,13 @@ public final class ComponentDownloader {
             InputStream input = null;
             try {
                 ComponentCancellation.check();
-                connection = (HttpURLConnection) new URL(catalogRequestUrl(target,System.currentTimeMillis())).openConnection();
+                connection = (HttpURLConnection) new URL(target).openConnection();
                 connection.setConnectTimeout(connectTimeoutMs <= 0 ? DEFAULT_CONNECT_TIMEOUT_MS : connectTimeoutMs);
                 connection.setReadTimeout(readTimeoutMs <= 0 ? DEFAULT_READ_TIMEOUT_MS : readTimeoutMs);
                 connection.setInstanceFollowRedirects(true);
                 connection.setUseCaches(false);
                 connection.setRequestProperty("User-Agent", USER_AGENT);
-                connection.setRequestProperty("Accept", catalogAcceptHeader(target));
+                connection.setRequestProperty("Accept", accept);
                 connection.setRequestProperty("Cache-Control","no-cache");
                 connection.setRequestProperty("Pragma","no-cache");
                 int code = connection.getResponseCode();

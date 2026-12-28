@@ -35,15 +35,17 @@ public final class HostScripts {
     /** Phase1 运行桥（包裹路由/任务列表/停止，见 PocRuntime 类注释）。 */
     private static final String POC_RUNTIME_CLASS =
             "com.jdkshen.aijspro.flutterpoc.PocRuntime";
-    /** 宿主进程客户端（只用来读 Phase1 路由开关）。 */
+    /** 宿主进程客户端，提供路由开关和虚拟屏脚本归属查询。 */
     private static final String POC_SCRIPT_HOST_CLASS =
             "com.jdkshen.aijspro.flutterpoc.scriptproc.PocScriptHost";
 
     private static volatile boolean sResolved;
     private static Method sRunScript;
+    private static Method sRunScriptFrom;
     private static Method sStopAllHostScripts;
     private static Method sStopAllScripts;
     private static Method sIsEnabled;
+    private static Method sOwnsVirtualDisplayRun;
     private static Method sRunningNotificationTasks;
     private static Method sStopNotificationTask;
 
@@ -96,7 +98,7 @@ public final class HostScripts {
      * @return true 表示已被宿主链路接管（含 PocRuntime 内部回退）；false 表示调用方应回退旧路径
      */
     public static boolean runScript(Context context, String path) {
-        return runScriptWithToken(context, path) != null;
+        return runScriptWithToken(context, path, com.jdkshen.runtime.contract.RunRequest.Origin.FILE) != null;
     }
 
     /**
@@ -104,6 +106,10 @@ public final class HostScripts {
      * @return 已提交的任务 token，未提交时为 null
      */
     public static String runScriptWithToken(Context context, String path) {
+        return runScriptWithToken(context, path, com.jdkshen.runtime.contract.RunRequest.Origin.EDITOR);
+    }
+
+    public static String runScriptWithToken(Context context, String path, com.jdkshen.runtime.contract.RunRequest.Origin origin) {
         if (context == null || path == null || path.isEmpty()) {
             return null;
         }
@@ -117,6 +123,7 @@ public final class HostScripts {
             target = context;
         }
         try {
+            if (sRunScriptFrom != null) return (String) sRunScriptFrom.invoke(null, target, path, origin);
             return (String) method.invoke(null, target, path);
         } catch (InvocationTargetException error) {
             // PocRuntime.runScript 对文件不存在/非法扩展名抛 IOException，由旧路径再走一次以保留原有提示。
@@ -153,31 +160,50 @@ public final class HostScripts {
      * 前台通知 lease 一起收掉；旧构建没有该方法时退回 {@link #stopAllHostScripts()}。
      */
     public static void stopAllScripts(Context context) {
+        requestStopAllScripts(context);
+    }
+
+    /** True only when the coordinator accepted delivery. It does not confirm termination. */
+    public static boolean requestStopAllScripts(Context context) {
         if (context != null && !HostProcess.isMain(context)) {
             // The clients' task tables are process-local. Always coordinate through the main app.
             context.sendBroadcast(new Intent(context, StopAllScriptsReceiver.class)
                     .setAction(StopAllScriptsReceiver.ACTION));
             Log.i(TAG, "stop-all relayed from " + HostProcess.name());
-            return;
+            return false;
         }
         resolve();
         Method method = sStopAllScripts;
-        if (context != null) com.jdkshen.aijspro.engine.NodeUiRenderService.closeAll(context);
         if (method != null && context != null) {
             try {
-                method.invoke(null, context.getApplicationContext() == null
-                        ? context : context.getApplicationContext());
-                return;
+                return Boolean.TRUE.equals(method.invoke(null, context.getApplicationContext() == null
+                        ? context : context.getApplicationContext()));
             } catch (Throwable error) {
                 Log.w(TAG, "停止全部脚本失败，回退宿主进程停止", error);
             }
         }
+        if (context != null) com.jdkshen.aijspro.engine.NodeUiRenderService.closeAll(context);
         stopAllHostScripts();
         try {
             com.stardust.autojs.ScriptEngineService service = com.stardust.autojs.ScriptEngineService.getInstance();
             if (service != null) service.stopAll();
         } finally {
             com.stardust.autojs.overlay.OverlayRegistry.closeAll("host_stop_all_fallback");
+        }
+        return false; // Legacy fallback provides no delivery receipt.
+    }
+
+    /** Null only when the optional method is absent. A failed lookup must fail closed. */
+    @androidx.annotation.Nullable
+    public static Boolean ownsVirtualDisplayRun(int displayId, String runId) {
+        resolve();
+        Method lookup = sOwnsVirtualDisplayRun;
+        if (lookup == null) return null;
+        try {
+            return Boolean.TRUE.equals(lookup.invoke(null, displayId, runId));
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            Log.w(TAG, "虚拟屏脚本归属查询失败", error);
+            return false;
         }
     }
 
@@ -244,6 +270,10 @@ public final class HostScripts {
                 Class<?> runtime = Class.forName(POC_RUNTIME_CLASS, true, loader);
                 sRunScript = accessible(runtime.getDeclaredMethod(
                         "runScript", Context.class, String.class));
+                try {
+                    sRunScriptFrom = accessible(runtime.getDeclaredMethod("runScript", Context.class, String.class,
+                            com.jdkshen.runtime.contract.RunRequest.Origin.class));
+                } catch (NoSuchMethodException ignored) { /* older host */ }
                 sStopAllHostScripts = accessible(runtime.getDeclaredMethod("stopAllHostScripts"));
                 try {
                     sRunningNotificationTasks=accessible(runtime.getDeclaredMethod("runningTasksForNotification"));
@@ -261,6 +291,10 @@ public final class HostScripts {
             try {
                 Class<?> scriptHost = Class.forName(POC_SCRIPT_HOST_CLASS, true, loader);
                 sIsEnabled = accessible(scriptHost.getDeclaredMethod("isEnabled"));
+                try {
+                    sOwnsVirtualDisplayRun = accessible(scriptHost.getDeclaredMethod(
+                            "ownsVirtualDisplayRun", int.class, String.class));
+                } catch (NoSuchMethodException ignored) { /* older host: use live notification rows */ }
             } catch (Throwable error) {
                 Log.i(TAG, "脚本宿主进程客户端不可用（非 flutterPoc 构建？）：" + error);
             }

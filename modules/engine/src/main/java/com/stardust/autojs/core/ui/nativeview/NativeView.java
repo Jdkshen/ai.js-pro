@@ -5,6 +5,7 @@ import android.graphics.drawable.Drawable;
 import android.view.View;
 import android.webkit.WebView;
 import android.widget.Button;
+import android.widget.CompoundButton;
 
 import com.stardust.autojs.core.ui.JsViewHelper;
 import com.stardust.autojs.core.ui.ViewExtras;
@@ -76,7 +77,44 @@ public class NativeView extends NativeJavaObjectWithPrototype {
         if (mViewAttributes.contains(name)) {
             return true;
         }
-        return super.has(name, start);
+        return super.has(name, start) || (isCheckMember(name) && mViewPrototype.rowToggle() != null);
+    }
+
+    private static boolean isCheckMember(String name) {
+        return "checked".equals(name) || "isChecked".equals(name) || "setChecked".equals(name);
+    }
+
+    /** Compatibility for older layouts that put the switch id on its row. */
+    private Object rowCheckMember(String name, CompoundButton toggle) {
+        if ("checked".equals(name)) return toggle.isChecked();
+        return mAdaptedMembers.computeIfAbsent(name, key ->
+                new BaseFunction(getParentScope(), ScriptFunctions.functionPrototype(getParentScope())) {
+                    @Override
+                    public Object call(Context cx, Scriptable scope, Scriptable self, Object[] args) {
+                        CompoundButton current = mViewPrototype.rowToggle();
+                        if (current == null) throw ScriptRuntime.typeError("没有唯一的匿名开关");
+                        if ("isChecked".equals(key)) return current.isChecked();
+                        if (args.length != 1) throw ScriptRuntime.typeError("setChecked 需要一个布尔值");
+                        current.setChecked((Boolean) Context.jsToJava(args[0], Boolean.TYPE));
+                        return Undefined.instance;
+                    }
+                });
+    }
+
+    @Override
+    public void put(String name, Scriptable start, Object value) {
+        if ("checked".equals(name) && !super.has(name, start)) {
+            CompoundButton toggle = mViewPrototype.rowToggle();
+            if (toggle != null && JsViewHelper.findViewByStringId(mView, name) == null) {
+                toggle.setChecked((Boolean) Context.jsToJava(value, Boolean.TYPE));
+                return;
+            }
+        }
+        super.put(name, start, value);
+    }
+
+    public void childCheckedStateChanged(CompoundButton child) {
+        mViewPrototype.childCheckedStateChanged(child);
     }
 
     @Override
@@ -111,6 +149,10 @@ public class NativeView extends NativeJavaObjectWithPrototype {
             View view = JsViewHelper.findViewByStringId(mView, name);
             if (view != null) {
                 return view;
+            }
+            if (isCheckMember(name)) {
+                CompoundButton toggle = mViewPrototype.rowToggle();
+                if (toggle != null) return rowCheckMember(name, toggle);
             }
         }
         return Scriptable.NOT_FOUND;

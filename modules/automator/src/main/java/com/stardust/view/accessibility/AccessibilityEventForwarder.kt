@@ -31,8 +31,7 @@ object AccessibilityEventForwarder {
     @Volatile
     private var subscribed = false
     private var receiver: BroadcastReceiver? = null
-    private var context: Context? = null
-    private var attached = false
+    private var owner: Context? = null
 
     private val noopDelegate = object : AccessibilityDelegate {
         override val eventTypes: Set<Int>? = null
@@ -62,11 +61,8 @@ object AccessibilityEventForwarder {
 
     fun attach(context: Context) {
         synchronized(this) {
-            if (attached) {
-                return
-            }
-            attached = true
-            this.context = context.applicationContext
+            if (owner === context) return
+            owner?.let { detach(it) }
             val filter = IntentFilter().apply {
                 addAction(ACTION_SUBSCRIBE)
                 addAction(ACTION_UNSUBSCRIBE)
@@ -95,28 +91,29 @@ object AccessibilityEventForwarder {
                 } else {
                     context.registerReceiver(r, filter)
                 }
+                // Unregister with the very same Service context used to register.
+                owner = context
                 receiver = r
             } catch (error: Throwable) {
                 Log.w(TAG, "register subscribe receiver failed", error)
+                return
             }
             AccessibilityService.addDelegate(PRIORITY, delegate)
         }
     }
 
-    fun detach() {
+    fun detach(context: Context) {
         synchronized(this) {
-            if (!attached) {
-                return
-            }
-            attached = false
+            // A delayed onDestroy of the previous instance must not detach a replacement.
+            if (owner !== context) return
             subscribed = false
             try {
-                receiver?.let { context?.unregisterReceiver(it) }
+                receiver?.let { context.unregisterReceiver(it) }
             } catch (error: Throwable) {
                 Log.w(TAG, "unregister subscribe receiver failed", error)
             }
             receiver = null
-            context = null
+            owner = null
             AccessibilityService.addDelegate(PRIORITY, noopDelegate)
         }
     }

@@ -1,5 +1,6 @@
 package org.autojs.source.engine.android;
 
+import com.stardust.autojs.core.accessibility.AccessibilityRequest;
 import com.stardust.autojs.runtime.api.remote.RemoteAutomationBridge;
 
 import org.json.JSONArray;
@@ -40,6 +41,52 @@ public class Node24SelectorBridgeTest {
             assertFalse(bridge.handle(req.put("actionId", 6)).getBoolean("ok"));
             assertEquals(5, backend.actionId);
         } finally { bridge.close(); }
+    }
+
+    @Test public void unassignedShortcutsDoNotRequestAccessibilityOrCallBackend() throws Exception {
+        FakeBackend backend = new FakeBackend();
+        backend.enabled = false;
+        try (Node24AutomationBridge bridge = newBridge(backend)) {
+            for (int action : new int[]{11, 13}) {
+                for (String targets : new String[]{null, "", "  ", ": ", "null", " :null::"}) {
+                    assertFalse(bridge.performAccessibilityShortcut(action, key -> targets));
+                }
+                assertFalse(bridge.performAccessibilityShortcut(action, key -> { throw new SecurityException(); }));
+                assertFalse(bridge.performAccessibilityShortcut(action, key -> { throw new IllegalArgumentException(); }));
+            }
+            assertEquals(0, backend.actionId);
+        }
+    }
+
+    @Test public void configuredShortcutUsesItsOwnTargetsAndPreservesSubmissionResult() throws Exception {
+        FakeBackend backend = new FakeBackend();
+        try (Node24AutomationBridge bridge = newBridge(backend)) {
+            Node24AutomationBridge.ShortcutSettings buttonOnly = key ->
+                    "accessibility_button_targets".equals(key) ? "sample/.First:sample/.Second" : null;
+            Node24AutomationBridge.ShortcutSettings volumeOnly = key ->
+                    "accessibility_shortcut_target_service".equals(key) ? "sample/.Volume" : null;
+            assertFalse(bridge.performAccessibilityShortcut(11, volumeOnly));
+            assertFalse(bridge.performAccessibilityShortcut(13, buttonOnly));
+            assertEquals(0, backend.actionId);
+            assertFalse(bridge.performAccessibilityShortcut(11, buttonOnly));
+            assertEquals(11, backend.actionId);
+            backend.actionResult = true;
+            assertTrue(bridge.performAccessibilityShortcut(13, volumeOnly));
+            assertEquals(13, backend.actionId);
+            assertTrue(bridge.performAccessibilityShortcut(11, buttonOnly));
+            assertEquals(11, backend.actionId);
+        }
+    }
+
+    @Test public void rejectShortcutChangedDuringServiceConnection() throws Exception {
+        FakeBackend backend = new FakeBackend();
+        backend.actionResult = true;
+        try (Node24AutomationBridge bridge = newBridge(backend)) {
+            int[] read = {0};
+            assertFalse(bridge.performAccessibilityShortcut(13, key -> "sample/.Target" + read[0]++));
+            assertEquals(2, read[0]);
+            assertEquals(0, backend.actionId);
+        }
     }
 
     @Test public void selectorIsRequiredAndMustBeAJsonObject() throws Exception {
@@ -460,6 +507,94 @@ public class Node24SelectorBridgeTest {
         }
     }
 
+    @Test public void explicitEnableAndNodesRequireConsentAndVerifyTheNodeBackend() throws Exception {
+        FakeBackend backend = new FakeBackend();
+        backend.enabled = backend.ready = false;
+        int[] calls = {0};
+        AccessibilityRequest.install(new AccessibilityRequest.Host() {
+            public boolean ready(android.content.Context context) { return backend.enabled; }
+            public boolean onMainThread() { return false; }
+            public void request(android.content.Context context, String label, long timeout,
+                                AccessibilityRequest.Session session) {
+                calls[0]++;
+                assertEquals("Node.js 脚本", label);
+                assertTrue(timeout > 0 && timeout <= 5000);
+                backend.enabled = true;
+            }
+        });
+        try (Node24AutomationBridge bridge = newBridge(backend)) {
+            assertFalse(bridge.handle(new JSONObject().put("action", "status"))
+                    .getJSONObject("value").getBoolean("ready"));
+            assertError(bridge.handle(new JSONObject().put("action", "currentActivity")), "未开启");
+            assertEquals(0, calls[0]);
+            assertEquals("ready", bridge.handle(new JSONObject().put("action", "openSettings")
+                    .put("requestIfNeeded", true).put("timeoutMs", 5000)).getString("value"));
+            assertError(bridge.handle(request("clickNode", new JSONObject())), "未运行");
+            assertEquals(0, backend.clickNodeCalls);
+            backend.ready = true;
+            assertTrue(bridge.handle(request("clickNode", new JSONObject())).getBoolean("ok"));
+            assertEquals(1, backend.clickNodeCalls);
+            assertEquals(1, calls[0]);
+        } finally {
+            AccessibilityRequest.install(null);
+        }
+    }
+
+    @Test public void refusalIsStickyOnlyForTheCurrentNodeExecution() throws Exception {
+        FakeBackend backend = new FakeBackend();
+        backend.enabled = backend.ready = false;
+        int[] calls = {0};
+        AccessibilityRequest.install(new AccessibilityRequest.Host() {
+            public boolean ready(android.content.Context context) { return backend.ready; }
+            public boolean onMainThread() { return false; }
+            public void request(android.content.Context context, String label, long timeout,
+                                AccessibilityRequest.Session session) {
+                if (++calls[0] == 1) throw new com.stardust.autojs.runtime.exception.ScriptException("用户拒绝");
+                backend.enabled = backend.ready = true;
+            }
+        });
+        try (Node24AutomationBridge first = newBridge(backend);
+             Node24AutomationBridge second = newBridge(backend)) {
+            assertError(first.handle(request("findNodes", new JSONObject())), "用户拒绝");
+            assertError(first.handle(request("clickNode", new JSONObject())), "用户拒绝");
+            assertEquals(1, calls[0]);
+            assertEquals(0, backend.clickNodeCalls + backend.findNodesCalls);
+            assertTrue(second.handle(request("findNodes", new JSONObject())).getBoolean("ok"));
+            assertEquals(2, calls[0]);
+            assertEquals(1, backend.findNodesCalls);
+        } finally {
+            AccessibilityRequest.install(null);
+        }
+    }
+
+    @Test public void statusAndActivityStayPassiveAndInvalidBudgetIsRejectedBeforeRequest() throws Exception {
+        FakeBackend backend = new FakeBackend();
+        backend.enabled = false;
+        Node24AutomationBridge bridge = newBridge(backend);
+        try {
+            JSONObject status = bridge.handle(new JSONObject().put("action", "status")).getJSONObject("value");
+            assertFalse(status.getBoolean("enabled"));
+            assertFalse(status.getBoolean("ready"));
+            assertError(bridge.handle(new JSONObject().put("action", "currentActivity")), "未开启");
+            JSONObject enable = new JSONObject().put("action", "openSettings").put("requestIfNeeded", true);
+            for (Object invalid : new Object[]{0, -1, 1.5, "3000", JSONObject.NULL}) {
+                assertError(bridge.handle(enable.put("timeoutMs", invalid)), "timeoutMs");
+            }
+        } finally { bridge.close(); }
+    }
+
+    @Test public void stoppedTaskCannotRequestOrDispatchNodeActionsEvenIfBackendIsReady() throws Exception {
+        FakeBackend backend = new FakeBackend();
+        Node24AutomationBridge bridge = newBridge(backend);
+        try {
+            bridge.cancelAccessibilityRequest();
+            assertError(bridge.handle(request("clickNode", new JSONObject())), "已释放");
+            assertError(bridge.handle(new JSONObject().put("action", "openSettings")
+                    .put("requestIfNeeded", true).put("timeoutMs", 1000)), "已释放");
+            assertEquals(0, backend.clickNodeCalls);
+        } finally { bridge.close(); }
+    }
+
     @Test public void staleReadyBackendCannotActAfterServiceDisabled() throws Exception {
         FakeBackend backend = new FakeBackend();
         backend.enabled = false;
@@ -626,6 +761,9 @@ public class Node24SelectorBridgeTest {
         Field backendField = Node24AutomationBridge.class.getDeclaredField("mBackend");
         backendField.setAccessible(true);
         backendField.set(bridge, backend);
+        Field sessionField = Node24AutomationBridge.class.getDeclaredField("mAccessibilitySession");
+        sessionField.setAccessible(true);
+        sessionField.set(bridge, new AccessibilityRequest.Session());
         return bridge;
     }
 
@@ -798,9 +936,10 @@ public class Node24SelectorBridgeTest {
         }
 
         int actionId;
+        boolean actionResult;
         @Override public boolean performGlobalAction(int actionId) {
             this.actionId = actionId;
-            return false;
+            return actionResult;
         }
 
         @Override public String currentActivity() { return "test.Activity"; }

@@ -4,6 +4,12 @@ import android.content.Context;
 import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.CheckBox;
+
+import java.util.HashMap;
+
+import org.mozilla.javascript.NativeArray;
+import org.mozilla.javascript.NativeObject;
 
 import com.stardust.autojs.core.looper.MainThreadCallback;
 import com.stardust.autojs.core.ui.ViewExtras;
@@ -78,11 +84,69 @@ public class JsListView extends RecyclerView {
         getAdapter().notifyDataSetChanged();
     }
 
+    // A single-choice picker keeps a separate index even when its selected
+    // holder has scrolled out of the RecyclerView and now represents another file.
+    private Choice mLastChoice;
+    private final ViewExtras.ChoiceListener mRecordChoice = this::recordChoice;
+
+    private final class Choice {
+        final ViewHolder holder;
+        final CheckBox box;
+        final NativeObject item;
+        final int position;
+
+        Choice(ViewHolder holder, CheckBox box, NativeObject item, int position) {
+            this.holder = holder;
+            this.box = box;
+            this.item = item;
+            this.position = position;
+        }
+
+        void clear(Object next) {
+            if (!Boolean.TRUE.equals(item.get("checked", item))) return;
+            if (next instanceof NativeArray) {
+                NativeArray rows = (NativeArray) next;
+                // Avoid iterating a potentially huge, sparse array.
+                if (rows.get(position, rows) == item) return;
+                for (Object key : rows.getIds()) {
+                    if (key instanceof Integer && rows.get((Integer) key, rows) == item) return;
+                }
+            }
+            NativeView view = ViewExtras.getNativeView(box);
+            if (view == null) return;
+            // Notify the original listener with its old row identity. Never
+            // toggle a recycled CheckBox, which may now belong to another row.
+            holder.clearing = this;
+            try {
+                view.getViewPrototype().emit("check", false, box);
+            } finally {
+                holder.clearing = null;
+            }
+        }
+    }
+
+    private void recordChoice(CheckBox box, NativeObject item, boolean checked) {
+        if (!checked) {
+            if (mLastChoice != null && mLastChoice.item == item) mLastChoice = null;
+            return;
+        }
+        RecyclerView.ViewHolder bound = findContainingViewHolder(box);
+        if (!(bound instanceof JsListView.ViewHolder)) return;
+        ViewHolder holder = (ViewHolder) bound;
+        int pos = holder.getAdapterPosition();
+        if (pos != NO_POSITION && holder.item == item) mLastChoice = new Choice(holder, box, item, pos);
+    }
+
     public Object getDataSource() {
         return mDataSource;
     }
 
     public void setDataSource(Object dataSource) {
+        if (mLastChoice != null && dataSource != mDataSource) {
+            Choice previous = mLastChoice;
+            mLastChoice = null;
+            previous.clear(dataSource);
+        }
         mDataSource = dataSource;
         if (mDataSourceAdapter != null)
             mDataSourceAdapter.setDataSource(dataSource);
@@ -121,17 +185,18 @@ public class JsListView extends RecyclerView {
         }
 
         public int getPosition() {
-            return mViewHolder.getAdapterPosition();
+            return mViewHolder.clearing == null ? mViewHolder.getAdapterPosition() : mViewHolder.clearing.position;
         }
 
         public Object getItem() {
-            return mViewHolder.item;
+            return mViewHolder.clearing == null ? mViewHolder.item : mViewHolder.clearing.item;
         }
     }
 
     public class ViewHolder extends RecyclerView.ViewHolder {
 
         Object item = null;
+        private Choice clearing;
 
         public ViewHolder(View itemView) {
             this(itemView, true);
@@ -214,7 +279,23 @@ public class JsListView extends RecyclerView {
         }
 
         private void applyDynamicAttrs(Node node, View itemView, ViewGroup parent) {
-            mDynamicLayoutInflater.applyAttributes(mDynamicLayoutInflater.newInflateContext(), itemView, mDynamicLayoutInflater.getAttributesMap(node), parent);
+            HashMap<String, String> attrs = mDynamicLayoutInflater.getAttributesMap(node);
+            ViewExtras choice = null;
+            if (itemView instanceof CheckBox) {
+                String checked = attrs.get("android:checked");
+                if (checked == null) checked = attrs.get("checked");
+                if ("{{this.checked}}".equals(checked)) {
+                    choice = ViewExtras.get(itemView);
+                    Object item = mScriptRuntime.ui.getBindingContext();
+                    choice.beginListChoice(item instanceof NativeObject ? (NativeObject) item : null,
+                            mRecordChoice);
+                }
+            }
+            try {
+                mDynamicLayoutInflater.applyAttributes(mDynamicLayoutInflater.newInflateContext(), itemView, attrs, parent);
+            } finally {
+                if (choice != null) choice.endListChoice();
+            }
             if (!(itemView instanceof ViewGroup))
                 return;
             ViewGroup viewGroup = (ViewGroup) itemView;

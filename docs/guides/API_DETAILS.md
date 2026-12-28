@@ -77,6 +77,8 @@ Node 的相对路径落在工程根而不是脚本目录，这是与 `image.read
 
 三引擎的全局 `storages` 都由 `modules/common-api.js` 的 `createStorage(name)` 提供了同一套 JSON 契约：Rhino、QuickJS、Node 都通过 `CommonAPI` 安装到全局，Node 还把 `.create` 补到 `require('storages')` 上。底层是 `com.stardust.autojs.core.storage.LocalStorage`；命名空间由存储名决定，所有引擎共享同一个应用内命名空间。
 
+三引擎的命名存储会把 Android 输入框的 `Editable` 和其他 `Spanned` 文本保存为纯文字，包括放在普通对象和数组里的值。光标、样式和监听器不会保存。读取旧版 Rhino 的可识别文本缓冲区时会跳过编辑空隙，取回实际文字。读取不会改写原记录。跨版本脚本可显式使用 `store.put("title", String(view.getText()))`。
+
 Node 有一个必须区分的旧接口：`$autojs.storages`（以及 `require('storages')` 的旧平铺方法）是 `get(key, name)` / `put(key, value, name)` 的模块级字符串接口，不是本条的 `store.get(key, fallback)` / `store.put(key, value)`。写新代码时统一用 `storages.create(name)` 返回的 store 对象，不要把两套参数混用。
 
 当前实现会优先通过 `${applicationId}.node24.storage` ContentProvider 读写，Node 标签页与主进程因此看到同一份数据；若宿主没有注册该 provider，`LocalStorage` 会退回本进程的 `SharedPreferences`，此时不要假设跨进程一致。数据最终存放在应用私有的 `SharedPreferences` 中，键值明文，不应存密码或密钥。
@@ -203,7 +205,9 @@ const { accessibility, select } = require('accessibility');
 
 ### 用途
 
-`accessibility.takeScreenshot({maxWidth, maxHeight})` 用无障碍服务截取当前屏幕，返回一个可像素读取、必须手动回收的 `Image` 句柄；可选的宽高上限用于缩小输出，降低传输和内存开销。它走无障碍截图通道，不占用 `media_projection` 的录屏授权会话。
+`accessibility.takeScreenshot({maxWidth, maxHeight})` 返回一个可读取像素、必须手动回收的 `Image` 句柄。宽高上限用于缩小输出。它不占用 `media_projection` 的录屏授权会话。
+
+虚拟屏任务直接读取已绑定的虚拟屏，先取得整张 JPEG，再解码和缩放。连续只读预览可改用 `await require('images').openFrameStream({})`，按区域读取并在结束时关闭流。详见 [API 参考](API_REFERENCE.md) 5.1。下文无障碍服务的要求和截图回退顺序适用于普通运行。
 
 ### 引擎与调用
 

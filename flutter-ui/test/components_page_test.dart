@@ -1165,9 +1165,11 @@ void main() {
     late List<Map<String, dynamic>> trimRequests;
     late Map<String, dynamic> payload;
     late Map<String, dynamic> filePayload;
+    var extraTools = 0;
     late List<Map<String, dynamic>> fileInstallRequests;
     late List<Map<String, dynamic>> fileDeactivateRequests;
     late List<Map<String, dynamic>> autoRequests;
+    late List<String> removedFileIds;
     late Map<String, dynamic> autoPayload;
 
     /// 让 componentsAutoStatus 桥失败（模拟「桥/原生侧炸了」而不是「状态是 idle」）
@@ -1184,10 +1186,12 @@ void main() {
       GlassRefraction.preference = false;
       trimRequests = <Map<String, dynamic>>[];
       payload = listPayload();
+      extraTools = 0;
       filePayload = fileListPayload();
       fileInstallRequests = <Map<String, dynamic>>[];
       fileDeactivateRequests = <Map<String, dynamic>>[];
       autoRequests = <Map<String, dynamic>>[];
+      removedFileIds = <String>[];
       autoPayload = autoStatusPayload();
       failAutoStatus = false;
       failActionList = false;
@@ -1335,6 +1339,21 @@ void main() {
                 'data': autoPayload,
               });
             }
+            if (method == 'toolkitCall' && (request['args'] as Map)['name'] == 'apk_component_status') {
+              return jsonEncode({'ok': true, 'data': {'components': [
+                {'id': 'jadx', 'name': 'JADX', 'installed': false},
+                for (var i = 0; i < extraTools; i++)
+                  {'id': 'tool$i', 'name': '工具 $i', 'installed': i.isEven,
+                    'version': '1.0.0', 'note': '占用空间和版本信息' * (i % 10)},
+              ]}});
+            }
+            if (method == 'toolkitCall' && (request['args'] as Map)['name'] == 'file_component_remove') {
+              final id = request['args']['arguments']['id'] as String;
+              removedFileIds.add(id);
+              filePayload = fileListPayload(items: [fileComponentJson(id: id, dir: '$fileRoot/$id')]);
+              autoPayload = autoStatusPayload(items: [autoStatusJson(id: id)]);
+              return jsonEncode({'ok': true, 'data': {'installed': false, 'id': id}});
+            }
             if (method == 'componentsFileDeactivate') {
               final args = Map<String, dynamic>.from(request['args'] as Map);
               fileDeactivateRequests.add(args);
@@ -1443,7 +1462,7 @@ void main() {
         autoStatusJson(id: 'xiangqi', state: 'failed', code: 'CATALOG_MISSING_COMPONENT', error: '源未提供'),
       ]);
       await tester.pump(const Duration(milliseconds: 810)); await tester.pump(); await tester.pump();
-      expect(autoRequests, [<String, dynamic>{}, <String, dynamic>{}]);
+      expect(autoRequests, [{'compact': true}, {'compact': true}]);
       expect(bridgeCalls.where((name) => name == 'componentsFileList').length, 2);
       expect(tester.widget<Text>(find.byKey(const ValueKey('components-file-summary-meta-apkbuilder'))).data, contains('1.0.7'));
       final hint = tester.widget<DegradedLine>(find.byKey(const ValueKey('components-file-hint-apkbuilder')));
@@ -1680,11 +1699,49 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
 
+    testWidgets('FFmpeg 删除后仍能按需重新下载，不走 APK 安装', (tester) async {
+      filePayload = fileListPayload(items: [
+        fileComponentJson(id: 'ffmpeg', installed: true, version: '1.0.0',
+          versionCode: 1, sizeBytes: 200, totalBytes: 200, abi: 'arm64-v8a',
+          dir: '$fileRoot/ffmpeg', active: '1.0.0', versions: 1),
+      ]);
+      autoPayload = autoStatusPayload(items: [autoStatusJson(id: 'ffmpeg', state: 'ready')]);
+      await tester.binding.setSurfaceSize(const Size(393, 1600));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(MaterialApp(
+        theme: AppTheme.create(false),
+        home: Scaffold(body: CatalogPage(plugin: true, unifiedComponents: true, revision: 0)),
+      ));
+      await tester.pumpAndSettle();
+      final remove = find.byKey(const ValueKey('components-file-remove-ffmpeg'));
+      expect(remove, findsOneWidget);
+      expect(autoRequests.every((request) => request['retry'] != true), isTrue);
+      await tester.ensureVisible(remove);
+      await tester.tap(remove);
+      await tester.pumpAndSettle();
+      expect(removedFileIds, isEmpty);
+      await tester.tap(find.byKey(const ValueKey('components-remove-confirm-ok')));
+      await tester.pumpAndSettle();
+      expect(removedFileIds, ['ffmpeg']);
+      expect(remove, findsNothing);
+      final retry = find.byKey(const ValueKey('components-file-auto-retry-ffmpeg'));
+      await tester.ensureVisible(retry);
+      await tester.tap(retry);
+      await tester.pumpAndSettle();
+      expect(autoRequests.where((request) => request['retry'] == true),
+          [{'id': 'ffmpeg', 'retry': true}]);
+      expect(find.byKey(const ValueKey('components-file-auto-progress-ffmpeg')), findsOneWidget);
+      expect(apkActions, isEmpty);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+
     testWidgets('统一搜索只查询组件包，旧APK记录不会因包名搜索而显示', (tester) async {
       filePayload = fileListPayload(items: [
         ...sampleFileComponents(),
         fileComponentJson(id: 'apk-template'),
         fileComponentJson(id: 'yolo-sample', installed: true, version: '1.0.0'),
+        fileComponentJson(id: 'ffmpeg', name: 'ffmpeg', dir: fileRoot + '/ffmpeg'),
         fileComponentJson(id: 'xiangqi', name: 'xiangqi', dir: fileRoot + '/xiangqi'),
       ]);
       await tester.binding.setSurfaceSize(const Size(393, 2600));
@@ -1727,6 +1784,15 @@ void main() {
       expect(find.byKey(const ValueKey('components-file-card-apkbuilder')), findsNothing);
       expect(find.text('旧识别插件'), findsNothing);
       expect(find.text('没有匹配的组件'), findsOneWidget);
+      for (final query in ['org.autojs.plugin.ffmpeg', '转码']) {
+        await tester.enterText(search, query);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('components-file-card-ffmpeg')), findsOneWidget);
+        expect(find.text('FFmpeg 音视频组件'), findsOneWidget);
+        expect(find.byIcon(Icons.movie_filter_outlined), findsOneWidget);
+        expect(find.textContaining('无需另装插件 APK'), findsOneWidget);
+      }
+      expect(autoRequests.where((request) => request['id'] == 'ffmpeg' && request['retry'] == true), isEmpty);
       await tester.enterText(search, 'com.jdkshen.xiangqi.plugin');
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('components-file-card-xiangqi')), findsOneWidget);
@@ -1740,6 +1806,112 @@ void main() {
       expect(bridgeCalls.where((name) => name.startsWith('plugin') || name == 'localCatalog'), isEmpty);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('长组件表按需创建卡片，首项仍可定位到末尾 ZIP 操作', (tester) async {
+      filePayload = fileListPayload(items: [
+        for (var i = 0; i < 50; i++)
+          fileComponentJson(id: 'local$i', name: '组件 $i', dir: '$fileRoot/local$i'),
+      ]);
+      await tester.pumpWidget(const MaterialApp(
+        home: Scaffold(body: CatalogPage(plugin: true, unifiedComponents: true, revision: 0)),
+      ));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('components-file-card-local49')), findsNothing);
+      expect(find.byKey(const ValueKey('components-file-zip')), findsNothing);
+      expect(bridgeCalls, isNot(contains('toolkitCall')));
+      final shortcut = find.byKey(const ValueKey('components-file-local-install-local0'));
+      await tester.ensureVisible(shortcut);
+      await tester.tap(shortcut);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('components-file-zip')).hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('中段跳到 ZIP 安装时校正按需加载后混排卡片的高度估算', (tester) async {
+      extraTools = 24;
+      filePayload = fileListPayload(items: [
+        for (var i = 0; i < 12; i++)
+          fileComponentJson(id: 'local$i', name: '组件 $i', dir: '$fileRoot/local$i'),
+      ]);
+      await tester.binding.setSurfaceSize(const Size(360, 680));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(const MaterialApp(
+        home: Scaffold(body: CatalogPage(plugin: true, unifiedComponents: true, revision: 0)),
+      ));
+      await tester.pumpAndSettle();
+      final shortcut = find.byKey(const ValueKey('components-file-local-install-local4'));
+      await tester.scrollUntilVisible(shortcut, 220, scrollable: find.byType(Scrollable).first);
+      await tester.pumpAndSettle();
+      expect(bridgeCalls, isNot(contains('toolkitCall')));
+      await tester.tap(shortcut);
+      await tester.pumpAndSettle(const Duration(milliseconds: 16));
+      expect(bridgeCalls.where((name) => name == 'toolkitCall').length, 1);
+      expect(find.byKey(const ValueKey('components-file-zip')).hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('长列表点工具分类和搜索主动取清单，滚近工具区域时只读一次', (tester) async {
+      filePayload = fileListPayload(items: [
+        for (var i = 0; i < 30; i++)
+          fileComponentJson(id: 'local$i', name: '组件 $i', dir: '$fileRoot/local$i'),
+      ]);
+      for (final access in ['category', 'search', 'scroll']) {
+        bridgeCalls.clear();
+        await tester.pumpWidget(const MaterialApp(
+          home: Scaffold(body: CatalogPage(plugin: true, unifiedComponents: true, revision: 0)),
+        ));
+        await tester.pumpAndSettle();
+        expect(bridgeCalls, isNot(contains('toolkitCall')));
+        final row = find.byKey(const ValueKey('components-toolkit-card-jadx'));
+        if (access == 'category') {
+          await tester.tap(find.byKey(const ValueKey('components-category-toolkit')));
+        } else if (access == 'search') {
+          await tester.tap(find.byTooltip('搜索组件'));
+          await tester.pumpAndSettle();
+          await tester.enterText(find.byType(TextField).first, 'jadx');
+        } else {
+          await tester.scrollUntilVisible(row, 360,
+              scrollable: find.byType(Scrollable).first, maxScrolls: 50);
+        }
+        await tester.pumpAndSettle();
+        expect(row, findsOneWidget, reason: access);
+        expect(bridgeCalls.where((name) => name == 'toolkitCall').length, 1);
+        await tester.pumpWidget(const SizedBox());
+      }
+    });
+
+    testWidgets('再进组件只变时间戳时复用行，清单变化仍更新', (tester) async {
+      Widget page(bool active) => MaterialApp(
+        home: Scaffold(body: CatalogPage(
+          plugin: true, unifiedComponents: true, revision: 0, active: active,
+        )),
+      );
+      filePayload = fileListPayload(items: [
+        fileComponentJson(id: 'ocr', name: 'OCR', installed: true, version: '1.0.0'),
+      ]);
+      await tester.pumpWidget(page(true));
+      await tester.pumpAndSettle();
+      final row = find.byKey(const ValueKey('components-file-card-ocr'));
+      final first = tester.widget(row);
+      await tester.pumpWidget(page(false));
+      await tester.pumpAndSettle();
+      filePayload['measuredAt'] = 1234567;
+      autoPayload['checkedAt'] = 1234567;
+      await tester.pumpWidget(page(true));
+      await tester.pumpAndSettle();
+      expect(tester.widget(row), same(first));
+      await tester.pumpWidget(page(false));
+      filePayload = fileListPayload(items: [
+        fileComponentJson(id: 'ocr', name: 'OCR', installed: true, version: '1.0.1'),
+      ]);
+      await tester.pumpWidget(page(true));
+      await tester.pumpAndSettle();
+      expect(tester.widget(row), isNot(same(first)));
+      expect(find.textContaining('1.0.1'), findsWidgets);
+      expect(bridgeCalls.where((name) => name == 'componentsFileList').length, 3);
     });
 
     testWidgets('未进入组件页不读取目录，进入和刷新仅调用文件组件桥', (tester) async {
@@ -1767,6 +1939,7 @@ void main() {
       await tester.pumpWidget(page(true, 1));
       await tester.pumpAndSettle();
       expect(bridgeCalls.where((name) => name == 'componentsFileList').length, 3);
+      expect(bridgeCalls.where((name) => name == 'componentsAutoStatus').length, 3);
       expect(bridgeCalls.where((name) => name.startsWith('plugin') || name == 'localCatalog'), isEmpty);
       expect(autoRequests.every((args) => args['retry'] != true), isTrue,
         reason: '打开和刷新不应自动安装组件');
@@ -2263,7 +2436,7 @@ void main() {
         final action = find.byKey(ValueKey('components-file-auto-retry-$id'));
         expect(find.descendant(of: action, matching: find.text('检查更新')), findsOneWidget);
         expect(tester.widget<ButtonStyleButton>(action).onPressed, isNotNull);
-        expect(autoRequests, [<String, dynamic>{}]);
+        expect(autoRequests, [{'compact': true}]);
         // Ordinary page refresh only reads snapshots; an update requires a tap.
         await tester.tap(find.byTooltip('刷新组件'));
         await tester.pumpAndSettle();
@@ -2494,7 +2667,7 @@ void main() {
       await tester.pumpAndSettle();
       // 第一次是进页面时的**只读**查询（不带 retry），第二次才是用户点重试（带 retry:true）
       expect(autoRequests.length, 2);
-      expect(autoRequests.first, isEmpty);
+      expect(autoRequests.first, {'compact': true});
       expect(autoRequests.last, <String, dynamic>{
         'id': 'apkbuilder',
         'retry': true,

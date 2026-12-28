@@ -3,6 +3,7 @@ package com.jdkshen.aijspro.flutterpoc.scriptproc;
 import android.content.Context;
 import com.google.gson.Gson;
 import com.stardust.autojs.execution.ExecutionConfig;
+import com.stardust.autojs.execution.ScriptUiDisplay;
 import com.stardust.autojs.script.*;
 import org.json.*;
 import java.io.*;
@@ -36,6 +37,7 @@ final class ScriptHostRequest {
             }
         }
         Gson gson=new Gson();
+        ScriptUiDisplay.write(request, config.getUiDisplay());
         request.put("workingDirectory",config.getWorkingDirectory()).put("paths",new JSONArray(Arrays.asList(config.getPath())))
                 .put("intentFlags",config.getIntentFlags()).put("delay",config.getDelay()).put("interval",config.getInterval())
                 .put("loopTimes",config.getLoopTimes()).put("arguments",new JSONObject(gson.toJson(config.getArguments())))
@@ -81,6 +83,7 @@ final class ScriptHostRequest {
             source=new QuickJsBytecodeSource(filename,code.toByteArray(),request.optInt("mode"));
         } else source=new SnapshotSource(request.getString("name"),filename,engine,request.optInt("mode"),payload);
         ExecutionConfig config=ExecutionConfig.getDefault();
+        config.setUiDisplay(ScriptUiDisplay.read(request));
         config.setWorkingDirectory(request.optString("workingDirectory",context.getFilesDir().getPath()));
         JSONArray paths=request.optJSONArray("paths");
         if (paths!=null) { String[] values=new String[paths.length()]; for (int i=0;i<values.length;i++) values[i]=paths.getString(i); config.setPath(values); }

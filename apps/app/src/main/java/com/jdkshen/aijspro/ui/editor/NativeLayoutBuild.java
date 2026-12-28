@@ -2,7 +2,6 @@ package com.jdkshen.aijspro.ui.editor;
 
 import android.content.Context;
 import android.content.pm.PackageInfo;
-import android.os.Build;
 import com.google.gson.JsonObject;
 import com.jdkshen.aijspro.Pref;
 import com.jdkshen.aijspro.autojs.build.NativeApkCompiler;
@@ -67,13 +66,12 @@ public final class NativeLayoutBuild {
                 }
             } finally {
                 synchronized(NativeLayoutBuild.class) {compiling=false;}
-                try { if(Build.VERSION.SDK_INT>=26 && tmp.exists()) deleteScratch(tmp); }
+                try { if(tmp.exists()) deleteScratch(tmp); }
                 catch (IOException | RuntimeException ignored) { /* Only this SDK cache directory is eligible. */ }
             }
         }
     }
 
-    @androidx.annotation.RequiresApi(26)
     private static void deleteScratch(File dir) throws IOException {
         // walkFileTree does not follow symlinks created by build logic.
         java.nio.file.Files.walkFileTree(dir.toPath(),new java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
@@ -109,7 +107,6 @@ public final class NativeLayoutBuild {
     }
     public static synchronized JSONObject start(Context ctx,File file,String expected,File allowedRoot) {
         if (compiling) throw new IllegalArgumentException("已有原生布局工程在编译");
-        if (Build.VERSION.SDK_INT<26) throw new IllegalArgumentException("Android 原生编译要求 Android 8 或更高版本");
         try {
             File xml=file.getCanonicalFile(),project=projectRoot(xml);
             File base=(allowedRoot==null?new File(Pref.getScriptDirPath()):allowedRoot).getCanonicalFile();

@@ -2,7 +2,7 @@
 // 裁剪、缩放、灰度与保存
 // 用途：NativeFrame 的 clip / resize / scale / grayscale / save 串起来看效果
 // 前置：截图授权 + 存储权限（保存到脚本目录）
-// 覆盖：images / files / 手势/输入
+// 覆盖：images / files
 
 if (!requestScreenCapture('portrait')) throw new Error('需要截图权限');
 
@@ -13,11 +13,14 @@ const timings = {};
 function measured(name, action) {
     const startedAt = performance.now();
     const value = action();
+    if (value === false) throw new Error(name + ' 保存失败');
     timings[name] = performance.now() - startedAt;
     console.log('[耗时] ' + name + ': ' + timings[name].toFixed(3) + ' ms');
     return value;
 }
 try {
+    // 不把授权弹窗退场的等待时间计入处理耗时。
+    sleep(550);
     const screen = measured('captureScreenMs', function () {
         return captureScreen(CAPTURE_OPTIONS);
     });
@@ -34,7 +37,7 @@ try {
     const gray = measured('grayscaleMs', function () { return images.gray(thumbnail); });
     frames.push(gray);
 
-    const dir = files.cwd() + '/quickjs-image-output/';
+    const dir = files.cwd() + '/quickjs-image-output-' + Date.now() + '/';
     files.ensureDir(dir);
     measured('saveCropPngMs', function () { return images.save(crop, dir + 'crop.png'); });
     measured('saveThumbnailWebpMs', function () {
@@ -57,5 +60,9 @@ try {
         outputDirectory: dir
     });
 } finally {
-    for (let i = frames.length - 1; i >= 0; i--) frames[i].recycle();
+    try {
+        for (let i = frames.length - 1; i >= 0; i--) frames[i].recycle();
+    } finally {
+        images.stopScreenCapture();
+    }
 }

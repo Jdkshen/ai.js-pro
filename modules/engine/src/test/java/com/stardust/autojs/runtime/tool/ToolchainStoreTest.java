@@ -84,6 +84,57 @@ public class ToolchainStoreTest {
     }
 
     @Test
+    public void terminalUsesManifestMirrorWithTheSameDigest() throws Exception {
+        ZipBuilder zip = new ZipBuilder();
+        zip.file("bin/clang", "clang-binary");
+        byte[] archive = zip.finish();
+        JSONObject manifest = manifest("v1", "arm64-v8a", 28, archive, zip.unpackedSize,
+                null, executables("bin/clang"));
+        manifest.put("url", "broken.zip").put("mirrors", new JSONArray().put(ARCHIVE_RELATIVE));
+        try (FixtureServer server = new FixtureServer()) {
+            serve(server, manifest, archive);
+            server.put("/meta/broken.zip", new byte[archive.length]);
+            File root = new File(temp.newFolder("terminal-route"), "store");
+            ToolchainStore store = new ToolchainStore(root);
+            JSONObject result = store.install(server.url(MANIFEST_PATH), "arm64-v8a", 35, null);
+            assertTrue(result.getBoolean("installed"));
+            assertEquals(manifest.getString("sha256"), result.getString("sha256"));
+            assertEquals(1, server.hits(MANIFEST_PATH));
+            assertEquals(1, server.hits("/meta/broken.zip"));
+            assertEquals(1, server.hits(ARCHIVE_PATH));
+            assertNoTemporaryPaths(root);
+        }
+    }
+
+    @Test
+    public void secondInstallRetainsOnlyTheMatchingToolchainCheckpoint() throws Exception {
+        ZipBuilder zip = new ZipBuilder();
+        byte[] payload = new byte[3 * 1024 * 1024];
+        new java.util.Random(15).nextBytes(payload);
+        zip.file("data/compiler", payload);
+        byte[] archive = zip.finish();
+        JSONObject metadata = manifest("v2", "arm64-v8a", 28, archive, zip.unpackedSize, null, executables());
+        try (FixtureServer server = new FixtureServer()) {
+            File root = temp.newFolder("terminal-segments");
+            // A valid leading prefix from the previous invocation survives startup cleanup.
+            int retained = 1024 * 1024;
+            Path prefix = root.toPath().resolve(".download-" + metadata.getString("sha256")
+                    + "-" + archive.length + ".part");
+            Files.write(prefix, java.util.Arrays.copyOf(archive, retained));
+            Files.write(root.toPath().resolve(".download-expired"), new byte[] {1});
+            serve(server, metadata, archive);
+            ToolchainStore store = new ToolchainStore(root);
+            JSONObject result = store.install(server.url(MANIFEST_PATH), "arm64-v8a", 35, null);
+            assertTrue(result.getBoolean("installed"));
+            assertEquals(metadata.getString("sha256"), result.getString("sha256"));
+            assertEquals(payload.length, new File(store.activeDirectory(), "data/compiler").length());
+            assertTrue("first Range " + server.firstRange,
+                    server.firstRange != null && server.firstRange.startsWith("bytes=" + retained + "-"));
+            assertNoTemporaryPaths(root);
+        }
+    }
+
+    @Test
     public void installsCppWithQuotedChinesePathsAndPreservedMetadata() throws Exception {
         ZipBuilder zip = new ZipBuilder();
         zip.directory("bin");
@@ -601,6 +652,7 @@ public class ToolchainStoreTest {
     }
 
     private static final class FixtureServer implements Closeable {
+        volatile String firstRange;
         private final ServerSocket serverSocket;
         private final Thread thread;
         private final Object lock = new Object();
@@ -659,6 +711,9 @@ public class ToolchainStoreTest {
             String header;
             do {
                 header = readLine(input);
+                if (firstRange == null && header != null && header.regionMatches(true, 0, "Range:", 0, 6)) {
+                    firstRange = header.substring(6).trim();
+                }
             } while (header != null && !header.isEmpty());
 
             int firstSpace = requestLine.indexOf(' ');

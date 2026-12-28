@@ -89,7 +89,8 @@ public final class NativeColorSearch {
         if (NATIVE_AVAILABLE)
             return nativeScan(pixels, null, frameWidth, frameHeight, 0, 4, color, offsets,
                     threshold, x, y, width, height, max);
-        return reference(pixels, frameWidth, frameHeight, color, offsets, threshold, x, y, width, height, max);
+        return reference((col, row, expected, t) -> matches(pixels[row * frameWidth + col], expected, t),
+                frameWidth, frameHeight, color, offsets, threshold, x, y, width, height, max);
     }
 
     public static int[] findRgba(ByteBuffer rgba, int frameWidth, int frameHeight, int rowStride,
@@ -102,16 +103,19 @@ public final class NativeColorSearch {
         if (NATIVE_AVAILABLE && rgba.isDirect())
             return nativeScan(null, rgba, frameWidth, frameHeight, rowStride, pixelStride, color,
                     offsets, threshold, x, y, width, height, max);
-        int[] copy = new int[frameWidth * frameHeight];
-        for (int row = 0; row < frameHeight; row++) for (int col = 0; col < frameWidth; col++) {
+        // Absolute reads preserve the caller's position and avoid converting the entire
+        // frame when only a small ROI or the first match is needed.
+        if (length - pixelStride + 3 > rgba.limit())
+            throw new IndexOutOfBoundsException("findColors: RGBA limit shorter than the frame");
+        return reference((col, row, expected, t) -> {
             int at = row * rowStride + col * pixelStride;
-            copy[row * frameWidth + col] = ((rgba.get(at) & 255) << 16)
-                    | ((rgba.get(at + 1) & 255) << 8) | (rgba.get(at + 2) & 255);
-        }
-        return reference(copy, frameWidth, frameHeight, color, offsets, threshold, x, y, width, height, max);
+            return Math.abs((rgba.get(at) & 255) - ((expected >>> 16) & 255)) <= t
+                    && Math.abs((rgba.get(at + 1) & 255) - ((expected >>> 8) & 255)) <= t
+                    && Math.abs((rgba.get(at + 2) & 255) - (expected & 255)) <= t;
+        }, frameWidth, frameHeight, color, offsets, threshold, x, y, width, height, max);
     }
 
-    private static void validate(int fw, int fh, int[] offsets, int x, int y, int w, int h, int max) {
+    static void validate(int fw, int fh, int[] offsets, int x, int y, int w, int h, int max) {
         if (fw <= 0 || fh <= 0 || (long) fw * fh > Integer.MAX_VALUE || x < 0 || y < 0
                 || w <= 0 || h <= 0 || (long) x + w > fw || (long) y + h > fh || max < 1
                 || offsets == null || offsets.length % 3 != 0 || offsets.length > 4096 * 3)
@@ -124,19 +128,23 @@ public final class NativeColorSearch {
                 && Math.abs((pixel & 255) - (color & 255)) <= t;
     }
 
+    private interface PixelMatcher {
+        boolean matches(int col, int row, int expected, int t);
+    }
+
     // Portable fallback is deliberately simple and independent of the native filter.
-    private static int[] reference(int[] pixels, int fw, int fh, int color, int[] offsets,
+    private static int[] reference(PixelMatcher pixels, int fw, int fh, int color, int[] offsets,
                                     int threshold, int x, int y, int width, int height, int max) {
         int t = Math.max(0, Math.min(255, threshold));
         int capacity = (int) Math.min(128L, Math.min((long) max * 2, (long) width * height * 2));
         int[] out = new int[capacity]; int count = 0;
         for (int row = y; row < y + height; row++) for (int col = x; col < x + width; col++) {
-            if (!matches(pixels[row * fw + col], color, t)) continue;
+            if (!pixels.matches(col, row, color, t)) continue;
             boolean found = true;
             for (int i = 0; i < offsets.length; i += 3) {
                 long px = (long) col + offsets[i], py = (long) row + offsets[i + 1];
                 if (px < 0 || py < 0 || px >= fw || py >= fh
-                        || !matches(pixels[(int) py * fw + (int) px], offsets[i + 2], t)) {
+                        || !pixels.matches((int) px, (int) py, offsets[i + 2], t)) {
                     found = false; break;
                 }
             }
@@ -144,9 +152,9 @@ public final class NativeColorSearch {
             if (count + 2 > out.length) out = Arrays.copyOf(out, (int) Math.min(Integer.MAX_VALUE - 8L,
                     Math.max((long) count + 2, (long) out.length * 2)));
             out[count++] = col; out[count++] = row;
-            if (count / 2 >= max) return Arrays.copyOf(out, count);
+            if (count / 2 >= max) return out.length == count ? out : Arrays.copyOf(out, count);
         }
-        return Arrays.copyOf(out, count);
+        return out.length == count ? out : Arrays.copyOf(out, count);
     }
 
     private static native int[] nativeScan(int[] argb, ByteBuffer rgba, int frameWidth, int frameHeight,

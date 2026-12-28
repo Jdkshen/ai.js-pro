@@ -31,7 +31,7 @@
             android:layout_width="40dp"
             android:layout_height="40dp"
             android:layout_gravity="center_vertical"
-            android:layout_marginLeft="8dp">
+            android:layout_marginStart="8dp">
 
             <TextView
                 android:id="@+id/first_char"
@@ -44,6 +44,7 @@
                 tools:text="J"/>
 
             <ImageView
+                android:contentDescription="@null"
                 android:id="@+id/file_code_icon"
                 android:layout_width="20dp"
                 android:layout_height="20dp"
@@ -56,7 +57,7 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_gravity="center_vertical"
-            android:layout_marginLeft="16dp"
+            android:layout_marginStart="16dp"
             android:layout_weight="1"
             android:orientation="vertical">
 

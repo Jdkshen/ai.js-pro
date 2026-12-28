@@ -8,6 +8,12 @@ on:
       - 'v*'
   pull_request:
   workflow_dispatch:
+    inputs:
+      device_smoke:
+        description: '在专用 ARM64 测试机上安装并冷启动调试包'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -55,7 +61,11 @@ jobs:
           git diff --exit-code -- flutter-ui/pubspec.lock
           (cd flutter-ui && "$sdk/bin/flutter" test --concurrency=2)
           node tools/flutter-bridge-contract.mjs --strict
-          node --test tools/test-publish-app-release.mjs tools/test-resource-table-parity.mjs
+          node tools/check-template-lock.mjs
+          node --test tools/test-publish-app-release.mjs tools/test-resource-table-parity.mjs \
+            tools/tests/component-release-signing.test.mjs tools/tests/yolo-*.test.mjs
+          for suite in tools/tests/viewhost/*.js; do node "$suite"; done
+          python3 tools/components/test_check_release.py
 
       - name: Retain the verified Flutter payload for this release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -71,6 +81,7 @@ jobs:
           chmod +x ./gradlew
           set -o pipefail
           ./gradlew \
+            :runtime-contract:test \
             :engine:testDebugUnitTest \
             :app:testMiuixCompatDebugUnitTest \
             :app:testMiuixLiteDebugUnitTest \
@@ -100,6 +111,42 @@ jobs:
           name: ai-js-pro-miuix-debug-apks
           path: apps/app/build/outputs/apk/miuix*/debug/*.apk
           if-no-files-found: error
+
+  device-smoke:
+    # The labeled runner is reserved for an idle lab phone with ADB_SERIAL configured.
+    if: github.event_name == 'workflow_dispatch' && inputs.device_smoke && github.ref == 'refs/heads/main'
+    needs: verify
+    runs-on: [self-hosted, linux, aijs-android-lab]
+    timeout-minutes: 8
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ai-js-pro-miuix-debug-apks
+          path: apks
+      - name: Install and cold-start the verified arm64 application
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${ADB_SERIAL:?configure the reserved lab device serial}"
+          mapfile -t apk < <(find apks -name 'app-miuix-compat-arm64-v8a-debug.apk')
+          test "${#apk[@]}" -eq 1
+          phone() { adb -s "$ADB_SERIAL" "$@"; }
+          phone shell getprop ro.product.cpu.abilist | grep -q arm64-v8a
+          pkg=com.jdkshen.aijspro
+          phone install -r "${apk[0]}"
+          since=$(phone shell date '+%m-%d\ %H:%M:%S.000' | tr -d '\r')
+          start=$(phone shell am start -S -W -n "$pkg/.ui.splash.SplashActivity")
+          echo "$start"
+          grep -q 'Status: ok' <<<"$start"
+          pid=$(phone shell pidof "$pkg" | tr -d '\r')
+          test -n "$pid"
+          sleep 4
+          test "$pid" = "$(phone shell pidof "$pkg" | tr -d '\r')"
+          crashes=$(phone logcat -b crash -d -T "$since")
+          if grep -Fq "$pkg" <<<"$crashes"; then
+            echo "::error::application crash during startup"
+            exit 1
+          fi
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -138,7 +185,9 @@ jobs:
       - name: Verify tag matches Android version
         shell: bash
         run: |
-          expected="v$(jq -r .appVersionName project-versions.json)+$(jq -r .appVersionCode project-versions.json)"
+          code=$(python3 tools/components/check_release.py)
+          echo "HOST_VERSION_CODE=$code" >> "$GITHUB_ENV"
+          expected="v$(jq -r .appVersionName project-versions.json)+$code"
           if [[ "$GITHUB_REF_NAME" != "$expected" ]]; then
             echo "Release tag must be $expected, got $GITHUB_REF_NAME" >&2
             exit 1
@@ -189,9 +238,10 @@ jobs:
             unzip -p "$apk" assets/flutter_assets/AssetManifest.bin | cmp - output/flutter-poc/payload/assets/flutter_assets/AssetManifest.bin
             apk_args+=(--apk "$apk")
           done
+          python3 tools/components/check_release.py --source github "${apk_args[@]}"
           node tools/publish-app-release.mjs --prepare-only \
             --tag "$GITHUB_REF_NAME" \
-            --version-code "$(jq -r .appVersionCode project-versions.json)" \
+            --version-code "$HOST_VERSION_CODE" \
             --version-name "$(jq -r .appVersionName project-versions.json)" \
             "${apk_args[@]}" \
             --assets dist/apkbuilder-plugin.apk \

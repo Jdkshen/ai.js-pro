@@ -12,6 +12,22 @@ class McpUiTreeTest {
         override fun child(index: Int) = children[index]
         override fun close() { closed++ }
     }
+    @Test fun pagedProjectionChargesOnlyRequestedAttributesAndStillBoundsTheResult() {
+        fun sample() = Node("长".repeat(1200), listOf(Node("tail")))
+        val full = McpUiTree.capture(sample(), includeXml = false, snapshotByteLimit = 512)
+        assertEquals("snapshotBytes", full["truncationReason"].asString)
+        val selected = McpUiTree.capture(sample(), includeXml = false, snapshotByteLimit = 512,
+            captureAttrs = setOf("class"))
+        assertFalse(selected["truncated"].asBoolean)
+        assertTrue(selected["readable"].asBoolean)
+        assertEquals(2, selected["nodeCount"].asInt)
+        assertEquals(setOf("class"), selected.getAsJsonArray("nodes")[0].asJsonObject
+            .getAsJsonObject("attributes").keySet())
+        val large = McpUiTree.capture(sample(), includeXml = false, snapshotByteLimit = 512,
+            captureAttrs = setOf("text"))
+        assertTrue(large["truncated"].asBoolean)
+    }
+
     @Test fun emitsValidXmlAndDetachedParentLinks() {
         val text = "中文 & < \"\n😀\u0001"
         val child = Node(text)

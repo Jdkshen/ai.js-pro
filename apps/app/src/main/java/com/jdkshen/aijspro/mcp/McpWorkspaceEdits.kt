@@ -11,6 +11,15 @@ internal object McpWorkspaceEdits {
         val text = input.removePrefix("\uFEFF")
         val kind = change.tString("mode","replace_match")
         val write = change.tString("writeText")
+        if (kind in McpCodeInsertion.modes) {
+            require(!change.has("endLine") && change.tString("matchText","").isEmpty()) {
+                "$kind 不接受 endLine 或非空 matchText"
+            }
+            val line = if (change.has("startLine")) change.tInt("startLine", 1, 1) else null
+            val insert = McpCodeInsertion.resolve(text, kind, line, write)
+            val offset = insert.offset + if (bom) 1 else 0
+            return input.replaceRange(offset, offset, insert.text).encodeToByteArray(throwOnInvalidSequence = true)
+        }
         val newline = Regex("\r\n|\r|\n").find(text)?.value ?: "\n"
         val replacement = ToolkitTextEdits.normalize(write).replace("\n",newline)
         val output = when (kind) {

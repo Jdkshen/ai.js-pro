@@ -36,6 +36,19 @@ public class ResourceComponentTest {
         }
         return archive;
     }
+    @Test public void standaloneModelUsesTemplatePinNotBusinessPackageVersion() throws Exception {
+        int version = OnDemandAssets.pinnedRuntimeVersion("yolo-sample", true, 1, 1768);
+        assertEquals(1768, version);
+        assertEquals(1768, OnDemandAssets.pinnedRuntimeVersion("yolo-sample", true, 9999, 1768));
+        assertEquals(1, OnDemandAssets.pinnedRuntimeVersion("yolo-sample", false, 1, 1768));
+        assertEquals(1, OnDemandAssets.pinnedRuntimeVersion("apk-template", true, 1, 1807));
+        File root = temporary.newFolder();
+        File archive = zip(manifest("yolo-sample", MODEL).put("minAppVersion", 1768), "abc", false);
+        ComponentInstaller.install(new ComponentInstaller.InstallRequest(root, archive)
+                .expectedId("yolo-sample").appVersionCode(version).deviceAbi("arm64-v8a"));
+        assertNotNull(ComponentStore.activeOrNull(root, "yolo-sample"));
+    }
+
     @Test public void realInstallerAndVersionLock() throws Exception {
         for (String id : new String[]{"apk-template","yolo-sample"}) {
             File root = temporary.newFolder();
@@ -52,6 +65,32 @@ public class ResourceComponentTest {
             assertNull(OnDemandAssets.resolve(active, lock.put("versionCode", 1), true));
         }
     }
+    @Test public void reuseOlderModelBytesOnlyAfterFullVerification() throws Exception {
+        for (String id : new String[]{"yolo-sample", "apk-template"}) {
+            File root = temporary.newFolder();
+            String path = id.equals("yolo-sample") ? MODEL : TEMPLATE;
+            JSONObject spec = manifest(id, path);
+            ComponentInstaller.install(root, zip(spec, "abc", false), id, false, "arm64-v8a");
+            ComponentDescriptor active = ComponentStore.requireActive(root, id);
+            spec.put("version", "1.0.1").put("versionCode", 2)
+                    .put("resourceBytes", 3).put("resourceSha256", SHA);
+            assertNull(OnDemandAssets.resolve(active, spec, false));
+            File file = OnDemandAssets.resolveForUse(active, spec);
+            if (MODEL.equals(path)) {
+                assertNotNull(file);
+                assertEquals("1.0.0", ComponentStore.requireActive(root, id).version());
+                assertNull(OnDemandAssets.resolveForUse(active, spec.put("id", "apk-template")));
+                spec.put("id", id);
+                assertNull(OnDemandAssets.resolveForUse(active, spec.put("resourceBytes", 4)));
+                spec.put("resourceBytes", 3);
+                Files.write(file.toPath(), "xyz".getBytes(StandardCharsets.UTF_8));
+                assertNull(OnDemandAssets.resolveForUse(active, spec));
+            } else {
+                assertNull(file);
+            }
+        }
+    }
+
     @Test public void rejectsUndeclaredFilesAndBadHashes() throws Exception {
         for (boolean extra : new boolean[]{false,true}) {
             File root = temporary.newFolder();

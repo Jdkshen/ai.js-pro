@@ -98,9 +98,10 @@ void main() {
     expect(source.contains('maxCrossAxisExtent: 190'), isTrue);
     expect(source.contains("manifestOf(item)?['iconPath']"), isTrue,
         reason: '必须消费清单的 iconPath');
+    expect(source, contains('MemoryImage(base64Decode(result))'));
     for (final image in [
       'Image.file(File(iconPath)',
-      'Image.memory(base64Decode(snapshot.data!)',
+      'image: snapshot.data!',
     ]) {
       final fallback = RegExp(RegExp.escape(image) +
           r'[^;]*?errorBuilder:\s*\([^)]*\)\s*=>\s*fallback\(insetIcon:\s*true\)');

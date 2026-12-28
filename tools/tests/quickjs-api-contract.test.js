@@ -7,6 +7,87 @@ const cpp = fs.readFileSync(path.join(root, 'modules/engine/src/main/cpp/quickjs
 const bootstrap = cpp.match(/const char kBootstrapScript\[\] = R"JS\(([\s\S]*?)\)JS";/);
 assert(bootstrap, 'native bootstrap source exists');
 new vm.Script(bootstrap[1], { filename: 'QuickJS bootstrap' });
+// Verify that Java and the JNI descriptor agree before running the player on a device.
+const quickHost = fs.readFileSync(path.join(root,
+    'modules/engine/src/main/java/com/stardust/autojs/engine/QuickJsHostBridge.java'), 'utf8');
+assert.match(quickHost, /boolean mediaPlayMusic\(String path, float volume, boolean looping\)/);
+assert.match(cpp, /callHostBoolStringFloatBool\([^{}]*\{[^{}]*"\(Ljava\/lang\/String;FZ\)Z"/);
+assert.match(cpp, /callHostBoolStringFloatBool\(context, "mediaPlayMusic", path,/);
+
+function testMediaArguments() {
+    const start = cpp.indexOf('    // ---- media module ----');
+    const end = cpp.indexOf('    // ---- sensors module', start);
+    assert(start >= 0 && end > start);
+    const calls = [];
+    const env = {
+        global:{},
+        __aiNativeMediaScanFile: value => calls.push(value),
+        __aiNativeMediaSetVolume: value => { calls.push(value); return value; },
+    };
+    vm.runInNewContext(cpp.slice(start, end), env);
+    const media = env.global.media;
+    for (const value of [undefined, null, NaN, Infinity, ' ', 'bad', false, []]) {
+        assert.throws(() => media.setVolume(value), /media.setVolume 需要有效音量/);
+    }
+    for (const path of [undefined, null, '', '  ']) {
+        assert.throws(() => media.scanFile(path), /media.scanFile 需要文件路径/);
+    }
+    assert.deepEqual(calls, []);
+    assert.equal(media.setVolume('4'), 4);
+    assert.equal(media.setVolume(0), 0);
+    media.scanFile('a.wav');
+    assert.deepEqual(calls, [4, 0, 'a.wav']);
+}
+testMediaArguments();
+
+function testSensorCleanup() {
+    const start = cpp.indexOf('    // ---- sensors module');
+    const end = cpp.indexOf('    // ---- dialogs module', start);
+    assert(start >= 0 && end > start);
+    const polling = new Map(), subscriptions = new Set();
+    let id = 0, timer = 0;
+    const context = {
+        global: {},
+        setInterval(fn) { polling.set(++timer, fn); return timer; },
+        clearInterval(n) { polling.delete(n); },
+        __aiNativeSensorsRegister(name) {
+            if (name === 'unknown') return -1;
+            subscriptions.add(++id);
+            return id;
+        },
+        __aiNativeSensorsRead(handle) {
+            return subscriptions.has(handle) ? '{"accuracy":3}' : '';
+        },
+        __aiNativeSensorsUnregister(handle) { return subscriptions.delete(handle); },
+        __aiNativeSensorsUnregisterAll() { subscriptions.clear(); }
+    };
+    vm.runInNewContext(cpp.slice(start, end), context);
+    const sensors = context.global.sensors;
+    assert.equal(sensors.register('unknown'), null);
+    const first = sensors.register('accelerometer');
+    const second = sensors.register('accelerometer');
+    sensors.register('light');
+    assert.equal(polling.size, 3);
+    assert.equal(sensors.unregister(first), true);
+    assert.equal(polling.size, 2);
+    sensors.unregisterAll();
+    assert.equal(subscriptions.size, 0);
+    assert.equal(polling.size, 0, 'pending timers would keep the script running');
+    assert.equal(second.unregister(), false);
+    sensors.unregisterAll();
+    const dispatched = [];
+    sensors.register('accelerometer')
+        .on('change', () => { dispatched.push('change'); sensors.unregisterAll(); })
+        .on('accuracy', () => dispatched.push('accuracy'));
+    for (const tick of [...polling.values()]) tick();
+    assert.deepEqual(dispatched, ['change']);
+    assert.equal(polling.size, 0);
+    assert.equal(subscriptions.size, 0);
+    context.setInterval = () => { throw Error('timer creation failed'); };
+    assert.throws(() => sensors.register('accelerometer'), /timer creation failed/);
+    assert.equal(subscriptions.size, 0);
+}
+testSensorCleanup();
 const sqliteSource = cpp.slice(cpp.indexOf('    global.sqlite = (function ()'), cpp.indexOf('    // 内置模块表', cpp.indexOf('    global.sqlite = (function ()')));
 const emitterStart = cpp.indexOf('    function makeEmitter()');
 const emitterSource = cpp.slice(emitterStart, cpp.indexOf('    // `"ui"`', emitterStart));

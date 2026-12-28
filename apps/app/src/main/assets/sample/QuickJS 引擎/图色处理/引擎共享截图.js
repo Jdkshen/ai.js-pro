@@ -3,7 +3,14 @@
 // 普通同步截图和 mode: "accessibility" 支持共享；async / auto 暂不支持。
 // 共享凭据仅在当前应用进程、仍有参与引擎持有会话时有效。
 function captureWorker() {
-    images.useSharedScreenCapture(captureToken);
+    if (displayId > 0) {
+        // 继承父脚本的屏号，检查失败就退出，绝不向主屏申请录屏。
+        var target = $plugins.getDisplayInfo();
+        if (!target || target.displayId !== displayId) throw new Error("子引擎没有继承目标虚拟屏");
+        if (!images.requestScreenCapture()) throw new Error("无法连接虚拟屏截图源");
+    } else {
+        images.useSharedScreenCapture(captureToken);
+    }
     try {
         for (var i = 0; i < 4; i++) {
             var img = images.captureScreen();
@@ -24,11 +31,13 @@ function childFinished(execution) {
 if (!images.requestScreenCapture()) throw new Error("未授予截图权限");
 var workers = [];
 try {
-    var token = images.shareScreenCapture();
+    var screenInfo = $plugins.getDisplayInfo();
+    var token = screenInfo ? null : images.shareScreenCapture();
     for (var i = 1; i <= 2; i++) {
         var name = "共享截图子引擎" + i;
         // 把凭据写入子脚本，子脚本第一步就能连接，避免 engine-ready 监听注册时序问题。
-        var source = "// @engine quickjs\nvar captureToken = " + JSON.stringify(token) +
+        var source = "// @engine quickjs\nvar displayId = " + (screenInfo ? screenInfo.displayId : 0) +
+            "; var captureToken = " + JSON.stringify(token) +
             "; var workerName = " + JSON.stringify(name) + ";\n(" + captureWorker.toString() + ")();";
         workers.push(engines.execScript(name, source));
     }

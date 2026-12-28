@@ -1,42 +1,54 @@
 /* ui.js —— 浮窗控制条：分层底色、拖拽/缩放/还原按钮、多托管项列表 */
-/* 分层刷底色 —— "什么该透、什么不该透"的唯一出处：
- *   root 及包住 bar+panel 的外层：全透明，否则内层再透明也不透；
- *   bar（顶栏）：实底（折叠时只剩它，透了看不清文字）；
- *   panel / hostArea：glass 档透明、solid 档实底；tabRow：半透明。
- * ⚠ 颜色必须用 C() 转 32 位整数：0xff0b0f14 = 4279890708 > 2^31，直接传 java int 会转换失败，
- *   异常被 try 吃掉 → 表现是"刷了没效果"（getBackground() 一直 null）。 */
+function chromeRadius() {
+    return barMode === "dot" ? Math.round(u(barDotPx) / 2) : px(32);
+}
+function chromeEdge() { return Math.max(1, px(2)); }
+// Node 的独立 Surface 在浮窗前景上方。只让它自己的承载框向中心收一圈，
+// 保留物理触摸映射、脚本的自然尺寸和原图；不在 Surface 上拦截触摸。
+function insetNodeSurface(wrapper, width) {
+    var edge = chromeEdge();
+    var factor = width > edge * 8 ? (width - 2 * edge) / width : 1;
+    if (Math.abs(wrapper.getScaleX() - factor) < 0.00001 &&
+        Math.abs(wrapper.getScaleY() - factor) < 0.00001) return;
+    wrapper.setScaleX(factor);
+    wrapper.setScaleY(factor);
+}
+function chromeFill(color, radius, border) {
+    var d = new android.graphics.drawable.GradientDrawable();
+    d.setCornerRadius(radius);
+    d.setColor(C(color));
+    if (border) d.setStroke(chromeEdge(), C(border));
+    return d;
+}
+function chromeButton(color, radius) {
+    var fill = chromeFill(color, radius);
+    return new android.graphics.drawable.RippleDrawable(
+        android.content.res.ColorStateList.valueOf(C(skin === "white" ? 0x22000000 : 0x38ffffff)), fill, null);
+}
+var lastChrome = "";
+function paintChrome() {
+    var light = skin === "white", radius = chromeRadius(), key = skin + ":" + radius;
+    if (key === lastChrome) return;
+    // 轮廓只作用于托管框，业务视图的背景、内边距与坐标系保持原样。
+    win.root.setBackground(chromeFill(0, radius));
+    if (typeof VH_CONFIG !== "undefined") {
+        Packages.com.jdkshen.aijspro.viewhost.ViewHostGeometry.clipChrome(win.root, radius);
+    } else {
+        win.root.setClipToOutline(true);
+    }
+    win.root.setForeground(chromeFill(0, radius, light ? 0x665b5670 : 0x996d6c83));
+    win.bar.getParent().setBackgroundColor(0);
+    win.bar.setBackgroundColor(C(light ? 0xfffaf9ff : 0xff222330));
+    win.barLine.setBackgroundColor(C(light ? 0xffdedce9 : 0xff393a49));
+    win.panel.setBackgroundColor(C(light ? 0xfffaf9ff : 0xff191a24));
+    win.hostArea.setBackgroundColor(0);
+    win.tabRow.setBackgroundColor(C(light ? 0xffefedf7 : 0xff191a24));
+    win.bTitle.setTextColor(C(light ? 0xff242338 : 0xfff4f2ff));
+    lastChrome = key;
+}
 function paintWinBg() {
     postToWin(function () {
-        try {
-            var cBar, cPanel, cTab, lightText;
-            if (skin === "white") {          // 白底（备用）
-                cBar = C(0xffffffff); cPanel = C(0xffffffff); cTab = C(0xfff3f3f5); lightText = false;
-            } else if (skin === "solid") {   // 暗色实底
-                cBar = C(0xff0b0f14); cPanel = C(0xff0b0f14); cTab = C(0xff111a22); lightText = true;
-            } else {                          // dark（默认）：暗色 + 半透明
-                cBar = C(0xe60b0f14);           // 顶栏 90% 暗（折叠时只剩它，要看得清）
-                cPanel = C(0x990b0f14);           // 面板 60% 暗 —— 底下能看到，但被压暗
-                cTab = C(0xcc0b0f14);
-                lightText = true;
-            }
-            try { win.root.setBackgroundColor(C(0x00000000)); } catch (e1) { }
-            try { var cOuter = win.bar.getParent(); if (cOuter) cOuter.setBackgroundColor(C(0x00000000)); } catch (e2) { }
-            try { win.bar.setBackgroundColor(cBar); } catch (e3) { logAlways("顶栏底色失败: " + e3); }
-            try { win.panel.setBackgroundColor(cPanel); } catch (e4) { logAlways("panel 底色失败: " + e4); }
-            try { win.hostArea.setBackgroundColor(cPanel); } catch (e5) { logAlways("hostArea 底色失败: " + e5); }
-            try { win.tabRow.setBackgroundColor(cTab); } catch (e6) { }
-            /* 字色跟着底色走：深底用浅字，白底用深字 */
-            try {
-                var c1 = lightText ? C(0xff8fa6b8) : C(0xff3c3c43),
-                    c2 = lightText ? C(0xffcfe0ee) : C(0xff111114),
-                    c3 = lightText ? C(0xff7fb0d6) : C(0xff1b62d6),
-                    c4 = lightText ? C(0xffff9a90) : C(0xffd93036);
-                ["bDrag", "bZoomOut", "bZoomIn", "bRestore", "bResize"].forEach(function (id) { try { win[id].setTextColor(c1); } catch (e) { } });
-                win.bTitle.setTextColor(c2);
-                win.bFit.setTextColor(c3);
-                win.bExit.setTextColor(c4);
-            } catch (e7) { logAlways("顶栏文字上色失败: " + e7); }
-        } catch (e) { logAlways("刷底色失败: " + e); }
+        try { paintChrome(); } catch (e) { logAlways("托管窗口配色失败: " + e); }
     });
 }
 function applyBar() {
@@ -54,9 +66,6 @@ function applyBar() {
                启动/清空/还原后先在屏幕上闪一下黑的，等内容挂上来才变页面。 */
             var hasContent = panelShouldShow();
             try { win.panel.setVisibility((cDot || collapsed || !hasContent) ? 8 : 0); } catch (e6) { }
-            try { win.bDrag.setTextSize((cDot ? 15 : 12) * uiScaleF()); } catch (e12) { }
-            try { styleDrag(cDot); } catch (eD) { }
-            try { paintWinBg(); } catch (e11) { logAlways("applyBar 底色失败: " + e11); }
             var lp = win.root.getLayoutParams();
             var dotPx = u(barDotPx);                                   // 方块边长也跟着窗口等比
             lp.width = cDot ? dotPx : (setW > 0 ? setW : -2);
@@ -71,8 +80,8 @@ function applyBar() {
                 win.bar.setLayoutParams(lb);
                 win.bar.setGravity(cDot ? android.view.Gravity.CENTER : android.view.Gravity.CENTER_VERTICAL);
             } catch (e11) { logAlways("顶栏尺寸切换失败: " + e11); }
-            try { win.bDrag.setTextSize((cDot ? 15 : 12) * uiScaleF()); } catch (e12) { }
-            try { styleDrag(cDot); } catch (eD) { }
+            styleDrag(cDot);
+            paintChrome();
             /* 方块模式把整条顶栏也挂上手势（▣ 只占中间那点，边缘点不到）；full 摘掉，免得空白区也能拖/切 */
             try { win.bar.setOnTouchListener(cDot ? barDragTap : null); } catch (e13) { logAlways("顶栏手势挂载失败: " + e13); }
             try { positionResizer(); } catch (e14) { }        // 方块模式/折叠态不显示 ◢（它会压在 ✕ 上）
@@ -94,24 +103,106 @@ function expandHostedPanel() {
     applyBar();
     updateTitle();
     positionResizer();
+    keepPanelOnScreen();
+    revealSelectedTab();
+    return true;
+}
+
+// Use screen coordinates for the usable display, then translate to the floaty's
+// origin only once. Do not permanently shrink the panel when an IME comes up.
+var panelFrame = null, dividerPx = 0;
+function readPanelFrame() {
+    try {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            var wm = win.root.getContext().getSystemService(android.content.Context.WINDOW_SERVICE);
+            var metrics = wm.getCurrentWindowMetrics(), bounds = metrics.getBounds();
+            var types = android.view.WindowInsets.Type;
+            var inset = metrics.getWindowInsets().getInsetsIgnoringVisibility(types.systemBars() | types.displayCutout());
+            return {left:bounds.left+inset.left, top:bounds.top+inset.top,
+                right:bounds.right-inset.right, bottom:bounds.bottom-inset.bottom};
+        }
+    } catch (ignored) { }
+    try {
+        var frame = new android.graphics.Rect();
+        win.root.getWindowVisibleDisplayFrame(frame);
+        if (!frame.isEmpty()) return frame;
+    } catch (ignored2) { }
+    return {left:0, top:0, right:device.width, bottom:device.height};
+}
+function hostedWidthLimit() {
+    return panelFrame ? panelFrame.right - panelFrame.left : device.width;
+}
+function hostedHeightLimit(width) {
+    // Predict chrome for the requested size, not the previous layout. No
+    // Android view access here: resize can also be requested off the UI thread.
+    var box = chromeSize(width), extra = box + 2 * Math.round(box * 0.14) + (dividerPx || px(3));
+    extra += hostedTabsHeight();
+    var item = currentItem();
+    if (showResizer && item && item.nodeTab && cornerStyle !== "none") {
+        extra += gripExtent(width);
+    }
+    return Math.max(1, (panelFrame ? panelFrame.bottom - panelFrame.top : device.height) - extra);
+}
+function hostedTabsHeight() {
+    if (!showTabs) return 0;
+    for (var i=0, count=0; i<reg.length; i++) {
+        if (reg[i].hosted && !reg[i].dead && ++count === 2) return px(72) + 2 * px(9);
+    }
+    return 0;
+}
+function panelTravel(left, top) {
+    var frame = panelFrame || readPanelFrame(), dx = 0, dy = 0;
+    var width = barMode === "dot" ? u(barDotPx) : (setW > 0 ? setW : px(648));
+    var height = width;
+    try {
+        width = win.root.getWidth() || width;
+        height = win.root.getHeight() || height;
+        var pos = java.lang.reflect.Array.newInstance(java.lang.Integer.TYPE, 2);
+        win.root.getLocationOnScreen(pos);
+        dx = left - pos[0]; dy = top - pos[1];
+    } catch (ignored) { }
+    return {left:frame.left + dx, top:frame.top + dy,
+        right:frame.right - width + dx, bottom:frame.bottom - height + dy};
+}
+function moveInsidePanelFrame(x, y, limits) {
+    var left = Math.max(limits.left, Math.min(x, limits.right));
+    var top = Math.max(limits.top, Math.min(y, limits.bottom));
+    if (left !== win.getX() || top !== win.getY()) win.setPosition(left, top);
+}
+function keepPanelOnScreen() {
     // A dot can be dragged much nearer the bottom/right edge than the full panel.
     // Measure after the new layout and correct only overflow, without resetting a drag.
     var oldX = win.getX(), oldY = win.getY();
     postOnWinAnimation(function () {
         postOnWinAnimation(function () {
-            if (_dragActive || collapsed || barMode === "dot" || !panelShouldShow() ||
+            if (_dragActive || barPress || !panelShouldShow() ||
                 win.getX() !== oldX || win.getY() !== oldY || !win.root.isShown()) return;
-            var bounds = new android.graphics.Rect();
-            win.root.getWindowVisibleDisplayFrame(bounds);
-            if (bounds.isEmpty()) return;
-            var pos = java.lang.reflect.Array.newInstance(java.lang.Integer.TYPE, 2);
-            win.root.getLocationOnScreen(pos);
-            var dx = Math.max(bounds.left, Math.min(pos[0], bounds.right - win.root.getWidth())) - pos[0];
-            var dy = Math.max(bounds.top, Math.min(pos[1], bounds.bottom - win.root.getHeight())) - pos[1];
-            if (dx || dy) win.setPosition(oldX + dx, oldY + dy);
+            moveInsidePanelFrame(oldX, oldY, panelTravel(oldX, oldY));
         });
     });
-    return true;
+}
+function watchPanelBounds() {
+    var screen = "", lastWidth = 0, lastHeight = 0;
+    panelFrame = readPanelFrame();
+    dividerPx = Math.max(0, win.barLine.getLayoutParams().height);
+    win.root.getViewTreeObserver().addOnGlobalLayoutListener(
+        new android.view.ViewTreeObserver.OnGlobalLayoutListener({onGlobalLayout:function () {
+            if (_winClosed || shuttingDown || _dragActive || _zoomActive || barPress) return;
+            try {
+                var root = win.root;
+                if (!root || !root.isShown()) return;
+                var dm = root.getResources().getDisplayMetrics(), key = dm.widthPixels + ":" + dm.heightPixels;
+                var width = root.getWidth(), height = root.getHeight();
+                if (screen === key && lastWidth === width && lastHeight === height) return;
+                lastWidth = width; lastHeight = height;
+                if (screen !== key) {
+                    screen = key;
+                    panelFrame = readPanelFrame();
+                    if (barMode !== "dot") fitHosted(currentItem());
+                }
+                keepPanelOnScreen();
+            } catch (e) { if (!_winClosed && !shuttingDown) logAlways("托管窗口重排失败: " + e); }
+        }}));
 }
 function toggleBar() {
     if (barMode === "dot") {
@@ -177,22 +268,20 @@ function showPanelNow() {
 var _revealed = false;
 function revealNow() {
     if (_revealed) return;
-    _revealed = true;
+    // Node 的 SurfaceView 有独立合成层。显形时按实际尺寸刷新宿主的圆角裁剪，
+    // 避免只有页面可见、工具栏仍透明。无需缩放或改变业务视图的输入坐标。
     try {
-        /* 入场动画（借自「悬浮播放器」的 animateIn）：不是"啪"一下出现，而是淡入 + 轻微放大。
-         * 这一步比"等布局稳定再露脸"更讨巧 —— 即使前一帧还不够完美，160ms 的过渡也会把它盖掉，
-         * 用户感知到的是"窗口滑进来"，而不是"先一条顶栏、再长成整窗"。
-         * 参数取小一点（0.96 而非 0.6）：托管面板是信息界面，弹跳感太重反而显得廉价。 */
-        win.root.setAlpha(0);
-        win.root.setScaleX(0.96);
-        win.root.setScaleY(0.96);
-        win.root.setPivotX(win.root.getWidth() / 2);
-        win.root.setPivotY(win.root.getHeight() / 2);
-    } catch (e0) { }
-    try { win.root.setVisibility(0); } catch (e) { logAlways("首帧显形失败: " + e); }
-    try {
-        win.root.animate().alpha(1).scaleX(1).scaleY(1).setDuration(160).start();
-    } catch (e1) { try { win.root.setAlpha(1); } catch (e2) { } }
+        win.root.setVisibility(0);
+        // SurfaceView 可能在父窗 INVISIBLE 时就已挂载。首次显示必须让
+        // ViewRoot 重新走布局，按可见的标题栏重新计算窗口透明区域。
+        if (typeof win.root.requestLayout === "function") win.root.requestLayout();
+        if (typeof win.root.invalidateOutline === "function") win.root.invalidateOutline();
+        if (typeof win.root.postInvalidateOnAnimation === "function") win.root.postInvalidateOnAnimation();
+        _revealed = true;
+    } catch (e) {
+        logAlways("首帧显形失败: " + e);
+        return;
+    }
     try {
         logAlways("首帧显形 root=" + win.root.getWidth() + "x" + win.root.getHeight()
             + " hostArea=" + win.hostArea.getWidth() + "x" + win.hostArea.getHeight()
@@ -264,9 +353,9 @@ var MIN_SCALE = 0.75, MAX_SCALE = 1.8, ICON_MIN_SCALE = 0.75;
 var HIDE_ZOOM_BTN_BELOW = 0.7;       // 窗宽/基准 < 这个值 → 隐藏 − 和 +
 function zoomBtnsHidden() { return (setW > 0 ? setW : px(648)) / px(648) < HIDE_ZOOM_BTN_BELOW; }
 function minWinW() { return px(648 * MIN_SCALE); }
-function uiScaleF() {
+function uiScaleF(width) {
     if (!(_uiBaseW > 0)) _uiBaseW = px(648);          // px(648) 依赖 device.width，缓存一次
-    var w = (setW > 0) ? setW : _uiBaseW;
+    var w = width > 0 ? width : ((setW > 0) ? setW : _uiBaseW);
     var f = w / _uiBaseW;
     if (f < ICON_MIN_SCALE) f = ICON_MIN_SCALE;       // 图标下限
     if (f > MAX_SCALE) f = MAX_SCALE;
@@ -371,7 +460,7 @@ function applyIcon(v, key, colorArgb, sizePx) {
     try {
         v.setCompoundDrawables(null, null, null, null);
         v.setText(ICON_FALLBACK[key] || "?");
-        v.setTextSize(sizePx * 0.62);                        // px → 视觉上跟图标同高
+        v.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, sizePx);                        // px → 视觉上跟图标同高
         v.setIncludeFontPadding(false);
         v.setGravity(android.view.Gravity.CENTER);
         v.setPadding(0, 0, 0, 0);
@@ -380,24 +469,29 @@ function applyIcon(v, key, colorArgb, sizePx) {
     return false;
 }
 
-/* 拖拽 + 轻点切形态（dot 模式下整条顶栏都可点/拖）。轻点时间窗：full 400ms、dot 900ms。 */
-function barDragTap(v, e) {
-    switch (e.getAction()) {
-        case e.ACTION_DOWN:
-            dragX = e.getRawX(); dragY = e.getRawY(); winX = win.getX(); winY = win.getY(); movedFar = false; pressAt = Date.now();
-            return true;
-        case e.ACTION_MOVE:
-            if (Math.abs(e.getRawX() - dragX) + Math.abs(e.getRawY() - dragY) > 24) movedFar = true;   // 阈值放宽：手抖不算拖
-            win.setPosition(winX + (e.getRawX() - dragX), winY + (e.getRawY() - dragY));
-            return true;
-        case e.ACTION_UP:
-            if (!movedFar && (Date.now() - pressAt) < (barMode === "dot" ? 900 : 400)) toggleBar();   // 只有"轻点"才切形态
-            return true;
+/* 标题与把手共享拖动阈值，但轻触分别折叠面板和收起为圆点。 */
+var barPress = null;
+function barDragTap(v, e, title) {
+    var action = e.getActionMasked();
+    if (action === 0) {
+        barPress = { x: e.getRawX(), y: e.getRawY(), left: win.getX(), top: win.getY(),
+            at: Date.now(), dragging: false };
+        barPress.limits = panelTravel(barPress.left, barPress.top);
+    } else if (action === 3 || action === 5) {
+        barPress = null;
+    } else if (barPress && (action === 2 || action === 1)) {
+        var p = barPress, dx = e.getRawX() - p.x, dy = e.getRawY() - p.y;
+        if (dx * dx + dy * dy > Math.pow(px(18), 2)) p.dragging = true;
+        if (action === 1) barPress = null;
+        if (p.dragging) {
+            moveInsidePanelFrame(Math.round(p.left + dx), Math.round(p.top + dy), p.limits);
+        } else if (action === 1 && Date.now() - p.at < (barMode === "dot" ? 900 : 400)) {
+            if (title) v.performClick();
+            else toggleBar();
+        }
     }
     return true;
 }
-/* 顶栏化妆：按钮统一成等大圆角热区 + 居中字形（原来是一串裸文字，字号/间距都随内容飘）。
- * 只设背景和尺寸，不动 paintWinBg 管的字色 —— 两处别打架。 */
 /* 右下角缩放手柄的三种"画出来的"样式（用 Path 画，不依赖字体）：
  *   corner    三条斜纹（长短递增）
  *   corner2   两条斜线
@@ -433,44 +527,39 @@ function iconDrawable(kind, argb) {
     return d;
 }
 
+function chromeSize(width) {
+    // 窄窗优先给标题留空间，大窗限制按钮尺寸。
+    return Math.round(Math.min(px(86), (width > 0 ? width : (setW > 0 ? setW : px(648))) * 0.108));
+}
+function gripExtent(width) {
+    var glyph = cornerStyle === "glyph", factor = uiScaleF(width);
+    return Math.round(Math.round(cornerSp * (glyph ? 2.7 : 3)) * factor)
+        + (glyph ? Math.round(2 * factor) : px(9));
+}
 function styleDrag(cDot) {
-    var box = u(44), ico = Math.round(u(44) * 0.56);
-    try {
-        var lp = win.bDrag.getLayoutParams();
-        lp.width = box; lp.height = box;               /* 两种形态同尺寸（按窗口宽等比）：折叠态和展开态按钮一样大 */
-        lp.leftMargin = cDot ? 0 : u(6);
-        win.bDrag.setLayoutParams(lp);
-    } catch (e0) { }
-    try { win.bDrag.setGravity(android.view.Gravity.CENTER); } catch (e2) { }
-    try {
-        if (!cDot && handleMode === "glyph") {        /* 展开态且选了字体 ≡：跟 styleBar 的选择保持一致 */
-            win.bDrag.setCompoundDrawables(null, null, null, null);
-            win.bDrag.setText("≡");
-            win.bDrag.setTextSize(btnSp * uiScaleF());
-            win.bDrag.setBackground(null);
-            win.bDrag.setPadding(0, 0, 0, 0);
-        } else {
-            /* 拖拽把手也用 Material 图标：展开态 drag_handle（三条横），折叠态 open_with。
-             * 统一到 Material 后笔画粗细跟其它按钮一致。 */
-            win.bDrag.setBackground(null);
-            applyIcon(win.bDrag, cDot ? "dot" : "drag", 0xff8fa6b8, ico);
-        }
-        if (cDot) {
-            /* 方块本体给一条细边框 + 半透明底：不然就是一块纯黑砖糊在屏幕上 */
-            var g = new android.graphics.drawable.GradientDrawable();
-            g.setShape(android.graphics.drawable.GradientDrawable.RECTANGLE);
-            g.setColor(C(0xe60b0f14));
-            g.setStroke(u(2), C(0xff2c3a49));
-            win.bar.setBackground(g);
-        } else {
-            paintWinBg();          /* 展开态把底色交回皮肤那套（顺带把折叠态的边框洗掉） */
-        }
-    } catch (e4) { logAlways("拖拽把手样式失败: " + e4); }
+    var v = win.bDrag, lp = v.getLayoutParams(), box = cDot ? u(barDotPx) : chromeSize();
+    lp.width = cDot ? box : Math.round(box * 0.8);
+    lp.height = box;
+    v.setLayoutParams(lp);
+    v.setGravity(android.view.Gravity.CENTER);
+    var inset = cDot ? 0 : Math.round(box * 0.14);
+    win.bar.setPadding(inset, inset, inset, inset);
+    var ink = skin === "white" ? 0xff645b84 : 0xffccc5f7;
+    v.setContentDescription(cDot ? "展开托管窗口" : "拖动窗口，轻点收为圆点");
+    if (!cDot && handleMode === "glyph") {
+        v.setCompoundDrawables(null, null, null, null);
+        v.setText("≡");
+        v.setTextColor(C(ink));
+        v.setTextSize(btnSp * uiScaleF());
+        v.setPadding(0, 0, 0, 0);
+    } else {
+        applyIcon(v, cDot ? "dot" : "drag", ink, box * 0.54);
+    }
 }
 
 /* 右下角缩放手柄：可选样式（用 {"op":"bar","corner":"…"} 切）—— 必须放**顶层**：
  * 塞进 postToWin 回调里就变成嵌套函数，commands.js 那边调用会报 "not defined"（踩过）。 */
-var cornerStyle = "glyph";     /* glyph = ◢ 字形（默认）| ridges 三条斜纹 | lines 两条斜线 | tri 实心角三角 | none 不要 */
+var cornerStyle = "ridges";    /* glyph = ◢ 字形 | ridges 三条斜纹（默认） | lines 两条斜线 | tri 实心角三角 | none 不要 */
 var cornerSp = 16;             /* 标的大小（sp）：glyph 用它当字号，画的几种用它算盒子（盒子 = sp×3，自动大于字形，不会被裁） */
 function applyCornerStyle() {
     try {
@@ -494,19 +583,13 @@ function applyCornerStyle() {
         } else {
             lp.width = u(Math.round(cornerSp * 3));
             lp.height = u(Math.round(cornerSp * 3));
-            lp.rightMargin = 0; lp.bottomMargin = 0;
+            lp.rightMargin = px(9); lp.bottomMargin = px(9);
             v.setText("");
-            v.setBackground(iconDrawable(cornerStyle === "ridges" ? "corner" : (cornerStyle === "lines" ? "corner2" : "cornerTri"), 0xff7fb0d6));
+            v.setBackground(iconDrawable(cornerStyle === "ridges" ? "corner" :
+                (cornerStyle === "lines" ? "corner2" : "cornerTri"), 0xff9288cf));
         }
+        v.setContentDescription("拖动调整窗口大小");
         v.setLayoutParams(lp);
-        /* 缩放手柄也统一到 Material 图标：diagonal 那个角标用 ic_open_with（四向箭头）最贴切，
-         * 拿不到就退回原来画的三条斜纹 / ◢ 字形。glyph / none 两种显式选择尊重原设置。 */
-        if (cornerStyle !== "none" && cornerStyle !== "glyph") {
-            if (!applyIcon(v, "resize", 0xff7fb0d6, u(Math.round(cornerSp * 2.2)))) {
-                v.setText("");
-                v.setBackground(iconDrawable(cornerStyle === "ridges" ? "corner" : (cornerStyle === "lines" ? "corner2" : "cornerTri"), 0xff7fb0d6));
-            }
-        }
     } catch (e) { logAlways("缩放手柄样式失败: " + e); }
 }
 function setCornerStyle(k, sp) {
@@ -542,64 +625,43 @@ function setHandleMode(k) { if (k === "grip" || k === "glyph") handleMode = k; s
 function getHandleMode() { return handleMode; }
 
 function styleBar() {
-    /* 五个按钮 + 拖拽把手全部改用 Material 图标（见 applyIcon）：统一 24×24 网格、统一线宽，
-     * 缩放到任何尺寸都清晰。拿不到 Material 资源时 applyIcon 内部退回文字字形，不会一半一半。 */
-    var map = [
-        { id: "bZoomOut", key: "zoomOut", color: 0xff9fb3c8 },
-        { id: "bZoomIn",  key: "zoomIn",  color: 0xff9fb3c8 },
-        { id: "bFit",     key: "fit",     color: 0xff7fb0d6 },
-        { id: "bRestore", key: "restore", color: 0xffb9cbdb },
-        { id: "bExit",    key: "close",   color: 0xffff9a90 }
-    ];
-    var uf = uiScaleF();
-    var box = u(44), ico = Math.round(u(44) * 0.56);      // 图标占盒子的 56%（Material 图标自带留白，正好）
-    for (var i = 0; i < map.length; i++) {
-        var v = win[map[i].id];
-        try {
-            var lp = v.getLayoutParams();
-            lp.width = box; lp.height = box;
-            lp.leftMargin = u(6);
-            v.setLayoutParams(lp);
-        } catch (e0) { }
-        try { v.setGravity(android.view.Gravity.CENTER); } catch (e1) { }
-        try { v.setBackground(null); } catch (e2) { }
-        try { applyIcon(v, map[i].key, map[i].color, ico); } catch (e3) { logAlways("按钮图标失败(" + map[i].id + "): " + e3); }
+    var box = chromeSize(), gap = Math.round(box * 0.08), light = skin === "white";
+    var ink = light ? 0xff363446 : 0xffebeaf5, plain = light ? 0xffeeedf6 : 0xff343543;
+    function button(id, key, label, color, bg) {
+        var v = win[id], lp = v.getLayoutParams();
+        lp.width = lp.height = box;
+        lp.leftMargin = id === "bExit" ? gap * 2 : gap;
+        v.setLayoutParams(lp);
+        v.setGravity(android.view.Gravity.CENTER);
+        v.setContentDescription(label);
+        if (android.os.Build.VERSION.SDK_INT >= 26) v.setTooltipText(label);
+        v.setBackground(chromeButton(bg, Math.round(box * 0.32)));
+        applyIcon(v, key, color, box * 0.54);
     }
-    /* ⚠ 标题字号也要跟着缩！原来只在 XML 里写了 textSize="9sp"，styleBar 只处理了 5 个按钮和
-     * 拖拽把手，标题从头到尾没被改过 —— 窗口缩小时按钮缩小、标题字号却纹丝不动，
-     * 于是"字还是那么大、按钮变小了"，比例完全对不上（实测被指出）。 */
-    try { win.bTitle.setTextSize(9 * uf); } catch (eT2) { logAlways("标题字号失败: " + eT2); }
-    try { win.bTitle.setPadding(u(6), 0, u(4), 0); } catch (eP2) { }
-    try {
-        var ld = win.bDrag.getLayoutParams();
-        ld.width = box; ld.height = box; ld.leftMargin = u(6);
-        win.bDrag.setLayoutParams(ld);
-        win.bDrag.setGravity(android.view.Gravity.CENTER);
-        win.bDrag.setIncludeFontPadding(false);
-        win.bDrag.setBackground(null);
-        /* handleMode=glyph 是老的"字体 ≡"选项，留着兼容；默认走 Material 的 drag_handle */
-        if (handleMode === "glyph") {
-            win.bDrag.setCompoundDrawables(null, null, null, null);
-            win.bDrag.setText("≡");
-            win.bDrag.setTextSize(btnSp * uf);
-            win.bDrag.setPadding(0, 0, 0, 0);
-        } else {
-            applyIcon(win.bDrag, "drag", 0xff8fa6b8, ico);
-        }
-    } catch (e4) { }
-    /* 顶栏高 = 折叠方块高（barDotPx）：按钮盒 u(44)，上下各补 (barDotPx-44)/2 的内边距就对齐了。
-     * 这样两种形态高度一致，改 barDotPx 一处两边一起变。 */
-    var padV = Math.max(0, Math.round((px(barDotPx) - box) / 2));
-    try { win.bar.setPadding(u(8), padV, u(8), padV); } catch (e5) { logAlways("顶栏内边距失败: " + e5); }
+    button("bZoomOut", "zoomOut", "缩小内容", ink, plain);
+    button("bZoomIn", "zoomIn", "放大内容", ink, plain);
+    button("bFit", "fit", "切换等比与拉伸", light ? 0xff5945b5 : 0xffd4c9ff, light ? 0xffe6e1ff : 0xff413b62);
+    button("bRestore", "restore", "还原全部界面", ink, plain);
+    button("bExit", "close", "关闭当前标签", light ? 0xffa22239 : 0xffffadb8, light ? 0xffffe6ea : 0xff542f3c);
+    var title = win.bTitle, lp = title.getLayoutParams();
+    lp.height = box;
+    title.setLayoutParams(lp);
+    title.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, Math.round(box * 0.39));
+    title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    title.setPadding(gap, 0, gap, 0);
+    styleDrag(barMode === "dot");
+    if (hostTabs && hostTabs.length) sizeTabStrip();
 }
 
 postToWin(function () {       // ★ 视图初始化一律回浮窗线程：从"非 ui 模式"的脚本 execScriptFile 起来时，脚本线程直接挂监听会 CalledFromWrongThread
 try { var lb0 = win.bar.getLayoutParams(); barW0 = { w: lb0.width, h: lb0.height }; } catch (e) { barW0 = null; }   // 记下顶栏原始 w/h，dot→full 要还回去
 try { applyCornerStyle(); } catch (eC) { }   /* 右下角手柄：样式定义在顶层 applyCornerStyle()，用 {"op":"bar","corner":"…"} 切 */
 bindResizer();
+try { watchPanelBounds(); } catch (eBounds) { logAlways("托管窗口边界监听失败: " + eBounds); }
 positionResizer();
 styleBar();
 win.bDrag.setOnTouchListener(barDragTap);
+win.bTitle.setOnTouchListener(function (v, e) { return barDragTap(v, e, true); });
 win.bTitle.setOnClickListener(function () { postToWin(fold); });
 });
 /* 自由缩放：每点一次 ×1.15 / ÷1.15，夹在 [5%, 上限] 内 —— 上限就是"刚好装下"，所以永远在区域内 */
@@ -675,47 +737,126 @@ win.bRestore.setOnClickListener(function () {
     if (typeof vhRestoreRequested !== "undefined") { vhRestoreRequested=true; signalWake(); }
     else postToWin(function () { restoreAll(); updateTitle(); });
 });
-/* ✕：**不在 UI 线程上收尾** —— 收尾要 sleep 等 UI 队列抽干，在 UI 线程上等于自己等自己；
-   所以这里只插旗，由脚本线程的主循环（循环跑）来做。 */
-win.bExit.setOnClickListener(function () { exitFlag = true; logVerbose("点了 ✕"); });
+// 右上角与标签内的 × 都只作用于按下时看到的页面。空面板也可退出。
+win.bExit.setOnClickListener(function () { vhQueueTabClose(currentItem()); });
 });
 
 /* 列表：只有一个托管界面时整行隐藏，保持干净；多个才出现 */
+// 同一组脚本切页只刷新选中态，避免重建全部标签导致闪动。
+var hostTabs = [];
+function tabClick(item) {
+    return function () {
+        postToWin(function () {
+            var index = reg.indexOf(item);
+            if (index < 0 || item.dead || !item.hosted || currentItem() === item) return;
+            cur = index;
+            showOnly(item);
+            dirty = true;
+            signalWake();
+        });
+    };
+}
+var tabScroll = null, tabStrip = null, selectedTab = null;
+function ensureTabStrip() {
+    if (tabScroll) return;
+    tabScroll = new android.widget.HorizontalScrollView(context);
+    tabScroll.setHorizontalScrollBarEnabled(false);
+    tabScroll.setOverScrollMode(android.view.View.OVER_SCROLL_NEVER);
+    tabStrip = new android.widget.LinearLayout(context);
+    tabStrip.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+    tabStrip.setPadding(px(10), px(9), px(10), px(9));
+    tabScroll.addView(tabStrip, new android.widget.FrameLayout.LayoutParams(-2, -2));
+    win.tabRow.addView(tabScroll, new android.widget.LinearLayout.LayoutParams(-1, -2));
+}
+function sizeTabStrip() {
+    var count = hostTabs.length;
+    if (!count) return;
+    var width = setW > 0 ? setW : px(648), gap = px(8);
+    // 多页或窄窗可横滑，关闭键始终独立于名称的点击范围。
+    var cell = Math.max(px(196), Math.floor((width - px(10) * 2 - gap * (count-1)) / count));
+    for (var i=0; i<count; i++) {
+        var chip = hostTabs[i].chip, lp = chip.getLayoutParams();
+        if (lp.width !== cell) { lp.width = cell; chip.setLayoutParams(lp); }
+    }
+    revealSelectedTab();
+}
+function revealSelectedTab() {
+    if (!selectedTab || !hostTabs.length) return;
+    var chip = selectedTab.chip;
+    postOnWinAnimation(function () {
+        // postOnAnimation runs *before* layout. Read chip bounds after the
+        // rebuilt strip and the resized viewport have both been measured.
+        postOnWinAnimation(function () {
+            if (!selectedTab || selectedTab.chip !== chip || chip.getParent() === null) return;
+            var x = tabScroll.getScrollX(), w = tabScroll.getWidth(), pad = px(10);
+            if (!w || chip.getRight() <= chip.getLeft()) return;
+            if (chip.getLeft() < x + pad) tabScroll.scrollTo(chip.getLeft() - pad, 0);
+            else if (chip.getRight() > x + w - pad) tabScroll.scrollTo(chip.getRight() + pad - w, 0);
+        });
+    });
+}
+function addHostTab(item, index) {
+    var chip = new android.widget.LinearLayout(context);
+    var label = new android.widget.TextView(context), close = new android.widget.TextView(context);
+    var h = px(72), size = px(62);
+    chip.setGravity(android.view.Gravity.CENTER_VERTICAL);
+    label.setGravity(android.view.Gravity.CENTER);
+    label.setSingleLine(true);
+    label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    label.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, px(28));
+    label.setPadding(px(10), 0, 0, 0);
+    label.setOnClickListener(tabClick(item));
+    chip.addView(label, new android.widget.LinearLayout.LayoutParams(0, -1, 1));
+    close.setGravity(android.view.Gravity.CENTER);
+    close.setOnClickListener(function () { vhQueueTabClose(item); });
+    chip.addView(close, new android.widget.LinearLayout.LayoutParams(size, -1));
+    var lp = new android.widget.LinearLayout.LayoutParams(px(196), h);
+    lp.leftMargin = index ? px(8) : 0;
+    tabStrip.addView(chip, lp);
+    hostTabs.push({item:item, chip:chip, view:label, close:close});
+}
 function rebuildList() {
     postToWin(function () {
         try {
-            win.tabRow.removeAllViews();
             var hosted = reg.filter(function (x) { return x.hosted && !x.dead; });
-            if (!showTabs || hosted.length <= 1) win.tabRow.setVisibility(8);   // 列表关掉时一行都不占
-            else {
-                win.tabRow.setVisibility(0);
-                for (var i = 0; i < hosted.length; i++) {
-                    var it = hosted[i], on = (currentItem() === it);
-                    var tv = new android.widget.TextView(context);
-                    tv.setText(it.name);
-                    tv.setContentDescription("托管 · " + it.name);
-                    tv.setGravity(android.view.Gravity.CENTER);
-                    tv.setSingleLine(true);
-                    tv.setSelected(on);
-                    tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11);
-                    /* 两种主题两套配色：solid（整窗白）= 选中黑底白字、未选浅灰；dark/solid = 选中浅蓝底深字 */
-                    if (skin === "white") {
-                        tv.setTextColor(on ? C(0xffffffff) : C(0xff8a8a8e));
-                    } else {
-                        tv.setTextColor(on ? C(0xff0b0f14) : C(0xffb9cbdb));
-                    }
-                    tv.setPadding(px(6), px(7), px(6), px(7));
-                    var fill = new android.graphics.drawable.GradientDrawable();
-                    fill.setCornerRadius(px(10));
-                    fill.setColor(on ? (skin === "white" ? C(0xff111114) : C(0xff83d9ff)) : C(0x00000000));
-                    tv.setBackground(fill);
-                    tv.setOnClickListener((function (x) {
-                        return function () { postToWin(function () { cur = reg.indexOf(x); showOnly(x); }); dirty = true; };
-                    })(it));
-                    win.tabRow.addView(tv,new android.widget.LinearLayout.LayoutParams(0,-2,1));
-                    tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            var row = win.tabRow, light = skin === "white", current = currentItem();
+            if (!showTabs || hosted.length <= 1) hosted = [];
+            var rebuild = hosted.length !== hostTabs.length ||
+                hosted.some(function (item, i) { return hostTabs[i].item !== item; });
+            if (rebuild) {
+                ensureTabStrip();
+                tabStrip.removeAllViews();
+                hostTabs = [];
+                for (var j=0; j<hosted.length; j++) addHostTab(hosted[j], j);
+                sizeTabStrip();
+            }
+            row.setVisibility(hosted.length ? 0 : 8);
+            var previous = selectedTab;
+            selectedTab = null;
+            for (var i = 0; i < hosted.length; i++) {
+                var it = hosted[i], on = current === it;
+                var tab = hostTabs[i], view = tab.view;
+                if (on) selectedTab = tab;
+                if (tab.name !== it.name) {
+                    tab.name = it.name;
+                    view.setText(it.name);
+                    view.setContentDescription("托管 · " + it.name);
+                    tab.close.setContentDescription("关闭标签 · " + it.name);
+                }
+                if (tab.on !== on || tab.skin !== skin) {
+                    var ink = on ? (light ? 0xffffffff : 0xff281f50) : (light ? 0xff474359 : 0xffd6d5e6);
+                    view.setSelected(on);
+                    view.setTextColor(C(ink));
+                    tab.chip.setBackground(chromeFill(on ? (light ? 0xff604abd : 0xffc5baff) :
+                        (light ? 0xffe4e1ef : 0xff2b2c3b), px(18)));
+                    view.setBackground(chromeButton(0, px(18)));
+                    tab.close.setBackground(chromeButton(0, px(18)));
+                    applyIcon(tab.close, "close", ink, px(32));
+                    tab.on = on;
+                    tab.skin = skin;
                 }
             }
+            if (rebuild || previous !== selectedTab) revealSelectedTab();
             updateTitle();
         } catch (e) { logAlways("list fail: " + e); }
     });

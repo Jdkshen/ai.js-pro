@@ -3,11 +3,11 @@ package com.jdkshen.aijspro.vd;
 import android.graphics.Bitmap;
 import android.media.Image;
 import android.media.ImageReader;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
-import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
@@ -55,6 +55,21 @@ public final class VdImageSnapshotter implements AutoCloseable {
   private final ImageReader reader;
   private final Options options;
   private final LatestFramePump<Image> pump;
+  // Owner-only state. A full immutable transport can also back the JPEG snapshot.
+  private static final long SCRATCH_IDLE_MS = 2_000;
+  private final VdFramePixels pixels = new VdFramePixels();
+  private final Runnable trimScratch = pixels::clear;
+  private Bitmap encodedPixels;
+  private VdFrameReply.Shared<Bitmap> encodedShared;
+  private byte[] encodedBytes;
+  // A single read-only, reader-local transport, never an ImageReader buffer.
+  private VdFrameReply.Shared<Bitmap> preview;
+  // Only successive changes to the same region need a reusable staging bitmap.
+  private Bitmap changing;
+  private int stableReads;
+  private int previewX, previewY;
+  private long previewSequence;
+  private final Runnable trimPreview = this::releasePreview;
   private final AtomicBoolean closed = new AtomicBoolean();
   private final AtomicInteger readers = new AtomicInteger();
   private volatile String acquireFailure;
@@ -168,6 +183,246 @@ public final class VdImageSnapshotter implements AutoCloseable {
 
   public LatestFramePump.Snapshot peek() { return closed.get() ? null : pump.peek(); }
 
+  /** An owned bitmap, a Binder lease, or metadata if the caller has the pixels. */
+  static final class Raw {
+    final Bitmap bitmap;
+    final long sequence;
+    final long observed;
+    final String error;
+    final long compareNs;
+    final long transportNs;
+    final VdFrameReply.Shared<Bitmap> shared;
+    final boolean transportHit;
+
+    private Raw(Bitmap bitmap, long sequence, long observed, String error) {
+      this(bitmap, sequence, observed, error, null, false, -1L, -1L);
+    }
+
+    private Raw(Bitmap bitmap, long sequence, long observed, String error,
+                VdFrameReply.Shared<Bitmap> shared, boolean transportHit, long compareNs, long transportNs) {
+      this.bitmap = bitmap;
+      this.sequence = sequence;
+      this.observed = observed;
+      this.error = error;
+      this.transportNs = transportNs;
+      this.shared = shared;
+      this.transportHit = transportHit;
+      if (shared != null) shared.retain();
+      this.compareNs = compareNs;
+    }
+
+    static Raw error(String code) { return new Raw(null, 0, 0, code); }
+    void release() {
+      if (shared != null) shared.release();
+      else if (bitmap != null) bitmap.recycle();
+    }
+  }
+
+  /** Drain once on owner without flushing or postponing the ordinary JPEG path. */
+  Raw readRaw(int x, int y, int width, int height, long knownSequence, boolean compare,
+              long timeoutMs, boolean binderReply) {
+    if (closed.get()) return Raw.error("VD_FRAME_SOURCE_CHANGED");
+    if (timeoutMs <= 0) return Raw.error("VD_FRAME_TIMEOUT");
+    Looper caller = Looper.myLooper();
+    if (caller != null && caller == Looper.getMainLooper()) return Raw.error("VD_FRAME_MAIN_THREAD_WAIT");
+    if (caller == owner.getLooper()) return Raw.error("VD_FRAME_OWNER_THREAD_WAIT");
+    if (readers.incrementAndGet() > options.maxConcurrentReads) {
+      readers.decrementAndGet();
+      return Raw.error("VD_FRAME_BUSY");
+    }
+    CountDownLatch done = new CountDownLatch(1);
+    AtomicReference<Raw> result = new AtomicReference<>();
+    Raw abandoned = Raw.error("VD_FRAME_TIMEOUT");
+    Runnable request = () -> {
+      if (result.get() != null) return;
+      Raw value;
+      try {
+        value = rawOnOwner(x, y, width, height, knownSequence, compare, binderReply);
+      } catch (RuntimeException | OutOfMemoryError error) {
+        value = Raw.error("VD_FRAME_COPY_FAILED");
+      }
+      if (!result.compareAndSet(null, value)) value.release();
+      done.countDown();
+    };
+    try {
+      if (!owner.post(request)) return Raw.error("VD_FRAME_SCHEDULER_STOPPED");
+      if (!done.await(Math.min(timeoutMs, options.readTimeoutMillis), TimeUnit.MILLISECONDS)) {
+        return abandoned;
+      }
+      if (closed.get()) return Raw.error("VD_FRAME_SOURCE_CHANGED");
+      return result.getAndSet(abandoned);
+    } catch (InterruptedException error) {
+      Thread.currentThread().interrupt();
+      return Raw.error("VD_FRAME_INTERRUPTED");
+    } finally {
+      // A timeout may win after copying began or between publication and countDown().
+      Raw left = result.getAndSet(abandoned);
+      if (left != null) left.release();
+      owner.removeCallbacks(request);
+      readers.decrementAndGet();
+    }
+  }
+
+  private Raw rawOnOwner(int x, int y, int width, int height, long knownSequence, boolean compare,
+                         boolean binderReply) {
+    if (closed.get()) return Raw.error("VD_FRAME_SOURCE_CHANGED");
+    int w = width == 0 && height == 0 ? reader.getWidth() : width;
+    int h = width == 0 && height == 0 ? reader.getHeight() : height;
+    if (!VdFramePixels.validRegion(reader.getWidth(), reader.getHeight(), x, y, w, h)) {
+      return Raw.error("VD_FRAME_INVALID_REGION");
+    }
+    if ((long) w * h > VdFramePixels.MAX_RAW_BYTES / 4) return Raw.error("VD_FRAME_TOO_LARGE");
+    drain();
+    if (acquireFailure != null) return Raw.error(acquireFailure);
+    Raw pending = pump.readPending((image, sequence, observed) -> {
+      if (sequence == knownSequence) return new Raw(null, sequence, observed, null);
+      if (binderReply && Build.VERSION.SDK_INT >= 31 && VdNativePixels.isEnabled()) {
+        return transport(image, sequence, observed, x, y, w, h, knownSequence, compare);
+      }
+      return new Raw(copy(image, x, y, w, h, null), sequence, observed, null);
+    });
+    if (pending != null) return pending;
+    LatestFramePump.Failure failure = pump.failure();
+    if (failure != null) return Raw.error(failure.code);
+    LatestFramePump.Snapshot snapshot = pump.peek();
+    if (snapshot == null) return Raw.error("VD_FRAME_NO_FRAME");
+    Bitmap owned = null;
+    if (knownSequence != snapshot.sequence) {
+      if (encodedPixels == null) return Raw.error("VD_FRAME_RAW_NOT_AVAILABLE");
+      if (binderReply && Build.VERSION.SDK_INT >= 31 && VdNativePixels.isEnabled()) {
+        return transport(null, snapshot.sequence, snapshot.observedUptimeMillis,
+            x, y, w, h, knownSequence, compare);
+      }
+      owned = Bitmap.createBitmap(encodedPixels, x, y, w, h);
+      if (owned == encodedPixels) owned = encodedPixels.copy(Bitmap.Config.ARGB_8888, false);
+      if (owned == null) return Raw.error("VD_FRAME_COPY_FAILED");
+    }
+    return new Raw(owned, snapshot.sequence, snapshot.observedUptimeMillis, null);
+  }
+
+  private void releasePreview() {
+    releaseChanging();
+    dropTransport();
+  }
+
+  private void releaseChanging() {
+    if (changing != null) changing.recycle();
+    changing = null;
+    stableReads = 0;
+  }
+
+  private void dropTransport() {
+    if (preview != null) preview.release();
+    preview = null;
+    previewSequence = 0;
+  }
+
+  private void armExpiry() {
+    owner.removeCallbacks(trimPreview);
+    if (!owner.postDelayed(trimPreview, SCRATCH_IDLE_MS)) releasePreview();
+  }
+
+  private boolean matchesRegion(int x, int y, int w, int h) {
+    return preview != null && previewX == x && previewY == y
+        && preview.value.getWidth() == w && preview.value.getHeight() == h;
+  }
+
+  private int matches(Image image, int x, int y, Bitmap expected) {
+    int w = expected.getWidth(), h = expected.getHeight();
+    Image.Plane plane = image.getPlanes()[0];
+    ByteBuffer data = plane.getBuffer();
+    int stride = plane.getRowStride();
+    int start = VdFramePixels.checkedOffset(data, stride, plane.getPixelStride(),
+        image.getWidth(), image.getHeight(), x, y, w, h);
+    return VdNativePixels.matches(data, start, data.limit(), stride, w, h, expected);
+  }
+
+  // image == null means the JPEG tick consumed the Image. In that case the
+  // snapshot's uncompressed pixels, never a decoded JPEG, are the source.
+  @androidx.annotation.RequiresApi(31)
+  private Raw transport(Image image, long seq, long observed, int x, int y, int w, int h,
+                        long known, boolean compare) {
+    long ns = -1, transportNs = -1;
+    try {
+      boolean sameRegion = matchesRegion(x, y, w, h);
+      if (sameRegion) {
+        boolean acknowledged = compare && known > 0 && known == previewSequence;
+        long start = SystemClock.elapsedRealtimeNanos();
+        int equal = seq == previewSequence ? 1 : image != null
+            ? matches(image, x, y, preview.value)
+            : VdNativePixels.matches(encodedPixels, x, y, preview.value);
+        if (seq != previewSequence && equal >= 0) {
+          long cost = SystemClock.elapsedRealtimeNanos() - start;
+          if (acknowledged) ns = cost;
+          else transportNs = cost;
+        }
+        if (equal == 1) {
+          previewSequence = seq;
+          if (changing != null && ++stableReads >= 3) releaseChanging();
+          // Transport reuse is independent of cursor matching. A missing/old
+          // cursor or compare=off still gets a new, independently owned parcel.
+          if (acknowledged) return new Raw(null, seq, observed, null, null, false, ns, -1);
+          return new Raw(preview.value, seq, observed, null, preview, true, -1, transportNs);
+        }
+      }
+      if (!sameRegion) releaseChanging();
+      dropTransport();
+      stableReads = 0;
+      boolean full = w == reader.getWidth() && h == reader.getHeight();
+      boolean useEncoded = full && image == null;
+      // On entry or a region switch, avoid allocating another full work bitmap
+      // if the currently published JPEG already has exactly these raw pixels.
+      if (full && image != null && !sameRegion && encodedPixels != null) {
+        long start = SystemClock.elapsedRealtimeNanos();
+        useEncoded = matches(image, 0, 0, encodedPixels) == 1;
+        transportNs = SystemClock.elapsedRealtimeNanos() - start;
+      }
+      boolean reused = false;
+      if (useEncoded && encodedShared != null) {
+        encodedShared.retain();
+        preview = encodedShared;
+        reused = true;
+      } else if (useEncoded) {
+        preview = new VdFrameReply.Shared<>(encodedPixels.asShared(), Bitmap::recycle);
+        useEncodedShared(preview);
+      } else {
+        Bitmap work = image == null ? Bitmap.createBitmap(encodedPixels, x, y, w, h)
+            : changing != null ? changing : Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        try {
+          if (image != null && direct(image.getPlanes()[0], image, x, y, w, h, work, false) < 0)
+            copy(image, x, y, w, h, work);
+          preview = new VdFrameReply.Shared<>(work.asShared(), Bitmap::recycle);
+          if (image != null && sameRegion && work != preview.value) changing = work;
+        } finally {
+          if (work != encodedPixels && work != changing && (preview == null || work != preview.value))
+            work.recycle();
+        }
+      }
+      previewX = x;
+      previewY = y;
+      previewSequence = seq;
+      return new Raw(preview.value, seq, observed, null, preview, reused, ns, transportNs);
+    } finally {
+      if (preview != null) armExpiry();
+      else releaseChanging();
+    }
+  }
+
+  private void releaseEncoded() {
+    if (encodedShared != null) encodedShared.release();
+    else if (encodedPixels != null) encodedPixels.recycle();
+    encodedShared = null;
+    encodedPixels = null;
+  }
+
+  private void useEncodedShared(VdFrameReply.Shared<Bitmap> frame) {
+    if (encodedShared == frame) return;
+    frame.retain();
+    releaseEncoded();
+    encodedShared = frame;
+    encodedPixels = frame.value;
+  }
+
   /** Must be called before the service switches reader/surface; the handler must still be alive. */
   @Override public void close() {
     if (!closed.compareAndSet(false, true)) return;
@@ -176,7 +431,15 @@ public final class VdImageSnapshotter implements AutoCloseable {
       try {
         reader.setOnImageAvailableListener(null, null);
       } finally {
-        try { pump.closeOnOwner(); }
+        try {
+          pump.closeOnOwner();
+          releaseEncoded();
+          encodedBytes = null;
+          owner.removeCallbacks(trimScratch);
+          pixels.clear();
+          owner.removeCallbacks(trimPreview);
+          releasePreview();
+        }
         finally { reader.close(); }
       }
     };
@@ -187,50 +450,80 @@ public final class VdImageSnapshotter implements AutoCloseable {
     }
   }
 
-  private static int checkedInt(long value) {
-    if (value < 0 || value > Integer.MAX_VALUE) throw new IllegalArgumentException("RGBA overflow");
-    return (int) value;
+  private int direct(Image.Plane plane, Image image, int x, int y, int width, int height,
+                     Bitmap bitmap, boolean compare) {
+    ByteBuffer data = plane.getBuffer();
+    int stride = plane.getRowStride();
+    int start = VdFramePixels.checkedOffset(data, stride, plane.getPixelStride(),
+        image.getWidth(), image.getHeight(), x, y, width, height);
+    return VdNativePixels.copy(data, start, data.limit(), stride, width, height, bitmap, compare);
   }
 
-  private static byte[] encode(Image image, int quality) throws Exception {
+  private Bitmap copy(Image image, int x, int y, int width, int height, Bitmap destination) {
     Image.Plane plane = image.getPlanes()[0];
-    int width = image.getWidth();
-    int height = image.getHeight();
-    int rowBytes = checkedInt((long) width * 4);
-    int totalBytes = checkedInt((long) rowBytes * height);
-    if (plane.getPixelStride() != 4 || plane.getRowStride() < rowBytes) {
-      throw new IllegalArgumentException("unsupported RGBA strides");
-    }
-    ByteBuffer source = plane.getBuffer().duplicate();
-    int base = source.position();
-    long needed = (long) base + (long) (height - 1) * plane.getRowStride() + rowBytes;
-    if (needed > source.limit()) throw new IllegalArgumentException("short RGBA buffer");
-    ByteBuffer pixels;
-    if (plane.getRowStride() == rowBytes) {
-      source.limit(checkedInt((long) base + totalBytes));
-      pixels = source.slice();
-    } else {
-      // Last row need not include padding: avoid copyPixelsFromBuffer on a padded bitmap.
-      pixels = ByteBuffer.allocateDirect(totalBytes);
-      for (int y = 0; y < height; y++) {
-        int start = checkedInt((long) base + (long) y * plane.getRowStride());
-        ByteBuffer row = source.duplicate();
-        row.position(start);
-        row.limit(checkedInt((long) start + rowBytes));
-        pixels.put(row);
-      }
-      pixels.flip();
-    }
-    Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+    Bitmap bitmap = destination != null ? destination
+        : Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
     try {
-      bitmap.copyPixelsFromBuffer(pixels);
-      ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-      if (!bitmap.compress(Bitmap.CompressFormat.JPEG, quality, bytes)) {
-        throw new IllegalStateException("JPEG compression returned false");
-      }
-      return bytes.toByteArray();
+      bitmap.copyPixelsFromBuffer(pixels.pack(plane.getBuffer(), plane.getRowStride(),
+          plane.getPixelStride(), image.getWidth(), image.getHeight(), x, y, width, height));
+      return bitmap;
+    } catch (RuntimeException | OutOfMemoryError error) {
+      if (destination == null) bitmap.recycle();
+      throw error;
     } finally {
-      bitmap.recycle();
+      // Padded 1080p frames can otherwise allocate a 10 MiB direct buffer per request.
+      // One idle callback drops only the scratch, never the final static snapshot.
+      if (pixels.hasScratch()) {
+        owner.removeCallbacks(trimScratch);
+        if (!owner.postDelayed(trimScratch, SCRATCH_IDLE_MS)) pixels.clear();
+      }
     }
   }
+
+  private byte[] encode(Image image, int quality) {
+    byte[] previous = encodedBytes;
+    encodedBytes = null;
+    int w = image.getWidth(), h = image.getHeight();
+    // Share a full transport with the JPEG path only after proving equality.
+    // Never overwrite a parcel in flight, or replace the last JPEG's raw
+    // snapshot with an unencoded pending frame.
+    if (matchesRegion(0, 0, w, h) && matches(image, 0, 0, preview.value) == 1) {
+      boolean unchanged = previous != null && (encodedShared == preview
+          || VdNativePixels.matches(encodedPixels, 0, 0, preview.value) == 1);
+      useEncodedShared(preview);
+      encodedBytes = unchanged ? previous : compress(encodedPixels, quality);
+      return encodedBytes;
+    }
+    if (encodedShared != null) {
+      if (previous != null && encodedShared != preview && matches(image, 0, 0, encodedPixels) == 1) {
+        encodedBytes = previous;
+        return previous;
+      }
+      releaseEncoded();
+      previous = null;
+    }
+    Bitmap bitmap = encodedPixels;
+    // Use the stride-aware path on the first image too, without allocating a
+    // full-size packed buffer for padded rows. Java packing remains the fallback.
+    if (bitmap == null) bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+    try {
+      int state = VdNativePixels.isEnabled()
+          ? direct(image.getPlanes()[0], image, 0, 0, w, h, bitmap, previous != null) : -1;
+      if (state == 1 && previous != null) {
+        // Same pixels, same reader and quality. Publish this Image's metadata on schedule.
+        encodedBytes = previous;
+        return previous;
+      }
+      if (state < 0) copy(image, 0, 0, w, h, bitmap);
+      byte[] output = compress(bitmap, quality);
+      if (bitmap.getAllocationByteCount() <= VdFramePixels.MAX_RAW_BYTES) encodedPixels = bitmap;
+      if (output.length > 0 && bitmap == encodedPixels) encodedBytes = output;
+      return output;
+    } finally {
+      if (bitmap != encodedPixels) bitmap.recycle();
+    }
+  }
+
+  private final VdJpegEncoder encoder = new VdJpegEncoder();
+  private byte[] compress(Bitmap bitmap, int quality) { return encoder.encode(bitmap, quality); }
 }

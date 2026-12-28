@@ -13,12 +13,15 @@ import android.util.Log;
 
 import com.jdkshen.aijspro.autojs.AutoJs;
 import com.jdkshen.aijspro.flutterpoc.scriptproc.ConsoleBatch;
+import com.jdkshen.aijspro.flutterpoc.scriptproc.HostLedger;
+import com.jdkshen.aijspro.flutterpoc.scriptproc.HostReceipt;
 import com.stardust.autojs.ScriptEngineService;
 import com.stardust.autojs.core.console.ConsoleImpl;
 import com.stardust.autojs.core.graphics.ImGuiDrawingOverlay;
 import com.stardust.autojs.engine.JavaScriptEngine;
 import com.stardust.autojs.engine.ScriptEngine;
 import com.stardust.autojs.execution.ExecutionConfig;
+import com.stardust.autojs.execution.RunnableScriptExecution;
 import com.stardust.autojs.execution.ScriptExecution;
 import com.stardust.autojs.execution.ScriptExecutionListener;
 import com.stardust.autojs.execution.ScriptExecutionTask;
@@ -51,7 +54,7 @@ import java.util.Map;
  *   <li>客户端 -&gt; 服务：{@code what=1 RUN}，{@code msg.replyTo}=客户端 Messenger，
  *       data: {@link #KEY_PATH path}（脚本绝对路径）、{@link #KEY_WORK_DIR workDir}（工作目录，可空）、
  *       {@link #KEY_TOKEN token}（字符串，原样回显）、可选 {@link #KEY_PREFERRED_ENGINE preferredEngine}；</li>
- *   <li>客户端 -&gt; 服务：{@code what=2 STOP}，data: {@link #KEY_TOKEN token}；</li>
+ *   <li>客户端 -&gt; 服务：{@code what=2 STOP}，data: {@link #KEY_TOKEN token}、runId；</li>
  *   <li>服务 -&gt; 客户端：{@code what=100 STARTED}，data: token / {@link #KEY_NAME name} /
  *       可选 {@link #KEY_ENGINE engine}（实际启动引擎，{@code JavaScriptSource.getEngineName()}）；</li>
  *   <li>服务 -&gt; 客户端：{@code what=101 FINISHED}，data: token；</li>
@@ -173,10 +176,10 @@ public class NativeScriptService extends Service {
                     handleStop(msg);
                     return true;
                 case MSG_STOP_ALL:
-                    handleStopAll();
+                    if (mLedger.canStopAll(msg.getData())) handleStopAll();
                     return true;
                 default:
-                    return false;
+                    return mLedger.handle(msg);
             }
         }
     });
@@ -200,6 +203,8 @@ public class NativeScriptService extends Service {
         }
     };
 
+    // INVENTORY (4) attaches the current main process, QUERY (5) reads one run, ACK (6) frees its payload.
+    private final HostLedger<RunState> mLedger = new HostLedger<>(mLock, mRuns, mIpcHandler);
     private final Messenger mMessenger = new Messenger(mIpcHandler);
 
     // ------------------------------------------------------------------
@@ -235,6 +240,7 @@ public class NativeScriptService extends Service {
 
     @Override
     public void onDestroy() {
+        mLedger.close();
         mIpcHandler.removeCallbacks(mIdleStop);
         // Phase1 日志统一：先 flush 并解挂所有 console 监听，否则最后的批量日志会丢。
         RunState[] runs;
@@ -285,21 +291,9 @@ public class NativeScriptService extends Service {
         }
         // 正式开跑：取消可能还在等待的空闲停止（上一次运行结束后的保活宽限）。
         mIpcHandler.removeCallbacks(mIdleStop);
-        RunState state = new RunState(token, replyTo);
-        if (token.isEmpty()) {
-            replyError(state, "RUN 缺少 token");
-            return;
-        }
-        boolean duplicated;
-        synchronized (mLock) {
-            duplicated = mRuns.containsKey(token);
-            if (!duplicated) {
-                mRuns.put(token, state);
-            }
-        }
-        if (duplicated) {
-            // 主进程的 token 是自增的，正常不会撞；撞了说明两端状态不一致，直接报错让上层可见。
-            replyError(state, "token 已被占用：" + token);
+        RunState state = new RunState(token, replyTo, data);
+        if (!mLedger.begin(state, data)) {
+            Log.w(TAG, "忽略重复或过期的运行请求：" + token);
             return;
         }
 
@@ -343,10 +337,16 @@ public class NativeScriptService extends Service {
 
             ExecutionConfig config = ExecutionConfig.getDefault();
             config.setWorkingDirectory(stagedDir.getAbsolutePath());
+            if (!stagedDir.equals(projectDir)) {
+                config.setOriginalProjectDir(projectDir.getCanonicalPath());
+                config.setStagedProjectDir(stagedDir.getCanonicalPath());
+            }
+            com.stardust.autojs.runtime.api.FloatingControllerConfig.apply(config, data.getString("floatingOptions"));
 
             // 隔离进程里没有 Activity：UI 模式脚本不走 ScriptExecuteActivity。
             ScriptEngineService.setHeadlessUiMode(true);
             // 监听器负责把开始/结束/异常回给主进程。
+            com.jdkshen.aijspro.flutterpoc.scriptproc.HostRun.forward(config, data, source.getName());
             ScriptExecutionListener listener = new RunListener(state);
             ScriptExecution execution;
             if (isUiMode(source) && ScriptEngineService.isHeadlessUiMode()) {
@@ -373,7 +373,7 @@ public class NativeScriptService extends Service {
             }
         } catch (Throwable error) {
             Log.w(TAG, "启动脚本失败：" + path, error);
-            failRun(state, error);
+            finish(state, error);
         }
     }
 
@@ -381,7 +381,7 @@ public class NativeScriptService extends Service {
         RunState[] runs;
         synchronized (mLock) {
             runs = mRuns.values().toArray(new RunState[0]);
-            for (RunState run : runs) run.stopRequested = true;
+            for (RunState run : runs) if (!run.finished) run.stopRequested = true;
         }
         for (RunState run : runs) forceStop(run);
         // Preserve NativeScriptService's existing per-execution graceful native teardown.
@@ -398,7 +398,7 @@ public class NativeScriptService extends Service {
         boolean stopNow;
         synchronized (mLock) {
             state = mRuns.get(token);
-            if (state == null) {
+            if (!mLedger.canStop(msg.getData(), state)) {
                 // 已经结束/尚未开始：主进程收到 101/102 后会自己移除，这里静默即可。
                 Log.w(TAG, "STOP 找不到运行中的脚本：" + token);
                 return;
@@ -430,6 +430,7 @@ public class NativeScriptService extends Service {
             try {
                 if (execution != null && execution.getSource() != null) {
                     mState.engine = execution.getSource().getEngineName();
+                    mState.executionId = execution.getId();
                 }
                 reply(mState.replyTo, REPLY_STARTED, mState, mState.name, null);
                 // onStart 时引擎已创建、脚本还没开始跑，正好挂 console 监听（实时回主进程）。
@@ -448,57 +449,63 @@ public class NativeScriptService extends Service {
 
         @Override
         public void onSuccess(ScriptExecution execution, Object result) {
-            try {
-                finish(mState, null);
-            } catch (Throwable error) {
-                Log.w(TAG, "上报 FINISHED 失败：" + mState.token, error);
-            }
+            completeAfterRelease(execution, null);
         }
 
         @Override
         public void onException(ScriptExecution execution, Throwable e) {
-            try {
-                finish(mState, e);
-            } catch (Throwable error) {
-                Log.w(TAG, "上报 ERROR 失败：" + mState.token, error);
+            completeAfterRelease(execution, e);
+        }
+
+        private void completeAfterRelease(ScriptExecution execution, Throwable error) {
+            synchronized (mLock) {
+                if (mState.finished) return;
+                if (error != null) mState.failure = error;
+                if (mState.completing) return;
+                mState.completing = true;
             }
+            afterExecution(execution, mIpcHandler, () -> finish(mState, mState.failure));
+        }
+    }
+
+    // ScriptExecutionObserver 先通知 RunListener，再由全局监听器写入异常堆栈。
+    // 等脚本线程收尾完成（主线程 UI 则等本轮回调返回）再排空 103、发送终态。
+    static void afterExecution(ScriptExecution execution, Handler main, Runnable completion) {
+        if (execution instanceof RunnableScriptExecution) {
+            ((RunnableScriptExecution) execution).whenRunFinished(completion);
+        } else if (!main.post(completion)) {
+            completion.run();
         }
     }
 
     private void finish(RunState state, Throwable error) {
         synchronized (mLock) {
-            if (state.finished) {
-                return;
-            }
+            if (state.finished) return;
+            state.failure = error;
             state.finished = true;
-            mRuns.remove(state.token);
         }
-        // task-50 C：脚本结束后若还有浮窗/覆盖窗，宿主不要立刻停进程；给关闭/清理留时间。
-        if (hasHostImGuiWindows() || hasOpenFloatyWindows(state.execution)) {
-            mKeepAliveUntil = System.currentTimeMillis() + WINDOW_KEEPALIVE_MS;
-            Log.i(TAG, "脚本结束时仍有窗口，延后停止隔离进程（" + WINDOW_KEEPALIVE_MS + "ms）");
-        }
-        // 先 flush + 解挂 console 监听，保证 103 日志先于 101/102 到达主进程（顺序不乱）。
-        detachConsoleForwarder(state);
-        if (error == null) {
-            reply(state.replyTo, REPLY_FINISHED, state, null, null);
-        } else {
-            replyError(state, describeError(error));
-        }
-        stopIfIdle();
-    }
-
-    private void failRun(RunState state, Throwable error) {
-        synchronized (mLock) {
-            if (state.finished) {
-                return;
+        try {
+            try {
+                if (hasHostImGuiWindows() || hasOpenFloatyWindows(state.execution)) {
+                    mKeepAliveUntil = System.currentTimeMillis() + WINDOW_KEEPALIVE_MS;
+                }
+            } catch (RuntimeException cleanup) {
+                Log.w(TAG, "脚本窗口收尾失败", cleanup);
             }
-            state.finished = true;
-            mRuns.remove(state.token);
+            try {
+                detachConsoleForwarder(state);
+            } catch (RuntimeException cleanup) {
+                Log.w(TAG, "脚本日志收尾失败", cleanup);
+            }
+            if (error == null) {
+                reply(state.replyTo, REPLY_FINISHED, state, null, null);
+            } else {
+                reply(state.replyTo, REPLY_ERROR, state, null, describeError(error));
+            }
+        } finally {
+            mLedger.discardIncomplete(state);
+            stopIfIdle();
         }
-        detachConsoleForwarder(state);
-        replyError(state, describeError(error));
-        stopIfIdle();
     }
 
     // ------------------------------------------------------------------
@@ -687,6 +694,7 @@ public class NativeScriptService extends Service {
     private void forceStop(RunState state) {
         ScriptExecution execution;
         synchronized (mLock) {
+            if (state.finished || mRuns.get(state.token) != state) return;
             execution = state.execution;
         }
         if (execution == null) {
@@ -697,7 +705,7 @@ public class NativeScriptService extends Service {
         // 并发（见 docs/reports/2026-10-17_ImGui桥native上下文定位.md §6 #1/#3）。
         boolean soleRun;
         synchronized (mLock) {
-            soleRun = mRuns.size() <= 1;
+            soleRun = mRuns.size() == 1 && mRuns.get(state.token) == state;
         }
         stopFramesAndWindows(state, execution, soleRun);
         try {
@@ -847,10 +855,20 @@ public class NativeScriptService extends Service {
             return;
         }
         try {
-            Message reply = Message.obtain(null, what);
             Bundle data = new Bundle();
             // 主进程固定按 String 解包（见 PocNativeRunner）；输入兼容数值，输出统一字符串。
             data.putString(KEY_TOKEN, state == null ? "" : state.token);
+            if (state != null) {
+                data.putString("runId", state.runId);
+                data.putInt("executionId", state.executionId);
+                Throwable failure = state.failure;
+                data.putBoolean("interrupted", (what == REPLY_FINISHED && state.stopRequested)
+                        || (what == REPLY_ERROR && ScriptInterruptedException.causedByInterrupted(failure)));
+                if (what == REPLY_ERROR && failure != null) {
+                    data.putString("errorType", failure.getClass().getName());
+                    data.putString("errorStack", Log.getStackTraceString(failure));
+                }
+            }
             if (state != null && state.engine != null && !state.engine.isEmpty()) {
                 data.putString(KEY_ENGINE, state.engine);
             }
@@ -860,17 +878,13 @@ public class NativeScriptService extends Service {
             if (message != null) {
                 data.putString(KEY_MESSAGE, message);
             }
-            reply.setData(data);
-            replyTo.send(reply);
+            replyTo = mLedger.record(state, what, data, what != REPLY_STARTED);
+            if (replyTo != null) HostReceipt.send(replyTo, what, data);
         } catch (RemoteException error) {
             Log.w(TAG, "客户端已断开，回复失败（what=" + what + "）", error);
         } catch (RuntimeException error) {
             Log.w(TAG, "组包回复失败（what=" + what + "）", error);
         }
-    }
-
-    private void replyError(RunState state, String message) {
-        reply(state.replyTo, REPLY_ERROR, state, null, message);
     }
 
     /**
@@ -1017,23 +1031,21 @@ public class NativeScriptService extends Service {
     }
 
     /** 一次运行的状态。execution 由 handleRun 在 execute() 返回后填；监听器与 STOP 都走同一把锁。 */
-    private static final class RunState {
-        final String token;
-        final Messenger replyTo;
+    private static final class RunState extends HostLedger.Entry {
         volatile String name = "";
         /** onStart 时记录的实际引擎名（回执用）；未开跑前为空。 */
         volatile String engine = "";
+        volatile int executionId = -1;
         ScriptExecution execution;
-        boolean stopRequested;
-        boolean finished;
+        boolean completing;
+        volatile Throwable failure;
         /** 是否 UI 模式脚本（主 Looper 执行；STOP 时先停帧/关窗，见 forceStop）。 */
         boolean uiMode;
         /** Phase1 日志统一：本次运行的 console 监听（结束后解挂并 flush）。 */
         ConsoleForwarder consoleForwarder;
 
-        RunState(String token, Messenger replyTo) {
-            this.token = token;
-            this.replyTo = replyTo;
+        RunState(String token, Messenger replyTo, Bundle request) {
+            super(token, replyTo, request);
         }
     }
 }

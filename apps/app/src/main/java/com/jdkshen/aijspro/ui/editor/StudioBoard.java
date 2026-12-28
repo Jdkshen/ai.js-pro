@@ -109,14 +109,14 @@ final class StudioBoard extends FrameLayout implements StudioCanvas.Tool {
 
     private ViewGroup content(ViewGroup outer,Layer layer) {
         int height=layer.resolved.optInt("contentHeight",layer.h());
-        // An offscreen step can switch between fitting and overflowing. Keep
-        // the same ScrollView so reflow never loses a user's simulated offset.
-        if (!run || !layer.resolved.optBoolean("scroll") || (!resourcesOnly && height<=layer.h())) return outer;
+        // Both local Run and offscreen previews can overflow after setText.
+        // Keep the scroll host through reflow, including when content shrinks.
+        if (!run || !layer.resolved.optBoolean("scroll")) return outer;
         ScrollView scroll=new ScrollView(themed);
         scroll.setVerticalScrollBarEnabled(false);
         FrameLayout inner=new FrameLayout(themed);
         inner.setMinimumHeight(dp(height));
-        if (resourcesOnly) scrollContents.put(layer.id, inner);
+        scrollContents.put(layer.id, inner);
         // ScrollView handles gestures itself. A click on its unclaimed content
         // should reach the card, but be cancelled once a drag starts.
         if (layer.resolved.has("action")) inner.setOnClickListener(v -> outer.performClick());

@@ -18,8 +18,13 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 
 /** MCP carries JSON through the existing script host. Real Views never cross Binder. */
-internal class McpViewHostBridge(private val context: Context, private val root: File, private val toolkitStore: File) {
+internal class McpViewHostBridge(
+    private val context: Context, private val root: File, private val toolkitStore: File,
+    executionStatus: ((String) -> String?)? = null
+) {
     private val lock = ReentrantLock()
+    // Manual launches do not belong to the MCP execution registry.
+    private val history = executionStatus?.let { McpViewHostHistory(it) }
     private val ownerId = UUID.randomUUID().toString()
     @Volatile private var stopped = false
     private val ownedSessions = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -31,30 +36,44 @@ internal class McpViewHostBridge(private val context: Context, private val root:
         check(!stopped) { "MCP ViewHost 桥已关闭" }
         check(com.jdkshen.aijspro.BuildConfig.RHINO_COMPAT) { "ViewHost 当前需要 compat 版 Rhino / :script，不支持 lite" }
         val request = McpViewHostProtocol.parse(args)
+        if (request.action == "start") {
+            request.body.addProperty("darkChrome", com.jdkshen.aijspro.theme.AppThemeRepository.get(context).isDark)
+        }
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(request.timeoutMillis)
         val serialized = request.action != "reset"
         val requestId = request.body.get("requestId").asString
         fun unsubmitted() = ToolkitIo.json("ok" to false, "requestId" to requestId,
             "sessionId" to request.sessionId, "unknownOutcome" to false,
             "error" to ToolkitIo.json("code" to "VIEWHOST_BUSY", "message" to "等待期间请求超时，未发送到脚本宿主"))
-        if (serialized && !lock.tryLock(minOf(request.timeoutMillis, 3000), TimeUnit.MILLISECONDS)) return unsubmitted()
+        fun result(reply: JsonObject): JsonObject {
+            history?.annotate(request, reply)
+            return reply
+        }
+        if (serialized && !lock.tryLock(minOf(request.timeoutMillis, 3000), TimeUnit.MILLISECONDS)) return result(unsubmitted())
         try {
             check(!stopped) { "MCP ViewHost 桥已关闭" }
             val directory = installAssets()
             if (request.action == "launch") {
-                return McpViewHostLaunch.run(request, directory.name,
+                var launchGeneration: String? = null
+                val reply = McpViewHostLaunch.run(request, directory.name,
                     remaining = { TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()) },
                     dispatch = { body, ms ->
                         check(!stopped) { "MCP ViewHost 桥已关闭" }
+                        val preflight = body.get("action").asString == "state"
                         body.addProperty("assetVersion", directory.name)
                         body.addProperty("ownerId", ownerId)
-                        dispatch(directory, body, if (body.get("action").asString == "state") minOf(ms, 3000) else ms)
+                        val response = dispatch(directory, body, if (preflight) minOf(ms, 3000) else ms)
+                        if (preflight) launchGeneration = response.get("data")?.takeIf { it.isJsonObject }
+                            ?.asJsonObject?.get("generation")?.takeIf { it.isJsonPrimitive }?.asString
+                        response
                     },
                     start = startScript, stop = stopScript).apply { addProperty("requestId", requestId) }
+                history?.record(request, launchGeneration, reply)
+                return result(reply)
             }
             val organized = if (request.action == "snap") prepareSnapshot(request) else null
             val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
-            if (remainingMs < 200) return unsubmitted()
+            if (remainingMs < 200) return result(unsubmitted())
             // A start with no explicit session reserves its request UUID. Keep the candidate
             // even on an unknown outcome, so teardown can close precisely that late start.
             val candidate = if (request.action == "start") request.sessionId ?: request.body.get("requestId").asString else null
@@ -65,12 +84,13 @@ internal class McpViewHostBridge(private val context: Context, private val root:
             val response = dispatch(directory, request.body, remainingMs - reserve)
             if (!serialized && response.getAsJsonObject("error")?.get("code")?.asString == "VIEWHOST_TIMEOUT") {
                 val ms = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
-                if (McpViewHostRecovery.tryRevoke(context, requireNotNull(request.sessionId), ms)) {
+                if (McpViewHostRecovery.tryRevoke(context, requireNotNull(request.sessionId), ms,
+                        request.body.get("generation")?.asString)) {
                     ownedSessions.remove(request.sessionId)
-                    return ToolkitIo.json("ok" to true, "requestId" to requestId, "data" to ToolkitIo.json(
+                    return result(ToolkitIo.json("ok" to true, "requestId" to requestId, "data" to ToolkitIo.json(
                         "sessionId" to request.sessionId, "reset" to true, "reason" to "CONTROL_TIMEOUT",
                         "active" to false, "status" to "inactive", "applying" to false, "restored" to false,
-                        "unknownOutcome" to true))
+                        "unknownOutcome" to true)))
                 }
             }
             val data = response.getAsJsonObject("data")
@@ -79,13 +99,15 @@ internal class McpViewHostBridge(private val context: Context, private val root:
                     if (data.get("created")?.asBoolean == true) data.get("sessionId")?.asString?.let { ownedSessions.add(it) }
                     else if (candidate != null && !alreadyOwned) ownedSessions.remove(candidate)
                 }
-                if ((request.action == "close" || request.action == "reset") && data.get("active")?.asBoolean == false)
+                if ((request.action == "close" || request.action == "reset" ||
+                        (request.action == "closeTarget" && data.get("closed")?.asBoolean == true)) &&
+                    data.get("active")?.asBoolean == false)
                     request.sessionId?.let { ownedSessions.remove(it) }
             }
             if (organized != null && data != null) data.add("organized", organized)
             if (candidate != null && !alreadyOwned && response.get("ok")?.asBoolean == false && !McpViewHostProtocol.hasUnknownOutcome(response))
                 ownedSessions.remove(candidate)
-            return response
+            return result(response)
         } finally { if (serialized) lock.unlock() }
     }
 
@@ -94,7 +116,14 @@ internal class McpViewHostBridge(private val context: Context, private val root:
         val workMs = budget - minOf(250L, budget / 5)
         body.addProperty("timeoutMs", workMs)
         body.addProperty("deadlineMs", System.currentTimeMillis() + workMs)
-        return execute(directory, body, budget).apply { add("requestId", body.get("requestId")) }
+        val started = System.nanoTime()
+        val direct = McpViewHostMailbox.call(context.applicationContext, body, budget)
+        val remaining = budget - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+        if (direct == null && remaining <= 0) return ToolkitIo.json("ok" to false,
+            "requestId" to body.get("requestId"), "unknownOutcome" to false,
+            "error" to ToolkitIo.json("code" to "REQUEST_EXPIRED", "message" to "操作期限已过，未投递请求"))
+        return (direct ?: execute(directory, body, remaining))
+            .apply { add("requestId", body.get("requestId")) }
     }
 
     /** Service teardown must not block Android's main thread or stop unrelated engines. */
@@ -177,7 +206,8 @@ internal class McpViewHostBridge(private val context: Context, private val root:
             "files.write(${com.google.gson.JsonPrimitive(reply.path)},JSON.stringify(response));\n'viewhost-reply-ready';"
         try {
             HostScripts.execute(context.applicationContext,
-                StringScriptSource("mcp-viewhost-${request.get("requestId").asString}", source), object : ScriptExecutionListener {
+                // Only suppress the two lifecycle banners. Failures still reach the caller and log.
+                StringScriptSource("no-log##mcp-viewhost-${request.get("requestId").asString}", source), object : ScriptExecutionListener {
                     override fun onStart(execution: ScriptExecution) { }
                     override fun onSuccess(execution: ScriptExecution, result: Any?) { done.countDown(); if (abandoned.get()) reply.delete() }
                     override fun onException(execution: ScriptExecution, error: Throwable) { failure.set(error); done.countDown(); if (abandoned.get()) reply.delete() }
@@ -186,7 +216,8 @@ internal class McpViewHostBridge(private val context: Context, private val root:
                 abandoned.set(true)
                 if (done.count == 0L) reply.delete()
                 return ToolkitIo.json("ok" to false, "error" to ToolkitIo.json("code" to "VIEWHOST_TIMEOUT",
-                    "message" to "等待 ViewHost 超时；操作可能已经执行，请通过 state 查询后再决定是否重试"), "unknownOutcome" to true,
+                    "message" to "ViewHost 超时，操作可能已经执行。请先查 state、query 或 get_execution，勿直接重试"),
+                    "unknownOutcome" to true, "retrySameArguments" to false,
                     "requestId" to request.get("requestId"), "sessionId" to request.get("sessionId"))
             }
             failure.get()?.let { throw ToolkitException("VIEWHOST_SCRIPT_FAILED", "ViewHost 适配脚本失败：${it.localizedMessage}") }

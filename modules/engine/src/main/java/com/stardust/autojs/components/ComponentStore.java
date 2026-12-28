@@ -88,6 +88,11 @@ public final class ComponentStore {
      * @return 安全且非空的 version 文本；否则 null
      */
     public static String activeVersionOrNull(File root, String id, List<String> problems) {
+        String version = ComponentTransaction.snapshot(root).version(id);
+        return version != null ? version : markerVersion(root, id, problems);
+    }
+
+    static String markerVersion(File root, String id, List<String> problems) {
         File marker = activeFile(root, id);
         if (!marker.isFile()) {
             return null;
@@ -209,10 +214,15 @@ public final class ComponentStore {
         Map<String, ComponentDescriptor> active = new LinkedHashMap<String, ComponentDescriptor>();
         List<String> problems = new ArrayList<String>();
         List<String> ignored = new ArrayList<String>();
-        File[] children = root == null ? null : root.listFiles();
-        if (children == null) {
+        ComponentTransaction.Snapshot group;
+        try {
+            group = ComponentTransaction.snapshot(root);
+        } catch (ComponentException bad) {
+            problems.add(bad.getMessage());
             return new ScanResult(active, problems, ignored);
         }
+        File[] children = root == null ? null : root.listFiles();
+        if (children == null) return new ScanResult(active, problems, ignored);
         List<String> ids = new ArrayList<String>();
         for (File child : children) {
             if (!child.isDirectory()) {
@@ -224,10 +234,12 @@ public final class ComponentStore {
             }
             ids.add(child.getName());
         }
+        for (String id : group.current.keySet()) if (!ids.contains(id)) ids.add(id);
         Collections.sort(ids);
         for (String id : ids) {
             File idDir = new File(root, id);
-            String version = activeVersionOrNull(root, id, problems);
+            String version = group.version(id);
+            if (version == null) version = markerVersion(root, id, problems);
             if (version == null) {
                 if (versionNames(root, id).size() > 0) {
                     problems.add("[COMPONENT_NO_ACTIVE_MARKER] " + idDir.getAbsolutePath()
@@ -325,11 +337,15 @@ public final class ComponentStore {
      * 实际回收交给 {@link ComponentGc} 在下次进程启动时按 maps 判定。
      */
     public static boolean deactivate(File root, String id) {
-        File marker = activeFile(root, id);
-        if (!marker.isFile()) {
-            return false;
-        }
-        return marker.delete() || !marker.exists();
+        if (root == null || !root.isDirectory() || !ComponentMetadata.isSafeName(id) || id.startsWith(".")) return false;
+        return ComponentInstaller.withInstallLock(root, () -> {
+            if (ComponentTransaction.snapshot(root).current.containsKey(id)) {
+                ComponentTransaction.removeLocked(root, id);
+                return true;
+            }
+            File marker = activeFile(root, id);
+            return marker.isFile() && (marker.delete() || !marker.exists());
+        });
     }
 
     /** 语义化版本比较（{@code 1.0.10 > 1.0.9}、{@code 2.0 > 1.10}、{@code 1.0 < 1.0.1}）。 */

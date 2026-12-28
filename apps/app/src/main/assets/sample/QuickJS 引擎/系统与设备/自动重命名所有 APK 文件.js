@@ -1,7 +1,7 @@
 "quickjs";
 // 自动重命名所有 APK 文件
-// 用途：扫描内置存储里的 .apk，读取「应用名 / 版本名 / 包名」后批量重命名
-// 前置：无（默认空跑只打印，确认无误后把 RENAME 改成 true 才会真改）
+// 用途：扫描示例目录下 apk-rename-demo/ 内的 .apk，读取「应用名 / 版本名 / 包名」后批量重命名
+// 前置：请先把待处理的 APK 放在演示目录内（默认空跑只打印，确认无误后把 RENAME 改成 true 才会真改）
 // 覆盖：files / Java 互操作
 
 var RENAME = false;              // ← 想真改文件名时改成 true
@@ -44,7 +44,7 @@ function scan(dir) {
             scan(full);
             continue;
         }
-        if (name.toLowerCase().indexOf('.apk') !== name.length - 4) {
+        if (!/\.apk$/i.test(name)) {
             continue;
         }
         scanned++;
@@ -53,13 +53,22 @@ function scan(dir) {
             continue;
         }
         var newName = info.label + '_v' + info.versionName + '_' + info.packageName + '.apk';
+        newName = newName.replace(/[\\/\x00-\x1f:*?"<>|]/g, '_');
         if (newName === name) {
             continue;            // 已经是目标格式
         }
-        console.log((RENAME ? '重命名：' : '待重命名：') + name + '  ->  ' + newName);
+        if (files.exists(files.join(dir, newName))) {
+            console.warn('已存在同名文件，跳过：' + full);
+            continue;
+        }
+        if (!RENAME) console.log('预览：' + full + '  ->  ' + newName);
         if (RENAME) {
             try {
-                files.rename(full, newName);
+                if (!files.rename(full, newName)) {
+                    console.warn('重命名失败：' + full);
+                    continue;
+                }
+                console.log('重命名：' + full + '  ->  ' + newName);
                 renamed++;
             } catch (error) {
                 console.error('重命名失败（可能是系统目录）：' + full + ' - ' + error);
@@ -68,8 +77,10 @@ function scan(dir) {
     }
 }
 
-console.log('开始扫描 ' + files.getSdcardPath() + '（RENAME=' + RENAME + '）');
-scan(files.getSdcardPath());
+var root = files.path('./apk-rename-demo');
+files.ensureDir(root + '/');
+console.log('开始扫描 ' + root + '（RENAME=' + RENAME + '）');
+scan(root);
 console.log('共发现 ' + scanned + ' 个 APK' + (RENAME ? '，已重命名 ' + renamed + ' 个' : '，空跑结束（把 RENAME 改成 true 再跑一次）'));
 
 // 小结：getPackageArchiveInfo 只解析文件头、不会安装；

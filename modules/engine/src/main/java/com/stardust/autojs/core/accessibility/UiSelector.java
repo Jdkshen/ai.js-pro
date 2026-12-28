@@ -114,7 +114,7 @@ public class UiSelector extends UiGlobalSelector {
                 Log.d(TAG, "package in white list, return null");
                 return UiObjectCollection.Companion.getEMPTY();
             }
-            result.addAll(findAndReturnList(UiObject.Companion.createRoot(root, mAllocator), max - result.size()));
+            result.addAll(findAndReturnList(mAccessibilityBridge.bindNode(UiObject.Companion.createRoot(root, mAllocator)), max - result.size()));
             if (result.size() >= max) {
                 break;
             }

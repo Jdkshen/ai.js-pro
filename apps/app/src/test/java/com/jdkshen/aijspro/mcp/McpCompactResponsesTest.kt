@@ -38,6 +38,19 @@ class McpCompactResponsesTest {
         assertEquals(16384, McpCompactResponses.arguments("terminal_read", ToolkitIo.json("maxChars" to 16384)).get("maxChars").asInt)
     }
 
+    @Test fun testReceiptSurvivesLargeLogCompactionWithoutClaimingSuccess() {
+        val cleanup = ToolkitIo.json("state" to "RETAINED", "reason" to "未确认")
+        val body = ToolkitIo.json("executionId" to "mcp-10", "status" to "FAILED",
+            "testCleanup" to cleanup, "logs" to listOf("x".repeat(2048)))
+        val result = ToolkitIo.json("structuredContent" to body, "content" to listOf(
+            ToolkitIo.json("type" to "text", "text" to body.toString())))
+        McpCompactResponses.frame(result)
+        val brief = result.getAsJsonArray("content")[0].asJsonObject.get("text").asString
+        assertTrue("RETAINED" in brief && "FAILED" in brief && "mcp-10" in brief)
+        assertFalse("调用成功" in brief || "logs" in brief)
+        assertEquals(body, result["structuredContent"])
+    }
+
     @Test
     fun compactResponseKeepsOnlyOneCopyOfLongBody() {
         val text = "日志📄".repeat(600)

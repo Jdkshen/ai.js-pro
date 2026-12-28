@@ -13,6 +13,8 @@ public final class ShizukuCompatProvider extends ContentProvider {
     private static final Map<String,Pending> PENDING = new LinkedHashMap<>();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private final Object internalLock = new Object();
+    private boolean directEnabled;
+    private TerminalUpdateSession terminal;
     private InternalPending internalPending;
     private InternalRunning internalRunning;
     private InternalRunning internalStopping;
@@ -20,7 +22,15 @@ public final class ShizukuCompatProvider extends ContentProvider {
     private String internalError = "";
 
     public boolean onCreate() {
-        internalSelected = getContext().getSharedPreferences("internal-adb-backend", 0).getBoolean("selected", false);
+        android.content.SharedPreferences prefs = getContext().getSharedPreferences("internal-adb-backend", 0);
+        internalSelected = prefs.getBoolean("selected", false);
+        directEnabled = prefs.getBoolean("terminalDirect", false);
+        if (Build.VERSION.SDK_INT >= 30 && InternalAdbPc.supported(
+                getContext().getPackageName(), android.os.Process.myUid())) {
+            terminal = new TerminalUpdateSession(getContext().getNoBackupFilesDir(),
+                    getContext().getApplicationInfo().sourceDir);
+            if (!directEnabled || !internalSelected) terminal.clear();
+        }
         return true;
     }
 
@@ -70,13 +80,42 @@ public final class ShizukuCompatProvider extends ContentProvider {
     /** All internal state lives in this main-process provider, not in client statics. */
     private Bundle internalCall(String method, Bundle extras) {
         final int uid = Binder.getCallingUid();
-        if (!"internal_attach".equals(method) && uid != android.os.Process.myUid())
+        boolean shellCall = "internal_attach".equals(method) || "internal_pc_request".equals(method);
+        if (shellCall ? uid != InternalAdbPolicy.SHELL_UID : uid != android.os.Process.myUid())
             throw new SecurityException("内置ADB仅服务本应用UID");
         extras.setClassLoader(ResultReceiver.class.getClassLoader());
+        if ("internal_pc_request".equals(method)) return requestTerminal(extras);
+        // Route lookup is frequent (including on the main thread). It needs
+        // neither a component lookup nor a service state refresh.
+        if ("internal_selected".equals(method)) {
+            Bundle route = new Bundle();
+            synchronized (internalLock) { route.putBoolean("selected", internalSelected); }
+            return route;
+        }
+        if ("internal_status".equals(method) || "internal_get".equals(method) || "internal_demand".equals(method)) {
+            final InternalAdbBroker.DemandHandler handler = InternalAdbBroker.demand;
+            final Bundle state;
+            synchronized (internalLock) {
+                pruneInternal();
+                state = internalState(!"internal_status".equals(method));
+            }
+            // No NSD, component access or callbacks while holding the provider lock.
+            if (handler != null && state.getBoolean("selected")) {
+                if ("internal_status".equals(method)) {
+                    state.putBoolean("backendOnDemand", handler.enabled(getContext()));
+                    state.putLong("idleTimeoutMs", handler.idleMillis(getContext()));
+                } else if (!state.getBoolean("active") && !state.getBoolean("starting") && !state.getBoolean("stopping")) {
+                    if ("internal_demand".equals(method) && handler.request(getContext()))
+                        state.putBoolean("starting", true);
+                    else if ("internal_get".equals(method) && handler.connecting())
+                        state.putBoolean("starting", true);
+                    else if (!handler.detail().isEmpty()) state.putString("lastError", handler.detail());
+                }
+            }
+            return state;
+        }
         synchronized (internalLock) {
             pruneInternal();
-            if ("internal_status".equals(method)) return internalState(false);
-            if ("internal_get".equals(method)) return internalState(true);
             if ("internal_select".equals(method)) {
                 selectInternal(extras.getBoolean("selected"));
                 if (!internalSelected) stopInternal("内置ADB已取消选择");
@@ -87,10 +126,19 @@ public final class ShizukuCompatProvider extends ContentProvider {
                 return internalState(false);
             }
             String token = extras.getString("token");
-            if (!ShizukuCompatPolicy.validToken(token)) throw new SecurityException("无效的内置ADB交接令牌");
+            if ("internal_attach".equals(method) && extras.containsKey("pcRequest")) {
+                // PC arguments never carry an internal token, including a wireless one.
+                if (extras.containsKey("token") || !extras.containsKey("pcApk")) return new Bundle();
+            } else if (!ShizukuCompatPolicy.validToken(token) || extras.containsKey("pcApk")) {
+                throw new SecurityException("无效的内置ADB交接令牌");
+            }
             if ("internal_register".equals(method)) {
-                selectInternal(true);
-                if (internalRunning != null || internalPending != null || internalStopping != null) return internalState(false);
+                // Check and admit under the same lock as selection and stop.
+                if (extras.getBoolean("requireSelected")) {
+                    if (!internalSelected) return internalState(false);
+                } else selectInternal(true);
+                if (internalRunning != null || internalPending != null || internalStopping != null
+                        || waitingForTerminal()) return internalState(false);
                 IBinder requester = extras.getBinder("owner");
                 ResultReceiver callback = extras.getParcelable("callback");
                 if (requester == null || callback == null || !requester.isBinderAlive())
@@ -104,7 +152,7 @@ public final class ShizukuCompatProvider extends ContentProvider {
                 Bundle result = internalState(false); result.putBoolean("registered", true); return result;
             }
             if ("internal_cancel".equals(method)) {
-                if (internalPending != null && token.equals(internalPending.lease.token)) {
+                if (internalPending != null && internalPending.lease.pc == null && token.equals(internalPending.lease.token)) {
                     internalPending.close(true); internalPending = null;
                     internalError = safeInternalError(extras.getString("error"));
                 }
@@ -117,23 +165,165 @@ public final class ShizukuCompatProvider extends ContentProvider {
                 IBinder service = extras.getBinder("service");
                 int appUid = android.os.Process.myUid();
                 InternalPending pending = internalPending;
+                String pcRequest = extras.getString("pcRequest");
+                String pcApk = extras.getString("pcApk");
+                int requestedUid = extras.getInt("appUid", -1);
                 if (!internalSelected || pending == null || service == null || !service.isBinderAlive()
                         || !pending.requester.isBinderAlive()
-                        || !InternalAdbPolicy.acceptsAttach(uid, extras.getInt("appUid", -1), appUid)
-                        || !pending.lease.valid(SystemClock.elapsedRealtime()) || !pending.lease.token.equals(token)) return result;
-                InternalRunning running = new InternalRunning(token, service, uid, Binder.getCallingPid());
+                        || !pending.lease.matches(token, pcRequest, pcApk, uid, requestedUid, appUid,
+                                SystemClock.elapsedRealtime())) return result;
+                if (pending.resuming && (!directEnabled || !notificationConfirmed())) return result;
+                InternalRunning running = new InternalRunning(token, service, uid, Binder.getCallingPid(),
+                        pending.lease.pc != null, pending.resuming);
                 try { service.linkToDeath(running, 0); } catch (RemoteException failure) { return result; }
-                if (!pending.lease.consume(token, uid, extras.getInt("appUid", -1), appUid, SystemClock.elapsedRealtime())) {
+                if (!pending.lease.consume(token, pcRequest, pcApk, uid, requestedUid, appUid, SystemClock.elapsedRealtime())) {
                     running.unlink(); return result;
                 }
                 internalPending = null; pending.close(false);
                 internalRunning = running; internalError = "";
+                if (terminal != null) {
+                    if (running.terminal && directEnabled && extras.getBoolean("supportsUpdate")) {
+                        running.terminalSession = terminal.remember(running.pid);
+                        result.putString("terminalSession", running.terminalSession);
+                    } else terminal.clear();
+                }
+                notifyBroker(true);
                 // Binder ownership is the provider process, independent of the launching script.
                 result.putBinder("owner", running.owner); result.putInt("appUid", appUid);
-                Bundle ready = internalState(true); pending.callback.send(0, ready);
+                // Private per-activation completion channel. Never accept a stale notice
+                // as the exit of another session, and wait for Binder death as usual.
+                result.putParcelable("idleNotice", InternalAdbBroker.frameworkReceiver(new ResultReceiver(null) {
+                    @Override protected void onReceiveResult(int code, Bundle data) {
+                        synchronized (internalLock) {
+                            if (internalRunning != running) return;
+                            if (terminal != null) terminal.clear();
+                            internalRunning = null;
+                            internalStopping = running;
+                            internalError = "";
+                        }
+                    }
+                }));
+                if (pending.callback != null) pending.callback.send(0,
+                        pending.lease.pc == null ? internalState(true) : new Bundle());
                 return result;
             }
             throw new IllegalArgumentException("未知的内置ADB交接操作");
+        }
+    }
+
+    private boolean waitingForTerminal() {
+        return terminal != null && terminal.waiting(SystemClock.elapsedRealtime());
+    }
+
+    private boolean notificationConfirmed() {
+        InternalAdbBroker.DemandHandler listener = InternalAdbBroker.demand;
+        return listener != null && listener.terminalUpdateAllowed(getContext());
+    }
+
+    private Bundle requestTerminal(Bundle extras) {
+        Bundle result = new Bundle();
+        int uid = android.os.Process.myUid();
+        String source = getContext().getApplicationInfo().sourceDir;
+        if (Build.VERSION.SDK_INT < 30 || !InternalAdbPc.supported(getContext().getPackageName(), uid)
+                || getContext().getApplicationInfo().uid != uid || extras.getInt("appUid", -1) != uid
+                || source == null || !source.equals(extras.getString("pcApk"))) return result;
+        java.io.File base = new java.io.File(source);
+        if (!base.isFile() || base.canWrite()) return result;
+        IBinder requester = extras.getBinder("owner");
+        ResultReceiver callback = extras.getParcelable("callback");
+        if (requester == null || callback == null || !requester.isBinderAlive()) return result;
+        InternalAdbBroker.DemandHandler handler = InternalAdbBroker.demand;
+        boolean connecting = handler != null && handler.connecting();
+        synchronized (internalLock) {
+            pruneInternal();
+            if (!directEnabled || !internalSelected) return result;
+            boolean resuming = extras.containsKey("previousSession");
+            if (resuming) {
+                String id = extras.getString("previousSession");
+                if (terminal == null || !terminal.matches(Binder.getCallingPid(), id)) return result;
+                if (!waitingForTerminal()) {
+                    // Package replacement starts a new provider before dispatching the
+                    // broadcast. The old process may ask first, but cannot open the gate.
+                    result.putBoolean("notReady", true);
+                    return result;
+                }
+                if (!notificationConfirmed() ||
+                        !terminal.take(Binder.getCallingPid(), id, SystemClock.elapsedRealtime())) return result;
+            } else if (waitingForTerminal()) {
+                result.putBoolean("busy", true);
+                return result;
+            }
+            if (internalRunning != null) {
+                result.putBoolean("active", true);
+                return result;
+            }
+            if (!InternalAdbPc.eligible(internalSelected, internalRunning != null, internalPending != null,
+                    internalStopping != null, connecting)) {
+                result.putBoolean("busy", true);
+                return result;
+            }
+            InternalAdbPc request = new InternalAdbPc(getContext().getPackageName(), uid, source);
+            InternalPending pending = new InternalPending(request, requester, callback);
+            pending.resuming = resuming;
+            try { requester.linkToDeath(pending, 0); } catch (RemoteException gone) { return result; }
+            internalPending = pending;
+            internalError = "";
+            MAIN.postDelayed(pending, pending.lease.duration);
+            result.putString("pcRequest", request.handoffId());
+            return result;
+        }
+    }
+
+    /** The permission is owned by local settings. A terminal cannot enable it. */
+    org.json.JSONObject pcControl(InternalAdbPc.Action action) {
+        int appUid = android.os.Process.myUid();
+        if (Binder.getCallingUid() != appUid || Binder.getCallingPid() != android.os.Process.myPid()
+                || !InternalAdbPc.supported(getContext().getPackageName(), appUid)
+                || getContext().getApplicationInfo().uid != appUid)
+            throw new SecurityException("请在本机主用户的应用中操作");
+        synchronized (internalLock) {
+            pruneInternal();
+            if (action == InternalAdbPc.Action.UPDATE) {
+                boolean waiting = internalSelected && directEnabled && terminal != null
+                        && internalPending == null && internalRunning == null && internalStopping == null
+                        && notificationConfirmed() && terminal.open(SystemClock.elapsedRealtime());
+                if (waiting) MAIN.postDelayed(() -> {
+                    synchronized (internalLock) {
+                        if (terminal.candidate() && !waitingForTerminal()) terminal.clear();
+                    }
+                }, TerminalUpdateSession.WINDOW_MS);
+                try { return new org.json.JSONObject().put("waiting", waiting); }
+                catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
+            }
+            if (action != InternalAdbPc.Action.STATE) {
+                boolean enable = action == InternalAdbPc.Action.ENABLE;
+                if (enable && !internalSelected) throw new IllegalStateException("请先选择内置 ADB");
+                if (enable != directEnabled) {
+                    android.content.SharedPreferences prefs = getContext().getSharedPreferences("internal-adb-backend", 0);
+                    if (!prefs.edit().putBoolean("terminalDirect", enable).commit()) {
+                        prefs.edit().putBoolean("terminalDirect", directEnabled).apply();
+                        throw new IllegalStateException("未能保存终端启动设置");
+                    }
+                    directEnabled = enable;
+                    // A switch toggle does not terminate the connected process.
+                    // Only re-arm the exact live session that received this ID.
+                    if (enable && terminal != null && internalRunning != null
+                            && internalRunning.terminalSession != null) {
+                        terminal.remember(internalRunning.pid, internalRunning.terminalSession);
+                    }
+                }
+                if (!enable && terminal != null) terminal.clear();
+                if (!enable && internalPending != null && internalPending.lease.pc != null) {
+                    internalPending.close(true);
+                    internalPending = null;
+                }
+            }
+            try {
+                org.json.JSONObject state = new org.json.JSONObject().put("enabled", directEnabled);
+                if (directEnabled) state.put("command", InternalAdbPc.command(appUid))
+                        .put("phoneCommand", InternalAdbPc.phoneCommand(appUid));
+                return state;
+            } catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
         }
     }
 
@@ -149,7 +339,9 @@ public final class ShizukuCompatProvider extends ContentProvider {
     private Bundle internalState(boolean includeService) {
         Bundle state = new Bundle();
         state.putBoolean("selected", internalSelected);
-        state.putBoolean("starting", internalPending != null);
+        state.putBoolean("starting", internalPending != null || waitingForTerminal());
+        state.putBoolean("terminalUpdateCandidate", terminal != null && terminal.candidate()
+                && internalSelected && directEnabled);
         state.putBoolean("active", internalRunning != null);
         state.putBoolean("stopping", internalStopping != null);
         state.putString("lastError", internalError);
@@ -158,6 +350,8 @@ public final class ShizukuCompatProvider extends ContentProvider {
             state.putString("stopError", internalStopping.stopError);
         }
         if (internalRunning != null) {
+            state.putString("activationSource", internalRunning.terminal ? "terminal" : "wireless");
+            state.putBoolean("resumedAfterUpdate", internalRunning.resumed);
             state.putInt("backendUid", internalRunning.uid); state.putInt("pid", internalRunning.pid);
             state.putLong("startedAtElapsed", internalRunning.started);
             if (includeService) state.putBinder("service", internalRunning.service);
@@ -165,13 +359,24 @@ public final class ShizukuCompatProvider extends ContentProvider {
         return state;
     }
 
+    // No service calls or network operations while the provider is locked. Normal idle
+    // completion and a manual stop move to internalStopping before the death callback.
+    private void notifyBroker(boolean attached) {
+        MAIN.post(() -> {
+            InternalAdbBroker.DemandHandler listener = InternalAdbBroker.demand;
+            if (listener != null) listener.brokerChanged(getContext().getApplicationContext(), attached);
+        });
+    }
+
     private void pruneInternal() {
         if (internalPending != null && (!internalPending.lease.valid(SystemClock.elapsedRealtime())
                 || !internalPending.requester.isBinderAlive())) {
-            internalPending.close(true); internalPending = null; internalError = "内置ADB启动超时或启动者已结束";
+            internalPending.expire();
         }
         if (internalRunning != null && !internalRunning.service.isBinderAlive()) {
-            internalRunning.unlink(); internalRunning = null; internalError = "内置ADB进程已断开，请重新启动";
+            if (terminal != null) terminal.clear();
+            internalRunning.unlink(); internalRunning = null; internalError = "内置 ADB 服务意外断开";
+            notifyBroker(false);
         }
         if (internalStopping != null && !internalStopping.service.isBinderAlive()) {
             internalStopping.unlink(); internalStopping = null;
@@ -179,6 +384,7 @@ public final class ShizukuCompatProvider extends ContentProvider {
     }
 
     private void stopInternal(String reason) {
+        if (terminal != null) terminal.clear();
         if (internalPending != null) { internalPending.close(true); internalPending = null; }
         InternalRunning old = internalRunning;
         if (old == null && internalStopping != null && !internalStopping.stopError.isEmpty()) old = internalStopping;
@@ -213,8 +419,14 @@ public final class ShizukuCompatProvider extends ContentProvider {
 
     private final class InternalPending implements IBinder.DeathRecipient, Runnable {
         final InternalAdbPolicy.Lease lease;
+        boolean resuming;
         final IBinder requester;
         final ResultReceiver callback;
+        InternalPending(InternalAdbPc pc, IBinder requester, ResultReceiver callback) {
+            lease = new InternalAdbPolicy.Lease(pc, SystemClock.elapsedRealtime());
+            this.requester = requester;
+            this.callback = callback;
+        }
         InternalPending(String token, IBinder requester, ResultReceiver callback, long timeout) {
             lease = new InternalAdbPolicy.Lease(token, SystemClock.elapsedRealtime(), timeout);
             this.requester = requester; this.callback = callback;
@@ -222,15 +434,20 @@ public final class ShizukuCompatProvider extends ContentProvider {
         @Override public void binderDied() { run(); }
         @Override public void run() {
             synchronized (internalLock) {
-                if (internalPending == this) {
-                    close(true); internalPending = null; internalError = "内置ADB启动超时或启动者已结束";
-                }
+                if (internalPending == this) expire();
             }
+        }
+        void expire() {
+            close(true);
+            internalPending = null;
+            internalError = "内置ADB启动超时或启动者已结束";
         }
         void close(boolean notify) {
             lease.cancel(); MAIN.removeCallbacks(this);
-            try { requester.unlinkToDeath(this, 0); } catch (RuntimeException ignored) { }
-            if (notify) callback.send(1, new Bundle());
+            if (callback != null) {
+                try { requester.unlinkToDeath(this, 0); } catch (RuntimeException ignored) { }
+                if (notify) callback.send(1, new Bundle());
+            }
         }
     }
 
@@ -241,12 +458,20 @@ public final class ShizukuCompatProvider extends ContentProvider {
         final int uid, pid;
         final long started = SystemClock.elapsedRealtime();
         String stopError = "";
-        InternalRunning(String token, IBinder service, int uid, int pid) {
+        final boolean terminal, resumed;
+        String terminalSession;
+        InternalRunning(String token, IBinder service, int uid, int pid, boolean terminal, boolean resumed) {
+            this.terminal = terminal; this.resumed = resumed;
             this.activationToken = token; this.service = service; this.uid = uid; this.pid = pid;
         }
         @Override public void binderDied() {
             synchronized (internalLock) {
-                if (internalRunning == this) { internalRunning = null; internalError = "内置ADB进程已断开，请重新启动"; }
+                if (internalRunning == this) {
+                    if (ShizukuCompatProvider.this.terminal != null) ShizukuCompatProvider.this.terminal.clear();
+                    internalRunning = null;
+                    internalError = "内置 ADB 服务意外断开";
+                    notifyBroker(false);
+                }
                 if (internalStopping == this) internalStopping = null;
                 unlink();
             }

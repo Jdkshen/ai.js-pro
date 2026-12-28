@@ -26,7 +26,7 @@ class _CatalogPageState extends State<CatalogPage> {
   String query = '', category = '';
   bool searching = false, importing = false, refreshing = false, mine = false;
   int requestId = 0, importRequestId = 0;
-  final icons = <String, Future<String?>>{};
+  final icons = <String, Future<MemoryImage?>>{};
   final saving = <String>{};
   final contentRevision = ValueNotifier<int>(0);
   String? installing;
@@ -114,11 +114,11 @@ class _CatalogPageState extends State<CatalogPage> {
                 ),
                 selected: packagingSelected == packaged,
                 onSelected: (_) {
+                  if (packagingSelected == packaged) return;
                   setState(() {
                     packagingSelected = packaged;
                     packagingVisited |= packaged;
                   });
-                  if (!packaged) fileComponents.currentState?.refreshAll();
                 },
               ),
             ),
@@ -776,7 +776,10 @@ class _CatalogPageState extends State<CatalogPage> {
       }
       if (widget.active) {
         fileHubVisited = true;
-        if (wasFileHub && (!old.active || old.revision != widget.revision)) {
+        // Re-activation already refreshes the child inventories. Only request
+        // an extra load for a revision change while continuously visible.
+        if (wasFileHub && old.active && !packagingSelected &&
+            old.revision != widget.revision) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted && isFileComponentHub && widget.active) {
               fileComponents.currentState?.refreshAll();
@@ -1006,13 +1009,16 @@ class _CatalogPageState extends State<CatalogPage> {
     }
   }
 
-  Future<String?> pluginIcon(String packageName) =>
+  // Reuse the same ImageProvider (and ImageCache key) across grid rebuilds.
+  Future<MemoryImage?> pluginIcon(String packageName) =>
       icons.putIfAbsent(packageName, () async {
         if (packageName.isEmpty) return null;
         try {
           final result = await LocalBridge.call(
               'pluginIcon', {'packageName': packageName});
-          return result is String && result.isNotEmpty ? result : null;
+          return result is String && result.isNotEmpty
+              ? MemoryImage(base64Decode(result))
+              : null;
         } catch (_) {
           return null;
         }
@@ -1085,25 +1091,27 @@ class _CatalogPageState extends State<CatalogPage> {
                       border: Border.all(
                           width: 2, color: ink.withValues(alpha: .18))))),
           Center(
-              child: FutureBuilder<String?>(
-                  future: installed(item) == true
-                      ? pluginIcon(key)
-                      : Future<String?>.value(null),
-                  builder: (_, snapshot) {
-                    if (snapshot.data == null) return fallback();
-                    try {
+            child: installed(item) == true && key.isNotEmpty
+                ? FutureBuilder<MemoryImage?>(
+                    key: ValueKey(key),
+                    future: pluginIcon(key),
+                    builder: (_, snapshot) {
+                      if (snapshot.data == null) return fallback();
                       return Container(
-                          padding: const EdgeInsets.all(10),
-                          decoration: inset,
-                          child: Image.memory(base64Decode(snapshot.data!),
-                              width: 58,
-                              height: 58,
-                              fit: BoxFit.contain,
-                              errorBuilder: (_, __, ___) => fallback(insetIcon: true)));
-                    } catch (_) {
-                      return fallback();
-                    }
-                  })),
+                        padding: const EdgeInsets.all(10),
+                        decoration: inset,
+                        child: Image(
+                          image: snapshot.data!,
+                          width: 58,
+                          height: 58,
+                          fit: BoxFit.contain,
+                          errorBuilder: (_, __, ___) => fallback(insetIcon: true),
+                        ),
+                      );
+                    },
+                  )
+                : fallback(),
+          ),
         ]));
   }
 
@@ -1356,8 +1364,9 @@ class _CatalogPageState extends State<CatalogPage> {
           }));
 
   /// 详情对话框顶部封面 + 卡片式呈现（组件网格与对话框共用 [pluginCard]）。
-  Widget unifiedLocalComponents() {
+  Widget unifiedLocalComponents({required bool compact}) {
     return Column(children: [
+      if (!compact)
       Padding(
         padding: const EdgeInsets.only(left: 16),
         child: Row(children: [
@@ -1370,6 +1379,7 @@ class _CatalogPageState extends State<CatalogPage> {
         ]),
       ),
       if (searching) Padding(
+        key: const ValueKey('component-search-input'),
         padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
         child: TextField(controller: searchInput, autofocus: true,
           decoration: const InputDecoration(isDense: true,
@@ -1382,10 +1392,11 @@ class _CatalogPageState extends State<CatalogPage> {
           key: const PageStorageKey('unified-local-components'),
           physics: const AlwaysScrollableScrollPhysics(),
           slivers: [
-            SliverToBoxAdapter(child: ComponentsPage(
+            ComponentsPage(
               key: fileComponents, embedded: true, showPackaging: false,
-              unified: true, query: query, active: widget.active && !packagingSelected,
-            )),
+              unified: true, asSliver: true, query: query,
+              active: widget.active && !packagingSelected,
+            ),
           ],
         ),
       )),
@@ -1680,35 +1691,46 @@ class _CatalogPageState extends State<CatalogPage> {
           ])));
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => LayoutBuilder(
+      builder: (context, bounds) => buildCatalog(
+          context, compact: bounds.maxHeight < (searching ? 260 : 145)));
+
+  Widget buildCatalog(BuildContext context, {required bool compact}) {
     if (isFileComponentHub) {
-      if (!fileHubVisited) return const SizedBox.shrink();
+      // Present the real section controls during the first incoming slide.
+      // The inventory still mounts only when the tab settles.
       return Column(children: [
-        componentSections(),
-        Expanded(child: IndexedStack(
-          index: packagingSelected ? 1 : 0,
-          children: [
-            unifiedLocalComponents(),
-            if (packagingVisited)
-              const ComponentsPage(
-                key: ValueKey('components-packaging-section'),
-                embedded: true,
-                showFiles: false,
-              )
-            else
-              const SizedBox.shrink(),
-          ],
-        )),
+        if (!compact || !searching) componentSections(),
+        if (!fileHubVisited)
+          const Expanded(child: SizedBox.shrink())
+        else
+          Expanded(child: IndexedStack(
+            index: packagingSelected ? 1 : 0,
+            children: [
+              unifiedLocalComponents(compact: compact && searching),
+              if (packagingVisited)
+                const ComponentsPage(
+                  key: ValueKey('components-packaging-section'),
+                  embedded: true,
+                  showFiles: false,
+                )
+              else
+                const SizedBox.shrink(),
+            ],
+          )),
       ]);
     }
     final source = mine ? imported : items;
+    final filtering = query.trim().isNotEmpty;
     final visible = (source ?? <Map<String, dynamic>>[]).where((item) {
+      if (category.isNotEmpty && !mine && item['category'] != category) {
+        return false;
+      }
+      if (!filtering) return true;
       final haystack =
           '${name(item)} ${summary(item)} ${package(item)} ${text(item, 'category')} ${author(item)}'
-          '${widget.plugin ? ' ${text(item, 'id')} ${versionOf(item)}' : ''}'
-              .toLowerCase();
-      return (category.isEmpty || mine || item['category'] == category) &&
-          matchesComponentQuery(query, [haystack]);
+          '${widget.plugin ? ' ${text(item, 'id')} ${versionOf(item)}' : ''}';
+      return matchesComponentQuery(query, [haystack]);
     }).toList();
     // task-145：组件 tab 的列表 = **清单里的全部组件**（已装 + **未装**）
     // —— 只显示本机已装的会把「未安装/可下载」整个吞掉（用户最早的要求就是这个）✗
@@ -1758,6 +1780,7 @@ class _CatalogPageState extends State<CatalogPage> {
     final usable = all.where(scriptUsable).length;
     final disabledInList = all.where(pluginDisabled).length;
     final catalogBody = Column(children: [
+      if (!compact) ...[
       // task-136/137：清单提示**独占整行**；失败态 = 原因 + 「多半是源不可达」+ 当前更新源 + 怎么办 + **重试**按钮
       if (pluginManifestEmpty)
         const Padding(
@@ -1866,8 +1889,10 @@ class _CatalogPageState extends State<CatalogPage> {
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontSize: 12)))
             ])),
+      ],
       if (searching)
         Padding(
+            key: const ValueKey('catalog-search-input'),
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
             child: TextField(
                 controller: searchInput,
@@ -1879,7 +1904,7 @@ class _CatalogPageState extends State<CatalogPage> {
         const LinearProgressIndicator(minHeight: 2)
       else
         const SizedBox(height: 2),
-      if (currentError != null) failure(currentError, hasData: source != null),
+      if (!compact && currentError != null) failure(currentError, hasData: source != null),
       Expanded(
           // task-137：清单失败时**不再留一个永不结束的转圈**（用户会当成卡死）⇒ 失败 = 明确失败态 + 重试
           child: !widget.unifiedComponents && source == null &&
@@ -1898,6 +1923,8 @@ class _CatalogPageState extends State<CatalogPage> {
                             'catalog-${widget.plugin ? 'plugins' : mine ? 'imports' : 'resources'}'),
                         physics: const AlwaysScrollableScrollPhysics(),
                         slivers: [
+                          if (compact && currentError != null)
+                            SliverToBoxAdapter(child: failure(currentError, hasData: source != null)),
                            if (visible.isEmpty && !widget.unifiedComponents)
                             SliverFillRemaining(
                                 hasScrollBody: false,
@@ -1952,7 +1979,7 @@ class _CatalogPageState extends State<CatalogPage> {
                                         childCount: visible.length))),
                         ]);
                   }))),
-      if (widget.plugin)
+      if (!compact && widget.plugin)
         SafeArea(
             top: false,
             child: Padding(
@@ -1966,7 +1993,7 @@ class _CatalogPageState extends State<CatalogPage> {
                             ? Icons.hourglass_empty
                             : Icons.add_box_outlined),
                         label: Text(importing ? '正在导入…' : '安装本地组件 APK')))))
-      else
+      else if (!compact)
         SafeArea(
             top: false,
             child: GlassSurface(

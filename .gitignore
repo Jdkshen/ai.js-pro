@@ -25,6 +25,7 @@
 !/tools/flutter-poc/build-release-candidate.ps1
 /tools/apk-audit/*
 !/tools/apk-audit/CheckRetrofitSignatures.java
+!/tools/apk-audit/CheckViewHostTransitions.java
 /tools/apktool-android/build/
 /tools/apktool-android/dist/
 /tools/reverse-native/r2ghidra-build/

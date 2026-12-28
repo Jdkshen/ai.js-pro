@@ -2,133 +2,100 @@
 "nodejs";
 const ui = require('ui');
 const fs = require('fs');
-const { myEngine } = require('engines');
 const path = require('path');
-const {
-    exec,
-    createShell
-} = require('shell');
-const { Deferred } = require('lang');
+const { pathToFileURL } = require('url');
+const { createHash } = require('crypto');
+const { myEngine } = require('engines');
+const { createShell } = require('shell');
 
-const getUrl = new Deferred();
+// npm run build 会在 dist 生成同名入口，开发时仍以项目根目录为准。
+const root = path.basename(__dirname) === 'dist' && fs.existsSync(path.join(__dirname, '../package.json'))
+    ? path.dirname(__dirname) : __dirname;
+let server, shell, closed = false;
+let pageReady;
 
-// 显示Web的界面
+// 预览是原始示例的生产构建。复制后只要改动源码，就改用本地开发服务器。
+function previewMatchesSource() {
+    const expected = JSON.parse(fs.readFileSync(path.join(root, 'preview/sources.json'), 'utf8'));
+    const names = new Set(Object.keys(expected));
+    function matches(rel) {
+        const file = path.join(root, rel);
+        if (fs.lstatSync(file).isDirectory()) {
+            return fs.readdirSync(file).every(name => matches(rel + '/' + name));
+        }
+        if (!names.delete(rel)) return false;
+        const bytes = fs.readFileSync(file);
+        const data = /\.(png|ico)$/.test(rel) ? bytes : bytes.toString('utf8').replace(/\r\n/g, '\n');
+        return createHash('sha256').update(data).digest('hex') === expected[rel];
+    }
+    return matches('src') && matches('public') &&
+        Array.from(names).every(name => !name.includes('/') && matches(name));
+}
+
 class WebActivity extends ui.Activity {
     get initialStatusBar() { return { color: '#ffffff', light: true } }
+    get layoutXml() { return '<vertical><webview id="web" w="*" h="*"/></vertical>'; }
 
-    get layoutXml() {
-        return `<vertical><webview id="web" w="*" h="*"/></vertical>`
-    }
-
-    onContentViewSet(contentView) {
-        this.webview = contentView.findView('web');
-        // 监听WebView的控制台消息，打印到控制台
-        this.webview.on('console_message', (event, msg) => {
-            console.log(`${path.basename(msg.sourceId())}:${msg.lineNumber()}: ${msg.message()}`);
+    onContentViewSet(view) {
+        const web = view.binding.web;
+        web.on('console_message', (event, msg) => {
+            console.log(path.basename(msg.sourceId()) + ':' + msg.lineNumber() + ': ' + msg.message());
         });
-        getUrl.promise().then(url => {
-            console.log(`loadUrl:`, url);
-            this.webview.loadUrl(url);
+        // 编译、报错和正式页面共用同一 WebView，托管时不再另开 Activity。
+        const show = text => web.loadUrl('data:text/plain;charset=utf-8,' + encodeURIComponent(text));
+        if (!pageReady) pageReady = startPage(show);
+        pageReady.then(url => {
+            if (!closed) web.loadUrl(url);
+        }).catch(error => {
+            console.error(error);
+            if (!closed) show(String(error));
         });
     }
 }
 
-// 调试模式显示的加载与日志页面
-class LoadingActivity extends ui.Activity {
-    get initialStatusBar() { return { color: '#ffffff', light: true } }
-
-    get layoutXml() {
-        return `
-<vertical>
-    <progressbar id="progressbar" indeterminate="true" style="@style/Base.Widget.AppCompat.ProgressBar.Horizontal"/>
-    <globalconsole id="console" w="*" h="*"/>
-</vertical>
-`
+async function startPage(show) {
+    if (myEngine().executionConfig.getProjectConfig()?.buildInfo?.isRelease()) {
+        // APK 使用 build.sh 现编的 web，绝不使用示例预览。
+        const handler = require('serve-handler');
+        return new Promise((resolve, reject) => {
+            server = require('http').createServer((req, res) =>
+                handler(req, res, { public: path.join(__dirname, 'web') }));
+            server.once('error', reject);
+            server.listen(0, '127.0.0.1', () => resolve('http://127.0.0.1:' + server.address().port));
+        });
     }
-
-    onCreate(savedInstanceState) {
-        super.onCreate(savedInstanceState);
-        // 一旦url已准备好加载，就结束本页面
-        getUrl.promise().then(() => this.finish());
+    const preview = path.join(root, 'preview/index.html');
+    if (fs.existsSync(preview) && fs.existsSync(path.join(root, 'preview/sources.json'))) {
+        try {
+            if (previewMatchesSource()) return pathToFileURL(preview).href;
+        } catch (error) {
+            console.warn('离线预览不可用，将从源码编译', error.message);
+        }
     }
+    shell = createShell({ cwd: root });
+    shell.on('line', line => console.log(line));
+    if (!fs.existsSync(path.join(root, 'node_modules/@vue/cli-service/bin/vue-cli-service.js'))) {
+        show('正在安装开发依赖，请保持网络连接。进度见运行日志。');
+        const install = await shell.exec('npm i --no-bin-links --prefer-offline');
+        if (install.code !== 0) throw new Error('安装依赖失败，请检查运行日志。');
+    }
+    if (closed) throw new Error('页面已关闭');
+    show('正在从源码编译，完成后自动显示。');
+    return new Promise((resolve, reject) => {
+        shell.on('line', line => {
+            const local = line.replace(/\x1b\[[0-9;]*m/g, '').match(/^\s*(?:-?\s*Local:\s*)?http:\/\/(?:127\.0\.0\.1|localhost):(\d+)/i);
+            if (local) resolve('http://127.0.0.1:' + local[1] + '/');
+        });
+        shell.exec('WATCHPACK_POLLING=1000 HOST=127.0.0.1 npm run serve -- --host 127.0.0.1').then(result => {
+            if (!closed) reject(new Error('开发服务退出，退出码 ' + result.code + '，请检查运行日志。'));
+        }, reject);
+    });
 }
 
-// 判断是否是打包后环境
-// 也可以手动修改为true测试，但需要先运行npm run build构建或者打包一次apk触发构建
-const isProductionMode = myEngine().executionConfig.getProjectConfig()?.buildInfo?.isRelease();
-if (isProductionMode) {
-    // 打包后则使用构建生成的文件直接运行，效率高
-    ui.setMainActivity(WebActivity);
-    runInProductionMode();
-} else {
-    // 否则使用热重载模式，随时修改自动重载
-    // 由于需要编译，先运行加载页面
-    ui.setMainActivity(LoadingActivity);
-    runInDevMode();
-}
 ui.activityLifecycle.on('all_activities_destroyed', () => {
+    closed = true;
+    if (shell) shell.exit(true);
+    if (server) server.close();
     process.exit();
 });
-
-async function runInProductionMode() {
-    const handler = require('serve-handler');
-    const http = require('http');
-    const server = http.createServer((request, response) => {
-        return handler(request, response, {
-            public: path.join(__dirname, 'web')
-        });
-    });
-    server.listen(0, async () => {
-        getUrl.resolve(`http://localhost:${server.address().port}`);
-    });
-}
-
-async function runInDevMode() {
-    if (!fs.existsSync('./node_modules')) {
-        console.info('安装npm依赖中，请保持网络通畅，可能需要几分钟或者更长，若失败请手动在命令行安装');
-        await execOrExit('npm i --no-bin-links --prefer-offline');
-    }
-    console.info('开始编译，请耐心等待，若失败可能是之前依赖安装不完全，需要删除node_modules文件夹重新安装依赖');
-    const url = await npmRunServe();
-    // 启动Web页面
-    const { android } = require('rhino').Packages;
-    const Intent = android.content.Intent;
-    // 使用FLAG_ACTIVITY_MULTIPLE_TASK让启动的页面在最近任务中单独显示，以便调试
-    ui.startActivity(WebActivity, {
-        flags: Intent.FLAG_ACTIVITY_MULTIPLE_TASK,
-    });
-    getUrl.resolve(url);
-}
-
-function npmRunServe() {
-    return new Promise(async (resolve) => {
-        const sh = await createShell();
-        process.on('exit', () => {
-            sh.exit(true);
-        });
-        const regex = /- Local:\s*(\S+)/;
-        sh.on('line', (line) => {
-            console.log(line);
-            const m = regex.exec(line);
-            if (m && m[1]) {
-                resolve(m[1]);
-            }
-        });
-        setTimeout(() => {}, 1000);
-        const r = await sh.exec('WATCHPACK_POLLING=1000 npm run serve');
-        if (r.code != 0) {
-            console.error(r);
-            process.exit(r.code);
-        }
-    });
-}
-
-async function execOrExit(cmd) {
-    console.log(`Running: ${cmd}`);
-    const r = await exec(cmd);
-    if (r.code != 0) {
-        console.error(r);
-        process.exit(r.code);
-    }
-    console.log(r);
-}
+ui.setMainActivity(WebActivity);

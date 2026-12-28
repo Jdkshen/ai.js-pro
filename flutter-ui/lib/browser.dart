@@ -3,7 +3,7 @@ part of 'main.dart';
 class FileBrowser extends StatefulWidget {
   final String root, title;
   final ValueChanged<String>? onRootChanged;
-  final bool readOnly, active;
+  final bool readOnly, active, privateWorkspace;
   final int revision;
   const FileBrowser(
       {Key? key,
@@ -11,11 +11,28 @@ class FileBrowser extends StatefulWidget {
       required this.title,
       this.onRootChanged,
       this.readOnly = false,
+      this.privateWorkspace = false,
       this.active = true,
       required this.revision})
       : super(key: key);
   @override
   State<FileBrowser> createState() => _FileBrowserState();
+}
+
+// Restore at layout time so returning to a folder never paints its top first.
+class _DirectoryScrollController extends ScrollController {
+  _DirectoryScrollController() : super(keepScrollOffset: false);
+
+  double nextOffset = 0;
+
+  @override
+  double get initialScrollOffset => nextOffset;
+
+  @override
+  void attach(ScrollPosition position) {
+    super.attach(position);
+    nextOffset = 0;
+  }
 }
 
 class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
@@ -39,10 +56,9 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
   int refreshTicks = 0;
   int request = 0, optionsRevision = 0;
   BrowserOptions options = const BrowserOptions();
-  final scroll = ScrollController(keepScrollOffset: false);
+  final scroll = _DirectoryScrollController();
   final directoryOffsets = <String, double>{};
   final running = <String>{};
-  bool restoreOffset = false;
   // 示例库按需下载（task-122）：大示例不在 APK 里，未下载时在目录里显示「下载」行。
   List<Map<String, dynamic>> sampleUnits = const [];
   bool sampleLibraryLoaded = false;
@@ -120,7 +136,8 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       path = widget.root;
       searchInput.clear();
       search = '';
-      searching = createExpanded = restoreOffset = loadingPaused = false;
+      searching = createExpanded = loadingPaused = false;
+      scroll.nextOffset = 0;
       files = null;
       currentProject = currentAndroidProject = false;
       request++;
@@ -181,7 +198,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       await LocalBridge.call(
           'browserPreferences', {'profile': profile, 'value': value.toJson()});
     } catch (e) {
-      if (mounted) message(context, '目录设置未保存：$e');
+      if (mounted) message(context, '目录设置未保存：${BridgeCall.readable(e)}');
     }
     await refresh;
   }
@@ -246,33 +263,24 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       if (!automatic || error != null || !sameDirectorySnapshot(next)) {
         setState(() {
           files = next;
-          if (!widget.readOnly && query.isEmpty) {
+          if (query.isEmpty) {
             const androidFiles = {
               'AndroidManifest.xml', 'build.gradle', 'build.gradle.kts',
               'settings.gradle', 'settings.gradle.kts',
             };
             currentProject = next.any((file) =>
                 file['directory'] != true && file['name'] == 'project.json');
-            currentAndroidProject = next.any((file) =>
+            currentAndroidProject = !widget.readOnly && next.any((file) =>
                 file['directory'] != true && androidFiles.contains(file['name']));
           }
           error = null;
         });
       }
       if (!automatic) loadClipboard();
-      if (restoreOffset) {
-        restoreOffset = false;
-        final wanted = directoryOffsets[requestedPath] ?? 0;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted || token != request || !scroll.hasClients) return;
-          scroll.jumpTo(
-              wanted.clamp(0.0, scroll.position.maxScrollExtent).toDouble());
-        });
-      }
     } catch (e) {
       if (!automatic && mounted && token == request) {
         setState(() =>
-            error = e is StateError ? e.message.toString() : e.toString());
+            error = BridgeCall.readable(e));
       }
     } finally {
       if (!automatic && mounted && token == request)
@@ -318,7 +326,8 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       currentProject = currentAndroidProject = false;
       error = null;
       createExpanded = false;
-      restoreOffset = true;
+      final saved = directoryOffsets[destination] ?? 0.0;
+      scroll.nextOffset = saved > 0 ? saved : 0;
     });
     load();
   }
@@ -355,8 +364,10 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       navigate(file['path']);
       return;
     }
-    // AJ sample rows run; the edit action opens source. AUTO is binary input.
-    if (runnable(file) && (widget.readOnly || !editable(file))) {
+    // A script row opens source just like the pencil. Only recordings and
+    // sample layout previews need the runner as their default action.
+    final extension = fileExtension(file);
+    if (extension == 'auto' || (widget.readOnly && extension == 'xml')) {
       await run(file);
       return;
     }
@@ -377,12 +388,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
           LocalBridge.call('openWith', {'path': file['path']}).then((_) {}));
       return;
     }
-    // The Flutter editor is replaced by the packaged Ace editor, which is a normal
-    // Activity: it owns its own window, keyboard and back handling, so nothing has to be
-    // mirrored from Flutter's layout. Verified on device: an ACTION_VIEW file uri loads
-    // both the file name and its contents.
     await openNativeEditor(file);
-    if (mounted) load();
   }
 
   Future<void> openFilePreview(Map<String, dynamic> file) async {
@@ -413,10 +419,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     }
   }
 
-  /// Opens the file in the packaged Ace editor (the editor used by every "open" path).
-  ///
-  /// The stock Activity takes an ACTION_VIEW file uri and loads both the name and the
-  /// contents. It is not a platform view, so it needs no bounds mirroring from Flutter.
+  /// Workspace files open for editing. Bundled samples open in source view.
   Future<void> openNativeEditor(Map<String, dynamic> file) async {
     final full = file['path'] as String;
     try {
@@ -426,19 +429,24 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
         await load();
       }
     } catch (e) {
-      if (mounted) message(context, e.toString());
+      if (mounted) message(context, BridgeCall.readable(e));
     }
   }
 
-  Future<void> run(Map<String, dynamic> file) async {
+  Future<void> run(Map<String, dynamic> file, {bool hosted = false}) async {
     final full = file['path'] as String;
-    if (running.contains(full)) return;
+    if (running.contains(full) || (hosted && !hostable(file))) return;
     setState(() => running.add(full));
     try {
-      await LocalBridge.call(
-          file['project'] == true ? 'runProject' : 'run', {'path': full});
+      if (hosted) {
+        final accepted = await LocalBridge.call('hostedRun', {'path': full});
+        if (mounted && accepted != true) message(context, '未能提交托管运行');
+      } else {
+        await LocalBridge.call(
+            file['project'] == true ? 'runProject' : 'run', {'path': full});
+      }
     } catch (e) {
-      if (mounted) message(context, e.toString());
+      if (mounted) message(context, BridgeCall.readable(e));
     } finally {
       if (mounted) setState(() => running.remove(full));
     }
@@ -590,6 +598,31 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     });
   }
 
+  Future<void> runOnDisplay(Map<String, dynamic> file) async {
+    final full = file['path'] as String;
+    if (!hostable(file) || running.contains(full)) return;
+    final root = widget.root;
+    final owner = profile;
+    setState(() => running.add(full));
+    try {
+      final slot = await _confirmDisplayScript(context, browserFileName(file));
+      if (!mounted || slot == null || widget.root != root || profile != owner) return;
+      Future<Map> request(String op, Map<String, dynamic> args) =>
+          _browserDisplayRequest(op, {
+            'slot': slot,
+            if (op == 'start') ..._VdSize.startArgs(slot),
+            ...args,
+          });
+      final state = await request('status', const {});
+      if (!mounted || widget.root != root || profile != owner) return;
+      await _runDisplayScript(context, full, _scriptDisplayId(state), request: request);
+    } catch (error) {
+      if (mounted) message(context, BridgeCall.readable(error));
+    } finally {
+      if (mounted) setState(() => running.remove(full));
+    }
+  }
+
   /// Shows the floating controller for this script; the
   /// script starts only when the bar's ▶ is pressed.
   Future<void> floatRun(Map<String, dynamic> file) async {
@@ -602,7 +635,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
         message(context, '允许悬浮窗权限后返回，控制条会自动打开');
       }
     } catch (e) {
-      if (mounted) message(context, e.toString());
+      if (mounted) message(context, BridgeCall.readable(e));
     } finally {
       if (mounted) setState(() => running.remove(full));
     }
@@ -618,7 +651,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       await action();
     } catch (e) {
       if (mounted)
-        message(context, e is StateError ? e.message.toString() : e.toString());
+        message(context, BridgeCall.readable(e));
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -632,8 +665,15 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
           .map((item) => '$item')
           .where((item) => item.isNotEmpty)
           .toList();
+      final mode = value['mode']?.toString() ?? '';
+      if (mode == clipboardMode &&
+          paths.length == clipboardPaths.length &&
+          paths.asMap().entries.every(
+              (entry) => clipboardPaths[entry.key] == entry.value)) {
+        return;
+      }
       setState(() {
-        clipboardMode = value['mode']?.toString() ?? '';
+        clipboardMode = mode;
         clipboardPaths
           ..clear()
           ..addAll(paths);
@@ -976,7 +1016,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
             context: context,
             builder: (dialog) => AlertDialog(
                     title: Text('重置“${file['name']}”？'),
-                    content: const Text('恢复安装包中的原始示例，当前示例修改将被覆盖。'),
+                    content: const Text('同名内置文件将恢复为安装包版本。自己添加的文件会保留。'),
                     actions: [
                       TextButton(
                           onPressed: () => Navigator.pop(dialog, false),
@@ -1015,7 +1055,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
         context: context,
         builder: (dialog) => AlertDialog(
                 title: const Text('重置所有示例？'),
-                content: const Text('内置示例会恢复为安装包中的原始内容，示例目录里的改动将被覆盖；我的脚本不受影响。'),
+                content: const Text('所有同名内置文件将恢复为安装包版本。自己添加的文件和「我的脚本」会保留。'),
                 actions: [
                   TextButton(
                       onPressed: () => Navigator.pop(dialog, false),
@@ -1187,6 +1227,21 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                               : '运行脚本',
                         ),
                         onTap: () => Navigator.pop(sheet, 'run'),
+                      ),
+                    if (hostable(file))
+                      ListTile(
+                        leading: const Icon(Icons.web_asset_rounded),
+                        title: const Text('托管运行'),
+                        subtitle: const Text('在小窗中运行界面脚本，也可长按运行键'),
+                        enabled: !running.contains(file['path']),
+                        onTap: () => Navigator.pop(sheet, 'hostedRun'),
+                      ),
+                    if (hostable(file))
+                      ListTile(
+                        leading: const Icon(Icons.monitor_outlined),
+                        title: const Text('在虚拟屏运行'),
+                        enabled: !running.contains(file['path']),
+                        onTap: () => Navigator.pop(sheet, 'displayRun'),
                       ),
                     if (floatable(file))
                       ListTile(
@@ -1392,8 +1447,12 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       await openMarkdown(file);
       return;
     }
-    if (action == 'run') {
-      await run(file);
+    if (action == 'run' || action == 'hostedRun') {
+      await run(file, hosted: action == 'hostedRun');
+      return;
+    }
+    if (action == 'displayRun') {
+      await runOnDisplay(file);
       return;
     }
     if (action == 'floatRun') {
@@ -1488,7 +1547,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
         if (mounted) message(context, '路径已复制');
       }
     } catch (e) {
-      if (mounted) message(context, e.toString());
+      if (mounted) message(context, BridgeCall.readable(e));
     }
   }
 
@@ -1737,13 +1796,25 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     final colors = Theme.of(context).colorScheme;
     final directory = path;
     final hasPaste = !widget.readOnly && clipboardPaths.isNotEmpty;
-    final hasCompile = currentProject || currentAndroidProject;
+    final hasCompile = !widget.readOnly && (currentProject || currentAndroidProject);
     final paste = ActionIcon(
       tooltip: '粘贴 ${clipboardPaths.length} 项到当前目录',
       width: actionWidth,
       height: actionHeight,
       icon: const Icon(Icons.content_paste_rounded, size: 21),
       onPressed: busy || loading ? null : () => pasteInto(directory),
+    );
+    final projectEntry = <String, dynamic>{
+      'path': directory,
+      'name': directory.split('/').where((s) => s.isNotEmpty).lastOrNull ?? directory,
+      'project': true,
+    };
+    final displayProject = ActionIcon(
+      tooltip: '在虚拟屏运行',
+      width: actionWidth,
+      height: actionHeight,
+      icon: const Icon(Icons.monitor_outlined, size: 21),
+      onPressed: running.contains(directory) ? null : () => runOnDisplay(projectEntry),
     );
     final runProject = ActionIcon(
       tooltip: '运行项目',
@@ -1754,9 +1825,11 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
         size: 23,
         color: running.contains(directory) ? Theme.of(context).disabledColor : colors.primary,
       ),
-      onPressed: running.contains(directory)
+      onPressed: running.contains(directory) ? null : () => run(projectEntry),
+      onLongPressHint: '托管运行',
+      onLongPress: running.contains(directory)
           ? null
-          : () => run({'path': directory, 'project': true}),
+          : () => run(projectEntry, hosted: true),
     );
     final compile = ActionIcon(
       tooltip: currentProject ? '项目配置与编译' : '编译当前工程',
@@ -1790,7 +1863,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
     );
     final actions = <Widget>[
       if (hasPaste) paste,
-      if (currentProject) runProject,
+      if (currentProject) ...[runProject, displayProject],
       if (hasCompile) compile,
       SizedBox(
         width: actionWidth,
@@ -1816,10 +1889,22 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
           final minimumPathWidth = (atRoot ? 144 : 200) * textScale;
           if (bounds.maxWidth >=
               minimumPathWidth + actionWidth * actions.length) {
+            final showHosted = currentProject &&
+                bounds.maxWidth >= minimumPathWidth + actionWidth * (actions.length + 1);
             return Row(
               children: [
                 Expanded(child: directoryLocation()),
-                ...actions,
+                for (final action in actions) ...[
+                  action,
+                  if (showHosted && action == runProject)
+                    ActionIcon(
+                      tooltip: '托管运行',
+                      icon: const Icon(Icons.web_asset_rounded, size: 21),
+                      width: actionWidth,
+                      height: actionHeight,
+                      onPressed: runProject.onLongPress,
+                    ),
+                ],
               ],
             );
           }
@@ -1847,6 +1932,10 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                       paste.onPressed?.call();
                     case 'run':
                       runProject.onPressed?.call();
+                    case 'hostedRun':
+                      runProject.onLongPress?.call();
+                    case 'displayRun':
+                      displayProject.onPressed?.call();
                     case 'compile':
                       compile.onPressed?.call();
                     case 'refresh':
@@ -1867,6 +1956,18 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                       value: 'run',
                       enabled: runProject.onPressed != null,
                       child: Text(runProject.tooltip),
+                    ),
+                  if (currentProject)
+                    PopupMenuItem<String>(
+                      value: 'hostedRun',
+                      enabled: runProject.onLongPress != null,
+                      child: const Text('托管运行'),
+                    ),
+                  if (currentProject)
+                    PopupMenuItem<String>(
+                      value: 'displayRun',
+                      enabled: displayProject.onPressed != null,
+                      child: Text(displayProject.tooltip),
                     ),
                   if (hasCompile)
                     PopupMenuItem<String>(
@@ -2023,9 +2124,10 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
   }
 
   Widget fileRow(Map<String, dynamic> file, WorkspacePalette palette) {
-    const actionWidth = 48.0;
-    const iconSize = 36.0;
-    const titleGap = 10.0;
+    final compact = MediaQuery.sizeOf(context).width < 360;
+    final actionWidth = compact ? 44.0 : 48.0;
+    final iconSize = compact ? 32.0 : 36.0;
+    final titleGap = compact ? 8.0 : 10.0;
     final theme = Theme.of(context);
     final directory = file['directory'] == true;
     final project = file['project'] == true;
@@ -2093,7 +2195,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                   Row(
                     children: [
                       WorkspaceFileIcon(file: file, size: iconSize),
-                      const SizedBox(width: titleGap),
+                      SizedBox(width: titleGap),
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -2204,10 +2306,14 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                                       : runningHere
                                       ? null
                                       : () => run(file),
+                                  onLongPressHint: '托管运行',
+                                  onLongPress: !runningHere && hostable(file)
+                                      ? () => run(file, hosted: true)
+                                      : null,
                                 )
                               else if (canEdit)
                                 // Keep the edit column aligned with runnable files.
-                                const SizedBox(width: actionWidth),
+                                SizedBox(width: actionWidth),
                             ],
                           ),
                         ),
@@ -2229,7 +2335,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                   // action buttons, including when the system font is large.
                   if (date.isNotEmpty || relativeParent.isNotEmpty)
                     Padding(
-                      padding: const EdgeInsetsDirectional.only(
+                      padding: EdgeInsetsDirectional.only(
                         start: iconSize + titleGap,
                         end: 6,
                         top: 1,
@@ -2291,6 +2397,36 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
             onPressed: clearSelection),
       ]));
 
+  Widget? storageRecovery(String detail) {
+    if (widget.readOnly || widget.privateWorkspace ||
+        !(detail.contains('权限') || detail.contains('无法读取目录') ||
+          detail.contains('无法创建脚本目录') || detail.contains('Permission denied') ||
+          detail.contains('EACCES') || (path == widget.root && detail.contains('目录已经不存在')))) {
+      return null;
+    }
+    final root = widget.root;
+    final changed = widget.onRootChanged;
+    return Wrap(alignment: WrapAlignment.center, spacing: 8, children: [
+      TextButton(
+        onPressed: busy ? null : () => mutation(() async {
+          if (await LocalBridge.call('storagePermission') != true) {
+            throw StateError('系统未提供文件授权入口，可改用应用专属目录');
+          }
+        }),
+        child: const Text('申请存储权限'),
+      ),
+      if (changed != null)
+        OutlinedButton(
+          onPressed: busy ? null : () => mutation(() async {
+            if (!await _confirmScriptWorkspace(context) || !mounted || widget.root != root) return;
+            final updated = await _selectScriptWorkspace(root);
+            if (mounted) changed(updated);
+          }),
+          child: const Text('应用专属目录'),
+        ),
+    ]);
+  }
+
   Widget browserFeedback({
     required IconData icon,
     required String title,
@@ -2343,8 +2479,11 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
       borderRadius: BorderRadius.circular(17),
       side: BorderSide(color: palette.outline, width: .8),
     );
-    final showCreate = !widget.readOnly && MediaQuery.viewInsetsOf(context).bottom == 0;
-    return Stack(children: [
+    final showCreate = !widget.readOnly && !selecting && !searching &&
+        MediaQuery.viewInsetsOf(context).bottom == 0;
+    return LayoutBuilder(builder: (context, viewport) {
+      final editing = searching && viewport.maxHeight < 275;
+      return Stack(children: [
       Positioned.fill(
         child: DecoratedBox(
           decoration: BoxDecoration(
@@ -2363,12 +2502,12 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
           child: Material(
             color: palette.panel,
             shape: sheetShape,
-            elevation: 1,
-            shadowColor: Colors.black.withValues(alpha: dark ? .24 : .13),
+            elevation: 0,
             clipBehavior: Clip.antiAlias,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (!editing) ...[
                 if (selecting && !widget.readOnly)
                   selectionBar()
                 else
@@ -2376,7 +2515,13 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                     data: IconThemeData(color: palette.muted),
                     child: directoryHeader(currentProject, currentAndroidProject),
                   ),
-                if (loading && files != null) const LinearProgressIndicator(minHeight: 2),
+                SizedBox(
+                  height: 2,
+                  child: loading && files != null
+                      ? const LinearProgressIndicator(minHeight: 2)
+                      : null,
+                ),
+                ],
                 if (searching)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
@@ -2400,6 +2545,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                           ),
                           onChanged: changeSearch,
                         ),
+                        if (!editing)
                         Wrap(spacing: 8, runSpacing: 2, children: [
                           FilterChip(
                             label: const Text('包含子目录'),
@@ -2416,7 +2562,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                     ),
                   ),
                 // 分类筛选生效时给一条常驻、可点的提示（用户反馈：筛掉 .js 后页面上毫无线索 ✗）
-                if (!options.allCategories)
+                if (!editing && !options.allCategories)
                   Container(
                     width: double.infinity,
                     color: Theme.of(context).colorScheme.surfaceContainerHighest,
@@ -2447,8 +2593,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
             child: Material(
               color: palette.sheet,
               shape: sheetShape,
-              elevation: 1,
-              shadowColor: Colors.black.withValues(alpha: dark ? .24 : .13),
+              elevation: 0,
               clipBehavior: Clip.antiAlias,
               child: error != null
                   ? SingleChildScrollView(
@@ -2458,13 +2603,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                         detail: error,
                         action: load,
                         actionLabel: '重试',
-                        secondaryAction: error!.contains('权限')
-                            ? TextButton(
-                                onPressed: () =>
-                                    LocalBridge.call('storagePermission'),
-                                child: const Text('打开存储权限设置'),
-                              )
-                            : null,
+                        secondaryAction: storageRecovery(error!),
                       ),
                     )
                   : files == null
@@ -2492,7 +2631,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                         separatorBuilder: (_, index) => Divider(
                           height: 1,
                           thickness: .8,
-                          indent: 52,
+                          indent: MediaQuery.sizeOf(context).width < 360 ? 46 : 52,
                           endIndent: 8,
                           color: palette.hairline,
                         ),
@@ -2537,7 +2676,12 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
         Positioned(
             right: 16,
             bottom: 76,
-            child: _WorkspaceCreateMenu(onSelected: busy ? null : create)),
+            top: 4,
+            child: Align(
+              alignment: Alignment.bottomRight,
+              widthFactor: 1,
+              child: _WorkspaceCreateMenu(onSelected: busy ? null : create),
+            )),
       if (showCreate)
         Positioned(
             right: 16,
@@ -2563,6 +2707,7 @@ class _FileBrowserState extends State<FileBrowser> with WidgetsBindingObserver {
                   ),
                 )))
     ]);
+    });
   }
 }
 

@@ -77,7 +77,7 @@ public class VersionService {
     }
 
     public Observable<VersionInfo> checkForUpdates() {
-        return VersionSourceChecks.combine(VersionSourceChecks.TIMEOUT_MS,
+        return VersionSourceChecks.combine(VersionSourceChecks.TIMEOUT_MS + 500,
                 new String[]{GitHubUpdateProxy.UPDATE_SOURCE, "https://api.github.com/repos/Jdkshen/ai.js-pro/releases"},
                 Observable.defer(this::checkAccelerated), Observable.defer(this::checkGitHubDirect));
     }
@@ -88,6 +88,14 @@ public class VersionService {
     }
 
     Observable<VersionInfo> checkGitHubDirect() {
+        // The direct manifest also works when the GitHub releases API is rate limited.
+        return VersionSourceChecks.combine(VersionSourceChecks.TIMEOUT_MS,
+                new String[]{GitHubUpdateProxy.DIRECT_MANIFEST,
+                        "https://api.github.com/repos/Jdkshen/ai.js-pro/releases"},
+                checkCustomSource(GitHubUpdateProxy.DIRECT_MANIFEST), checkGitHubApi());
+    }
+
+    Observable<VersionInfo> checkGitHubApi() {
         return mRetrofit.create(UpdateCheckApi.class)
                 .listReleases()
                 .map(VersionService::fromGitHubReleases)
@@ -249,6 +257,7 @@ public class VersionService {
                 download.name = name;
                 download.url = resolveUrl(sourceUrl, asset.url);
                 download.digest = asset.sha256;
+                download.size = asset.size;
                 info.downloads.add(download);
                 int score = preferredAssetScore(name, compat, supportedAbis)
                         + (isEmpty(asset.abi) ? 0 : 1);
@@ -263,6 +272,7 @@ public class VersionService {
             download.name = fileNameOf(manifest.apkUrl);
             download.url = resolveUrl(sourceUrl, manifest.apkUrl);
             download.digest = manifest.apkSha256;
+            download.size = manifest.apkSize;
             info.downloads.add(download);
             preferred = download;
         }
@@ -274,6 +284,20 @@ public class VersionService {
         info.downloads.add(0, preferred);
         info.downloadUrl = preferred.url;
         info.downloadDigest = preferred.digest;
+        info.downloadSize = Math.max(0L, preferred.size);
+        String pin = VersionSourceChecks.normalizeDigest(preferred.digest);
+        if (pin.matches("[a-f0-9]{64}")) {
+            for (VersionInfo.Download other : info.downloads) {
+                if (other != preferred && pin.equals(VersionSourceChecks.normalizeDigest(other.digest))) {
+                    if (info.downloadSize <= 0 && other.size > 0) info.downloadSize = other.size;
+                    info.fallbackDownloadUrls.add(other.url);
+                }
+            }
+            if (!isEmpty(manifest.apkUrl) && pin.equals(VersionSourceChecks.normalizeDigest(manifest.apkSha256))) {
+                if (info.downloadSize <= 0 && manifest.apkSize > 0) info.downloadSize = manifest.apkSize;
+                info.fallbackDownloadUrls.add(resolveUrl(sourceUrl, manifest.apkUrl));
+            }
+        }
         return info;
     }
 
@@ -338,7 +362,7 @@ public class VersionService {
         }
         GitHubRelease latest = null;
         for (GitHubRelease release : releases) {
-            if (release == null || release.draft || release.prerelease) {
+            if (release == null || release.draft || release.prerelease || isComponentRelease(release)) {
                 continue;
             }
             latest = release;
@@ -350,7 +374,7 @@ public class VersionService {
         VersionInfo info = fromGitHubRelease(latest);
         info.oldVersions = new ArrayList<>();
         for (GitHubRelease release : releases) {
-            if (release == null || release == latest || release.draft || release.prerelease) {
+            if (release == null || release == latest || release.draft || release.prerelease || isComponentRelease(release)) {
                 continue;
             }
             if (info.oldVersions.size() >= MAX_HISTORY) {
@@ -374,6 +398,11 @@ public class VersionService {
         String value = publishedAt.trim();
         int time = value.indexOf('T');
         return time > 0 ? value.substring(0, time) : value;
+    }
+
+    private static boolean isComponentRelease(GitHubRelease release) {
+        return "components".equals(release.tagName)
+                || (release.tagName != null && release.tagName.startsWith("toolchains-"));
     }
 
     static VersionInfo fromGitHubRelease(GitHubRelease release) {
@@ -403,6 +432,7 @@ public class VersionService {
                 download.name = asset.name;
                 download.url = asset.browserDownloadUrl;
                 download.digest = asset.digest;
+                download.size = asset.size;
                 info.downloads.add(download);
                 int score = preferredAssetScore(asset.name, BuildConfig.RHINO_COMPAT,
                         Build.SUPPORTED_ABIS);
@@ -415,6 +445,7 @@ public class VersionService {
         if (preferred != null) {
             info.downloadUrl = preferred.browserDownloadUrl;
             info.downloadDigest = preferred.digest;
+            info.downloadSize = Math.max(0L, preferred.size);
         }
         if (info.downloads.isEmpty() && !isEmpty(release.htmlUrl)) {
             VersionInfo.Download page = new VersionInfo.Download();
@@ -485,6 +516,9 @@ public class VersionService {
         if (body.find()) return parsePositiveInt(body.group(1), fallback);
         Matcher tag = VERSION_CODE_IN_TAG.matcher(release.tagName == null ? "" : release.tagName);
         if (tag.find()) return parsePositiveInt(tag.group(1), fallback);
+        if (release.tagName != null && release.tagName.matches("dev-[0-9]+")) {
+            return parsePositiveInt(release.tagName.substring(4), fallback);
+        }
         if (fallback <= 0) {
             return 0;
         }

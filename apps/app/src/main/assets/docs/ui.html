@@ -229,7 +229,7 @@ ui.layout(
     &lt;/vertical&gt;
 );
 </code></pre><p>第三行<code>bg=&quot;#ff0000&quot;</code>指定了垂直布局的背景色(bg)为&quot;#ff0000&quot;，这是一个RGB颜色，表示红色(有关RGB的相关知识参见<a href="http://tool.oschina.net/commons?type=3">RGB颜色对照表</a>)。第四行的<code>textSize=&quot;20sp&quot;</code>则指定了按钮控件的字体大小(textSize)为&quot;20sp&quot;，sp是一个字体单位，暂时不用深入理会。上述代码的效果如图：</p>
-<p><img src="images/ex1-properties.png" alt="ex-properties"></p>
+<p><img src="images/ex-properties.png" alt="ex-properties"></p>
 <p>一个界面便由一些布局和控件组成。为了便于文档阅读，我们再说明一下以下术语：</p>
 <ul>
 <li>子视图, 子控件: 布局里面的控件是这个布局的子控件/子视图。实际上布局里面不仅仅只能有控件，还可以是嵌套的布局。因此用子视图(Child View)更准确一些。在上面的例子中，按钮便是垂直布局的子控件。</li>
@@ -506,11 +506,11 @@ ui.ok.click(function(){
     toast(name + &quot;您好!&quot;);
 });
 </code></pre><p>效果如图：</p>
-<p><img src="ex-input.png" alt="ex-input"></p>
+<p><img src="images/ex-input.svg" alt="姓名输入与确认按钮示意"></p>
 <p>除此之外，输入框控件有另外一些主要属性(虽然这些属性对于文本控件也是可用的但一般只用于输入框控件)：</p>
 <h2>hint<span><a class="mark" href="#ui_hint" id="ui_hint">#</a></span></h2>
 <p>输入提示。这个提示会在输入框为空的时候显示出来。如图所示:</p>
-<p><img src="images/ex-hint.png" alt="ex-hint"></p>
+<p><img src="images/ex-hint.svg" alt="空输入框的提示文字示意"></p>
 <p>上面图片效果的代码为：</p>
 <pre><code>&quot;ui&quot;;
 ui.layout(

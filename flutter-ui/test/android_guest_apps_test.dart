@@ -72,6 +72,15 @@ void main() {
           });
         case 'texture_release':
           return ok(true);
+        case 'files':
+          expect(args['instanceId'], _instance);
+          expect(args['sessionId'], _session);
+          return ok({
+            'total': 12345,
+            'entries': [
+              {'name': 'report-${args['offset']}.txt', 'size': 234},
+            ],
+          });
         case 'guest_apps':
           actions.add(args);
           if (reject == args['op']) {
@@ -150,6 +159,24 @@ void main() {
       null,
     ),
   );
+
+  testWidgets('文件互传窄屏大字号仍可翻页并看到新页的文件', (tester) async {
+    await start(tester);
+    await press(tester, '文件互传');
+    tester.view.physicalSize = const Size(320, 360);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.8;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpAndSettle();
+    expect(find.text('report-0.txt'), findsOneWidget);
+    final next = find.byTooltip('下一页');
+    await tester.scrollUntilVisible(next, 100);
+    await tester.pumpAndSettle();
+    await tester.tap(next);
+    await tester.pumpAndSettle();
+    expect(find.text('report-80.txt'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await finish(tester);
+  });
 
   testWidgets(
     'guest permission page keeps the instance and opens the guest preview',

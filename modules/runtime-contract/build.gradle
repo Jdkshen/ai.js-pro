@@ -1,0 +1,18 @@
+plugins { id 'java-library' }
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_1_8
+    targetCompatibility = JavaVersion.VERSION_1_8
+}
+
+// This boundary is also shipped inside standalone APKs. No runtime dependencies.
+dependencies { testImplementation 'junit:junit:4.13.2' }
+
+tasks.register('verifyBoundary') {
+    doLast {
+        if (!configurations.runtimeClasspath.allDependencies.empty) {
+            throw new GradleException('runtime-contract must not depend on Android or host modules')
+        }
+    }
+}
+test.dependsOn verifyBoundary

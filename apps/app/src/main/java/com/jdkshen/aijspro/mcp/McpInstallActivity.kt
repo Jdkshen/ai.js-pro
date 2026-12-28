@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import com.jdkshen.aijspro.external.fileprovider.AppFileProvider
@@ -41,7 +40,7 @@ class McpInstallActivity : Activity() {
             finish()
             return
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+        if (!packageManager.canRequestPackageInstalls()) {
             if (state == null) {
                 try {
                     startActivityForResult(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -56,7 +55,7 @@ class McpInstallActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != SETTINGS_REQUEST || isFinishing) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+        if (!packageManager.canRequestPackageInstalls()) {
             ApkInstallTracker.fail(this, id, "permission_denied", "请先为 AI.js Pro 开启「安装未知应用」授权。")
         } else ApkInstallTracker.stage(this, id)
     }

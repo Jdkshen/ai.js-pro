@@ -48,12 +48,17 @@ public class ApkBuilderPluginHelper {
         public final ApkTemplateInspector.Info info;
         public final InputStream input;
         public final TemplateStatus status;
+        public final String componentVersion;
         TemplateSelection(ApkTemplateInspector.Info info, String detail) throws IOException {
+            this(info, detail, "");
+        }
+        TemplateSelection(ApkTemplateInspector.Info info, String detail, String componentVersion) throws IOException {
             if (!info.available || !info.inspectError.isEmpty()) {
                 throw new IOException("无法读取打包模板 " + info.path + "：" + info.detail
                         + (info.inspectError.isEmpty() ? "" : "（" + info.inspectError + "）"));
             }
             this.info = info;
+            this.componentVersion = componentVersion;
             this.status = new TemplateStatus(true, info.path, detail);
             this.input = new FileInputStream(info.path);
         }
@@ -93,7 +98,7 @@ public class ApkBuilderPluginHelper {
                     : OnDemandAssets.available(context, ApkTemplateInspector.SOURCE_APK_TEMPLATE);
             if (template == null) throw new IOException("本机未缓存打包模板");
             return new TemplateSelection(ApkTemplateInspector.inspect(template, ApkTemplateInspector.SOURCE_APK_TEMPLATE),
-                    "打包模板组件，运行库从当前宿主补齐");
+                    "打包模板组件，运行库从当前宿主补齐", template.getParentFile().getParentFile().getName());
         } catch (IOException error) {
             throw new IOException(error.getMessage() + "。" + missingTemplateMessage(), error);
         }
@@ -135,9 +140,9 @@ public class ApkBuilderPluginHelper {
     }
 
 
-    /** 1.0.19 (VC20) is the first full component aligned with the OpenCV 5 runtime. */
+    /** VC26 is the first full template with the shared floating bar and dark log viewer. */
     static boolean isCompatibleComponentTemplate(int versionCode) {
-        return versionCode >= 20;
+        return versionCode >= 26;
     }
 
     private static TemplateSelection verifiedComponentSelection(Context context) throws IOException {
@@ -152,7 +157,7 @@ public class ApkBuilderPluginHelper {
                     + "@" + resolution.version + "; using the next available template");
             return null;
         }
-        return new TemplateSelection(info, "完整打包组件 " + resolution.version);
+        return new TemplateSelection(info, "完整打包组件 " + resolution.version, resolution.version);
     }
 
     /** Local probe only. A missing template can still be downloaded by an explicit build. */

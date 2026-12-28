@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.ColorSpace;
 import android.os.Build;
+import android.os.SystemClock;
 import android.system.Os;
 import android.util.Base64;
 import android.util.Log;
@@ -95,6 +96,7 @@ public final class Node24Images implements AutoCloseable {
      */
     private static final int MAX_PIXEL_FETCH_BYTES = 256 * 1024;
     private static final int MAX_OFFSET_COLORS = 4096;
+    private static final int[] NO_COLOR_OFFSETS = new int[0];
     /** matchTemplateMulti 单次最多模板数（限制一次宿主调用的 OpenCV 工作量）。 */
     private static final int MAX_MULTI_TEMPLATES = 64;
 
@@ -150,9 +152,11 @@ public final class Node24Images implements AutoCloseable {
     private static final long MAX_PIXEL_FILE_BYTES = 64L * 1024 * 1024;
     /** pixelsToFile 分块写的块预算：每块约 256KB，避免为整帧分配 4MB+ 临时数组。 */
     private static final int PIXEL_FILE_BLOCK_BYTES = 256 * 1024;
+    // Bitmap.getPixels always fills ARGB ints, including for 1-byte gray output.
+    private static final int PIXEL_BLOCK_INTS = PIXEL_FILE_BLOCK_BYTES / Integer.BYTES;
     /** pixelsToFile points 形态单次点数上限（int32 4MB）。 */
     private static final int MAX_PIXEL_FILE_POINTS = 1024 * 1024;
-    /** points 形态「一次 getPixels 包围盒 + 索引」允许的包围盒字节上限。 */
+    /** points 形态允许批读的包围盒字节上限，大包围盒分块读取。 */
     private static final long MAX_POINTS_BBOX_BYTES = 32L * 1024 * 1024;
     /** 本实例自动创建的 scratch 文件（close() 时 best-effort 删除；显式 path 不动）。 */
     private File mAutoPixelFile;
@@ -168,7 +172,7 @@ public final class Node24Images implements AutoCloseable {
     private int mNextId = 1;
     private int mNextFeatureId = 1;
     private long mLivePixels;
-    private boolean mClosed;
+    private volatile boolean mClosed;
     /** 模板 Mat 缓存：id -> Mat（Bitmap 注册后不可变；recycle/close 时释放）。 */
     private final Map<Integer, CachedMat> mTemplateMats = new LinkedHashMap<>(16, 0.75f, true);
     /** 源图 Mat 缓存：id -> Mat，按访问顺序 LRU，受字节/条数上限约束。 */
@@ -183,6 +187,12 @@ public final class Node24Images implements AutoCloseable {
     private int[] mBoardPixels;
     /** Reuse the bounded input slab for synchronized pixel read and count requests. */
     private int[] mPixelScratch;
+    /** One writer per task. Only pin/unpin and state transitions take this instance's lock. */
+    private ByteBuffer mExportBlock;
+    private Bitmap mExportBitmap;
+    private volatile boolean mExportRetired;
+    private Node24PixelLease mPixelLease;
+    private int mImageHighWater;
 
     /** Phase E：Raw 截图像素 direct buffer 单槽复用（不计入 Bitmap 预算；close() 释放）。 */
     private final RawPixelBufferSlot mRawPixels = new RawPixelBufferSlot();
@@ -210,7 +220,15 @@ public final class Node24Images implements AutoCloseable {
     // ------------------------------------------------------------------
 
     /** 返回宿主统一 envelope：{@code {ok:true,value:...}} / {@code {ok:false,error:...}}。 */
-    public synchronized JSONObject handle(JSONObject request) {
+    public JSONObject handle(JSONObject request) {
+        String action = request.optString("action");
+        if ("pixelsToFile".equals(action) || "acquirePixels".equals(action)) {
+            return exportPixels(request, "acquirePixels".equals(action));
+        }
+        return handleSynchronized(request);
+    }
+
+    private synchronized JSONObject handleSynchronized(JSONObject request) {
         // 调试包里 ResourceMonitor 默认启用：每次 new Mat 都会 fillInStackTrace + 记 SparseArray，
         // 是 Node24 图像桥（Java 侧大量短命 Mat）的主要固定开销；且 SparseArray 非线程安全，
         // 并行模板匹配会竞态。:node24 进程一次只跑一个 Node job，因此在单次 action 期间暂停检测，
@@ -281,8 +299,8 @@ public final class Node24Images implements AutoCloseable {
                     return ok(getPixels(request));
                 case "samplePixels":
                     return ok(samplePixels(request));
-                case "pixelsToFile":
-                    return ok(pixelsToFile(request));
+                case "releasePixels":
+                    return ok(releasePixels(request.optString("leaseId")));
                 case "detectsColor":
                     return ok(detectsColor(request, false));
                 case "detectsMultiColors":
@@ -309,7 +327,7 @@ public final class Node24Images implements AutoCloseable {
                             + "findImage/matchTemplate/matchTemplateMulti/matchMany/prepFrame/"
                             + "analyzeXiangqiBoard/detectXiangqiCircles/"
                             + "grayscale/clip/threshold/resize/sizeOf/countColor/"
-                            + "getPixels/samplePixels/pixelsToFile/detectsColor/detectsMultiColors/recycle/"
+                            + "getPixels/samplePixels/pixelsToFile/acquirePixels/releasePixels/detectsColor/detectsMultiColors/recycle/"
                             + "detectAndComputeFeatures/matchFeatures/recycleFeatures/"
                             + "diagnostics(handles/imageHandles/image_handles)）");
             }
@@ -648,6 +666,7 @@ public final class Node24Images implements AutoCloseable {
             int id = mNextId++;
             JSONObject response = descriptor(id, bitmap);
             mBitmaps.put(id, bitmap);
+            mImageHighWater = Math.max(mImageHighWater, mBitmaps.size());
             mBitmapCreatedAt.put(id, System.currentTimeMillis());
             mLivePixels += (long) width * (long) height;
             registered = true;
@@ -928,13 +947,8 @@ public final class Node24Images implements AutoCloseable {
         int threshold = parseThreshold(request);
         Region region = parseRegion(request.opt("region"), bitmap.getWidth(), bitmap.getHeight());
         JSONArray raw = request.optJSONArray("offsetColors");
-        OffsetColor[] offsets = !multi || (raw != null && raw.length() == 0)
-                ? new OffsetColor[0] : parseOffsetColors(request);
-        int[] pattern = new int[offsets.length * 3];
-        for (int i = 0; i < offsets.length; i++) {
-            pattern[i * 3] = offsets[i].offsetX; pattern[i * 3 + 1] = offsets[i].offsetY;
-            pattern[i * 3 + 2] = offsets[i].color;
-        }
+        int[] pattern = !multi || (raw != null && raw.length() == 0)
+                ? NO_COLOR_OFFSETS : parseOffsetColors(request);
         return BitmapColorSearch.find(bitmap, color, pattern, threshold,
                 region.x, region.y, region.width, region.height, max);
     }
@@ -1835,10 +1849,12 @@ public final class Node24Images implements AutoCloseable {
         return Math.max(1, Math.min(region.height, PIXEL_FILE_BLOCK_BYTES / (region.width * bytesPerPixel)));
     }
 
-    private int[] pixelScratch(int count) {
+    int[] pixelScratch(int count) {
         // Large single rows are valid, but do not retain them for the lifetime of the script.
-        if (count > MAX_PIXEL_FETCH_BYTES) return new int[count];
-        if (mPixelScratch == null || mPixelScratch.length < count || mPixelScratch.length > count * 2) {
+        if (count > PIXEL_BLOCK_INTS) return new int[count];
+        // Small ROI reads and scattered samples frequently alternate with full-frame exports.
+        // Reuse the bounded slab; shrinking it on every smaller read causes allocator churn.
+        if (mPixelScratch == null || mPixelScratch.length < count) {
             mPixelScratch = new int[count];
         }
         return mPixelScratch;
@@ -2516,19 +2532,14 @@ public final class Node24Images implements AutoCloseable {
                     + "请先 resize/clip 分块读取，或改用文件通道（node-smem 负责））");
         }
         int count = region.width * region.height;
-        int[] pixels = pixelScratch(count);
-        bitmap.getPixels(pixels, 0, region.width, region.x, region.y, region.width, region.height);
+        int[] pixels = pixelScratch(Math.min(count, PIXEL_BLOCK_INTS));
         byte[] raw = new byte[(int) bytes];
         if (argb) {
+            bitmap.getPixels(pixels, 0, region.width, region.x, region.y, region.width, region.height);
             ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer().put(pixels, 0, count);
         } else {
-            for (int i = 0; i < count; i++) {
-                int pixel = pixels[i];
-                int r = (pixel >> 16) & 0xFF;
-                int g = (pixel >> 8) & 0xFF;
-                int b = pixel & 0xFF;
-                raw[i] = (byte) openCvGray(r, g, b);
-            }
+            Node24PixelBlocks.readGray((dst, x, y, w, h) -> bitmap.getPixels(dst, 0, w, x, y, w, h),
+                    region.x, region.y, region.width, region.height, pixels, raw);
         }
         return new JSONObject()
                 .put("width", region.width)
@@ -2727,36 +2738,150 @@ public final class Node24Images implements AutoCloseable {
         return !multi || matchesOffsets(bitmap, x, y, parseOffsetColors(request), threshold);
     }
 
-    private boolean matchesOffsets(Bitmap bitmap, int x, int y, OffsetColor[] offsets, int threshold) {
-        for (OffsetColor offset : offsets) {
-            long px = (long) x + offset.offsetX;
-            long py = (long) y + offset.offsetY;
+    private boolean matchesOffsets(Bitmap bitmap, int x, int y, int[] offsets, int threshold) {
+        for (int i = 0; i < offsets.length; i += 3) {
+            long px = (long) x + offsets[i];
+            long py = (long) y + offsets[i + 1];
             if (px < 0 || py < 0 || px >= bitmap.getWidth() || py >= bitmap.getHeight()) {
                 return false;
             }
-            if (!colorMatches(offset.color, bitmap.getPixel((int) px, (int) py), threshold)) {
+            if (!colorMatches(offsets[i + 2], bitmap.getPixel((int) px, (int) py), threshold)) {
                 return false;
             }
         }
         return true;
     }
 
-    /**
-     * OpenCV {@code COLOR_RGBA2GRAY} 的定点公式（yuv_shift=14）逐位复刻：
-     * {@code Y = (R*4899 + G*9617 + B*1868 + 8192) >> 14}。
-     *
-     * <p>task-21（frame-bench R4 真实帧）：pixelsToFile/getPixels 的 gray 分支原来用
-     * {@code Math.round(0.299R+0.587G+0.114B)} 浮点四舍五入，在真实帧颜色上与 C2 的 V8 定点式
-     * 不一致（thresholdHits 差 0.093%）；grayscale action 走 Imgproc.cvtColor，本身就是这个定点公式，
-     * 对齐后 pixelsToFile(gray) 与 grayscale(action) 逐位一致。
-     */
-    private static int openCvGray(int r, int g, int b) {
-        return (r * 4899 + g * 9617 + b * 1868 + 8192) >> 14;
+    // ------------------------------------------------------------------
+    // 文件/共享内存像素交换。仅写入时固定图片，JS 读取期间由独立只读 FD 持有像素。
+    // ------------------------------------------------------------------
+
+    private JSONObject exportPixels(JSONObject request, boolean shared) {
+        JSONObject trace = request.optBoolean("trace") ? new JSONObject() : null;
+        long start = trace == null ? 0 : SystemClock.elapsedRealtimeNanos();
+        long startCpu = trace == null ? 0 : android.os.Debug.threadCpuTimeNanos();
+        long startGc = trace == null ? -1 : processGcCount();
+        long queued = trace == null ? 0 : SystemClock.elapsedRealtimeNanos();
+        Node24PixelLease lease = null;
+        Bitmap pinned = null;
+        try {
+            synchronized (this) {
+                ensureOpen();
+                if (mExportBitmap != null || (shared && mPixelLease != null)) {
+                    return error("[PIXEL_SHARED_BUSY] 请先完成当前像素读取");
+                }
+                if (trace != null) {
+                    trace.put("lockWaitNs", SystemClock.elapsedRealtimeNanos() - queued)
+                            .put("liveHandles", mBitmaps.size()).put("highWater", mImageHighWater);
+                }
+                pinned = requireBitmap(requireId(request));
+                mExportBitmap = pinned;
+            }
+            if (shared) {
+                checkSharedOptions(request);
+                long beforeCreate = trace == null ? 0 : SystemClock.elapsedRealtimeNanos();
+                lease = Node24PixelLease.open();
+                if (trace != null) trace.put("memfdCreateNs", SystemClock.elapsedRealtimeNanos() - beforeCreate);
+            }
+            JSONObject value = pixelsToFile(request, pinned, lease, trace);
+            if (trace != null) {
+                long endGc = processGcCount();
+                if (startGc >= 0 && endGc >= startGc) trace.put("exportGcDelta", endGc - startGc);
+                trace.put("exportNs", SystemClock.elapsedRealtimeNanos() - start)
+                        .put("exportCpuNs", android.os.Debug.threadCpuTimeNanos() - startCpu)
+                        .put("transport", shared ? "memfd" : "file");
+                value.put("trace", trace);
+            }
+            JSONObject response = ok(value);
+            synchronized (this) {
+                ensureOpen();
+                if (mExportRetired || Thread.currentThread().isInterrupted()) {
+                    throw new IOException("像素导出已取消或图片已回收");
+                }
+                if (lease != null && response.optBoolean("ok")) {
+                    mPixelLease = lease;
+                    lease = null;
+                }
+            }
+            return response;
+        } catch (Throwable failure) {
+            // A diagnostic failure must not log the full request (paths, points or script contents).
+            return error(describe(failure));
+        } finally {
+            if (lease != null) lease.close();
+            if (pinned != null) {
+                synchronized (this) {
+                    if (mExportRetired) recycleQuietly(pinned);
+                    mExportBitmap = null;
+                    mExportRetired = false;
+                    if (mClosed) {
+                        mExportBlock = null;
+                        deleteAutoPixelFileQuietly();
+                    }
+                }
+            }
+        }
     }
 
-    // ------------------------------------------------------------------
-    // 文件式像素交换（pixelsToFile）
-    // ------------------------------------------------------------------
+    private static long processGcCount() {
+        if (Build.VERSION.SDK_INT < 23) return -1;
+        try {
+            return Long.parseLong(android.os.Debug.getRuntimeStat("art.gc.gc-count"));
+        } catch (RuntimeException unavailable) {
+            return -1;
+        }
+    }
+
+    // New FD API must not silently coerce a malformed rectangle to a valid but different ROI.
+    static void checkSharedOptions(JSONObject request) {
+        Object region = request.opt("region");
+        if (region instanceof JSONArray) {
+            JSONArray a = (JSONArray) region;
+            if (a.length() != 4) throw new IllegalArgumentException("region 必须是 [x,y,width,height]");
+            for (int i = 0; i < 4; i++) requireNonNegative(a.opt(i), "region");
+        } else if (region instanceof JSONObject) {
+            JSONObject o = (JSONObject) region;
+            requireNonNegative(o.opt("x"), "x");
+            requireNonNegative(o.opt("y"), "y");
+            requireNonNegative(o.opt("width"), "width");
+            requireNonNegative(o.opt("height"), "height");
+        } else if (region != null && region != JSONObject.NULL) {
+            throw new IllegalArgumentException("region 必须是数组或对象");
+        }
+        requireNonNegative(request.opt("id"), "id");
+        if (request.has("capacity")) requireNonNegative(request.opt("capacity"), "capacity");
+    }
+
+    private static void requireNonNegative(Object value, String name) {
+        if (!(value instanceof Number) || ((Number) value).doubleValue() != ((Number) value).intValue()
+                || ((Number) value).intValue() < 0) {
+            throw new IllegalArgumentException(name + " 必须是非负整数");
+        }
+    }
+
+    /** Called under this instance's monitor, and only with an opaque task-local lease ID. */
+    private boolean releasePixels(String leaseId) {
+        if (mPixelLease == null || !mPixelLease.id.equals(leaseId)) return false;
+        mPixelLease.close();
+        mPixelLease = null;
+        return true;
+    }
+
+    /** Loan the existing scratch slot to the export writer without sharing it with other actions. */
+    private synchronized int[] borrowPixelScratch(int count, JSONObject trace) throws JSONException {
+        ensureOpen();
+        int[] previous = mPixelScratch;
+        int[] result = previous != null && previous.length >= count ? previous : pixelScratch(count);
+        if (trace != null) trace.put("pixelBufferHit", result == previous);
+        if (mPixelScratch == result) mPixelScratch = null;
+        return result;
+    }
+
+    private synchronized void returnPixelScratch(int[] pixels) {
+        if (!mClosed && mPixelScratch == null && pixels.length <= PIXEL_BLOCK_INTS) {
+            mPixelScratch = pixels;
+        }
+    }
 
     /**
      * 把「区域原始像素」或「散点 ARGB」写入应用私有目录文件，返回描述；Node 侧同进程
@@ -2766,10 +2891,8 @@ public final class Node24Images implements AutoCloseable {
      * {@code path} 省略时写宿主 scratch：{@code getCacheDir()/node24-pixels/export-<pid>.bin}
      * （每次调用覆盖；按 pid 区分，避免 :node24_1..3 池进程互相覆盖）。
      */
-    private JSONObject pixelsToFile(JSONObject request) throws Exception {
-        ensureOpen();
-        int imageId = requireId(request);
-        Bitmap bitmap = requireBitmap(imageId);
+    private JSONObject pixelsToFile(JSONObject request, Bitmap bitmap, Node24PixelLease shared,
+                                    JSONObject trace) throws Exception {
         String format = request.optString("format", "argb");
         if (!"argb".equals(format) && !"gray".equals(format)) {
             throw new IllegalArgumentException("pixelsToFile 的 format 仅支持 argb/gray：" + format);
@@ -2779,6 +2902,9 @@ public final class Node24Images implements AutoCloseable {
         boolean hasPoints = request.has("points");
         Object rawRegion = request.opt("region");
         boolean hasRegion = rawRegion != null && rawRegion != JSONObject.NULL;
+        if (shared != null && (hasPoints || !argb || request.has("path"))) {
+            throw new IllegalArgumentException("acquirePixels 仅支持 argb 区域");
+        }
         if (hasPoints && points == null) {
             throw new IllegalArgumentException("pixelsToFile 的 points 必须是 [[x,y],...] 数组");
         }
@@ -2792,13 +2918,14 @@ public final class Node24Images implements AutoCloseable {
             if (!argb) {
                 throw new IllegalArgumentException("pixelsToFile 的 points 只支持 argb（Int32Array）");
             }
-            return pixelsPointsToFile(request, bitmap, points);
+            return pixelsPointsToFile(request, bitmap, points, trace);
         }
-        return pixelsRegionToFile(request, bitmap, format, argb);
+        return pixelsRegionToFile(request, bitmap, format, argb, shared, trace);
     }
 
     /** region 形态：argb=4B/像素（Uint32Array 元素 == Bitmap.getPixel）或 gray=1B/像素（BT.601）。 */
-    private JSONObject pixelsRegionToFile(JSONObject request, Bitmap bitmap, String format, boolean argb)
+    private JSONObject pixelsRegionToFile(JSONObject request, Bitmap bitmap, String format, boolean argb,
+                                          Node24PixelLease shared, JSONObject trace)
             throws Exception {
         Region region = parseRegion(request.opt("region"), bitmap.getWidth(), bitmap.getHeight());
         int bytesPerPixel = argb ? 4 : 1;
@@ -2807,43 +2934,44 @@ public final class Node24Images implements AutoCloseable {
             throw new IllegalArgumentException("pixelsToFile 区域过大：" + region.width + "x" + region.height
                     + "（" + bytes + " 字节，单次上限 " + (MAX_PIXEL_FILE_BYTES / 1024 / 1024) + "MB）");
         }
-        File target = pixelTargetFile(request.optString("path", ""));
+        if (shared != null && request.has("capacity") && request.optLong("capacity", -1) < bytes) {
+            throw new IllegalArgumentException("目标 Buffer 容量不足");
+        }
+        File target = shared == null ? pixelTargetFile(request.optString("path", "")) : null;
         int rowBytes = region.width * bytesPerPixel;
-        int rowsPerBlock = pixelBlockRows(region, bytesPerPixel);
-        byte[] block = new byte[rowsPerBlock * rowBytes];
-        int[] pixels = pixelScratch(rowsPerBlock * region.width);
-        FileOutputStream output = new FileOutputStream(target); // 覆盖写；同进程读方在返回后同步读
-        try {
-            int row = 0;
-            while (row < region.height) {
-                int rows = Math.min(rowsPerBlock, region.height - row);
-                bitmap.getPixels(pixels, 0, region.width, region.x, region.y + row, region.width, rows);
-                int offset = 0;
-                int count = rows * region.width;
-                if (argb) {
-                    for (int i = 0; i < count; i++) {
-                        int pixel = pixels[i];
-                        // Bitmap.getPixel 的 int 是 ARGB；小端写出后 Uint32Array 元素值与它一致。
-                        block[offset++] = (byte) (pixel & 0xFF);
-                        block[offset++] = (byte) ((pixel >> 8) & 0xFF);
-                        block[offset++] = (byte) ((pixel >> 16) & 0xFF);
-                        block[offset++] = (byte) ((pixel >> 24) & 0xFF);
-                    }
-                } else {
-                    for (int i = 0; i < count; i++) {
-                        int pixel = pixels[i];
-                        int r = (pixel >> 16) & 0xFF;
-                        int g = (pixel >> 8) & 0xFF;
-                        int b = pixel & 0xFF;
-                        block[offset++] = (byte) openCvGray(r, g, b);
-                    }
-                }
-                output.write(block, 0, rows * rowBytes);
-                row += rows;
-            }
-            output.flush();
+        int blockBytes = (int) Math.min(PIXEL_BLOCK_INTS * bytesPerPixel, bytes);
+        Node24PixelBlocks.Times times = trace == null ? null
+                : new Node24PixelBlocks.Times(SystemClock::elapsedRealtimeNanos);
+        boolean hit = mExportBlock != null && mExportBlock.capacity() >= blockBytes;
+        if (!hit) {
+            int previous = mExportBlock == null ? 0 : mExportBlock.capacity();
+            int capacity = Math.min(PIXEL_FILE_BLOCK_BYTES, Math.max(blockBytes, previous * 2));
+            mExportBlock = ByteBuffer.allocateDirect(capacity);
+        }
+        int[] pixels = borrowPixelScratch(blockBytes / bytesPerPixel, trace);
+        long beforeClose = 0;
+        try (FileOutputStream output = shared == null ? new FileOutputStream(target) : shared.output()) {
+            Node24PixelBlocks.write((dst, x, y, w, h) -> {
+                checkExportActive();
+                bitmap.getPixels(dst, 0, w, x, y, w, h);
+            }, region.x, region.y, region.width, region.height, argb, pixels,
+                    mExportBlock, output.getChannel(), times);
+            if (trace != null) beforeClose = SystemClock.elapsedRealtimeNanos();
         } finally {
-            output.close();
+            returnPixelScratch(pixels);
+        }
+        if (trace != null) {
+            trace.put("closeNs", SystemClock.elapsedRealtimeNanos() - beforeClose)
+                    .put("getPixelsNs", times.getPixelsNs).put("packNs", times.packNs)
+                    .put("writeNs", times.writeNs).put("blocks", times.blocks)
+                    .put("bufferHit", hit).put("bufferBytes", mExportBlock.capacity());
+        }
+        if (shared != null) {
+            return new JSONObject().put("leaseId", shared.id).put("fd", shared.verifiedFd(bytes))
+                    .put("bytes", bytes).put("width", region.width).put("height", region.height)
+                    .put("format", "argb").put("formatDetail", "BGRA8")
+                    .put("rowStride", rowBytes).put("pixelStride", bytesPerPixel)
+                    .put("rowMajor", true).put("endian", "little");
         }
         long written = target.length();
         if (written != bytes) {
@@ -2876,11 +3004,10 @@ public final class Node24Images implements AutoCloseable {
 
     /**
      * points 形态：按输入顺序把每个点写成 int32 ARGB（元素 == Bitmap.getPixel；越界点写 0）。
-     * 大点数时先用一次 getPixels 取「所有合法点的包围盒」再索引，避免 1.38 万次逐点 JNI getPixel；
-     * 稀疏点仍走逐点 getPixel（各自更便宜）。
+     * 密集点按包围盒批读，大包围盒只读有采样点的块，稀疏点仍走逐点 getPixel。
      */
     private byte[] samplePixelBytes(Bitmap bitmap, JSONArray points, boolean fileRequest)
-            throws JSONException {
+            throws JSONException, IOException {
         int count = points.length();
         int width = bitmap.getWidth();
         int height = bitmap.getHeight();
@@ -2908,11 +3035,16 @@ public final class Node24Images implements AutoCloseable {
                 int bboxHeight = maxY - minY + 1;
                 long bboxPixels = (long) bboxWidth * bboxHeight;
                 long sampleBudget = fileRequest ? (long) count * 1500L : (long) inBounds * 32L;
-                // Read clustered points in one call, without expanding truly sparse sets to a full frame.
                 if (bboxPixels * Integer.BYTES <= MAX_POINTS_BBOX_BYTES
                         && bboxPixels <= sampleBudget) {
-                    bbox = bboxPixels <= MAX_PIXEL_FETCH_BYTES
-                            ? pixelScratch((int) bboxPixels) : new int[(int) bboxPixels];
+                    int blockPixels = PIXEL_BLOCK_INTS;
+                    // 对重复采样极多的小区域，直接读取比额外索引每个点更省。
+                    if (bboxPixels > count + blockPixels) {
+                        Region bounds = new Region(minX, minY, bboxWidth, bboxHeight);
+                        return samplePointBlocks(points, fileRequest, bounds, pixelScratch(blockPixels),
+                                (dest, x, y, w, h) -> bitmap.getPixels(dest, 0, w, x, y, w, h));
+                    }
+                    bbox = pixelScratch((int) bboxPixels);
                     bitmap.getPixels(bbox, 0, bboxWidth, minX, minY, bboxWidth, bboxHeight);
                 }
             }
@@ -2936,6 +3068,45 @@ public final class Node24Images implements AutoCloseable {
         return raw;
     }
 
+    /** 每块只读一次。输出缓冲暂存块内索引，回填时保留原顺序、重复点及越界点的 0。 */
+    static byte[] samplePointBlocks(JSONArray points, boolean fileRequest, Region bounds,
+                                    int[] pixels, Node24PixelBlocks.Source source)
+            throws JSONException, IOException {
+        // 超宽图按行横切（此时块高必为 1），其余情况每块包含若干完整行。
+        int blockWidth = Math.min(bounds.width, pixels.length);
+        int blockHeight = pixels.length / blockWidth;
+        int columns = (bounds.width + blockWidth - 1) / blockWidth;
+        int rows = (bounds.height + blockHeight - 1) / blockHeight;
+        int[] heads = new int[columns * rows];
+        int[] next = new int[points.length()];
+        ByteBuffer output = ByteBuffer.allocate(points.length() * Integer.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < points.length(); i++) {
+            JSONArray point = samplePoint(points, i, fileRequest);
+            int x = fileRequest ? point.optInt(0, 0) : point.getInt(0);
+            int y = fileRequest ? point.optInt(1, 0) : point.getInt(1);
+            if (x < bounds.x || y < bounds.y) continue;
+            x -= bounds.x;
+            y -= bounds.y;
+            if (x >= bounds.width || y >= bounds.height) continue;
+            int block = y / blockHeight * columns + x / blockWidth;
+            next[i] = heads[block];
+            heads[block] = i + 1; // 0 是空链表
+            output.putInt(i * Integer.BYTES, y % blockHeight * blockWidth + x % blockWidth);
+        }
+        for (int block = 0; block < heads.length; block++) {
+            if (heads[block] == 0) continue;
+            int left = block % columns * blockWidth;
+            int top = block / columns * blockHeight;
+            source.read(pixels, bounds.x + left, bounds.y + top,
+                    Math.min(blockWidth, bounds.width - left), Math.min(blockHeight, bounds.height - top));
+            for (int i = heads[block] - 1; i >= 0; i = next[i] - 1) {
+                int offset = i * Integer.BYTES;
+                output.putInt(offset, pixels[output.getInt(offset)]);
+            }
+        }
+        return output.array();
+    }
+
     private static JSONArray samplePoint(JSONArray points, int index, boolean fileRequest) throws JSONException {
         if (!fileRequest) return points.getJSONArray(index);
         JSONArray point = points.optJSONArray(index);
@@ -2953,21 +3124,26 @@ public final class Node24Images implements AutoCloseable {
                 && (!bitmap.hasAlpha() || (android.os.Process.is64Bit() && bitmap.isPremultiplied()));
     }
 
-    private JSONObject pixelsPointsToFile(JSONObject request, Bitmap bitmap, JSONArray points) throws Exception {
+    private JSONObject pixelsPointsToFile(JSONObject request, Bitmap bitmap, JSONArray points,
+                                          JSONObject trace) throws Exception {
         int count = points.length();
         if (count <= 0 || count > MAX_PIXEL_FILE_POINTS) {
             throw new IllegalArgumentException("pixelsToFile points 数量非法：" + count
                     + "（1.." + MAX_PIXEL_FILE_POINTS + "）");
         }
-        byte[] raw = samplePixelBytes(bitmap, points, true);
-        File target = pixelTargetFile(request.optString("path", ""));
-        FileOutputStream output = new FileOutputStream(target);
-        try {
-            output.write(raw);
-            output.flush();
-        } finally {
-            output.close();
+        long start = trace == null ? 0 : SystemClock.elapsedRealtimeNanos();
+        byte[] raw;
+        synchronized (this) {
+            checkExportActive();
+            raw = samplePixelBytes(bitmap, points, true);
         }
+        if (trace != null) trace.put("sampleAndPackNs", SystemClock.elapsedRealtimeNanos() - start);
+        File target = pixelTargetFile(request.optString("path", ""));
+        start = trace == null ? 0 : SystemClock.elapsedRealtimeNanos();
+        try (FileOutputStream output = new FileOutputStream(target)) {
+            output.write(raw);
+        }
+        if (trace != null) trace.put("writeAndCloseNs", SystemClock.elapsedRealtimeNanos() - start);
         long bytes = (long) count * 4L;
         long written = target.length();
         if (written != bytes) {
@@ -3120,6 +3296,12 @@ public final class Node24Images implements AutoCloseable {
         }
     }
 
+    private void checkExportActive() throws IOException {
+        if (mClosed || mExportRetired) throw new IOException("像素导出已取消");
+    }
+
+    synchronized void discardUnpublished(int id) { recycle(id); }
+
     private void recycle(int id) {
         // 先失效 Mat 缓存：Bitmap 一旦回收，缓存的 Mat 快照也没有意义且占内存。
         invalidateCachedMats(id);
@@ -3130,6 +3312,10 @@ public final class Node24Images implements AutoCloseable {
             return;
         }
         mLivePixels = Math.max(0L, mLivePixels - (long) bitmap.getWidth() * (long) bitmap.getHeight());
+        if (bitmap == mExportBitmap) {
+            mExportRetired = true;
+            return;
+        }
         if (!bitmap.isRecycled()) {
             try {
                 bitmap.recycle();
@@ -3150,6 +3336,10 @@ public final class Node24Images implements AutoCloseable {
              iterator.hasNext(); ) {
             Bitmap bitmap = iterator.next().getValue();
             iterator.remove();
+            if (bitmap == mExportBitmap) {
+                mExportRetired = true;
+                continue;
+            }
             if (bitmap != null && !bitmap.isRecycled()) {
                 try {
                     bitmap.recycle();
@@ -3182,7 +3372,11 @@ public final class Node24Images implements AutoCloseable {
         releaseBoardScratchMats();
         mPixelScratch = null;
         mRawPixels.release(); // Phase E：Raw 像素 direct buffer 复用缓存（close 后不得长期占用）
-        deleteAutoPixelFileQuietly();
+        if (mPixelLease != null) releasePixels(mPixelLease.id);
+        if (mExportBitmap == null) {
+            mExportBlock = null;
+            deleteAutoPixelFileQuietly();
+        }
     }
 
     /** task-31：释放棋盘分析复用缓冲（close 时调用；不改变 Bitmap 句柄）。 */
@@ -3316,6 +3510,9 @@ public final class Node24Images implements AutoCloseable {
         result.put("registeredPixels", mLivePixels);
         result.put("limit", mMaxTotalPixels);
         result.put("liveCount", mBitmaps.size());
+        result.put("liveHighWater", mImageHighWater);
+        result.put("pixelLeaseActive", mPixelLease != null);
+        result.put("pixelExportActive", mExportBitmap != null);
         result.put("maxLiveImages", mMaxLiveImages);
         result.put("maxImagePixels", mMaxImagePixels);
         result.put("closed", mClosed);
@@ -3575,14 +3772,15 @@ public final class Node24Images implements AutoCloseable {
         if (x < 0 || y < 0 || width <= 0 || height <= 0) {
             throw new IllegalArgumentException("region 无效：" + x + "," + y + "," + width + "," + height);
         }
-        if (x + width > imageWidth || y + height > imageHeight) {
+        if (width > imageWidth - x || height > imageHeight - y) {
             throw new IllegalArgumentException("region 超出图片范围：" + x + "," + y + "," + width
                     + "," + height + "，图片 " + imageWidth + "x" + imageHeight);
         }
         return new Region((int) x, (int) y, (int) width, (int) height);
     }
 
-    static OffsetColor[] parseOffsetColors(JSONObject request) {
+    /** 直接生成 BitmapColorSearch 的 [dx, dy, argb, ...]，多点检测与搜索共用。 */
+    static int[] parseOffsetColors(JSONObject request) {
         JSONArray array = request.optJSONArray("offsetColors");
         if (array == null) {
             // 兼容 JS 侧按 AI.js Pro 习惯传 colors 的写法；协议字段仍以 offsetColors 为准。
@@ -3594,16 +3792,19 @@ public final class Node24Images implements AutoCloseable {
         if (array.length() > MAX_OFFSET_COLORS) {
             throw new IllegalArgumentException("offsetColors 数量过多（上限 " + MAX_OFFSET_COLORS + "）");
         }
-        OffsetColor[] result = new OffsetColor[array.length()];
+        int[] result = new int[array.length() * 3];
         for (int i = 0; i < array.length(); i++) {
             JSONObject item = array.optJSONObject(i);
             if (item == null) {
                 throw new IllegalArgumentException("offsetColors[" + i + "] 必须是对象");
             }
-            int offsetX = requireInt(item, "offsetX");
-            int offsetY = requireInt(item, "offsetY");
-            int color = parseColor(item.opt("color"), "offsetColors[" + i + "].color");
-            result[i] = new OffsetColor(offsetX, offsetY, color);
+            result[i * 3] = requireInt(item, "offsetX");
+            result[i * 3 + 1] = requireInt(item, "offsetY");
+            try {
+                result[i * 3 + 2] = parseColor(item.opt("color"), "color");
+            } catch (IllegalArgumentException invalid) {
+                throw new IllegalArgumentException("offsetColors[" + i + "]." + invalid.getMessage(), invalid);
+            }
         }
         return result;
     }
@@ -3697,15 +3898,4 @@ public final class Node24Images implements AutoCloseable {
         }
     }
 
-    static final class OffsetColor {
-        final int offsetX;
-        final int offsetY;
-        final int color;
-
-        OffsetColor(int offsetX, int offsetY, int color) {
-            this.offsetX = offsetX;
-            this.offsetY = offsetY;
-            this.color = color;
-        }
-    }
 }

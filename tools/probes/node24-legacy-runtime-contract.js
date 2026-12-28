@@ -23,9 +23,9 @@ const vm = require('node:vm');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const ASSET = path.join(ROOT, 'modules', 'engine', 'src', 'main', 'assets', 'node24', 'modules', 'legacy-runtime.js');
-const SCRIPT_FILE = path.join(ROOT, 'tmp-node24-legacy-runtime-probe', 'src', 'main.js');
+// Only the path string is used for resolution; no fixture is written to disk.
+const SCRIPT_FILE = path.join(ROOT, 'example-project', 'src', 'main.js');
 const SCRIPT_DIR = path.dirname(SCRIPT_FILE);
-fs.mkdirSync(SCRIPT_DIR, {recursive: true});
 
 const nativeEvents = require('node:events');
 const nativeUtil = require('node:util');
@@ -103,7 +103,8 @@ const androidContext = {
   startActivity() { activityLaunches += 1; }
 };
 
-const modernStartActivity = function (target) { return Promise.resolve(target); };
+let modernTarget;
+const modernStartActivity = function (target) { modernTarget = target; return Promise.resolve(target); };
 const baseApp = {
   startActivity: modernStartActivity,
   openUrl() {},
@@ -129,6 +130,12 @@ function engineBridge(request) {
   }
   if (request.action === 'exec') {
     return {token: request.args.token, executionId: 123};
+  }
+  if (request.action === 'floatingController') {
+    if (request.args.method === 'open') return 65;
+    assert.equal(request.args.handle, 65);
+    if (request.args.method === 'getPath') return path.join(SCRIPT_DIR, 'sub', 'child.js');
+    return request.args.method !== 'isRunning';
   }
   if (request.action === 'execution') {
     return {
@@ -191,7 +198,10 @@ vm.runInContext(source, context, {filename: ASSET});
 // --- app: module shape and modern behavior preserved -------------------------
 assert.equal(context.app, baseApp);
 assert.equal(context.$app, baseApp);
-assert.equal(baseApp.startActivity, modernStartActivity);
+// The legacy adapter wraps this function for Intent objects. String targets still
+// have to delegate to the modern implementation and keep its Promise return type.
+assert.ok(baseApp.startActivity('console') instanceof Promise);
+assert.equal(modernTarget, 'console');
 assert.equal(typeof baseApp.openUrl, 'function');
 assert.equal(baseApp.getPackageName(), 'com.example.host');
 assert.equal(baseApp.getPackageName('设置'), 'com.android.settings');
@@ -273,6 +283,52 @@ assert.equal(typeof context.engines.execScript, 'function');
 assert.equal(typeof context.engines.execScriptFile, 'function');
 assert.ok(!registeredModules.includes('events'));
 assert.ok(!registeredModules.includes('util'));
+
+// --- floating controller: owner RPC, aliases, config and no child execution -------
+assert.equal(context.$engines, context.engines);
+assert.equal(context.$autojs.engines, context.engines);
+assert.equal(context.__ajsBuiltinModules.engines, context.engines);
+assert.throws(() => context.engines.startFloatingController(3), /path/);
+assert.throws(() => context.engines.startFloatingController('  '), /path/);
+assert.throws(() => context.engines.startFloatingController('a.js', {arguments: []}), /arguments/);
+const controller = context.$engines.startFloatingController('sub/child.js', null, null);
+const open = engineRequests.at(-1);
+assert.equal(open.action, 'floatingController');
+assert.equal(open.args.method, 'open');
+assert.equal(open.args.runImmediately, false);
+assert.equal(open.args.workingDirectory, '');
+assert.equal(open.args.configPath, undefined);
+assert.equal(open.args.path, SCRIPT_DIR + path.sep + 'sub/child.js');
+const count = engineRequests.length;
+assert.equal(controller.getPath(), path.normalize(open.args.path));
+assert.equal(controller.isRunning(), false);
+assert.equal(controller.start(), true);
+assert.equal(controller.toggleLog(), true);
+assert.equal(controller.isLogVisible(), true);
+assert.equal(controller.stop(), true);
+assert.equal(controller.close(), undefined);
+controller.close();
+assert.throws(() => controller.start(), /已关闭/);
+assert.deepEqual(engineRequests.slice(count).map(r => r.args.method),
+  ['getPath','isRunning','start','toggleLog','isLogVisible','stop','close']);
+const configured = context.engines.startFloatingController('sub/child.js', {
+  workingDirectory: 'work', path: ['lib', 'sub/lib'], delay: 1, interval: 2, loopTimes: 3,
+  arguments: {nested: {values: ['yes', null]}}
+}, {runImmediately: true});
+const requested = engineRequests.at(-1).args;
+assert.equal(requested.runImmediately, true);
+assert.equal(requested.workingDirectory, path.join(SCRIPT_DIR, 'work'));
+assert.deepEqual(Array.from(requested.configPath), [path.join(SCRIPT_DIR, 'lib'), SCRIPT_DIR + path.sep + 'sub/lib']);
+assert.deepEqual([requested.delay, requested.interval, requested.loopTimes], [1, 2, 3]);
+assert.deepEqual(requested.arguments, {nested: {values: ['yes', null]}});
+configured.close();
+const sibling = context.engines.startFloatingController('../sibling.js', {path: '../lib', workingDirectory:'../work'});
+const siblingArgs = engineRequests.at(-1).args;
+assert.equal(siblingArgs.path, SCRIPT_DIR + path.sep + '../sibling.js');
+assert.equal(siblingArgs.workingDirectory, SCRIPT_DIR + path.sep + '../work');
+assert.equal(siblingArgs.configPath[0], SCRIPT_DIR + path.sep + '../lib');
+sibling.close();
+assert.equal(delegatedFileCalls, 0);
 
 const sourceExecution = context.engines.execScript('child-name', 'console.log(1);', {
   delay: 5,

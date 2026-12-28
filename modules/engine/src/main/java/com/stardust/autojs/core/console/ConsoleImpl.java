@@ -85,6 +85,11 @@ public class ConsoleImpl extends AbstractConsole {
     private final java.util.concurrent.CopyOnWriteArrayList<WeakReference<LogListener>> mObservers =
             new java.util.concurrent.CopyOnWriteArrayList<>();
     private final UiHandler mUiHandler;
+    private com.stardust.autojs.execution.ScriptUiDisplay display;
+
+    public void bindDisplay(com.stardust.autojs.execution.ScriptUiDisplay target) {
+        display = target;
+    }
     private BlockingQueue<String> mInput = new ArrayBlockingQueue<>(1);
     private volatile WeakReference<ConsoleView> mConsoleView;
     private int mX, mY;
@@ -218,6 +223,7 @@ public class ConsoleImpl extends AbstractConsole {
             if (mFloatyWindow != null) {
                 window = mFloatyWindow;
             } else if (!FloatingPermission.canDrawOverlays(mUiHandler.getContext())) {
+                if (display != null) throw new IllegalStateException("请先在 AI.js Pro 中手动授予悬浮窗权限");
                 FloatingPermission.manageDrawOverlays(mUiHandler.getContext());
                 mUiHandler.toast(R.string.text_no_floating_window_permission);
                 return;
@@ -257,12 +263,22 @@ public class ConsoleImpl extends AbstractConsole {
         }
         try {
             Context context = mUiHandler.getContext();
+            if (display != null) {
+                Context owner = display.overlayContext(context);
+                window.onCreate(owner, owner.getSystemService(WindowManager.class));
+                if (window.isCreated()) {
+                    FloatyService.registerWindow(window);
+                    View root = window.getExpandedView();
+                    if (root != null) display.confirm(owner, root);
+                }
+                return;
+            }
             context.startService(FloatyService.getServiceIntent(context));
             FloatyService.addWindow(window);
         } catch (RuntimeException error) {
             closeWindow(window, false);
             Log.w(TAG, "Cannot attach console window", error);
-            mUiHandler.toast(R.string.text_no_floating_window_permission);
+            if (display == null) mUiHandler.toast(R.string.text_no_floating_window_permission);
         }
     }
 

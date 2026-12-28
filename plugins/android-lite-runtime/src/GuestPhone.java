@@ -55,7 +55,11 @@ final class GuestPhone {
                     case AudioDeviceInfo.TYPE_BLE_HEADSET:
                     case AudioDeviceInfo.TYPE_BLE_SPEAKER:
                     case AudioDeviceInfo.TYPE_HEARING_AID:
+                    case AudioDeviceInfo.TYPE_BLE_BROADCAST:
                         return true;
+                    default:
+                        // A wired, USB or built-in output does not rule out a later BT output.
+                        break;
                 }
             }
             return false;

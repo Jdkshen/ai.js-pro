@@ -1,52 +1,48 @@
-<html>
-
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vue 2 + Vant</title>
+  <link rel="stylesheet" href="./vue-vant.css">
+</head>
 <body>
-  <div id="app"></div>
-  <link rel="stylesheet" href="https://unpkg.com/vant@2.12/lib/index.css" />
-
-  <script src="https://unpkg.com/vue@2.6/dist/vue.min.js"></script>
-  <script src="./vue2-sfc-loader@0.8.4.js" charset="UTF-8"></script>
-  <script src="https://unpkg.com/vant@2.12/lib/vant.min.js"></script>
-  <script src="autojs://sdk/v1.js"></script>
+  <div id="app">正在加载本地界面…</div>
+  <p id="error" role="alert" hidden style="margin:16px;color:#b3261e"></p>
+  <!-- AI.js Pro 会为本地页面注入 $autojs。所有依赖都在 web 目录中。 -->
+  <script src="./vue-vant.js"></script>
   <script>
-    const { loadModule, vueVersion } = window['vue2-sfc-loader'];
-    const options = {
-      moduleCache: {
-        vue: Vue,
-        myData: {
-          vueVersion,
-        }
-      },
-      async getFile(url) {
-        let getContentData;
-        if (typeof ($autojs) !== 'undefined') {
-          const res = await $autojs.invoke('fetch', { path: url });
-          getContentData = (asBinary) => asBinary ? str2ab(res) : res;
-        } else {
-          const res = await fetch(url);
-          if (!res.ok) {
-            throw Object.assign(new Error(res.statusText + ' ' + url), { res });
-          }
-          getContentData = (asBinary) => asBinary ? res.arrayBuffer() : res.text();
-        }
-        return {
-          getContentData,
-        };
-        function str2ab(str) {
-          var buf = new ArrayBuffer(str.length * 2); // 2 bytes for each char
-          var bufView = new Uint16Array(buf);
-          for (var i = 0, strLen = str.length; i < strLen; i++) {
-            bufView[i] = str.charCodeAt(i);
-          }
-          return buf;
-        }
-      },
-      addStyle() { /* unused here */ },
+    function showError(error) {
+      const message = document.getElementById('error');
+      message.textContent = '界面加载失败 · ' + (error.message || error);
+      message.hidden = false;
+      const loading = document.getElementById('app');
+      if (loading) loading.hidden = true;
+      console.error(message.textContent);
     }
 
-    loadModule('/main.vue', options)
-      .then(component => new Vue(component).$mount('#app'));
+    async function mount() {
+      if (!window.Vue) throw new Error('缺少 web/vue-vant.js');
+      if (!document.querySelector('link').sheet) throw new Error('缺少 web/vue-vant.css');
+      if (!window.$autojs) throw new Error('请从 AI.js Pro 运行此项目');
+      const timeout = setTimeout(() => showError(new Error('读取 main.vue 超时')), 8000);
+      let source;
+      try {
+        source = await $autojs.invoke('fetch', { path: '/main.vue' });
+      } finally {
+        clearTimeout(timeout);
+      }
+      // 只编译项目自己的 main.vue，保留 Vue 自闭合标签。复杂依赖请使用 CLI 示例。
+      const template = source.match(/<template>([\s\S]+)<\/template>/);
+      const script = source.match(/<script>\s*export\s+default\s+([\s\S]+)<\/script>/);
+      if (!template || !script) throw new Error('main.vue 需要 template 和 export default');
+      const component = new Function('"use strict"; return ' + script[1])();
+      component.template = template[1].trim();
+      document.getElementById('error').hidden = true;
+      new Vue(component).$mount('#app');
+    }
+
+    mount().catch(showError);
   </script>
 </body>
-
 </html>

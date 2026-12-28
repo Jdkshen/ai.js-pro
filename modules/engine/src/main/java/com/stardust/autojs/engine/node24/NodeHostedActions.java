@@ -2,43 +2,154 @@ package com.stardust.autojs.engine.node24;
 
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.Matrix;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.os.Build;
 import android.text.InputType;
 import android.text.method.PasswordTransformationMethod;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.EditText;
+import com.stardust.autojs.core.ui.widget.JsEditText;
 import android.widget.TextView;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import com.stardust.autojs.core.ui.inflater.util.Ids;
+
 import java.util.function.BooleanSupplier;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.List;
 
 /** Runs on the Node UI thread against the actual hosted root. No display-wide input or capture. */
 public final class NodeHostedActions {
     private NodeHostedActions() {}
 
-    private static final class Entry {
+    static final class Entry {
         final View v;
         final int depth;
+        int editIndex;
+        Rect clip;
         Entry(View view,int d) { v=view; depth=d; }
+    }
+
+    /** Pre-order traversal of this root only. Output pagination is independent of the safety cap. */
+    static final class Cursor {
+        private final ArrayDeque<Entry> stack = new ArrayDeque<>();
+        private int budget = ViewHostSelection.MAX_SCAN;
+        boolean truncated;
+
+        Cursor(View root) { stack.push(new Entry(root, 0)); }
+
+        Entry next() {
+            Entry entry = stack.poll();
+            if (entry == null) return null;
+            budget--;
+            if (entry.v instanceof ViewGroup) {
+                ViewGroup group = (ViewGroup) entry.v;
+                int count = Math.min(group.getChildCount(), budget - stack.size());
+                if (count < group.getChildCount()) truncated = true;
+                for (int i = count - 1; i >= 0; i--) stack.push(new Entry(group.getChildAt(i), entry.depth + 1));
+            }
+            return entry;
+        }
     }
 
     static final class Tree {
         final JSONArray nodes=new JSONArray();
         final ArrayList<EditText> edits=new ArrayList<>();
         final ArrayList<View> ordered=new ArrayList<>();
-        boolean truncated;
-        Rect hit;
-        TextView label;
+        boolean truncated, scanTruncated;
+        int total;
     }
 
-    static Tree scan(View root, String search) throws Exception {
-        return scan(root,search,false);
+    static Tree scan(View root, JSONObject params) throws Exception {
+        return scan(root,params,false);
+    }
+
+    static String idName(View view) {
+        int id = view.getId();
+        if (id == View.NO_ID) return null;
+        String name = Ids.scriptIdName(id);
+        if (name != null) return name;
+        try { return view.getResources().getResourceEntryName(id); }
+        catch (android.content.res.Resources.NotFoundException ignored) { return null; }
+    }
+
+    static boolean matchesId(View view, Object id) {
+        if (view.getId() == View.NO_ID) return false;
+        if (id instanceof Number) return view.getId() == ((Number) id).longValue();
+        return id instanceof String && Ids.parseIdName((String) id).equals(idName(view));
+    }
+
+    static JSONObject boundsJson(Rect rect) throws Exception {
+        return new JSONObject().put("left", rect.left).put("top", rect.top)
+                .put("right", rect.right).put("bottom", rect.bottom);
+    }
+
+    static JSONObject selectorError(String code, List<View> matches, View root) throws Exception {
+        JSONObject result = new JSONObject().put("code", code);
+        switch (code) {
+            case "NODE_DISABLED": return result.put("message","匹配的控件已禁用");
+            case "NODE_NOT_VISIBLE": return result.put("message","匹配的控件不在当前视口，请先滚动");
+            case "NODE_AMBIGUOUS":
+                JSONArray candidates = new JSONArray();
+                for (int i = 0; i < Math.min(matches.size(), ViewHostSelection.MAX_CANDIDATES); i++) {
+                    View view = matches.get(i);
+                    Rect clip = new Rect();
+                    JSONObject n = new JSONObject().put("occurrence", i + 1);
+                    if (view.getId() != View.NO_ID) n.put("id", idName(view)).put("viewId", view.getId());
+                    if (visibleBounds(root, view, clip)) n.put("visibleBounds", boundsJson(clip));
+                    candidates.put(n);
+                }
+                return result.put("message","匹配到多个控件，请指定控件 id 或点击序号 occurrence")
+                        .put("candidateCount",matches.size()).put("candidates", candidates);
+            case "NODE_SCAN_LIMIT": return result.put("message","控件树超出扫描上限，无法确认唯一目标");
+            default: return result.put("message","未找到匹配的控件或序号");
+        }
+    }
+
+    /** An overlapping sibling can live outside the page, so map both views to the same window. */
+    static JSONObject hitSummary(View root, View top) throws Exception {
+        String cls = top.getClass().getSimpleName();
+        JSONObject summary = new JSONObject().put("cls", cls.isEmpty() ? top.getClass().getName() : cls);
+        if (top.getId() != View.NO_ID) summary.put("id", idName(top)).put("viewId", top.getId());
+        if (top instanceof TextView && !(top instanceof EditText) && !password(top)) {
+            summary.put("text", shortText((TextView) top));
+        }
+        Matrix inverse = new Matrix();
+        if (toWindow(root).invert(inverse)) {
+            Matrix relative = new Matrix();
+            relative.setConcat(inverse, toWindow(top));
+            RectF bounds = new RectF(0, 0, top.getWidth(), top.getHeight());
+            relative.mapRect(bounds);
+            Rect rounded = new Rect();
+            bounds.round(rounded);
+            summary.put("bounds", boundsJson(rounded));
+        }
+        return summary;
+    }
+
+    private static Matrix toWindow(View view) {
+        Matrix transform = new Matrix();
+        for (View v = view; v.getParent() instanceof ViewGroup; ) {
+            ViewGroup parent = (ViewGroup) v.getParent();
+            transform.postConcat(v.getMatrix());
+            transform.postTranslate(v.getLeft() - parent.getScrollX(), v.getTop() - parent.getScrollY());
+            v = parent;
+        }
+        return transform;
+    }
+
+    private static String shortText(TextView view) {
+        CharSequence value = view.getText();
+        if (value == null) return "";
+        int cut = Math.min(40, value.length());
+        if (cut < value.length() && Character.isLowSurrogate(value.charAt(cut))) cut--;
+        return value.subSequence(0, cut).toString() + (cut < value.length() ? "…" : "");
     }
 
     static boolean password(View view) {
@@ -98,25 +209,26 @@ public final class NodeHostedActions {
         return !out.isEmpty();
     }
 
-    static Tree scan(View root, String search, boolean studio) throws Exception {
+    static Tree scan(View root, JSONObject params, boolean studio) throws Exception {
         Tree tree=new Tree();
-        boolean exactLabel=false;
-        ArrayDeque<Entry> stack=new ArrayDeque<>();
-        stack.push(new Entry(root,0));
-        int budget=4096, included=0;
-        while (!stack.isEmpty()) {
-            if (--budget<0 || included>=300) { tree.truncated=true; break; }
-            Entry item=stack.pop();
+        String scope = studio ? "all" : params == null ? "auto" : params.optString("scope","auto");
+        int offset = studio || params == null ? 0 : params.optInt("offset", 0);
+        int limit = studio || params == null ? ViewHostSelection.MAX_PAGE
+                : params.optInt("limit",ViewHostSelection.MAX_PAGE);
+        if (offset < 0 || offset >= ViewHostSelection.MAX_SCAN || limit < 1 || limit > ViewHostSelection.MAX_PAGE
+                || !("auto".equals(scope) || "visible".equals(scope) || "all".equals(scope)))
+            throw new IllegalArgumentException("无效的查询范围或分页参数");
+        List<Entry> all = new ArrayList<>(), shown = new ArrayList<>(), hidden = new ArrayList<>();
+        Cursor cursor = new Cursor(root);
+        for (Entry item; (item = cursor.next()) != null; ) {
+            if (studio && all.size() >= limit) { tree.truncated=true; break; }
             View v=item.v;
-            if (v instanceof ViewGroup) {
-                ViewGroup group=(ViewGroup)v;
-                int count=Math.min(group.getChildCount(),Math.max(0,budget-stack.size()));
-                if (count!=group.getChildCount()) tree.truncated=true;
-                for (int i=count-1;i>=0;i--) stack.push(new Entry(group.getChildAt(i),item.depth+1));
-                if (!v.isClickable() && v.getId()==View.NO_ID) continue;
+            if (v instanceof ViewGroup && !v.isClickable() && v.getId()==View.NO_ID
+                    && (studio || !ViewHostScroll.container(v))) continue;
+            if (v instanceof EditText) {
+                item.editIndex = tree.edits.size();
+                tree.edits.add((EditText)v);
             }
-            included++;
-            Rect bounds=new Rect(0,0,v.getWidth(),v.getHeight());
             Rect clip=new Rect();
             boolean visible;
             if (studio) {
@@ -130,37 +242,30 @@ public final class NodeHostedActions {
             } else {
                 visible=visibleBounds(root,v,clip);
             }
-            if (search!=null) {
-                if (!visible || !v.isEnabled() || !(v instanceof TextView)) continue;
-                TextView label=(TextView)v;
-                if (password(label)) continue;
-                CharSequence value=label.getText();
-                if (value==null) continue;
-                String text=value.toString();
-                boolean exact=text.equals(search);
-                // A title and a button may use the same text (e.g. 手动关闭).
-                // Prefer a clickable exact match while keeping the first plain
-                // label as a fallback for parent or touch-only listeners.
-                if ((exact && (!exactLabel || v.isClickable())) || (tree.hit==null && text.contains(search))) {
-                    tree.hit=clip;
-                    tree.label=label;
-                    exactLabel=exact;
-                    if (exact && v.isClickable()) return tree;
-                }
-                continue;
-            }
+            if (visible) item.clip = clip;
+            all.add(item);
+            (visible ? shown : hidden).add(item);
+        }
+        List<Entry> rows = ViewHostSelection.order(scope, limit, all, shown, hidden);
+        tree.total = rows.size();
+        tree.scanTruncated = cursor.truncated;
+        tree.truncated |= cursor.truncated || offset + limit < rows.size();
+        for (int i = offset; i < Math.min(offset + limit, rows.size()); i++) {
+            Entry item = rows.get(i);
+            View v = item.v;
+            boolean visible = item.clip != null;
+            Rect bounds=new Rect(0,0,v.getWidth(),v.getHeight());
             if (v!=root) toRoot(root,v,bounds);
-            JSONObject n=new JSONObject().put("i",tree.nodes.length()).put("d",item.depth)
+            JSONObject n=new JSONObject().put("i",i).put("d",item.depth)
                     .put("cls",v.getClass().getSimpleName()).put("x",bounds.left).put("y",bounds.top)
                     .put("w",bounds.width()).put("h",bounds.height()).put("cx",bounds.centerX()).put("cy",bounds.centerY())
                     .put("vis",visible).put("click",v.isClickable()).put("en",v.isEnabled()).put("focus",v.isFocused());
             if (!studio) {
                 // Raw x/y/w/h remain stable when a parent clips part of a row.
                 // Keep the input index stable too, including invisible fields.
-                n.put("visibleBounds", visible ? new JSONObject()
-                        .put("left",clip.left).put("top",clip.top)
-                        .put("right",clip.right).put("bottom",clip.bottom) : JSONObject.NULL);
-                if (v instanceof EditText) n.put("editIndex",tree.edits.size());
+                n.put("visibleBounds", visible ? boundsJson(item.clip) : JSONObject.NULL);
+                if (v instanceof EditText) n.put("editIndex",item.editIndex);
+                if (ViewHostScroll.container(v)) n.put("scrollable",true);
             }
             if (v.getId()!=View.NO_ID) {
                 try { n.put("id",v.getResources().getResourceEntryName(v.getId())); }
@@ -170,7 +275,6 @@ public final class NodeHostedActions {
                     if (name!=null) n.put("id",name);
                 }
             }
-            if (v instanceof EditText) tree.edits.add((EditText)v);
             if (studio && v instanceof EditText) {
                 // The draft uses the hint as input.text. Never send the live value,
                 // transformed display text or content description across this channel.
@@ -180,11 +284,7 @@ public final class NodeHostedActions {
                 if (hint!=null && hint.length()>0 && hint.length()<=512) n.put("hint",hint.toString());
             } else if (v instanceof TextView && !password(v)
                     && !(studio && ((TextView)v).getEditableText()!=null)) {
-                CharSequence value=((TextView)v).getText();
-                if (value==null) value="";
-                int cut=Math.min(40,value.length());
-                if (cut<value.length() && Character.isLowSurrogate(value.charAt(cut))) cut--;
-                n.put("text",value.subSequence(0,cut).toString()+(cut<value.length()?"…":""));
+                n.put("text", shortText((TextView) v));
             }
             if (studio) tree.ordered.add(designSurface(root,v,n.optString("id")));
             tree.nodes.put(n);
@@ -220,34 +320,81 @@ public final class NodeHostedActions {
         JSONObject out=new JSONObject().put("coordinateSpace","natural_view_pixels");
         switch (action) {
             case "query": {
-                Tree tree=scan(root,null);
-                return out.put("nodes",tree.nodes).put("truncated",tree.truncated);
+                Tree tree=scan(root,params);
+                int offset=params.optInt("offset",0), next=offset+tree.nodes.length();
+                return out.put("nodes",tree.nodes).put("truncated",tree.truncated)
+                        .put("scope",params.optString("scope","auto")).put("total",tree.total)
+                        .put("scanTruncated",tree.scanTruncated).put("offset",offset)
+                        .put("limit",params.optInt("limit",ViewHostSelection.MAX_PAGE))
+                        .put("nextOffset",next<tree.total?next:JSONObject.NULL);
             }
+            case "scroll": return ViewHostScroll.perform(root,params,out);
             case "setText": {
                 int i=params.optInt("index",0);
-                ArrayList<EditText> inputs=scan(root,null).edits;
-                if (i<0 || i>=inputs.size())
+                // Count all inputs in DFS order, without materializing a page of text.
+                Cursor cursor=new Cursor(root);
+                EditText target=null;
+                int index=0;
+                for (Entry item; (item=cursor.next())!=null; ) {
+                    if (item.v instanceof EditText && index++==i) {
+                        target=(EditText)item.v;
+                        break;
+                    }
+                }
+                if (target==null)
                     return out.put("code","NODE_NOT_FOUND").put("message","未找到对应 editIndex 的输入框");
-                EditText target=inputs.get(i);
                 if (!visibleBounds(root,target,new Rect()))
                     return out.put("code","NODE_NOT_VISIBLE").put("message","输入框不在可见区域，请先滚动后重新查询");
                 if (!target.isEnabled())
                     return out.put("code","NODE_DISABLED").put("message","输入框已禁用");
-                target.setText(params.getString("value"));
-                target.setSelection(target.length());
-                if (local && !password(target)) out.put("value",target.getText().toString());
-                return out.put("index",i).put("length",target.length());
+                String policy=params.optString("autofill","suppress");
+                if (!policy.equals("suppress") && !policy.equals("preserve"))
+                    throw new IllegalArgumentException("autofill 仅支持 suppress 或 preserve");
+                boolean secret = password(target);
+                writeText(target,params.getString("value"),policy.equals("suppress"));
+                if (local && !secret && !password(target)) out.put("value",target.getText().toString());
+                return out.put("index",i).put("length",target.length()).put("autofill",policy);
             }
             default: throw new IllegalArgumentException("不支持的节点操作");
         }
     }
 
+    // AutofillManager can synchronously wait for a remote session on setText.
+    // Only suppress the target, never the Activity or other fields. Do not
+    // weaken an existing exclusion of this view and its descendants.
+    static void writeText(EditText field, String value, boolean suppress) {
+        if (Build.VERSION.SDK_INT >= 26 && suppress) {
+            if (field instanceof JsEditText) {
+                ((JsEditText) field).setHostedText(value);
+                return;
+            }
+            int previous = field.getImportantForAutofill();
+            boolean change = previous != View.IMPORTANT_FOR_AUTOFILL_NO
+                    && previous != View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS;
+            if (change) field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+            try {
+                field.setText(value);
+                field.setSelection(field.length());
+            } finally {
+                if (change) field.setImportantForAutofill(previous);
+            }
+        } else {
+            field.setText(value);
+            field.setSelection(field.length());
+        }
+    }
+
     public static Bitmap capture(View root) {
+        return capture(root, android.graphics.Color.TRANSPARENT);
+    }
+
+    static Bitmap capture(View root, int background) {
         int w=root.getWidth(), h=root.getHeight();
         if (!root.isAttachedToWindow() || w<=0 || h<=0 || (long)w*h>8000000L)
             throw new IllegalStateException("托管内容不可截取或超过 800 万像素");
         Bitmap frame=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);
         try {
+            if (background != android.graphics.Color.TRANSPARENT) frame.eraseColor(background);
             root.draw(new Canvas(frame));
             return frame;
         } catch (RuntimeException | Error e) { frame.recycle(); throw e; }

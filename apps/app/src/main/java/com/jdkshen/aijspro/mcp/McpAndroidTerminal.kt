@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - app (default): ordinary application UID, one setsid process group per job. RishRuntime only
  *   injects the `rish`/`i` function entry points into that same app-UID shell; commands are not
  *   elevated and RISH_APPLICATION_ID is always the runtime package name.
- * - shizuku: fixed external Shizuku/Sui UserService; adb: explicitly activated internal ADB
+ * - shizuku: fixed external Shizuku/Sui UserService; adb: manually started or on-demand internal ADB
  *   UserService (real shell UID 2000). Neither route falls back to the other or to app UID.
  *   A raw command is not wrapped
  *   again, stderr is merged, and terminate() calls process.destroy(); that destroy is the frozen
@@ -209,12 +209,13 @@ internal class McpAndroidTerminal(private val context: Context) {
  * Converts ShizukuClient.state() (org.json) into the Gson shape used by MCP/UI helpers. Unknown
  * values stay JSON null; backendUid is shown only when the engine actually reported it.
  */
-private object McpShizukuStatus {
+internal object McpShizukuStatus {
     private val STATE_KEYS = setOf(
         "sdkSupported", "binderAlive", "binderReady", "available", "permissionGranted", "granted",
         "serverVersion", "backendUid", "uid", "processName", "lastError", "error", "provider",
         "selected", "active", "paired", "componentInstalled", "componentAvailable", "status",
-        "starting", "state", "pid", "startedAtElapsed", "stopping", "stoppingPid", "stopError"
+        "starting", "state", "pid", "startedAtElapsed", "stopping", "stoppingPid", "stopError",
+        "backendOnDemand", "idleTimeoutMs"
     )
 
     fun read(): JsonObject {
@@ -231,7 +232,10 @@ private object McpShizukuStatus {
         return fallback()
     }
 
-    fun readInternal(context: Context): JsonObject = InternalAdbBroker.status(context).toGson().apply {
+    fun readInternal(context: Context): JsonObject = internalSnapshot(InternalAdbBroker.status(context))
+
+    /** Do not connect when rendering the status row, or infer a live shell from a pairing. */
+    fun internalSnapshot(status: JSONObject): JsonObject = status.toGson().apply {
         addProperty("source", "InternalAdbBroker")
         addProperty("provider", "internal-adb")
         add("serverVersion", JsonNull.INSTANCE)
@@ -260,7 +264,7 @@ private object McpShizukuStatus {
     }
 
     private fun fallback(): JsonObject = JsonObject().apply {
-        addProperty("sdkSupported", android.os.Build.VERSION.SDK_INT >= 23)
+        addProperty("sdkSupported", true)
         addProperty("binderAlive", runCatching { ShizukuShell.isExternalAvailable() }.getOrDefault(false))
         addProperty("permissionGranted", runCatching { ShizukuShell.hasExternalPermission() }.getOrDefault(false))
         addProperty("provider", "external-shizuku")

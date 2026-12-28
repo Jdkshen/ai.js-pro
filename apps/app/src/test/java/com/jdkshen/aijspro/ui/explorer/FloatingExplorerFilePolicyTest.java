@@ -27,6 +27,17 @@ public class FloatingExplorerFilePolicyTest {
         assertFalse(FloatingExplorerFilePolicy.editable("record.auto"));
     }
 
+    @Test public void hostedRunOnlyOffersJavascriptFilesAndProjectDirectories() {
+        for (String name : new String[]{"main.js", "编程.JS", "native.node.js", "page.MJS"}) {
+            assertTrue(name, FloatingExplorerFilePolicy.hostable(name, false, false));
+            assertFalse(name, FloatingExplorerFilePolicy.hostable(name, true, false));
+        }
+        for (String name : new String[]{"layout.xml", "record.auto", "project.json", "main.js.bak", "README.md"}) {
+            assertFalse(name, FloatingExplorerFilePolicy.hostable(name, false, false));
+        }
+        assertTrue(FloatingExplorerFilePolicy.hostable("项目", true, true));
+    }
+
     @Test public void projectStatusComesFromTheDirectoryModelRatherThanItsName() {
         assertEquals(FloatingExplorerFilePolicy.Icon.FOLDER,
                 FloatingExplorerFilePolicy.icon("project.js", true, false));

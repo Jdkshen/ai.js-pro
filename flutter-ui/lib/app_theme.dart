@@ -339,6 +339,9 @@ class AppTheme {
       elevatedButtonTheme: ElevatedButtonThemeData(style: filled),
       filledButtonTheme: FilledButtonThemeData(style: filled),
       floatingActionButtonTheme: FloatingActionButtonThemeData(
+        elevation: 2,
+        highlightElevation: 4,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(17)),
         backgroundColor: scheme.primary,
         foregroundColor: scheme.onPrimary,
         focusColor: scheme.onPrimary.withValues(alpha: .12),

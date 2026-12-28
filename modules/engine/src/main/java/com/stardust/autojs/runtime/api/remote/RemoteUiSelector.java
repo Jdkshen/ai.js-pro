@@ -92,7 +92,65 @@ public final class RemoteUiSelector {
     private String mCachedSelectorJson;
     private Snapshot mLastSnapshot;
 
+    private final int mDisplayId;
+    private final Runnable requestAccessibility;
+    /** SEC-03: host run that owns mDisplayId; carried to nodes so clickCenter stays bound to it. */
+    private final String mAuthRunId;
+
     public RemoteUiSelector() {
+        this(0);
+    }
+
+    public RemoteUiSelector(int displayId) {
+        this(displayId, (String) null);
+    }
+
+    public RemoteUiSelector(int displayId, String authRunId) {
+        this(displayId, authRunId, null);
+    }
+
+    public RemoteUiSelector(int displayId, Runnable requestAccessibility) {
+        this(displayId, null, requestAccessibility);
+    }
+
+    private RemoteUiSelector(int displayId, String authRunId, Runnable requestAccessibility) {
+        mDisplayId = Math.max(0, displayId);
+        mAuthRunId = mDisplayId > 0 ? authRunId : null;
+        this.requestAccessibility = mDisplayId > 0 ? null : requestAccessibility;
+        if (mDisplayId > 0) putInt("displayId", mDisplayId);
+    }
+
+    private void ensureAccessibility() {
+        if (requestAccessibility != null) {
+            if (RemoteAutomationBridge.isAccessibilityReady()) return;
+            requestAccessibility.run();
+        }
+        RemoteAutomationBridge.ensureAccessibility();
+    }
+
+    // Older hosts ignored unknown selector fields. Never accept such a reply for a bound script.
+    public static JSONArray checkedNodes(String raw, int displayId, int windowId) throws org.json.JSONException {
+        JSONArray nodes = new JSONArray(raw);
+        if (displayId > 0) {
+            int expected = windowId;
+            for (int i = 0; i < nodes.length(); i++) {
+                JSONObject node = nodes.getJSONObject(i);
+                if (expected < 0) expected = node.optInt("windowId", -1);
+                if (expected < 0 || expected != node.optInt("windowId", -1)
+                        || displayId != node.optInt("displayId", -1)) {
+                    throw new ScriptException("虚拟屏节点来源不匹配，已拒绝使用该窗口");
+                }
+            }
+        }
+        return nodes;
+    }
+
+    static JSONArray snapshotNodes(RemoteAutomationBridge.Backend backend, int displayId, int windowId)
+            throws Exception {
+        if (displayId <= 0) return new JSONArray(backend.getLatestNodeDump());
+        JSONObject query = new JSONObject().put("displayId", displayId).put("_displaySnapshot", true);
+        if (windowId >= 0) query.put("windowId", windowId);
+        return checkedNodes(backend.findNodes(query.toString()), displayId, windowId);
     }
 
     // ---- 第一类筛选（契约字段，可下发主进程） ----------------------------
@@ -318,18 +376,19 @@ public final class RemoteUiSelector {
 
     /** task-159：当前窗口根集合（主进程 dump 只有活动窗口；多窗口暂不可对齐）。 */
     public RemoteUiObjectCollection windowRoots() {
-        RemoteAutomationBridge.ensureAccessibility();
+        ensureAccessibility();
         RemoteAutomationBridge.Backend backend = RemoteAutomationBridge.requireBackend();
         List<RemoteUiObject> roots = new ArrayList<>();
         try {
             int generation = sGeneration.incrementAndGet();
-            JSONArray nodes = new JSONArray(backend.getLatestNodeDump());
+            JSONArray nodes = snapshotNodes(backend, mDisplayId, -1);
             for (int i = 0; i < nodes.length(); i++) {
                 JSONObject node = nodes.optJSONObject(i);
                 if (node == null) { continue; }
                 JSONArray path = node.optJSONArray("path");
                 if (path != null && path.length() == 0) {
-                    roots.add(new RemoteUiObject(backend, "{\"path\":[]}", 0, node, true, generation));
+                    roots.add(new RemoteUiObject(backend, "{\"path\":[]}", 0, node, true, generation,
+                            mAuthRunId));
                 }
             }
         } catch (ScriptException error) {
@@ -342,6 +401,7 @@ public final class RemoteUiSelector {
 
     /** Query this live root and its descendants, matching native UiObject.find semantics. */
     RemoteUiObjectCollection findWithin(RemoteUiObject root) {
+        if (mDisplayId != root.boundDisplayId()) throw new ScriptException("选择器与节点所属屏幕不一致");
         return root.exists() ? find(Integer.MAX_VALUE,root) : new RemoteUiObjectCollection(new ArrayList<>());
     }
 
@@ -354,7 +414,7 @@ public final class RemoteUiSelector {
     }
 
     private RemoteUiObjectCollection find(int max, RemoteUiObject root) {
-        RemoteAutomationBridge.ensureAccessibility();
+        ensureAccessibility();
         RemoteAutomationBridge.Backend backend = RemoteAutomationBridge.requireBackend();
         List<RemoteUiObject> result = new ArrayList<>();
         String selectorJson = mRemote.toString();
@@ -375,13 +435,13 @@ public final class RemoteUiSelector {
             JSONArray nodes;
             int[] order;
             if (proxyable) {
-                nodes = new JSONArray(backend.findNodes(selectorJson));
+                nodes = checkedNodes(backend.findNodes(selectorJson), mDisplayId, -1);
                 generation = sGeneration.incrementAndGet();
                 order = identityOrder(nodes.length());
                 // findNodes 触达宿主上限时无法证明完整；触达本地上限 max 同样不完整。
                 snapshotComplete = nodes.length() < HOST_FIND_NODE_LIMIT;
             } else {
-                nodes = new JSONArray(backend.getLatestNodeDump());
+                nodes = snapshotNodes(backend, mDisplayId, root == null ? -1 : root.boundWindowId());
                 generation = sGeneration.incrementAndGet();
                 Snapshot snapshot = Snapshot.analyze(nodes, generation);
                 mLastSnapshot = snapshot;
@@ -401,7 +461,7 @@ public final class RemoteUiSelector {
                     continue;
                 }
                 RemoteUiObject object = new RemoteUiObject(
-                        backend, selectorJson, result.size(), node, proxyable, generation);
+                        backend, selectorJson, result.size(), node, proxyable, generation, mAuthRunId);
                 if (root != null && !object.isDescendantOf(root)
                         && !(object.path().equals(root.path()) && object.packageName().equals(root.packageName()))) {
                     continue;
@@ -607,7 +667,7 @@ public final class RemoteUiSelector {
                 return emptyPage();
             }
             capture();
-            RemoteAutomationBridge.ensureAccessibility();
+            ensureAccessibility();
             RemoteAutomationBridge.Backend backend = RemoteAutomationBridge.requireBackend();
             String selectorJson = mRemote.toString();
             List<RemoteUiObject> page = new ArrayList<>();
@@ -623,7 +683,7 @@ public final class RemoteUiSelector {
                     continue;
                 }
                 RemoteUiObject object = new RemoteUiObject(
-                        backend, selectorJson, page.size(), node, mProxyable, mGeneration);
+                        backend, selectorJson, page.size(), node, mProxyable, mGeneration, mAuthRunId);
                 boolean accepted = true;
                 for (NodePredicate predicate : mNodePredicates) {
                     if (!predicate.test(object)) { accepted = false; break; }
@@ -646,7 +706,6 @@ public final class RemoteUiSelector {
 
         private void capture() {
             if (mCaptured) { return; }
-            mCaptured = true;
             String selectorJson = mRemote.toString();
             boolean local = !mLocalFilters.isEmpty() || !mNodePredicates.isEmpty();
             mProxyable = !local;
@@ -669,21 +728,22 @@ public final class RemoteUiSelector {
                 mSnapshotComplete = mSnapshot == null || mSnapshot.complete();
                 mFirstMissing = mSnapshot == null ? null : mSnapshot.firstMissingPath();
                 mWire = mProxyable ? null : buildWireMatcher();
+                mCaptured = true;
                 return;
             }
-            RemoteAutomationBridge.ensureAccessibility();
+            ensureAccessibility();
             RemoteAutomationBridge.Backend backend = RemoteAutomationBridge.requireBackend();
             try {
                 JSONArray nodes;
                 if (mProxyable) {
-                    nodes = new JSONArray(backend.findNodes(selectorJson));
+                    nodes = checkedNodes(backend.findNodes(selectorJson), mDisplayId, -1);
                     mGeneration = sGeneration.incrementAndGet();
                     mOrder = identityOrder(nodes.length());
                     mSnapshot = null;
                     mSnapshotComplete = nodes.length() < HOST_FIND_NODE_LIMIT;
                     mWire = null;
                 } else {
-                    nodes = new JSONArray(backend.getLatestNodeDump());
+                    nodes = snapshotNodes(backend, mDisplayId, -1);
                     mGeneration = sGeneration.incrementAndGet();
                     mSnapshot = Snapshot.analyze(nodes, mGeneration);
                     mLastSnapshot = mSnapshot;
@@ -703,6 +763,7 @@ public final class RemoteUiSelector {
                 mCachedSnapshot = mSnapshot;
                 mCachedGeneration = mGeneration;
                 mCachedSelectorJson = selectorJson;
+                mCaptured = true;
             } catch (ScriptException error) {
                 throw error;
             } catch (Throwable error) {
@@ -1142,6 +1203,7 @@ public final class RemoteUiSelector {
             for (Iterator<String> keys = wire.keys(); keys.hasNext(); ) {
                 String key = keys.next();
                 switch (key) {
+                    case "displayId": break; // checkedNodes already required a matching display and window.
                     case "id": id = wire.optString(key, ""); break;
                     case "text": text = wire.optString(key, ""); break;
                     case "textContains": textContains = wire.optString(key, ""); break;

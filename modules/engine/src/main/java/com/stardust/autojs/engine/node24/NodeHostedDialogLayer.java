@@ -13,10 +13,11 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
 
 import com.stardust.autojs.execution.HostedDialogBack;
+import com.stardust.autojs.execution.HostedSpinnerDialog;
 
 /** A modal surface inside a single Node panel. Only content is moved: a DecorView
  * would still dispatch keys to the unshown Dialog and assume a top-level window. */
-final class NodeHostedDialogLayer extends FrameLayout {
+final class NodeHostedDialogLayer extends FrameLayout implements HostedSpinnerDialog.Host {
     final FrameLayout card;
     private final AlertDialog dialog;
     private final DialogInterface.OnKeyListener keys;
@@ -82,15 +83,34 @@ final class NodeHostedDialogLayer extends FrameLayout {
         requestFocus();
     }
 
+    @Override public boolean showHostedSpinner(android.widget.Spinner spinner) {
+        if (!(getParent() instanceof FrameLayout)) return false;
+        FrameLayout plane = (FrameLayout) getParent();
+        // Only the top dialog may create a choice layer. Keep the outer
+        // dialog's modal state while the choice layer handles Back.
+        if (plane.getChildAt(plane.getChildCount() - 1) != this) return false;
+        View focused = findFocus();
+        boolean shown = HostedSpinnerDialog.show(spinner, plane, () -> {
+            if (getParent() == plane && plane.getChildAt(plane.getChildCount() - 1) == this && isShown())
+                requestFocus();
+        });
+        if (shown) hideKeyboard(focused);
+        return shown;
+    }
+
     void detach() {
         if (!(getParent() instanceof FrameLayout)) return;
         FrameLayout plane = (FrameLayout) getParent();
-        View focused = findFocus();
+        HostedSpinnerDialog.dismissFor(plane, this);
+        hideKeyboard(findFocus());
+        HostedDialogBack.beforeDetach(this);
+        plane.removeView(this);
+    }
+
+    private void hideKeyboard(View focused) {
         if (focused != null && focused.onCheckIsTextEditor() && isAttachedToWindow()) {
             InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null && imm.isActive(focused)) imm.hideSoftInputFromWindow(getWindowToken(), 0);
         }
-        HostedDialogBack.beforeDetach(this);
-        plane.removeView(this);
     }
 }

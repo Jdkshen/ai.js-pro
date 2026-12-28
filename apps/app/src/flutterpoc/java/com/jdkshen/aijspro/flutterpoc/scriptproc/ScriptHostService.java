@@ -3,6 +3,7 @@ package com.jdkshen.aijspro.flutterpoc.scriptproc;
 import android.app.Service;
 import android.content.BroadcastReceiver;
 import android.content.Context;
+import androidx.core.content.ContextCompat;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.os.Bundle;
@@ -44,7 +45,7 @@ import java.util.Map;
  *
  * <p>与 Phase0 的 {@code :native}（{@code NativeScriptService}）的关系：
  * <ul>
- *   <li>协议<b>逐字一致</b>：RUN=1{path,workDir,token,preferredEngine?} + replyTo、STOP=2{token}、
+ *   <li>协议<b>逐字一致</b>：RUN=1{path,workDir,token,preferredEngine?} + replyTo、STOP=2{token,runId}、
  *       100 STARTED{token,name,engine?}、101 FINISHED{token}、102 ERROR{token,message}；
  *       token 为 String 原样回显；用户主动停止固定回 102 + message「脚本已停止」；</li>
  *   <li>区别只在「宿主策略」：本服务接<b>所有脚本</b>（不再由 NativeProjectDetector 决定），
@@ -171,10 +172,10 @@ public class ScriptHostService extends Service {
                     handleStop(msg);
                     return true;
                 case MSG_STOP_ALL:
-                    handleStopAll();
+                    if (mLedger.canStopAll(msg.getData())) handleStopAll();
                     return true;
                 default:
-                    return false;
+                    return mLedger.handle(msg);
             }
         }
     });
@@ -182,6 +183,8 @@ public class ScriptHostService extends Service {
     /** console 转发 flush 用的主线程 Handler（与 IPC 分开，避免互相影响）。 */
     private final Handler mConsoleHandler = new Handler(Looper.getMainLooper());
 
+    // INVENTORY (4) attaches the current main process, QUERY (5) reads one run, ACK (6) frees its payload.
+    private final HostLedger<RunState> mLedger = new HostLedger<>(mLock, mRuns, mIpcHandler);
     private final Messenger mMessenger = new Messenger(mIpcHandler);
 
     // ------------------------------------------------------------------
@@ -191,6 +194,8 @@ public class ScriptHostService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        displays = getSystemService(android.hardware.display.DisplayManager.class);
+        if (displays != null) displays.registerDisplayListener(displayListener, mIpcHandler);
         // Phase1 P1：标记当前进程是隔离脚本进程，引擎据此把 auto/click/selector/截图代理到主进程
         // （RemoteAutomationBridge + ScriptRuntime/SimpleActionAutomator/Images 的 remote 分支）。
         RemoteAutomationBridge.setIsolationProcess(false);
@@ -208,11 +213,7 @@ public class ScriptHostService extends Service {
             }
         };
         IntentFilter filter = new IntentFilter(ACTION_NODE24_POOL_SPIKE);
-        if (android.os.Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
-        } else {
-            registerReceiver(receiver, filter);
-        }
+        ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
         mNode24PoolSpikeReceiver = receiver;
     }
 
@@ -362,6 +363,8 @@ public class ScriptHostService extends Service {
 
     @Override
     public void onDestroy() {
+        if (displays != null) displays.unregisterDisplayListener(displayListener);
+        mLedger.close();
         mPreparation.shutdownNow();
         // Phase1 P1：进程退出前解除远程自动化后端（避免 AIDL 绑定泄漏）。
         try {
@@ -422,21 +425,9 @@ public class ScriptHostService extends Service {
             Log.w(TAG, "RUN 缺少 replyTo，忽略：path=" + path);
             return;
         }
-        RunState state = new RunState(token, replyTo);
-        if (token.isEmpty()) {
-            replyError(state, "RUN 缺少 token");
-            return;
-        }
-        boolean duplicated;
-        synchronized (mLock) {
-            duplicated = mRuns.containsKey(token);
-            if (!duplicated) {
-                mRuns.put(token, state);
-            }
-        }
-        if (duplicated) {
-            // 主进程的 token 是自增的，正常不会撞；撞了说明两端状态不一致，直接报错让上层可见。
-            replyError(state, "token 已被占用：" + token);
+        RunState state = new RunState(token, replyTo, data);
+        if (!mLedger.begin(state, data)) {
+            Log.w(TAG, "忽略重复或过期的运行请求：" + token);
             return;
         }
 
@@ -460,8 +451,7 @@ public class ScriptHostService extends Service {
             if (!file.isFile()) {
                 throw new IllegalStateException("脚本文件不存在：" + (path == null ? "" : path));
             }
-            // 所有脚本统一从私有目录执行（.so/.dex 可写目录限制 + 运行时原目录稳定性），
-            // Phase0 只在 native 项目做的那套 staging 现在对普通脚本也生效。
+            // 项目入口按需暂存，普通单文件直接使用原路径和父目录。
             File workDirFile = (workDir != null && !workDir.trim().isEmpty())
                     ? new File(workDir.trim()) : null;
             ScriptHostStaging.Staged staged;
@@ -481,7 +471,15 @@ public class ScriptHostService extends Service {
             applyPreferredEngine(source, data.getString(KEY_PREFERRED_ENGINE));
             config = ExecutionConfig.getDefault();
             config.setWorkingDirectory(staged.workingDirectory.getAbsolutePath());
+            if (staged.copied) {
+                config.setOriginalProjectDir((workDirFile != null ? workDirFile : file.getParentFile()).getCanonicalPath());
+                config.setStagedProjectDir(staged.workingDirectory.getCanonicalPath());
             }
+            com.stardust.autojs.runtime.api.FloatingControllerConfig.apply(config, data.getString("floatingOptions"));
+            }
+            int target = config.getUiDisplay() == null ? -1 : config.getUiDisplay().getId();
+            if (target != state.scriptDisplayId) throw new IllegalStateException("虚拟屏脚本目标不一致");
+            if (target > 0) config.getUiDisplay().checkAvailable(getApplicationContext());
             state.name=source.getName();
             if (state.stopRequested) throw new ScriptInterruptedException();
 
@@ -492,6 +490,7 @@ public class ScriptHostService extends Service {
             // The Activity and execution registry now both belong to :script. This is
             // per-task policy, so another UI job cannot change a concurrent job's route.
             // 监听器负责把开始/结束/异常回给主进程。
+            com.jdkshen.aijspro.flutterpoc.scriptproc.HostRun.forward(config, data, source.getName());
             ScriptExecutionListener listener = new RunListener(state);
             // Node's own UI route is selected by ScriptEngineService; it never creates
             // an empty compatibility Activity around the Node pool Activity.
@@ -512,11 +511,37 @@ public class ScriptHostService extends Service {
         }
     }
 
+    // Tied to display lifetime, not to PiP, icon, window or foreground Activity lifetime.
+    private android.hardware.display.DisplayManager displays;
+    private final android.hardware.display.DisplayManager.DisplayListener displayListener =
+            new android.hardware.display.DisplayManager.DisplayListener() {
+        @Override public void onDisplayAdded(int id) {}
+        @Override public void onDisplayChanged(int id) {}
+        @Override public void onDisplayRemoved(int id) {
+            if (id <= 0) return;
+            java.util.List<RunState> removed = new java.util.ArrayList<>();
+            java.util.Set<ScriptExecution> managed = new java.util.HashSet<>();
+            synchronized (mLock) {
+                for (RunState run : mRuns.values()) {
+                    if (run.scriptDisplayId != id) continue;
+                    if (run.execution != null) managed.add(run.execution);
+                    if (run.finished || run.stopRequested) continue;
+                    run.stopRequested = true;
+                    removed.add(run);
+                }
+            }
+            for (RunState run : removed) forceStop(run);
+            // engines.execScript children share the display but have no top-level RunState.
+            ScriptEngineService service = getEngineService();
+            if (service != null) service.stopOnDisplay(id, managed);
+        }
+    };
+
     private void handleStopAll() {
         RunState[] runs;
         synchronized (mLock) {
             runs = mRuns.values().toArray(new RunState[0]);
-            for (RunState run : runs) run.stopRequested = true;
+            for (RunState run : runs) if (!run.finished) run.stopRequested = true;
         }
         for (RunState run : runs) forceStop(run);
         ScriptEngineService service = getEngineService();
@@ -534,7 +559,7 @@ public class ScriptHostService extends Service {
         boolean stopNow;
         synchronized (mLock) {
             state = mRuns.get(token);
-            if (state == null) {
+            if (!mLedger.canStop(msg.getData(), state)) {
                 // 已经结束/尚未开始：主进程收到 101/102 后会自己移除，这里静默即可。
                 Log.w(TAG, "STOP 找不到运行中的脚本：" + token);
                 return;
@@ -582,7 +607,9 @@ public class ScriptHostService extends Service {
                 // onStart 时引擎已创建、脚本还没开始跑，正好挂 console 监听（每行实时回主进程）。
                 attachConsoleForwarder(mState, execution);
                 // task-191 P0：开始行也进主进程统一日志页（与 console.log 同流，TRACE/VERBOSE）。
-                forwardGlobalLine(mState, "开始运行[" + execution.getSource().toString() + "]");
+                if (!execution.getSource().toString().startsWith("no-log##")) {
+                    forwardGlobalLine(mState, "开始运行[" + execution.getSource().toString() + "]");
+                }
                 boolean stopNow;
                 synchronized (mLock) {
                     stopNow = mState.stopRequested && !mState.finished;
@@ -598,8 +625,7 @@ public class ScriptHostService extends Service {
 
         @Override
         public void onSuccess(ScriptExecution execution, Object result) {
-            mState.result=result==null ? null : String.valueOf(result);
-            if (mState.result!=null && mState.result.length()>4096) mState.result=mState.result.substring(0,4096);
+            mState.result = HostReceipt.limit(result == null ? null : String.valueOf(result), 4096);
             completeAfterRelease(mState,execution,null);
         }
 
@@ -638,41 +664,37 @@ public class ScriptHostService extends Service {
     }
 
     private void finish(RunState state, ScriptExecution execution) {
-        synchronized (mLock) {
-            if (state.finished) {
-                return;
-            }
-            state.finished = true;
-            mRuns.remove(state.token);
-        }
-        // Close and drain before publishing the final line and terminal reply.
-        detachConsoleForwarder(state);
-        forwardGlobalLine(state, formatFinishedLine(state, execution));
-        Throwable error = state.failure;
-        if (error == null) {
-            reply(state.replyTo, REPLY_FINISHED, state, null, null);
-        } else {
-            replyError(state, describeError(error));
-        }
-        releaseAutomationBackendIfNeeded(state);
-        if (state.requestPacket!=null) ScriptHostRequest.discard(state.requestPacket);
-        stopIfIdle();
+        complete(state, execution, null);
     }
 
     private void failRun(RunState state, Throwable error) {
-        state.failure=error;
+        complete(state, null, error);
+    }
+
+    private void complete(RunState state, ScriptExecution execution, Throwable failure) {
         synchronized (mLock) {
-            if (state.finished) {
-                return;
-            }
+            if (state.finished) return;
             state.finished = true;
-            mRuns.remove(state.token);
+            if (failure != null) state.failure = failure;
         }
-        detachConsoleForwarder(state);
-        replyError(state, describeError(error));
-        releaseAutomationBackendIfNeeded(state);
-        if (state.requestPacket!=null) ScriptHostRequest.discard(state.requestPacket);
-        stopIfIdle();
+        try {
+            try {
+                detachConsoleForwarder(state);
+                if (execution != null) forwardGlobalLine(state, formatFinishedLine(state, execution));
+            } catch (RuntimeException error) {
+                Log.w(TAG, "脚本日志收尾失败", error);
+            }
+            if (state.failure == null) {
+                reply(state.replyTo, REPLY_FINISHED, state, null, null);
+            } else {
+                replyError(state, describeError(state.failure));
+            }
+        } finally {
+            mLedger.discardIncomplete(state);
+            releaseAutomationBackendIfNeeded(state);
+            if (state.requestPacket != null) ScriptHostRequest.discard(state.requestPacket);
+            stopIfIdle();
+        }
     }
 
     /**
@@ -744,6 +766,7 @@ public class ScriptHostService extends Service {
             Message reply = Message.obtain(null, REPLY_CONSOLE);
             Bundle data = new Bundle();
             data.putString(KEY_TOKEN, state.token);
+            text = HostReceipt.limit(text, 8000);
             data.putString(KEY_LINE, text);
             data.putInt(KEY_LEVEL, Log.VERBOSE);
             data.putStringArray(KEY_CONSOLE_TEXTS, new String[]{text});
@@ -916,6 +939,7 @@ public class ScriptHostService extends Service {
     private void forceStop(RunState state) {
         ScriptExecution execution;
         synchronized (mLock) {
+            if (state.finished || mRuns.get(state.token) != state) return;
             execution = state.execution;
         }
         if (execution == null) {
@@ -977,20 +1001,22 @@ public class ScriptHostService extends Service {
             return;
         }
         try {
-            Message reply = Message.obtain(null, what);
             Bundle data = new Bundle();
             // 主进程固定按 String 解包（见 PocScriptHost）；输入兼容数值，输出统一字符串。
             data.putString(KEY_TOKEN, state == null ? "" : state.token);
+            if (state != null) {
+                data.putString("runId", state.runId);
+            }
             if (state!=null) {
                 data.putInt("executionId",state.executionId); data.putInt("engineId",state.engineId);
                 data.putString("engine",state.engine); data.putString("result",state.result);
                 data.putString("process",com.stardust.autojs.execution.ScriptProcessIdentity.name()); data.putInt("pid",android.os.Process.myPid());
-                Throwable failure=state.failure;
+                if (what == REPLY_FINISHED && state.stopRequested) data.putBoolean("interrupted", true);
+                Throwable failure = state.failure;
                 if (failure!=null) {
                     data.putBoolean("interrupted",ScriptInterruptedException.causedByInterrupted(failure));
                     data.putString("errorType",failure.getClass().getName());
-                    String stack=Log.getStackTraceString(failure);
-                    data.putString("errorStack",stack.length()>16384 ? stack.substring(0,16384) : stack);
+                    data.putString("errorStack", Log.getStackTraceString(failure));
                 }
             }
             if (name != null) {
@@ -999,8 +1025,8 @@ public class ScriptHostService extends Service {
             if (message != null) {
                 data.putString(KEY_MESSAGE, message);
             }
-            reply.setData(data);
-            replyTo.send(reply);
+            replyTo = mLedger.record(state, what, data, what != REPLY_STARTED);
+            if (replyTo != null) HostReceipt.send(replyTo, what, data);
         } catch (RemoteException error) {
             Log.w(TAG, "客户端已断开，回复失败（what=" + what + "）", error);
         } catch (RuntimeException error) {
@@ -1063,14 +1089,10 @@ public class ScriptHostService extends Service {
     }
 
     /** 一次运行的状态。execution 由 handleRun 在 execute() 返回后填；监听器与 STOP 都走同一把锁。 */
-    private static final class RunState {
-        final String token;
-        final Messenger replyTo;
+    private static final class RunState extends HostLedger.Entry {
         volatile String name = "";
         volatile ScriptExecution execution;
         long startMillis;
-        volatile boolean stopRequested;
-        volatile boolean finished;
         boolean actor,completing;
         volatile int executionId=-1,engineId=-1;
         volatile String engine="",result;
@@ -1081,9 +1103,8 @@ public class ScriptHostService extends Service {
         /** Phase1 日志转发：本次运行的 console 监听（结束后解挂并 flush）。 */
         ConsoleForwarder consoleForwarder;
 
-        RunState(String token, Messenger replyTo) {
-            this.token = token;
-            this.replyTo = replyTo;
+        RunState(String token, Messenger replyTo, Bundle request) {
+            super(token, replyTo, request);
         }
     }
 }

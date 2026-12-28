@@ -3,6 +3,11 @@ module.exports = function (runtime, global) {
     importClass(android.content.Intent);
     var app = Object.create(runtime.app);
     var context = global.context;
+    // A JavaBean getter that needs a label cannot expose the current package.
+    Object.defineProperty(app, 'packageName', {
+        enumerable: true, configurable: true,
+        get: function () { return String(context.getPackageName()); }
+    });
 
     /**
      * Auto.js Pro 的 app.getInstalledPackages() 返回可以 forEach/map 的数组。
@@ -163,7 +168,19 @@ module.exports = function (runtime, global) {
         return intent;
     }
 
+    function displayShellAction(action, options) {
+        if (options.display != null || options.displayId != null) throw new Error("VD_DISPLAY_MISMATCH：请使用脚本自己的目标屏");
+        var result = runtime.shell("am " + action + " " + app.intentToShell(options), 0);
+        if (result.code !== 0) throw new Error(String(result.error || "VD_ACTION_FAILED"));
+    }
+
     app.startActivity = function (i) {
+        if (runtime.scriptDisplay != null) {
+            if (typeof i === "string") throw new Error("虚拟屏不支持该启动方式，请用 app.launchPackage");
+            if (i && i.root) return displayShellAction("start", i);
+            runtime.scriptDisplay.launch(context, i instanceof android.content.Intent ? i : app.intent(i));
+            return;
+        }
         if (typeof (i) == "string") {
             if (runtime.getProperty("class." + i)) {
                 context.startActivity(new Intent(context, runtime.getProperty("class." + i))
@@ -192,6 +209,7 @@ module.exports = function (runtime, global) {
             }
         }
         if(i && i.root) {
+            if (runtime.scriptDisplay != null) return displayShellAction("broadcast", i);
             shell("am broadcast " + app.intentToShell(i), true);
         }else{
             context.sendBroadcast(app.intent(i));
@@ -200,6 +218,7 @@ module.exports = function (runtime, global) {
 
     app.startService = function(i) {
         if(i && i.root) {
+            if (runtime.scriptDisplay != null) return displayShellAction("startservice", i);
             shell("am startservice " + app.intentToShell(i), true);
         }else{
             context.startService(app.intent(i));
@@ -228,7 +247,9 @@ module.exports = function (runtime, global) {
             i.putExtra(Intent.EXTRA_STREAM, app.parseUri(options.attachment));
         }
         i.setType("message/rfc822");
-        context.startActivity(Intent.createChooser(i, "发送邮件").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        var chooser = Intent.createChooser(i, "发送邮件").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (runtime.scriptDisplay != null) runtime.scriptDisplay.launch(context, chooser);
+        else context.startActivity(chooser);
     }
 
     function toArray(arg) {

@@ -1,6 +1,7 @@
 package com.stardust.autojs.engine;
 
 import android.accessibilityservice.AccessibilityServiceInfo;
+import com.stardust.autojs.core.accessibility.GestureObservation;
 import android.accessibilityservice.GestureDescription;
 import android.app.Activity;
 import android.content.ClipData;
@@ -43,6 +44,7 @@ import com.stardust.autojs.core.database.Database;
 import com.stardust.autojs.core.database.DatabaseResultSet;
 import com.stardust.autojs.core.image.ImageWrapper;
 import com.stardust.autojs.core.image.capture.ScreenCaptureFrameLease;
+import com.stardust.autojs.execution.ScriptFrameStream;
 import com.stardust.autojs.overlay.OverlayRegistry;
 import com.stardust.autojs.runtime.api.Images;
 import com.stardust.autojs.runtime.ScriptRuntime;
@@ -148,6 +150,8 @@ final class QuickJsHostBridge implements AutoCloseable,
     /** QuickJS 的 `$ocr.create()` 会话（Rhino 的 __ocr__.js 也是「每次调用一个新对象」）。 */
     private final AtomicLong mNextOcrHandle = new AtomicLong(1);
     private final Map<Long, OcrSession> mOcrSessions = new ConcurrentHashMap<>();
+    private final Map<Integer, ScriptFrameStream> mFrameStreams = new ConcurrentHashMap<>();
+    private int mNextFrameStreamId = 1;
     /**
      * OCR 的复用位图（每帧 1080×2400 就是 10MB，每帧新建 + 回收会让 GC 一直响）。
      * 尺寸没变就复用；尺寸变了才重新分配（并把旧的回收）。
@@ -175,7 +179,7 @@ final class QuickJsHostBridge implements AutoCloseable,
     private boolean mObservingKeys;
     private boolean mObservingNotifications;
     private boolean mObservingToasts;
-    private boolean mObservingGestures;
+    private volatile GestureObservation gestureObservation;
     private volatile boolean mObservingFingerprintGestures;
     private boolean mObservingClip;
     private TouchObserver mSystemTouchObserver;
@@ -263,7 +267,10 @@ final class QuickJsHostBridge implements AutoCloseable,
                 JSONObject payload = new JSONObject();
                 try {
                     payload.put("gestureId", gestureId);
-                    payload.put("gesture", gestureName(gestureId));
+                    GestureObservation lease = gestureObservation;
+                    if (lease == null || lease.isClosed()) return;
+                    String name = GestureObservation.gestureName(gestureId);
+                    payload.put("gesture", name == null ? "unknown" : name);
                     enqueueSystemEvent("gesture", payload);
                 } catch (JSONException error) {
                     Log.w("QuickJsHostBridge", "Cannot serialize gesture", error);
@@ -321,16 +328,13 @@ final class QuickJsHostBridge implements AutoCloseable,
         QuickJsApiExtensions.install(runtime, this);
     }
 
-    /** engine.init() 里注入：bridge 的生命周期早于/独立于 ScriptEngine.setId。 */
-    void setOwnerEngineId(int engineId) {
+    /** AbstractScriptExecution 从 0 分配 ID，首次启动也是有效的引擎。 */
+    synchronized void setOwnerEngineId(int engineId) {
+        if (mCloseStarted.get()) return;
         int previous = mOwnerEngineId;
         mOwnerEngineId = engineId;
-        if (engineId > 0) {
-            sActiveBridges.put(engineId, this);
-            if (previous > 0 && previous != engineId) {
-                sActiveBridges.remove(previous, this);
-            }
-        }
+        if (previous != engineId) sActiveBridges.remove(previous, this);
+        if (engineId >= 0) sActiveBridges.put(engineId, this);
     }
 
     /** 按引擎 id 取回活动 bridge（asset 层 API 入口；引擎已结束时不可用）。 */
@@ -352,7 +356,7 @@ final class QuickJsHostBridge implements AutoCloseable,
         if (sActiveBridges.size() == 1) {
             return sActiveBridges.values().iterator().next();
         }
-        // task-90：id 可能从未分配（构造期 getId()==0 ⇒ 没进 sActiveBridges），此时用「活着的 bridge」兜底 ——
+        // task-90：构造期间可能尚未登记 ID，此时用「活着的 bridge」兜底 ——
         // 仍然只在**恰好一个**在跑时兜底，多脚本并存一律拒绝（不猜错引擎）。
         if (sLiveBridges.size() == 1) {
             return sLiveBridges.iterator().next();
@@ -411,6 +415,7 @@ final class QuickJsHostBridge implements AutoCloseable,
 
     public String modernModulesScript() {
         StringBuilder scripts = new StringBuilder();
+        if (mRuntime.getScriptDisplay() != null) scripts.append("const __aiDisplayShell = true;\n");
         String[] assets = { "modules/qjs-console-compat.js", "modules/qjs-sjbc.js", "modules/qjs-dialogs-compat.js", "modules/pro-modern-compat.js", "modules/pro-modern-platform.js", "modules/qjs-touch-capture.js", "modules/qjs-canvas.js", "modules/qjs-plugins.js", "modules/sift-api.js", "modules/ui-accessibility.js", "modules/common-api.js", "modules/common-device.js", "modules/common-color.js", "modules/common-lang.js", "modules/shizuku-api.js", "modules/qjs-studio-events.js",
                 "modules/pro-base64.js", "modules/opencv-api.js", "modules/qjs-pro-compat.js" };
         for (String path : assets) {
@@ -451,8 +456,32 @@ final class QuickJsHostBridge implements AutoCloseable,
 
     public boolean eventsObserve(String kind) {
         if (kind == null) throw new IllegalArgumentException("event observation kind is required");
+        // Consent may wait for the user. Do not hold the lock needed by eventsStopAll().
+        String event = kind.toLowerCase(Locale.ROOT);
+        if ("gesture".equals(event)) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false;
+            if (mRuntime.getScriptDisplay() != null)
+                throw new IllegalStateException("虚拟屏脚本不能监听主屏手势");
+            mRuntime.ensureAccessibilityServiceEnabled();
+            GestureObservation lease = new GestureObservation(requireAccessibilityService(), mQuickJsGestureListener);
+            synchronized (mSystemEventLock) {
+                if (gestureObservation != null && !gestureObservation.isClosed()) return true;
+                gestureObservation = lease;
+            }
+            try {
+                lease.start();
+                return true;
+            } catch (RuntimeException failure) {
+                lease.close();
+                throw failure;
+            }
+        }
+        if ("key".equals(event) || "toast".equals(event) || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && "fingerprint_gesture".equals(event))) {
+            mRuntime.ensureAccessibilityServiceEnabled();
+        }
         synchronized (mSystemEventLock) {
-            switch (kind.toLowerCase(Locale.ROOT)) {
+            switch (event) {
                 case "fingerprint_available":
                     return com.stardust.view.accessibility.AccessibilityService.fingerprintGestureDispatcher.isAvailable();
                 case "fingerprint_gesture": {
@@ -479,7 +508,10 @@ final class QuickJsHostBridge implements AutoCloseable,
                     if (mObservingNotifications) return true;
                     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.JELLY_BEAN_MR2) return false;
                     NotificationListenerService service = NotificationListenerService.Companion.getInstance();
-                    if (service == null) {
+                    if (service == null || !service.getConnected()) {
+                        if (NotificationListenerService.hasAccess(mRuntime.uiHandler.getContext())) {
+                            throw new IllegalStateException("通知使用权已授权，监听服务尚未连接，请稍后重试");
+                        }
                         // 与 Rhino 行为一致：跳系统“通知使用权”设置页引导开启；application context 必须带 NEW_TASK
                         try {
                             mRuntime.uiHandler.getContext().getApplicationContext().startActivity(
@@ -498,18 +530,6 @@ final class QuickJsHostBridge implements AutoCloseable,
                     requireAccessibilityService();
                     mRuntime.accessibilityBridge.getNotificationObserver().addToastListener(mQuickJsToastListener);
                     mObservingToasts = true;
-                    return true;
-                }
-                case "gesture": {
-                    if (mObservingGestures) return true;
-                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false;
-                    com.stardust.view.accessibility.AccessibilityService service = requireAccessibilityService();
-                    AccessibilityServiceInfo info = service.getServiceInfo();
-                    if (info == null || (info.flags & AccessibilityServiceInfo.FLAG_REQUEST_TOUCH_EXPLORATION_MODE) == 0) {
-                        throw new IllegalStateException("Accessibility service gesture observation is not enabled");
-                    }
-                    service.getGestureEventDispatcher().addListener(mQuickJsGestureListener);
-                    mObservingGestures = true;
                     return true;
                 }
                 case "clip": {
@@ -560,15 +580,13 @@ final class QuickJsHostBridge implements AutoCloseable,
 
     public void eventsStopAll() {
         synchronized (mSystemEventLock) {
+            stopGestureObservation();
             stopFingerprintObservation();
             com.stardust.view.accessibility.AccessibilityService accessibilityService =
                     mRuntime.accessibilityBridge.getService();
             if (accessibilityService != null) {
                 if (mObservingKeys) {
                     accessibilityService.getOnKeyObserver().removeListener(mQuickJsKeyListener);
-                }
-                if (mObservingGestures) {
-                    accessibilityService.getGestureEventDispatcher().removeListener(mQuickJsGestureListener);
                 }
             }
             NotificationListenerService notificationService = NotificationListenerService.Companion.getInstance();
@@ -592,7 +610,6 @@ final class QuickJsHostBridge implements AutoCloseable,
             mObservingKeys = false;
             mObservingNotifications = false;
             mObservingToasts = false;
-            mObservingGestures = false;
             mSystemEventQueue.clear();
         }
     }
@@ -604,6 +621,10 @@ final class QuickJsHostBridge implements AutoCloseable,
     public void eventsStopObserving(String kind) {
         if (kind == null) return;
         synchronized (mSystemEventLock) {
+            if ("gesture".equalsIgnoreCase(kind)) {
+                stopGestureObservation();
+                return;
+            }
             if ("fingerprint_gesture".equalsIgnoreCase(kind)) {
                 stopFingerprintObservation();
                 return;
@@ -705,7 +726,6 @@ final class QuickJsHostBridge implements AutoCloseable,
     }
 
     private com.stardust.view.accessibility.AccessibilityService requireAccessibilityService() {
-        mRuntime.ensureAccessibilityServiceEnabled();
         com.stardust.view.accessibility.AccessibilityService service =
                 mRuntime.accessibilityBridge.getService();
         if (service == null) throw new IllegalStateException("Accessibility service is not running");
@@ -721,18 +741,9 @@ final class QuickJsHostBridge implements AutoCloseable,
         }
     }
 
-    private static String gestureName(int gestureId) {
-        switch (gestureId) {
-            case com.stardust.view.accessibility.AccessibilityService.GESTURE_SWIPE_UP: return "up";
-            case com.stardust.view.accessibility.AccessibilityService.GESTURE_SWIPE_DOWN: return "down";
-            case com.stardust.view.accessibility.AccessibilityService.GESTURE_SWIPE_LEFT: return "left";
-            case com.stardust.view.accessibility.AccessibilityService.GESTURE_SWIPE_RIGHT: return "right";
-            case com.stardust.view.accessibility.AccessibilityService.GESTURE_SWIPE_LEFT_AND_RIGHT: return "left_right";
-            case com.stardust.view.accessibility.AccessibilityService.GESTURE_SWIPE_RIGHT_AND_LEFT: return "right_left";
-            case com.stardust.view.accessibility.AccessibilityService.GESTURE_SWIPE_UP_AND_DOWN: return "up_down";
-            case com.stardust.view.accessibility.AccessibilityService.GESTURE_SWIPE_DOWN_AND_UP: return "down_up";
-            default: return "unknown";
-        }
+    private void stopGestureObservation() {
+        if (gestureObservation != null) gestureObservation.close();
+        gestureObservation = null;
     }
 
     public void toast(String message) {
@@ -767,6 +778,9 @@ final class QuickJsHostBridge implements AutoCloseable,
      * Rhino 在 JS 层拼 StrokeDescription；白名单桥不给脚本 Java 类，改由宿主拼。
      */
     public boolean gestures(String strokesJson, boolean async) throws JSONException {
+        if (mRuntime.getScriptDisplay() != null) {
+            return mRuntime.automator.displayGestures(strokesJson, async);
+        }
         GestureDescription.StrokeDescription[] strokes = parseStrokes(strokesJson);
         if (async) {
             mRuntime.automator.gesturesAsync(strokes);
@@ -1054,6 +1068,9 @@ final class QuickJsHostBridge implements AutoCloseable,
     }
 
     public String getForegroundInfo(String kind) {
+        if (mRuntime.getScriptDisplay() != null) {
+            return mRuntime.getScriptDisplay().foreground(mRuntime.uiHandler.getContext(), "activity".equals(kind));
+        }
         if ("activity".equals(kind)) {
             return mRuntime.info.getLatestActivity();
         }
@@ -1182,7 +1199,7 @@ final class QuickJsHostBridge implements AutoCloseable,
         }
         Images capture = images();
         capture.prepareAutoCapture();
-        if (capture.isSharedScreenCapture()) {
+        if (mRuntime.getScriptDisplay() != null || capture.isSharedScreenCapture()) {
             clearProjectionSnapshot();
             ImageWrapper frame = capture.captureScreen(fresh, timeoutMillis);
             try {
@@ -1287,6 +1304,61 @@ final class QuickJsHostBridge implements AutoCloseable,
         if (mProjectionFrame == null) return;
         mProjectionFrame = null;
         QuickJsNativeBridge.clearNativeProjectionFrame(mEngineHandle);
+    }
+
+    /** Synchronous QuickJS virtual-screen previews. No projection or main-display fallback. */
+    public String frameStreamNative(String requestJson) throws Exception {
+        JSONObject request = new JSONObject(requestJson);
+        String op = request.getString("op");
+        if ("open".equals(op)) {
+            synchronized (mFrameStreams) {
+                if (mCloseStarted.get() || mEngineHandle == 0)
+                    throw new IllegalStateException("VD_FRAME_STREAM_CLOSED");
+                if (mFrameStreams.size() >= 16) throw new IllegalStateException("VD_FRAME_BUSY");
+                ScriptFrameStream stream = new ScriptFrameStream(mRuntime.uiHandler.getContext(),
+                        mRuntime.getScriptDisplay(), request.optInt("displayId", 0));
+                int id = mNextFrameStreamId++;
+                mFrameStreams.put(id, stream);
+                return new JSONObject().put("id", id).toString();
+            }
+        }
+        int id = request.getInt("id");
+        if ("close".equals(op)) {
+            ScriptFrameStream stream = mFrameStreams.remove(id);
+            if (stream != null) stream.close();
+            return "{}";
+        }
+        ScriptFrameStream stream = mFrameStreams.get(id);
+        if (stream == null || mCloseStarted.get()) throw new IllegalStateException("VD_FRAME_STREAM_CLOSED");
+        if ("stats".equals(op)) return stream.stats().toString();
+        if (!"read".equals(op)) throw new IllegalArgumentException("VD_FRAME_UNKNOWN_OPERATION");
+        // A stop may arrive from another thread while the provider waits for a frame.
+        ScriptFrameStream.Result result = stream.read(request.getJSONObject("options"));
+        Bitmap bitmap = result.bitmap;
+        if (bitmap == null) return result.json.toString();
+        try {
+            long engine = mEngineHandle;
+            if (mCloseStarted.get() || mFrameStreams.get(id) != stream || engine == 0)
+                throw new IllegalStateException("VD_FRAME_STREAM_CLOSED");
+            JSONObject image = new JSONObject().put("width", bitmap.getWidth()).put("height", bitmap.getHeight());
+            long handle = QuickJsNativeBridge.createNativeFrameFromBitmap(engine, bitmap);
+            if (handle == 0) throw new IllegalStateException("VD_FRAME_NATIVE_REGISTRATION_FAILED");
+            return result.json.put("image", image.put("id", handle)).toString();
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
+    private void closeFrameStreams() {
+        List<ScriptFrameStream> streams;
+        synchronized (mFrameStreams) {
+            streams = new ArrayList<>(mFrameStreams.values());
+            mFrameStreams.clear();
+        }
+        for (ScriptFrameStream stream : streams) {
+            try { stream.close(); }
+            catch (Exception failure) { Log.w(TAG, "Closing virtual frame stream failed", failure); }
+        }
     }
 
     public boolean isWindowCaptureAvailable() { return images().isWindowCaptureAvailable(); }
@@ -2323,7 +2395,8 @@ final class QuickJsHostBridge implements AutoCloseable,
                 context = mRuntime.uiHandler.getContext().getApplicationContext();
             }
             intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-            context.startActivity(intent);
+            if (mRuntime.getScriptDisplay() != null) mRuntime.getScriptDisplay().launch(context, intent);
+            else context.startActivity(intent);
             return true;
         } catch (Throwable e) {
             Log.w("QuickJsHostBridge", "appStartActivity failed: " + e.getMessage());
@@ -2445,6 +2518,10 @@ final class QuickJsHostBridge implements AutoCloseable,
         maxOutput = Math.max(0, Math.min(maxOutput, 16 * 1024 * 1024));
         if (root && shizuku) {
             return shellResult(-1, "", "root 和 shizuku 不能同时启用");
+        }
+        if (mRuntime.getScriptDisplay() != null) {
+            com.stardust.autojs.runtime.api.AbstractShell.Result result = mRuntime.shell(command, 0);
+            return shellResult(result.code, result.result, result.error);
         }
         if (shizuku) {
             ShizukuShell.Result privilegedResult = ShizukuShell.execute(command, timeoutMs, maxOutput);
@@ -2575,6 +2652,7 @@ final class QuickJsHostBridge implements AutoCloseable,
     }
 
     public boolean shellIsRootAvailable() {
+        if (mRuntime.getScriptDisplay() != null) return false;
         Process process = null;
         try {
             process = new ProcessBuilder("su", "-c", "id").start();
@@ -2618,21 +2696,31 @@ final class QuickJsHostBridge implements AutoCloseable,
 
     // ---- dialogs module ----
 
+    /** Legacy JNI dialog calls must use the same per-execution context as dialogs.build(). */
+    private void showScriptDialog(android.app.Dialog dialog) {
+        if (mCloseStarted.get()) throw new IllegalStateException("QuickJS 引擎已停止");
+        if (mRuntime.getScriptDisplay() != null) {
+            mRuntime.getScriptDisplay().checkAvailable(dialog.getContext());
+            WindowManager windows = (WindowManager) dialog.getContext().getSystemService(Context.WINDOW_SERVICE);
+            if (windows == null || windows.getDefaultDisplay().getDisplayId() != mRuntime.getScriptDisplay().getId())
+                throw new IllegalStateException("虚拟屏对话框目标不匹配，未操作主屏");
+        }
+        com.stardust.app.DialogUtils.showDialog(dialog);
+    }
+
     public String dialogAlert(String title, String content) {
         try {
-            android.app.Activity activity = mRuntime.app.getCurrentActivity();
-            if (activity == null) return "error:no_activity";
             final Object[] result = new Object[1];
             final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-            new Handler(Looper.getMainLooper()).post(() -> {
+            mDialogHandler.post(() -> {
                 try {
-                    new com.afollestad.materialdialogs.MaterialDialog.Builder(activity)
+                    showScriptDialog(mRuntime.dialogs.newBuilder()
                             .title(title)
                             .content(content)
                             .positiveText(android.R.string.ok)
                             .onPositive((d, w) -> { result[0] = "ok"; latch.countDown(); })
                             .cancelListener(d -> { result[0] = "cancel"; latch.countDown(); })
-                            .show();
+                            .build());
                 } catch (Throwable e) { result[0] = "error:" + e.getMessage(); latch.countDown(); }
             });
             latch.await(60, java.util.concurrent.TimeUnit.SECONDS);
@@ -2642,13 +2730,11 @@ final class QuickJsHostBridge implements AutoCloseable,
 
     public String dialogConfirm(String title, String content) {
         try {
-            android.app.Activity activity = mRuntime.app.getCurrentActivity();
-            if (activity == null) return "error:no_activity";
             final Object[] result = new Object[1];
             final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-            new Handler(Looper.getMainLooper()).post(() -> {
+            mDialogHandler.post(() -> {
                 try {
-                    new com.afollestad.materialdialogs.MaterialDialog.Builder(activity)
+                    showScriptDialog(mRuntime.dialogs.newBuilder()
                             .title(title)
                             .content(content)
                             .positiveText(android.R.string.ok)
@@ -2656,7 +2742,7 @@ final class QuickJsHostBridge implements AutoCloseable,
                             .onPositive((d, w) -> { result[0] = true; latch.countDown(); })
                             .onNegative((d, w) -> { result[0] = false; latch.countDown(); })
                             .cancelListener(d -> { result[0] = false; latch.countDown(); })
-                            .show();
+                            .build());
                 } catch (Throwable e) { result[0] = false; latch.countDown(); }
             });
             latch.await(60, java.util.concurrent.TimeUnit.SECONDS);
@@ -2669,13 +2755,11 @@ final class QuickJsHostBridge implements AutoCloseable,
 
     public String dialogPrompt(String title, String prefill) {
         try {
-            android.app.Activity activity = mRuntime.app.getCurrentActivity();
-            if (activity == null) return "error:no_activity";
             final String[] result = new String[1];
             final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-            new Handler(Looper.getMainLooper()).post(() -> {
+            mDialogHandler.post(() -> {
                 try {
-                    new com.afollestad.materialdialogs.MaterialDialog.Builder(activity)
+                    showScriptDialog(mRuntime.dialogs.newBuilder()
                             .title(title)
                             .positiveText(android.R.string.ok)
                             .negativeText(android.R.string.cancel)
@@ -2685,7 +2769,7 @@ final class QuickJsHostBridge implements AutoCloseable,
                             })
                             .onNegative((d, w) -> { result[0] = null; latch.countDown(); })
                             .cancelListener(d -> { result[0] = null; latch.countDown(); })
-                            .show();
+                            .build());
                 } catch (Throwable e) { result[0] = null; latch.countDown(); }
             });
             latch.await(60, java.util.concurrent.TimeUnit.SECONDS);
@@ -2702,16 +2786,14 @@ final class QuickJsHostBridge implements AutoCloseable,
 
     public String dialogSingleChoice(String title, String itemsJson, int index) {
         try {
-            android.app.Activity activity = mRuntime.app.getCurrentActivity();
-            if (activity == null) return "-1";
             final int[] result = new int[]{-1};
             final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
             JSONArray items = new JSONArray(itemsJson);
             String[] itemsArr = new String[items.length()];
             for (int i = 0; i < items.length(); i++) itemsArr[i] = items.getString(i);
-            new Handler(Looper.getMainLooper()).post(() -> {
+            mDialogHandler.post(() -> {
                 try {
-                    new com.afollestad.materialdialogs.MaterialDialog.Builder(activity)
+                    showScriptDialog(mRuntime.dialogs.newBuilder()
                             .title(title)
                             .items(itemsArr)
                             .itemsCallbackSingleChoice(index, (dialog, itemView, which, text) -> {
@@ -2722,7 +2804,7 @@ final class QuickJsHostBridge implements AutoCloseable,
                             .negativeText(android.R.string.cancel)
                             .onNegative((d, w) -> latch.countDown())
                             .cancelListener(d -> latch.countDown())
-                            .show();
+                            .build());
                 } catch (Throwable e) { latch.countDown(); }
             });
             latch.await(60, java.util.concurrent.TimeUnit.SECONDS);
@@ -2735,8 +2817,6 @@ final class QuickJsHostBridge implements AutoCloseable,
 
     public String dialogMultiChoice(String title, String itemsJson, String indicesJson) {
         try {
-            android.app.Activity activity = mRuntime.app.getCurrentActivity();
-            if (activity == null) return "[]";
             final java.util.List<Integer> result = new ArrayList<>();
             final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
             JSONArray items = new JSONArray(itemsJson);
@@ -2754,9 +2834,9 @@ final class QuickJsHostBridge implements AutoCloseable,
                 }
             }
             Integer[] selected = selectedIndices.toArray(new Integer[0]);
-            new Handler(Looper.getMainLooper()).post(() -> {
+            mDialogHandler.post(() -> {
                 try {
-                    new com.afollestad.materialdialogs.MaterialDialog.Builder(activity)
+                    showScriptDialog(mRuntime.dialogs.newBuilder()
                             .title(title)
                             .items(itemsArr)
                             .positiveText(android.R.string.ok)
@@ -2769,7 +2849,7 @@ final class QuickJsHostBridge implements AutoCloseable,
                             })
                             .onNegative((d, w) -> latch.countDown())
                             .cancelListener(d -> latch.countDown())
-                            .show();
+                            .build());
                 } catch (Throwable e) { latch.countDown(); }
             });
             latch.await(60, java.util.concurrent.TimeUnit.SECONDS);
@@ -2942,7 +3022,9 @@ final class QuickJsHostBridge implements AutoCloseable,
                     });
                     builder.showListener(dialog -> state.emit("show", self));
                     builder.cancelListener(dialog -> state.emit("cancel", self));
-                    builder.dismissListener(dialog -> state.emit("dismiss", self));
+                    // MaterialDialogs may dismiss before onAny in the same click. Publish
+                    // the result first so a synchronous confirm/input cannot resolve as cancel.
+                    builder.dismissListener(dialog -> mDialogHandler.post(() -> state.emit("dismiss", self)));
                     state.dialog = builder.build();
                     mScriptDialogs.put(id, state);
                     if (mCloseStarted.get()) {
@@ -2983,9 +3065,8 @@ final class QuickJsHostBridge implements AutoCloseable,
                         case "show":
                             if (mCloseStarted.get() || mScriptDialogs.get(request.getLong("id")) != state)
                                 throw new IllegalStateException("Dialog handle is closed");
-                            if (!com.stardust.app.DialogUtils.isActivityContext(dialog.getContext()) && dialog.getWindow() != null)
-                                dialog.getWindow().setType(Build.VERSION.SDK_INT >= 26 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY : WindowManager.LayoutParams.TYPE_PHONE);
-                            dialog.show(); return "true";
+                            showScriptDialog(dialog);
+                            return "true";
                         case "dismiss": dialog.dismiss(); return "null";
                         case "cancel": dialog.cancel(); return "null";
                         case "isShowing": return String.valueOf(dialog.isShowing());
@@ -3015,7 +3096,7 @@ final class QuickJsHostBridge implements AutoCloseable,
      */
     public String threadsExec(String name, String source, String argsJson) {
         long handle = mNextEngineHandle.getAndIncrement();
-        EngineResultState resultState = new EngineResultState();
+        EngineResultState resultState = new EngineResultState(new QuickJsWorkerStop());
         mEngineResults.put(handle, resultState);
         try {
             // Inject args into source: __args = JSON.parse(argsJson)
@@ -3047,16 +3128,8 @@ final class QuickJsHostBridge implements AutoCloseable,
     }
 
     public int threadsStop(long handle) {
-        try {
-            com.stardust.autojs.execution.ScriptExecution execution =
-                    mEngineSessions.get(handle);
-            if (execution == null || execution.getEngine() == null) return -1;
-            execution.getEngine().forceStop();
-            return 0;
-        } catch (Throwable e) {
-            Log.w(TAG, "threadsStop failed", e);
-            return -1;
-        }
+        // 0 belongs to the caller, never a worker.
+        return handle > 0 && engineForceStop(handle) ? 0 : -1;
     }
 
     // ---- shared event bus (cross-engine, incl. workers) ----
@@ -3156,6 +3229,13 @@ final class QuickJsHostBridge implements AutoCloseable,
     private com.stardust.autojs.execution.ScriptExecutionListener createEngineResultListener(
             EngineResultState state) {
         return new com.stardust.autojs.execution.SimpleScriptExecutionListener() {
+            @Override
+            public void onStart(com.stardust.autojs.execution.ScriptExecution execution) {
+                if (state.workerStop != null) {
+                    state.workerStop.onStart(() -> execution.getEngine().forceStop());
+                }
+            }
+
             @Override
             public void onSuccess(com.stardust.autojs.execution.ScriptExecution execution,
                                   Object result) {
@@ -3264,7 +3344,14 @@ final class QuickJsHostBridge implements AutoCloseable,
                 return true;
             }
             com.stardust.autojs.execution.ScriptExecution execution = mEngineSessions.get(handle);
-            if (execution == null || execution.getEngine() == null) return false;
+            if (execution == null) return false;
+            EngineResultState state = mEngineResults.get(handle);
+            if (state != null && state.workerStop != null) {
+                if (state.finished.getCount() == 0) return false;
+                state.workerStop.request(() -> execution.getEngine().forceStop());
+                return true;
+            }
+            if (execution.getEngine() == null) return false;
             execution.getEngine().forceStop();
             return true;
         } catch (Throwable e) {
@@ -3282,7 +3369,10 @@ final class QuickJsHostBridge implements AutoCloseable,
             com.stardust.autojs.execution.ScriptExecution execution = mEngineSessions.get(handle);
             if (execution == null) return true;
             com.stardust.autojs.engine.ScriptEngine engine = execution.getEngine();
-            boolean destroyed = engine != null && engine.isDestroyed();
+            EngineResultState state = engine == null ? mEngineResults.get(handle) : null;
+            // A worker may fail during creation, before onStart publishes an engine.
+            boolean destroyed = engine != null ? engine.isDestroyed()
+                    : state != null && state.workerStop != null && state.finished.getCount() == 0;
             if (destroyed) mEngineSessions.remove(handle, execution);
             return destroyed;
         } catch (Throwable e) {
@@ -3330,7 +3420,7 @@ final class QuickJsHostBridge implements AutoCloseable,
      * 则逐项写进 ExecutionConfig.arguments。QuickJS 以前只认 string path 且整段
      * 丢弃 arguments，这里按同一契约补齐（嵌套对象/数组保持 JSON 结构）。
      */
-    private com.stardust.autojs.execution.ExecutionConfig buildExecConfig(
+    com.stardust.autojs.execution.ExecutionConfig buildExecConfig(
             String configJson, String fallbackWorkingDirectory) {
         com.stardust.autojs.execution.ExecutionConfig config =
                 new com.stardust.autojs.execution.ExecutionConfig();
@@ -3437,9 +3527,10 @@ final class QuickJsHostBridge implements AutoCloseable,
     }
 
     public boolean mediaPlayMusic(String path, float volume, boolean looping) {
+        MediaPlayer player = null;
         try {
             stopMediaPlayer();
-            MediaPlayer player = new MediaPlayer();
+            player = new MediaPlayer();
             player.setDataSource(path);
             player.setVolume(volume, volume);
             player.setLooping(looping);
@@ -3448,6 +3539,13 @@ final class QuickJsHostBridge implements AutoCloseable,
             mMediaPlayer = player;
             return true;
         } catch (Throwable error) {
+            if (player != null) {
+                try {
+                    player.release();
+                } catch (RuntimeException releaseError) {
+                    error.addSuppressed(releaseError);
+                }
+            }
             Log.w("QuickJsHostBridge", "Cannot play music: " + path, error);
             return false;
         }
@@ -3578,7 +3676,6 @@ final class QuickJsHostBridge implements AutoCloseable,
         SensorManager manager = sensorManager();
         int handle = mNextSensorHandle.getAndIncrement();
         SensorSample sample = new SensorSample();
-        mSensorSamples.put(handle, sample);
         SensorEventListener listener = new SensorEventListener() {
             @Override
             public void onSensorChanged(SensorEvent event) {
@@ -3594,8 +3691,11 @@ final class QuickJsHostBridge implements AutoCloseable,
                 sample.accuracy = accuracy;
             }
         };
-        manager.registerListener(listener, sensor, Math.max(0, delayMicros),
-                new Handler(Looper.getMainLooper()));
+        if (!manager.registerListener(listener, sensor, Math.max(0, delayMicros),
+                new Handler(Looper.getMainLooper()))) {
+            return -1;
+        }
+        mSensorSamples.put(handle, sample);
         mSensorListeners.put(handle, listener);
         return handle;
     }
@@ -3668,10 +3768,8 @@ final class QuickJsHostBridge implements AutoCloseable,
         mDialogs.put(id, pending);
         mDialogHandler.post(() -> {
             try {
-                Context context = mRuntime.app.getCurrentActivity();
-                if (context == null) {
-                    context = mRuntime.uiHandler.getContext();
-                }
+                if (mCloseStarted.get() || mDialogs.get(id) != pending) return;
+                Context context = mRuntime.dialogs.newBuilder().getContext();
                 android.app.AlertDialog.Builder builder = new android.app.AlertDialog.Builder(context);
                 if (title != null && !title.isEmpty()) {
                     builder.setTitle(title);
@@ -3808,8 +3906,15 @@ final class QuickJsHostBridge implements AutoCloseable,
                         pending.result = "null";
                     }
                 });
-                dialog.show();
                 pendingDialogRegistry.put(id, dialog);
+                if (mDialogs.get(id) != pending || mCloseStarted.get()) {
+                    pendingDialogRegistry.remove(id);
+                    return;
+                }
+                showScriptDialog(dialog);
+                if (mRuntime.getScriptDisplay() != null && dialog.getWindow() != null) {
+                    mRuntime.getScriptDisplay().confirm(context, dialog.getWindow().getDecorView());
+                }
             } catch (Throwable error) {
                 pending.result = "-1";
                 Log.w("QuickJsHostBridge", "Cannot show dialog", error);
@@ -3829,12 +3934,7 @@ final class QuickJsHostBridge implements AutoCloseable,
         }
         mDialogs.remove(id);
         android.app.AlertDialog dialog = pendingDialogRegistry.remove(id);
-        if (dialog != null) {
-            try {
-                dialog.dismiss();
-            } catch (Throwable ignored) {
-            }
-        }
+        if (dialog != null) mDialogHandler.post(dialog::dismiss);
         return result;
     }
 
@@ -3898,9 +3998,10 @@ final class QuickJsHostBridge implements AutoCloseable,
             JSONObject config = new JSONObject(configJson);
             int id = mNextFloatyId.getAndIncrement();
             Context context = mRuntime.uiHandler.getContext();
+            if (mRuntime.getScriptDisplay() != null) context = mRuntime.getScriptDisplay().overlayContext(context);
             QuickJsFloatyWindow window = new QuickJsFloatyWindow(
                     context, id, config, uiInflater(), mRuntime.ui.getResourceParser(),
-                    mFloatyEvents::add, mEngineHandle, mOwnerEngineId, overlayOwnerTag());
+                    mFloatyEvents::add, mEngineHandle, mOwnerEngineId, overlayOwnerTag(), mRuntime.getScriptDisplay());
             mFloatyWindows.put(id, window);
             if (config.optBoolean("visible", true)) {
                 if (!window.show()) {
@@ -4024,14 +4125,18 @@ final class QuickJsHostBridge implements AutoCloseable,
     }
 
     com.stardust.autojs.core.graphics.ScriptCanvasView findCanvasView(int windowId, String id) {
-        View view = runOnMainSync(mDialogHandler, () -> {
-            QuickJsFloatyWindow window = mFloatyWindows.get(windowId);
-            return windowId == 0 ? uiFind(id) : window == null ? null : window.getView(id);
-        }, null);
+        View view = findScriptView(windowId, id);
         if (!(view instanceof com.stardust.autojs.core.graphics.ScriptCanvasView)) {
             throw new IllegalArgumentException("draw 事件需要有效的 canvas 控件：" + id);
         }
         return (com.stardust.autojs.core.graphics.ScriptCanvasView) view;
+    }
+
+    View findScriptView(int windowId, String id) {
+        return runOnMainSync(mDialogHandler, () -> {
+            QuickJsFloatyWindow window = mFloatyWindows.get(windowId);
+            return windowId == 0 ? uiFind(id) : window == null ? null : window.getView(id);
+        }, null);
     }
 
     private static void closeCanvasViews(View view) {
@@ -4167,11 +4272,14 @@ final class QuickJsHostBridge implements AutoCloseable,
         /** 最近一次生效的触摸区域 [cx, cy, r]，未生效时为 null。 */
         private volatile int[] mTouchRegion;
 
+        private final com.stardust.autojs.execution.ScriptUiDisplay targetDisplay;
+
         QuickJsFloatyWindow(Context context, int id, JSONObject config,
                             com.stardust.autojs.core.ui.inflater.DynamicLayoutInflater inflater,
                             com.stardust.autojs.core.ui.inflater.ResourceParser resourceParser,
                             FloatyEventSink eventSink, long ownerEngine,
-                            int ownerEngineId, String ownerTag) {
+                            int ownerEngineId, String ownerTag, com.stardust.autojs.execution.ScriptUiDisplay target) {
+            targetDisplay = target;
             mContext = context;
             mId = id;
             mOwnerEngine = ownerEngine;
@@ -4723,6 +4831,7 @@ final class QuickJsHostBridge implements AutoCloseable,
                 }
                 prepareNow();
                 mWindowManager.addView(mRoot, mParams);
+                if (targetDisplay != null) targetDisplay.confirm(mContext, mRoot);
                 mShown = true;
                 com.stardust.autojs.engine.node24.StudioLiveRoot.overlay(mRoot, "quickjs", mOwnerEngineId, null);
                 OverlayRegistry.register(mOwnerEngineId, mOwnerTag, "quickjs",
@@ -6622,7 +6731,7 @@ final class QuickJsHostBridge implements AutoCloseable,
         mUiCloseRequested = true;
         uiClose();
         try {
-            mRuntime.uiHandler.toast("已关闭脚本界面");
+            mRuntime.toast("已关闭脚本界面");
         } catch (Throwable error) {
             Log.w("QuickJsHostBridge", "Cannot toast UI close", error);
         }
@@ -6676,7 +6785,8 @@ final class QuickJsHostBridge implements AutoCloseable,
         // 其余场景（普通脚本用 ui.layout 做覆盖层）保持系统悬浮窗方案。
         // 没有「显示在其他应用上层」权限时 addView 会以 BadTokenException 失败，
         // 脚本只会看到「Unable to inflate UI layout」这种误导性错误。这里提前检查并引导授权。
-        final android.content.Context appContext = mRuntime.uiHandler.getContext();
+        final android.content.Context appContext = mRuntime.getScriptDisplay() == null
+                ? mRuntime.uiHandler.getContext() : mRuntime.getScriptDisplay().overlayContext(mRuntime.uiHandler.getContext());
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
                 && !android.provider.Settings.canDrawOverlays(appContext)) {
             Log.w("QuickJsHostBridge",
@@ -6722,9 +6832,7 @@ final class QuickJsHostBridge implements AutoCloseable,
         mDialogHandler.post(() -> {
             try {
                 View content = inflateUiRoot(overlayContext, xml);
-                WindowManager windowManager =
-                        (WindowManager) mRuntime.uiHandler.getContext()
-                                .getSystemService(Context.WINDOW_SERVICE);
+                WindowManager windowManager = (WindowManager) appContext.getSystemService(Context.WINDOW_SERVICE);
                 // 旧的覆盖层先摘掉：以前这里直接 addView 新根视图，重复 ui.layout（或上一次脚本
                 // 的窗口还没关）时两个窗口叠在一起，看起来就是「标题/按钮互相重叠」。
                 View previous = mUiWindowRoot;
@@ -7007,14 +7115,12 @@ final class QuickJsHostBridge implements AutoCloseable,
             try {
                 if (closingWindowRoot != null && mUiShown) {
                     WindowManager windowManager =
-                            (WindowManager) mRuntime.uiHandler.getContext()
-                                    .getSystemService(Context.WINDOW_SERVICE);
+                            (WindowManager) closingWindowRoot.getContext().getSystemService(Context.WINDOW_SERVICE);
                     windowManager.removeViewImmediate(closingWindowRoot);
                 } else if (closingContentRoot != null && mUiShown) {
                     // 兼容：窗口根还没赋值的极端情况（例如 addView 前出错）。
                     WindowManager windowManager =
-                            (WindowManager) mRuntime.uiHandler.getContext()
-                                    .getSystemService(Context.WINDOW_SERVICE);
+                            (WindowManager) closingContentRoot.getContext().getSystemService(Context.WINDOW_SERVICE);
                     windowManager.removeViewImmediate(closingContentRoot);
                 }
             } catch (Throwable ignored) {
@@ -7181,10 +7287,15 @@ final class QuickJsHostBridge implements AutoCloseable,
     private final Map<Long, EngineResultState> mEngineResults = new ConcurrentHashMap<>();
 
     private static final class EngineResultState {
+        final QuickJsWorkerStop workerStop;
         final CountDownLatch finished = new CountDownLatch(1);
         volatile String status = "running";
         volatile Object value;
         volatile String error = "";
+
+        EngineResultState() { this(null); }
+
+        EngineResultState(QuickJsWorkerStop workerStop) { this.workerStop = workerStop; }
 
         void succeed(Object result) {
             value = result;
@@ -7284,13 +7395,9 @@ final class QuickJsHostBridge implements AutoCloseable,
     private final Map<String, Method> mAutomatorMethods = new ConcurrentHashMap<>();
 
     public long selectorCreate() {
-        if (RemoteAutomationBridge.isActive()) {
-            // task-153：:script 进程的 QuickJS 选择器链走主进程 RemoteAutomationBridge，
-            // 与 Rhino 的 ScriptRuntime.selector() -> RemoteUiSelector 同一条链路。
-            return putAutomatorHandle(new RemoteUiSelector());
-        }
-        mRuntime.accessibilityBridge.ensureServiceEnabled();
-        return putAutomatorHandle(new UiSelector(mRuntime.accessibilityBridge));
+        // Creating a selector or appending filters must not request access.
+        // Both selector implementations check on their first real query.
+        return putAutomatorHandle(mRuntime.selector());
     }
 
     /**
@@ -7317,13 +7424,13 @@ final class QuickJsHostBridge implements AutoCloseable,
                         : mRuntime.accessibilityBridge.getService() != null);
             case "rootActive":
             case "rootCurrent": {
-                if (RemoteAutomationBridge.isActive()) return encodeAutomatorResult(new RemoteUiSelector().root());
+                if (RemoteAutomationBridge.isActive()) return encodeAutomatorResult(((RemoteUiSelector) mRuntime.selector()).root());
                 AccessibilityNodeInfo root = "rootActive".equals(method)
                         ? mRuntime.accessibilityBridge.getRootInActiveWindow()
                         : mRuntime.accessibilityBridge.getRootInCurrentWindow();
                 return root == null
                         ? encodeAutomatorResult(null)
-                        : encodeAutomatorResult(UiObject.Companion.createRoot(root));
+                        : encodeAutomatorResult(mRuntime.accessibilityBridge.bindNode(UiObject.Companion.createRoot(root)));
             }
             default:
                 throw new IllegalArgumentException("不支持的 auto 方法：" + method);
@@ -7998,6 +8105,8 @@ final class QuickJsHostBridge implements AutoCloseable,
     }
 
     public String javaCall(long handle, String name, String argsJson) throws JSONException {
+        if (needsAlertThread(handle))
+            return onAlertThread(() -> mJavaInterop.call(handle, name, argsJson));
         return mJavaInterop.call(handle, name, argsJson);
     }
 
@@ -8010,7 +8119,54 @@ final class QuickJsHostBridge implements AutoCloseable,
     }
 
     public String javaNew(long classHandle, String argsJson) throws JSONException {
+        if (needsAlertThread(classHandle))
+            return onAlertThread(() -> mJavaInterop.instantiate(classHandle, argsJson));
         return mJavaInterop.instantiate(classHandle, argsJson);
+    }
+
+    // A QuickJS click callback runs on the engine thread. Dialog.create()
+    // constructs a Handler too, so moving only show() leaves button messages
+    // on the wrong looper. Scope this hop to hosted native alerts.
+    private boolean needsAlertThread(long handle) {
+        android.app.Activity owner = mUiHostActivity;
+        if (owner == null || Looper.myLooper() == Looper.getMainLooper()
+                || !(owner.getParent() instanceof com.stardust.autojs.execution.ViewHostActivityOwner)) return false;
+        Object value = mJavaInterop.objectForHandle(handle);
+        if (!(value instanceof Class<?>))
+            return value instanceof android.widget.PopupWindow
+                    || com.stardust.autojs.runtime.api.HostedAlertDialog.supports(value);
+        Class<?> type = (Class<?>) value;
+        return type == android.app.Dialog.class || android.widget.PopupWindow.class.isAssignableFrom(type)
+                || android.app.AlertDialog.Builder.class.isAssignableFrom(type)
+                || androidx.appcompat.app.AlertDialog.Builder.class.isAssignableFrom(type)
+                || android.app.AlertDialog.class.isAssignableFrom(type)
+                || androidx.appcompat.app.AlertDialog.class.isAssignableFrom(type);
+    }
+
+    private String onAlertThread(java.util.concurrent.Callable<String> action) throws JSONException {
+        android.app.Activity owner = mUiHostActivity;
+        java.util.concurrent.FutureTask<String> task = new java.util.concurrent.FutureTask<>(() -> {
+            if (owner == null || owner != mUiHostActivity || owner.isDestroyed() || owner.isFinishing())
+                throw new IllegalStateException("托管页面已关闭");
+            return action.call();
+        });
+        if (!mDialogHandler.post(task)) throw new IllegalStateException("托管页面的 UI 线程已停止");
+        try {
+            return task.get(2500, TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof JSONException) throw (JSONException) cause;
+            if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+            throw new IllegalStateException("托管弹窗调用失败", cause);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("托管弹窗调用中断", e);
+        } catch (java.util.concurrent.TimeoutException e) {
+            throw new IllegalStateException("托管弹窗调用超时", e);
+        } finally {
+            task.cancel(false);
+            mDialogHandler.removeCallbacks(task);
+        }
     }
 
     /** 脚本谓词：UiGlobalSelector.filter(BooleanSupplier) 用。 */
@@ -8577,11 +8733,12 @@ final class QuickJsHostBridge implements AutoCloseable,
 
     @Override
     public void close() {
-        if (!mCloseStarted.compareAndSet(false, true)) return;
-        if (mOwnerEngineId > 0) {
+        synchronized (this) {
+            if (!mCloseStarted.compareAndSet(false, true)) return;
             sActiveBridges.remove(mOwnerEngineId, this);
-        sLiveBridges.remove(this);
+            sLiveBridges.remove(this);
         }
+        closeFrameStreams();
         // 最先关 overlay 窗口：异常/结束路径（engine.destroy -> bridge.close）里这一步必须在
         // 其它清理之前，保证即使后面的清理抛异常，全屏窗口也不会残留在屏幕上（残留=用户卡死）。
         uiClose();
@@ -8687,11 +8844,13 @@ final class QuickJsHostBridge implements AutoCloseable,
         drawClose();
         Context context = mRuntime.uiHandler.getContext();
         if (context == null) return false;
-        com.stardust.autojs.core.graphics.ImGuiDrawingOverlay.closeAll();
+        boolean virtual = mRuntime.getScriptDisplay() != null;
+        if (virtual) context = mRuntime.getScriptDisplay().overlayContext(context);
+        else com.stardust.autojs.core.graphics.ImGuiDrawingOverlay.closeMainDisplay();
         if ("imgui".equals(renderer)) {
-            QuickJsOverlay.closeAll();
+            if (!virtual) QuickJsOverlay.closeMainDisplay();
             com.stardust.autojs.core.graphics.ImGuiDrawingOverlay overlay =
-                    new com.stardust.autojs.core.graphics.ImGuiDrawingOverlay(context);
+                    new com.stardust.autojs.core.graphics.ImGuiDrawingOverlay(context, virtual);
             if (!overlay.show()) { overlay.close(); return false; }
             mImGuiOverlay = overlay;
             registerImGuiDrawingOverlay(overlay);
@@ -8704,8 +8863,8 @@ final class QuickJsHostBridge implements AutoCloseable,
             // Multiple engine runs can leave overlay windows behind when a script is
             // force-stopped before the host bridge closes. Make the overlay unique:
             // reap every previous overlay before creating the new one.
-            QuickJsOverlay.closeAll();
-            mOverlay = new QuickJsOverlay(context, mOwnerEngineId, overlayOwnerTag());
+            if (!virtual) QuickJsOverlay.closeMainDisplay();
+            mOverlay = new QuickJsOverlay(context, mOwnerEngineId, overlayOwnerTag(), virtual);
             if (!mOverlay.show()) {
                 mOverlay = null;
                 return false;
@@ -8887,7 +9046,10 @@ final class QuickJsHostBridge implements AutoCloseable,
         private final String mOwnerTag;
         private volatile boolean mShown;
 
-        QuickJsOverlay(Context context, int ownerEngineId, String ownerTag) {
+        private final boolean virtual;
+
+        QuickJsOverlay(Context context, int ownerEngineId, String ownerTag, boolean virtual) {
+            this.virtual = virtual;
             mWindowManager = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
             mView = new OverlayView(context);
             // 只绘制、不交互：即使窗口参数被外部改动也不接收触摸/焦点。
@@ -8899,13 +9061,13 @@ final class QuickJsHostBridge implements AutoCloseable,
             sAllOverlays.add(this);
         }
 
-        static void closeAll() {
+        static void closeMainDisplay() {
             java.util.List<QuickJsOverlay> overlays;
             synchronized (sAllOverlays) {
                 overlays = new ArrayList<>(sAllOverlays);
             }
             for (QuickJsOverlay overlay : overlays) {
-                overlay.close();
+                if (!overlay.virtual) overlay.close();
             }
         }
 
@@ -9177,8 +9339,7 @@ final class QuickJsHostBridge implements AutoCloseable,
 
     public boolean appLaunch(String packageName) {
         try {
-            mRuntime.app.launchPackage(packageName);
-            return true;
+            return mRuntime.app.launchPackage(packageName);
         } catch (Throwable error) {
             Log.w("QuickJsHostBridge", "appLaunch failed: " + error.getMessage());
             return false;
@@ -9285,9 +9446,11 @@ final class QuickJsHostBridge implements AutoCloseable,
         try {
             switch (kind) {
                 case "width":
-                    return String.valueOf(mRuntime.device != null ? mRuntime.device.width : 0);
+                    return String.valueOf(mRuntime.getScriptDisplay() == null ? mRuntime.device.width
+                            : mRuntime.getScriptDisplay().width(mRuntime.uiHandler.getContext()));
                 case "height":
-                    return String.valueOf(mRuntime.device != null ? mRuntime.device.height : 0);
+                    return String.valueOf(mRuntime.getScriptDisplay() == null ? mRuntime.device.height
+                            : mRuntime.getScriptDisplay().height(mRuntime.uiHandler.getContext()));
                 case "model":
                     return Build.MODEL;
                 case "brand":

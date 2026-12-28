@@ -1,6 +1,6 @@
 "nodejs";
-// Node.js代码
-"nodejs";
+// 前置：请允许悬浮窗，并保留同目录的「悬浮窗.js」。
+// 当前脚本由 Node.js 运行，子脚本由 Rhino 运行。
 
 const engines = require('engines');
 

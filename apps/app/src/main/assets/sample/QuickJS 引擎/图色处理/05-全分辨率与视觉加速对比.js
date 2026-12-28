@@ -67,37 +67,41 @@ function benchmark(name, captureOptions, rounds) {
     summarizeBenchmark(name, captureValues, findValues, dimensions);
 }
 
-var rounds = 20;
-// 预热 3 次让缓存和复用池稳定
-console.log('[BENCH] 预热 3 次...');
-for (var w = 0; w < 3; w++) {
-    var wf = captureScreen({ mode: 'full', fresh: false });
-    wf.recycle();
-}
-
-console.log('========== 全分辨率与视觉加速对比 ==========');
-benchmark('全分辨率', { mode: 'full', fresh: false }, rounds);
-benchmark('视觉加速 720p', { mode: 'fast', size: 720, fresh: false }, rounds);
-benchmark('视觉加速 640p', { mode: 'fast', size: 640, fresh: false }, rounds);
-
-// 快速帧坐标映射验证
-console.log('');
-console.log('========== 坐标映射验证 ==========');
-var fastFrame = captureScreen({ mode: 'fast', size: 720, fresh: false });
 try {
-    var centerX = Math.floor(fastFrame.width / 2);
-    var centerY = Math.floor(fastFrame.height / 2);
-    var centerColor = images.pixel(fastFrame, centerX, centerY);
-    var mappedPoint = images.findColor(fastFrame, centerColor, {
-        region: [centerX, centerY, 1, 1],
-        threshold: 0
-    });
-    console.log('[BENCH] 原屏中心: ' + centerX + ',' + centerY +
-        '，找色返回: ' + JSON.stringify(mappedPoint));
-    console.log('[BENCH] logical=' + fastFrame.width + 'x' + fastFrame.height +
-        ' native=' + fastFrame.pixelWidth + 'x' + fastFrame.pixelHeight);
-} finally {
-    fastFrame.recycle();
-}
+    var rounds = 20;
+    // 预热 3 次让缓存和复用池稳定
+    console.log('[BENCH] 预热 3 次...');
+    for (var w = 0; w < 3; w++) {
+        var wf = captureScreen({ mode: 'full', fresh: false });
+        wf.recycle();
+    }
 
-console.log('模式对比完成');
+    console.log('========== 全分辨率与视觉加速对比 ==========');
+    benchmark('全分辨率', { mode: 'full', fresh: false }, rounds);
+    benchmark('视觉加速 720p', { mode: 'fast', size: 720, fresh: false }, rounds);
+    benchmark('视觉加速 640p', { mode: 'fast', size: 640, fresh: false }, rounds);
+
+    // 快速帧坐标映射验证
+    console.log('');
+    console.log('========== 坐标映射验证 ==========');
+    var fastFrame = captureScreen({ mode: 'fast', size: 720, fresh: false });
+    try {
+        var centerX = Math.floor(fastFrame.width / 2);
+        var centerY = Math.floor(fastFrame.height / 2);
+        var centerColor = images.pixel(fastFrame, centerX, centerY);
+        var mappedPoint = images.findColor(fastFrame, centerColor, {
+            region: [centerX, centerY, 1, 1],
+            threshold: 0
+        });
+        console.log('[BENCH] 原屏中心: ' + centerX + ',' + centerY +
+            '，找色返回: ' + JSON.stringify(mappedPoint));
+        console.log('[BENCH] logical=' + fastFrame.width + 'x' + fastFrame.height +
+            ' native=' + fastFrame.pixelWidth + 'x' + fastFrame.pixelHeight);
+    } finally {
+        fastFrame.recycle();
+    }
+
+    console.log('模式对比完成');
+} finally {
+    images.stopScreenCapture();
+}

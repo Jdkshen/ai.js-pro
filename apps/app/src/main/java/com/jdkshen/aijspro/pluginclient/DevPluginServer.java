@@ -558,7 +558,6 @@ public final class DevPluginServer {
     }
 
     private void watchNetwork(ServerSocket owner) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
         mNetworkCallback = new ConnectivityManager.NetworkCallback() {
             @Override public void onAvailable(Network network) {
                 synchronized (mLock) {
@@ -688,6 +687,8 @@ public final class DevPluginServer {
         private final OutputStream mOutput;
         private final Object mWriteLock = new Object();
         private final AtomicLong mMessageId = new AtomicLong();
+        private final io.reactivex.disposables.CompositeDisposable mArchiveRequests =
+                new io.reactivex.disposables.CompositeDisposable();
         private final Map<String, JsonObject> mPendingBytesCommands = new LinkedHashMap<>();
         /** Archive frames that arrived before their bytes_command json. */
         private final Map<String, byte[]> mReceivedArchives = new LinkedHashMap<>();
@@ -732,6 +733,7 @@ public final class DevPluginServer {
                 return;
             }
             mClosed = true;
+            mArchiveRequests.dispose();
             mWriter.shutdownNow();
             try {
                 mSocket.close();
@@ -939,9 +941,14 @@ public final class DevPluginServer {
         private void handleBytesCommand(JsonObject command, byte[] payload) {
             final long id = asLong(command, "id");
             Log.i(LOG_TAG, "handling project archive (" + payload.length + " bytes)");
-            mResponseHandler.handleBytes(command, payload)
+            if (mClosed) return;
+            io.reactivex.disposables.SerialDisposable request = new io.reactivex.disposables.SerialDisposable();
+            if (!mArchiveRequests.add(request)) return;
+            request.set(mResponseHandler.handleBytes(command, payload)
                     .observeOn(AndroidSchedulers.mainThread())
+                    .doFinally(() -> mArchiveRequests.delete(request))
                     .subscribe(dir -> {
+                        if (mClosed) return;
                         JsonObject data = command.getAsJsonObject("data");
                         data.addProperty("dir", dir.getPath());
                         try {
@@ -957,7 +964,7 @@ public final class DevPluginServer {
                     }, error -> {
                         Log.w(LOG_TAG, "cannot unzip project", error);
                         respondError(id, "工程解压或推送失败：" + error.getMessage());
-                    });
+                    }));
         }
 
         /**

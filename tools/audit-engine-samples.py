@@ -52,9 +52,77 @@ def project_entry(directory, config):
     return None, None
 
 
+ENGINES = {'rhino': 'rhino', 'quickjs': 'quickjs', 'nodejs': 'node'}
+# The category follows the project. A cross-engine example can have a Rhino entry.
+MIXED_RHINO = {
+    'Node 引擎/Node.js/脚本引擎与通信/Node.js启动Rhino引擎与通信/悬浮窗.js',
+    'Node 引擎/Node.js/脚本引擎与通信/Rhino中启动Node.js代码与通信/main.js',
+}
+HEADER_TOKEN = re.compile(
+    r'(?P<space>\s+)|(?P<comment>//[^\r\n]*|/\*[\s\S]*?\*/)|'
+    r"""(?P<quote>["'])(?P<directive>[\w -]+)(?P=quote)[ \t]*;"""
+)
+
+
+def audit_header(data, relative, category):
+    """Read the prologue only. Do not scan UI strings or rewrite original scripts."""
+    bundle = relative.endswith('/Vue2+Vant(SFC)/web/vue-vant.js')
+    expected = None if bundle else 'rhino' if relative in MIXED_RHINO else category
+    result = dict(directives=[], engine_comment=[], expected_engine=expected,
+                  header_kind='browser-bundle' if bundle else 'script', issues=[])
+
+    def issue(kind, value, line=1):
+        result['issues'].append(dict(kind=kind, value=value, line=line, confidence='confirmed'))
+
+    if not data.strip():
+        issue('empty_script', relative)
+    if bundle:
+        result['runtime_engine'] = category
+        return result
+
+    cursor = 0
+    declarations = []
+    while token := HEADER_TOKEN.match(data, cursor):
+        cursor = token.end()
+        if token['space']:
+            continue
+        line = data.count('\n', 0, token.start()) + 1
+        if token['comment']:
+            text = token['comment']
+            annotation = re.match(r'//\s*@engine\s+(\w+)', text)
+            if annotation:
+                result['engine_comment'].append(annotation[1])
+                declarations.append((annotation[1], line))
+            field = re.match(r'//\s*(用途|前置|覆盖)\s*[：:]\s*(.*)', text)
+            if field:
+                value = field[2].strip()
+                if value in ('', '—', '-', '待补', '待填', 'TODO'):
+                    issue('placeholder_header', field[1], line)
+                if field[1] == '前置' and re.search(r'^无[（；].*需要.*权限', value):
+                    issue('conflicting_prerequisite', value, line)
+            continue
+        flags = token['directive'].split()
+        if not set(flags).intersection({'ui', 'auto', *ENGINES}):
+            continue
+        directive = ' '.join(flags)
+        if directive in result['directives']:
+            issue('repeated_directive', directive, line)
+        result['directives'].append(directive)
+        declarations.extend((name, line) for name in flags if name in ENGINES)
+
+    if not declarations:
+        issue('engine_directive_missing', expected)
+    for name, line in declarations:
+        if ENGINES.get(name) != expected:
+            issue('unexpected_engine', name, line)
+    result['runtime_engine'] = ENGINES.get(declarations[0][0], category) if declarations else category
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', default='output/three-engine-audit-20261019')
+    parser.add_argument('--check-headers', action='store_true', help='fail on a sample prologue issue')
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     samples = root / 'apps/app/src/main/assets/sample'
@@ -73,12 +141,8 @@ def main():
             row['sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
             row['issues'] = []
             if kind == 'script':
-                head = data[:2048]
-                row['directives'] = re.findall(r'(?:["\'])(ui(?:\s+nodejs)?|nodejs|quickjs|rhino)(?:["\'])\s*;', head)
-                row['engine_comment'] = re.findall(r'@engine\s+(\w+)', head)
-                declared = next((x for x in row['directives'] if x in ('rhino', 'quickjs', 'nodejs')), None)
-                runtime_engine = {'rhino': 'rhino', 'quickjs': 'quickjs', 'nodejs': 'node'}.get(declared, engine)
-                row['runtime_engine'] = runtime_engine
+                row.update(audit_header(data, relative, engine))
+                runtime_engine = row['runtime_engine']
                 frontend = '/React/src/' in relative or '/Vue3+CLI/src/' in relative
                 row['source_kind'] = 'frontend-build-source' if frontend else 'engine-script'
                 row['requires_xml_preprocessor'] = bool(re.search(
@@ -113,11 +177,21 @@ def main():
                 except ValueError as error:
                     row['issues'].append(dict(kind='invalid_json', value=str(error), confidence='confirmed'))
         rows.append(row)
+    scripts = [row for row in rows if row['kind'] == 'script']
+    header_issues = [(row['path'], issue) for row in scripts for issue in row['issues']
+                     if issue.get('line') is not None]
     summary = {engine: dict(Counter(row['kind'] for row in rows if row['engine'] == engine)) for engine in ('rhino', 'quickjs', 'node')}
-    report = dict(scope='all bundled sample files', summary=summary, files=rows)
+    report = dict(scope='all bundled sample files', summary=summary, files=rows,
+                  header_check=dict(checked=len(scripts), issues=len(header_issues),
+                                    kinds=dict(Counter(row['header_kind'] for row in scripts))))
     (output / 'inventory.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
     (output / 'sources.json').write_text(json.dumps(sources, ensure_ascii=False), encoding='utf-8')
     print(json.dumps(summary, ensure_ascii=False))
+    print('Header check:', report['header_check'])
+    if args.check_headers and header_issues:
+        for path, issue in header_issues:
+            print(f"{path}:{issue['line']}: {issue['kind']} {issue['value']}")
+        raise SystemExit(1)
     print('Script/project issues:', sum(len(row.get('issues', [])) for row in rows))
 
 

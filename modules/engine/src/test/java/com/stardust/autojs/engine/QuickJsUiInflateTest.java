@@ -36,6 +36,14 @@ public class QuickJsUiInflateTest {
     }
 
     @Test
+    public void acceptsFirstExecutionButDoesNotFallBackToItOnMissingId() throws Exception {
+        assertEquals("0:1", evaluate("engines.myEngine = function () { return {id: 0}; };"
+                + "ui.inflate('<frame/>'); engineId + ':' + callCount;"));
+        assertEquals("-1:0", evaluate("engines.myEngine = function () { return {}; };"
+                + "try { ui.inflate('<frame/>'); } catch (e) {} engineId + ':' + callCount;"));
+    }
+
+    @Test
     public void defaultParentIsNullAndAttachIsFalse() throws Exception {
         assertEquals("1:null:false:<frame/>", evaluate("ui.inflate('<frame/>'); lastCall();"));
     }

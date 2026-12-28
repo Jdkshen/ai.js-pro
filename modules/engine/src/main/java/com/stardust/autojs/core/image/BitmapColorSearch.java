@@ -24,16 +24,8 @@ public final class BitmapColorSearch {
             if (direct != null) return direct;
         }
 
-        int[] bounds = NativeColorSearch.copyBounds(fw, fh, offsets, x, y, width, height);
-        int[] pixels = new int[bounds[2] * bounds[3]];
-        bitmap.getPixels(pixels, 0, bounds[2], bounds[0], bounds[1], bounds[2], bounds[3]);
-        int[] packed = NativeColorSearch.find(pixels, bounds[2], bounds[3], color, offsets, threshold,
-                x - bounds[0], y - bounds[1], width, height, max);
-        for (int i = 0; i < packed.length; i += 2) {
-            packed[i] += bounds[0];
-            packed[i + 1] += bounds[1];
-        }
-        return packed;
+        return ArgbPixelBands.find(bitmap::getPixels, fw, fh, color, offsets, threshold,
+                x, y, width, height, max);
     }
 
     private static boolean canReadDirectly(Bitmap bitmap) {

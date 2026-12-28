@@ -16,13 +16,14 @@
         android:layout_width="48dp"
         android:layout_height="48dp"
         android:layout_gravity="center_vertical"
-        android:contentDescription="选择定位属性" />
+        android:contentDescription="@string/a11y_select_node_property" />
 
     <TextView
         android:id="@+id/name"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:layout_weight="1"
+        android:paddingStart="0dp"
         android:paddingEnd="8dp"
         android:textColor="?android:attr/textColorPrimary"
         android:textSize="13sp"/>

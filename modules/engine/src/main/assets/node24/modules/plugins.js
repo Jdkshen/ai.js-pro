@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 /*
  * Node24 plugins 模块（task-158）：列出/查询/启动已安装插件（xiangqi / apkbuilder 等）。
- * 宿主协议：kind:"plugins"，action = list | isInstalled | info | launch（见 Node24HostBridge.handlePlugins）。
+ * 宿主协议：kind:"plugins"，action = list | isInstalled | info | displayInfo | load | unload | unloadAll | launch（见 Node24HostBridge.handlePlugins）。
  *
  *   const plugins = require('plugins');
  *   plugins.list()                 -> [{packageName,label,versionName,versionCode,launcher,exportedServices}]
  *   plugins.isInstalled(pkg)       -> boolean
+ *   plugins.getDisplayInfo()       -> 虚拟屏 {displayId,width,height,dpi}，未绑定屏返回 null
  *   plugins.info(pkg)              -> 插件信息；未安装抛中文提示
  *   plugins.load(pkg)              -> Promise<插件入口 module.exports 的返回值>（真实 APK）
  *   plugins.unload(pkg)            -> 卸载插件并清理 require 缓存
@@ -236,6 +237,7 @@
         // and its bridge identity, and provide the two host wrapper methods.
         var argument = new Proxy(javaObject, {
           get: function (target, property) {
+            if (property === 'getScriptDisplayInfo') return plugins.getDisplayInfo;
             if (property === 'unwrap') return function () { return javaObject; };
             if (property === 'getMainScriptPath') return function () { return record.mainScriptPath; };
             if (property === 'mainScriptPath') return record.mainScriptPath;
@@ -260,6 +262,7 @@
     }
 
     var plugins = {
+      getDisplayInfo: function () { return hostCall('displayInfo'); },
       list: function () { return hostCall('list'); },
       all: function () { return plugins.list(); },
       isInstalled: function (packageName) {

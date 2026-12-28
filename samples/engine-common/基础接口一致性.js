@@ -68,6 +68,17 @@
     check('files.getNameWithoutExtension', function () { return String(files.getNameWithoutExtension(text)) === '中文'; });
     check('files.dirname', function () { return String(files.dirname(text)) === root + '/目录'; });
     check('files.stat', function () { var stat = files.stat(text); return Number(stat.size) > 0 && String(stat.path).indexOf('中文.txt') >= 0; });
+    check('files.stat permissions', function () {
+        var stat = files.stat(text);
+        return stat.readable === true && stat.isReadable() === stat.readable &&
+            stat.isWritable() === stat.writable && stat.isExecutable() === stat.executable && stat.isHidden() === stat.hidden;
+    });
+    check('app.getInstalledApps filters', function () {
+        var rows = app.getInstalledApps({get: 'GET_META_DATA', match: [0]});
+        if (!rows.length || !rows[0].packageName) return false;
+        try { app.getInstalledApps({get: ['NO_SUCH_FLAG_TEST']}); } catch (expected) { return true; }
+        return false;
+    });
     check('files.getSdcardPath', function () { return String(files.getSdcardPath()).charAt(0) === '/'; });
     check('files.getHumanReadableSize', function () { return String(files.getHumanReadableSize(1024)).length > 1; });
     check('files.getSimplifiedPath', function () { return String(files.getSimplifiedPath('/storage/emulated/0/a')).indexOf('a') >= 0; });

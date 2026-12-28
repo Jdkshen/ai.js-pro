@@ -30,7 +30,7 @@ public class TaskManagerFragment extends ViewPagerFragment {
 
 
     public TaskManagerFragment() {
-        super(45);
+        super(45, R.string.text_stop_running_scripts);
         setArguments(new Bundle());
     }
 

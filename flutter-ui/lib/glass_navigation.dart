@@ -176,16 +176,11 @@ class _GlassNavigationState extends State<GlassNavigation> {
 
   void finish() {
     if (drag == null || !widget.controller.hasClients) return;
-    final nearest =
-        widget.controller.page!.round().clamp(0, widget.labels.length - 1);
     final active = drag;
     drag = null;
-    // Nav displacement is amplified by the viewport/cell ratio. Do not amplify
-    // release velocity too: the native reference also snaps to the nearest page.
+    // PageScrollPhysics snaps to the nearest page at zero speed. A second
+    // animateToPage here interrupts that motion and emits another scroll cycle.
     active!.end(DragEndDetails(velocity: Velocity.zero, primaryVelocity: 0));
-    widget.controller.animateToPage(nearest,
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOutCubic);
   }
 
   double currentPage() => widget.controller.hasClients &&
@@ -316,6 +311,7 @@ void _paintGlyph(Canvas canvas, Size size, IconData icon, double x,
   text.layout();
   text.paint(canvas,
       Offset(x - text.width / 2, (size.height - text.height) / 2));
+  text.dispose();
 }
 
 class _GlassNavigationPainter extends CustomPainter {

@@ -41,7 +41,12 @@ def call(name, values=None):
     text = "\n".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
     if result.get("isError"):
         raise RuntimeError(text)
-    return json.loads(text)
+    payload = result.get("structuredContent")
+    if payload is None:
+        payload = json.loads(text)
+    if payload.get("ok") is False:
+        raise RuntimeError(str(payload.get("error") or text))
+    return payload["data"] if "ok" in payload and isinstance(payload.get("data"), dict) else payload
 rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "floaty-stop-regression", "version": "1"}})
 status, overlays = call("get_status"), call("list_overlays")
 if status.get("activeMcpRuns") or overlays.get("count"):
@@ -71,7 +76,7 @@ def wait_execution(execution):
         if adb("shell", "pidof", "com.jdkshen.aijspro") != pid:
             raise RuntimeError("host PID changed during " + execution)
         item = call("get_execution", {"executionId": execution})
-        if item.get("status") not in ["RUNNING", "QUEUED"]:
+        if item.get("status") not in ["RUNNING", "QUEUED", "STARTING", "STOPPING"]:
             return item
         time.sleep(.25)
     raise RuntimeError("execution did not finish: " + execution)
@@ -89,7 +94,7 @@ cases = [
     ("programmatic-click-exit", 'ui.layout(<vertical><button id="quit" text="Exit probe"/></vertical>);ui.quit.on("click",action);setTimeout(function(){ui.quit.performClick();mark("after");},250);'),
     ("dialog-exit", 'var d=dialogs.build({title:"Exit probe",positive:"Stop"}).on("positive",action).show();setTimeout(function(){d.getActionButton(com.afollestad.materialdialogs.DialogAction.POSITIVE).performClick();mark("after");},250);'),
     ("exit-on-close", 'var w=floaty.rawWindow(<frame w="200" h="100" bg="#4477AA"/>);w.setSize(200,100);w.setPosition(100,500);w.exitOnClose();setTimeout(function(){mark("entered");w.close();mark("after");},200);'),
-    ("touch-exit", 'var w=floaty.rawWindow(<frame id="r" w="300" h="160" bg="#4477AA"/>);w.setSize(300,160);w.setPosition(100,500);w.findView("r").setOnTouchListener(function(v,e){if(e.getAction()===1)action();return true;});setTimeout(function(){files.write(base+"touch-exit.ready.json",JSON.stringify({x:w.getX()+150,y:w.getY()+80}));},200);'),
+    ("touch-exit", 'var w=floaty.rawWindow(<frame id="r" w="300px" h="160px" bg="#4477AA"/>);w.setSize(300,160);w.setPosition(100,500);var r=w.findView("r");r.setOnTouchListener(function(v,e){if(e.getAction()===1)action();return true;});setTimeout(function(){var box=new android.graphics.Rect();if(!r.getGlobalVisibleRect(box))throw Error("touch probe not visible");var p=java.lang.reflect.Array.newInstance(java.lang.Integer.TYPE,2);r.getLocationOnScreen(p);files.write(base+"touch-exit.ready.json",JSON.stringify({x:p[0]+box.width()/2,y:p[1]+box.height()/2}));},200);'),
     ("external-stop", "setInterval(function(){},100);mark('ready');"),
     ("stop-in-timer", "setTimeout(function(){mark('ready');var end=Date.now()+5000;while(Date.now()<end){}},100);"),
     ("wait-timeout", "setInterval(function(){},100);mark('ready');")
@@ -160,7 +165,7 @@ try:
         if name == "wait-timeout":
             # MCP's timeout bounds the wait only; it deliberately leaves the
             # script running. Reproduce a caller stopping after that timeout.
-            if not run.get("timedOut") or run.get("status") not in ["RUNNING", "QUEUED"]:
+            if not run.get("timedOut") or run.get("status") not in ["RUNNING", "QUEUED", "STARTING"]:
                 raise RuntimeError("expected wait timeout: " + json.dumps(run))
             await_marker(name + ".json")
             call("stop_script", {"executionId": current})

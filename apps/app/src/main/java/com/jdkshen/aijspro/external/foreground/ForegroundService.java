@@ -14,7 +14,6 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.util.Log;
 import androidx.annotation.Nullable;
-import androidx.annotation.RequiresApi;
 import androidx.core.app.NotificationCompat;
 
 import com.jdkshen.aijspro.Pref;
@@ -70,11 +69,7 @@ public class ForegroundService extends Service {
     }
 
     private static void requestStart(Context context) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(new Intent(context, ForegroundService.class));
-        } else {
-            context.startService(new Intent(context, ForegroundService.class));
-        }
+        context.startForegroundService(new Intent(context, ForegroundService.class));
     }
 
     public static void stop(Context context) {
@@ -146,6 +141,9 @@ public class ForegroundService extends Service {
                 }
             }
             sExecutionLeases++;
+            if (sExecutionLeases == 1 && isServiceProcess(context)) {
+                com.jdkshen.aijspro.privilege.InternalAdbKeepAlive.scriptChanged(context, true);
+            }
             return true;
         }
     }
@@ -181,6 +179,9 @@ public class ForegroundService extends Service {
         synchronized (LEASE_LOCK) {
             if (sExecutionLeases == 0) return;
             sExecutionLeases--;
+            if (sExecutionLeases == 0 && isServiceProcess(context)) {
+                com.jdkshen.aijspro.privilege.InternalAdbKeepAlive.scriptChanged(context, false);
+            }
             // The main process also sees isolated runs through the notification task registry.
             if (sExecutionLeases == 0 && isServiceProcess(context) && !Pref.isForegroundServiceEnabled()) {
                 scheduleIdleStop(false);
@@ -282,22 +283,12 @@ public class ForegroundService extends Service {
      * 用于 onCreate 里 5 秒内先占位保证合法，之后再换成正式通知。
      */
     private Notification minimalNotification() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            runCatchingChannel();
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            return new Notification.Builder(this, CHANEL_ID)
-                    .setContentTitle(getText(R.string.app_name))
-                    .setContentText("后台服务已开启")
-                    .setSmallIcon(R.drawable.ic_ai_js_pro_notification)
-                    .setWhen(System.currentTimeMillis())
-                    .build();
-        }
-        return new NotificationCompat.Builder(this, CHANEL_ID)
+        runCatchingChannel();
+        return new Notification.Builder(this, CHANEL_ID)
                 .setContentTitle(getText(R.string.app_name))
                 .setContentText("后台服务已开启")
                 .setSmallIcon(R.drawable.ic_ai_js_pro_notification)
-                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setWhen(System.currentTimeMillis())
                 .build();
     }
 
@@ -306,9 +297,7 @@ public class ForegroundService extends Service {
     }
 
     Notification buildNotification() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            createNotificationChannel();
-        }
+        createNotificationChannel();
         PendingIntent contentIntent = PendingIntent.getActivity(this, 0,
                 new Intent(this, ScriptStatusActivity.class), PendingIntent.FLAG_IMMUTABLE);
         PendingIntent stopAllIntent = PendingIntent.getService(this, 1,
@@ -340,7 +329,6 @@ public class ForegroundService extends Service {
                 .build();
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.O)
     private void createNotificationChannel() {
         NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         assert manager != null;

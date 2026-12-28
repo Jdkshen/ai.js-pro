@@ -97,10 +97,21 @@ public class ToolkitFileComponentRemoverTest {
 
     @Test public void invalidIdsCannotEscapeTheStore() throws Exception {
         File root = root();
-        for (String id : new String[]{"../own", "", ".hidden", "one/two", "own..old", "/absolute"}) {
+        for (String id : new String[]{"../own", "", ".", ".hidden", "one/two", "own..old", "/absolute"}) {
             code("COMPONENT_BAD_ID", () -> ToolkitFileComponentRemover.remove(root, id, null));
         }
         assertEquals(0, root.listFiles().length);
+    }
+
+    @Test public void removableNamesMatchComponentDownloadRules() throws Exception {
+        File root = root();
+        for (String id : new String[]{"_abc", "-abc", String.format(java.util.Locale.ROOT, "%081d", 1)}) {
+            File installed = payload(root, id, "1", true);
+            assertTrue(ToolkitFileComponentRemover.hasLocalFiles(root, id));
+            assertEquals(1, ToolkitFileComponentRemover.remove(root, id, null).getInt("removedCount"));
+            assertFalse(installed.exists());
+            assertTrue(ToolkitFileComponentRemover.isRemovalShell(root, id));
+        }
     }
 
     @Test public void autoWorkerPreventsDeletionWithoutClearingActive() throws Exception {

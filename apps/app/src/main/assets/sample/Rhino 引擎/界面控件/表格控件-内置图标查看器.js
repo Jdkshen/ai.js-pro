@@ -20,6 +20,10 @@ ui.icons.setDataSource(icons);
 
 ui.icons.on("item_click", function(icon) {
     var d = "@drawable/" + icon;
+    if ($plugins.getDisplayInfo()) {
+        toastLog(d);
+        return;
+    }
     setClip(d);
     toast(d + "已复制到剪贴板");
 });

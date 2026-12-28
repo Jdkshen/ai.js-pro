@@ -1,0 +1,20 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.aijsprobe.vdworker" android:versionCode="1" android:versionName="1">
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35"/>
+    <queries><package android:name="com.jdkshen.aijspro"/></queries>
+    <application android:label="VD worker probe" android:allowBackup="false"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+        <meta-data android:name="org.autojs.plugin.sdk.registry" android:value="org.aijsprobe.vdworker.Registry"/>
+        <service android:name=".WorkerService" android:exported="true" android:process=":worker">
+            <meta-data android:name="com.jdkshen.aijspro.vd.PROTOCOL" android:value="1"/>
+        </service>
+        <service android:name=".LegacyService" android:exported="true" android:process=":worker"/>
+        <activity android:name=".PluginActivity" android:process=":worker"
+            android:launchMode="standard" android:excludeFromRecents="true" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

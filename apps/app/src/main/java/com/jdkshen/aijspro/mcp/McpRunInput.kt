@@ -11,6 +11,7 @@ internal class McpRunInput(args: JsonObject) {
     val engine: String
     val name: String
     val workingDirectory: String?
+    val testMode: Boolean
     val wait: Boolean
     val timeoutSeconds: Int
     val delay: Int
@@ -18,6 +19,9 @@ internal class McpRunInput(args: JsonObject) {
     val loopTimes: Int
 
     init {
+        require(!args.has("displayId") && !args.has("display") && !args.has("slot")) {
+            "run_script 不接受目标屏参数。请使用 vd_control 的 vdscript 并传入 path 和 displayId"
+        }
         // 兼容别名：check_syntax 用 code、run_script 用 source，同一份文档里两套名字必然被混用；
         // code 直接当 source 的别名，报错也点名说清楚（P0-4 反馈）。
         val hasSource = args.has("source")
@@ -46,6 +50,16 @@ internal class McpRunInput(args: JsonObject) {
         engine = McpEngines.normalize((string(args, "engine") ?: string(config, "engine")).orEmpty())
         name = string(args, "name") ?: "mcp-source"
         require(name.matches(Regex("[\\p{L}\\p{N}_.-]{1,80}")) && name != "." && name != "..") { "name 必须是 1～80 个字母、数字、下划线、点或横线" }
+        testMode = args.get("testMode")?.let {
+            require(it.isJsonPrimitive && it.asJsonPrimitive.isBoolean) { "testMode 必须是 boolean" }
+            it.asBoolean
+        } ?: false
+        if (testMode) {
+            require(source != null) { "testMode 仅支持 source 或 code，不能运行 path/file" }
+            requireTestDirectory(args, config)
+            // StringScriptSource removes the .js suffix before deriving the entry directory.
+            require(name.removeSuffix(".js").any { it != '.' }) { "testMode 的 name 去掉 .js 后不能为空或仅含点" }
+        }
         val configPath = config.get("path")
         require(configPath == null || configPath.isJsonArray || configPath.isJsonPrimitive && configPath.asJsonPrimitive.isString) { "config.path 必须是目录字符串或目录数组" }
         if (configPath?.isJsonArray == true) require(configPath.asJsonArray.all {
@@ -67,6 +81,37 @@ internal class McpRunInput(args: JsonObject) {
         ?.map { it.asString }.orEmpty()
 
     companion object {
+        private val testKeys = setOf("source", "code", "engine", "wait", "timeoutSeconds", "name",
+            "includeLogs", "afterLogId", "logLimit", "maxLogChars", "testMode", "config")
+
+        /** Only change the run_test defaults. runScript still parses the common execution options. */
+        fun testArguments(args: JsonObject): JsonObject {
+            require(args.has("source") xor args.has("code")) { "run_test 仅接受内存源码，source 或 code 必须且只能传一个" }
+            require(string(args, if (args.has("source")) "source" else "code") != null)
+            args.get("testMode")?.let {
+                require(it.isJsonPrimitive && it.asJsonPrimitive.isBoolean && it.asBoolean) {
+                    "run_test 强制使用 testMode=true。要在原目录运行请使用 run_script"
+                }
+            }
+            args.get("wait")?.let { require(it.isJsonPrimitive && it.asJsonPrimitive.isBoolean) { "wait 必须是 boolean" } }
+            val config = args.get("config")?.let {
+                require(it.isJsonObject) { "config 必须是 object" }
+                it.asJsonObject
+            }
+            requireTestDirectory(args, config)
+            args.keySet().firstOrNull { it !in testKeys }?.let { throw IllegalArgumentException("run_test 不接受参数 $it") }
+            return args.deepCopy().apply {
+                addProperty("testMode", true)
+                if (!has("wait")) addProperty("wait", true)
+            }
+        }
+
+        private fun requireTestDirectory(args: JsonObject, config: JsonObject?) {
+            require(!args.has("workingDirectory") && config?.has("workingDirectory") != true && config?.has("path") != true) {
+                "testMode 使用专属临时目录，不能指定 workingDirectory、config.workingDirectory 或 config.path"
+            }
+        }
+
         /** MCP 的一次等待上限，不是脚本生命周期；与 waitFor() 的 coerceIn 保持一致。 */
         const val WAIT_TIMEOUT_MIN_SECONDS = 1
         const val WAIT_TIMEOUT_MAX_SECONDS = 600

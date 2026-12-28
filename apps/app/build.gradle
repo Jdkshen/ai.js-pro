@@ -1,5 +1,52 @@
+import com.android.build.api.instrumentation.AsmClassVisitorFactory
+import com.android.build.api.instrumentation.ClassContext
+import com.android.build.api.instrumentation.ClassData
+import com.android.build.api.instrumentation.InstrumentationParameters
+import com.android.build.api.instrumentation.InstrumentationScope
+import org.objectweb.asm.ClassVisitor
+import org.objectweb.asm.MethodVisitor
+import org.objectweb.asm.Opcodes
+
 apply plugin: 'com.android.application'
 apply plugin: 'kotlin-android'
+
+// SurfaceControlViewHost can have an attached view with no WindowId. Backport
+// Transition 1.7's null-safe playTransition comparison to the host and cover
+// forceToEnd as well. Updating Core would invalidate existing project-res.apk
+// resource-table digests. Remove once both calls are safe in our dependency.
+@groovy.transform.CompileStatic
+abstract class WindowIdComparison implements AsmClassVisitorFactory<InstrumentationParameters.None> {
+    @Override boolean isInstrumentable(ClassData data) {
+        return data.className == 'androidx.transition.Transition'
+    }
+
+    @Override ClassVisitor createClassVisitor(ClassContext context, ClassVisitor next) {
+        return new ClassVisitor(Opcodes.ASM9, next) {
+            @Override MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
+                MethodVisitor downstream = super.visitMethod(access, name, desc, signature, exceptions)
+                if (desc != '(Landroid/view/ViewGroup;)V' || (name != 'playTransition' && name != 'forceToEnd')) {
+                    return downstream
+                }
+                return new MethodVisitor(Opcodes.ASM9, downstream) {
+                    @Override void visitMethodInsn(int opcode, String owner, String method, String descriptor, boolean itf) {
+                        if (opcode == Opcodes.INVOKEVIRTUAL && owner == 'android/view/WindowId' &&
+                                method == 'equals' && descriptor == '(Ljava/lang/Object;)Z') {
+                            // Same two stack operands and boolean result; no frame changes.
+                            super.visitMethodInsn(Opcodes.INVOKESTATIC, 'java/util/Objects', 'equals',
+                                    '(Ljava/lang/Object;Ljava/lang/Object;)Z', false)
+                        } else {
+                            super.visitMethodInsn(opcode, owner, method, descriptor, itf)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    variant.instrumentation.transformClassesWith(WindowIdComparison, InstrumentationScope.ALL) {}
+}
 
 def releaseSigningValues = [
         storeFile    : System.getenv('AIJSPRO_KEYSTORE'),
@@ -102,9 +149,18 @@ if (releaseR8 && !releaseR8Optimize) {
                     '-dontoptimize\n', 'UTF-8')
 }
 
-// 版本号默认仍读 project-versions.json；构建候选时可用 -PappVersionCode/-PappVersionName
-// 注入，避免为了试版本去改仓库版本文件（发布源本身仍使用仓库版本文件）。
-def effectiveVersionCode = versions.appVersionCode
+// 模板和模型的锁随 APK 交付。默认版本不得低于两者的宿主下限，显式指定的版本不能静默改号。
+def minimumComponentHost = [
+    file('src/main/assets/on-demand/apk-template.json'),
+    rootProject.file('modules/engine/src/main/assets/on-demand/yolo-sample.json')
+].collect { lock ->
+    def minimum = new groovy.json.JsonSlurper().parse(lock, 'UTF-8').minAppVersion
+    if (!(minimum instanceof Integer) || minimum < 1 || minimum > 2100000000) {
+        throw new GradleException("Invalid minAppVersion: ${lock}")
+    }
+    minimum
+}.max()
+def effectiveVersionCode = Math.max(versions.appVersionCode as int, minimumComponentHost as int)
 def injectedVersionCode = findProperty('appVersionCode')
 if (injectedVersionCode != null) {
     def text = injectedVersionCode.toString().trim()
@@ -116,6 +172,9 @@ if (injectedVersionCode != null) {
         throw new GradleException('appVersionCode 必须在 1..2100000000 之间')
     }
 }
+if (effectiveVersionCode < minimumComponentHost) {
+    throw new GradleException("appVersionCode=$effectiveVersionCode 低于按需组件要求 $minimumComponentHost")
+}
 def effectiveVersionName = versions.appVersionName
 def injectedVersionName = findProperty('appVersionName')
 if (injectedVersionName != null) {
@@ -124,6 +183,14 @@ if (injectedVersionName != null) {
         throw new GradleException('appVersionName 不能为空或包含空白字符: ' + injectedVersionName)
     }
     effectiveVersionName = text
+}
+
+// Only an explicit, test-signed LAN host may declare this development permission.
+// The declaration never grants it. All other release variants keep the removal overlay.
+def lanSecureSettings = findProperty('lanSecureSettings') == 'true'
+if (lanSecureSettings && !(flutterPocEnabled && useFlutterReleaseTestSigning &&
+        effectiveVersionName == "dev-${effectiveVersionCode}")) {
+    throw new GradleException('lanSecureSettings requires a test-signed Flutter dev-<versionCode> build.')
 }
 
 // ---- 关于页构建信息：构建时注入 git 提交（作者/日期/说明），无 git 时回退 unknown ----
@@ -390,12 +457,53 @@ if (flutterPocEnabled) {
     tasks.named('preBuild').configure { dependsOn verifyLite, dexRegion }
 }
 
+// The single-screen self-test is a real offline file component, never part of
+// the Shell service's classpath. The bundled installer checks the ZIP on first use.
+if (flutterPocEnabled) {
+    def componentRoot = rootProject.file('tools/components/own-display')
+    def packer = rootProject.file('tools/components/build-own-display.py')
+    def sdkRoot = android.sdkDirectory
+    def api = android.compileSdkVersion.replace('android-', '')
+    def buildTools = android.buildToolsVersion
+    def ownZip = layout.buildDirectory.dir('intermediates/ownDisplay/archive')
+    def ownAssets = layout.buildDirectory.dir('generated/ownDisplay/assets')
+    def packOwn = tasks.register('bundleOwnDisplay', Exec) {
+        inputs.files(packer, new File(componentRoot, 'component.json'),
+                new File(sdkRoot, "platforms/android-${api}/android.jar"),
+                new File(sdkRoot, "build-tools/${buildTools}/lib/d8.jar"))
+        inputs.dir(new File(componentRoot, 'src/main/java'))
+        outputs.dir(ownZip)
+        outputs.dir(ownAssets)
+        commandLine pythonExecutable, packer, '--sdk', sdkRoot, '--compile-sdk', api,
+                '--build-tools', buildTools, '--jdk', System.getProperty('java.home'),
+                '--out-dir', ownZip.get().asFile
+        doLast {
+            def info = new groovy.json.JsonSlurper().parse(new File(componentRoot, 'component.json'))
+            def fileName = "${info.id}-${info.version}.zip"
+            def zip = new File(ownZip.get().asFile, fileName)
+            if (info.id != 'own-display' || !zip.isFile() || zip.length() <= 0)
+                throw new GradleException("Missing own-display component: ${zip}")
+            def dest = ownAssets.get().dir('aijs-components').asFile
+            dest.mkdirs()
+            def packed = zip.bytes
+            def record = [id: info.id, version: info.version, versionCode: info.versionCode,
+                          asset: "aijs-components/${info.id}.zip", sizeBytes: packed.length,
+                          sha256: java.security.MessageDigest.getInstance('SHA-256').digest(packed).encodeHex().toString()]
+            new File(dest, "${info.id}.zip").bytes = packed
+            new File(dest, 'manifest.json').setText(
+                    groovy.json.JsonOutput.toJson([schema: 1, components: [record]]), 'UTF-8')
+        }
+    }
+    android.sourceSets.main.assets.srcDir(project.files(ownAssets).builtBy(packOwn))
+    tasks.named('preBuild').configure { dependsOn packOwn }
+}
+
 // 打包运行时模板仍由「APK 打包插件」（plugins/apkbuilder-plugin）维护/分发；宿主
 // apps/app/src/main/assets/template.apk 也仍是 verifySlimPackagingTemplate 的构建硬门输入
 // （缺失、体积或条目异常都会失败）。模板刷新由那个插件模块的 mergeAssets 触发，见它的
 // build.gradle；不要按旧注释把它当成已移除文件删掉。
 if (flutterPocEnabled) {
-    // release 以 flutterpoc 清单为底后，必须显式补回 src/release 的权限策略，并移除
+    // 普通 release 以 flutterpoc 清单为底，显式补回权限策略。所有 release 都移除
     // 仅供 adb 调试的 DebugCommandReceiver。合并完成后 verifyReleaseManifestPolicy 还会
     // 再检查最终清单，防止任何 overlay 失效。
     def releasePermissionPolicy = file('src/release/AndroidManifest.xml')
@@ -412,7 +520,9 @@ if (flutterPocEnabled) {
                     file('src/flutterpocDebug/AndroidManifest.xml').absolutePath)
         }
         onVariants(selector().withBuildType('release')) { variant ->
-            variant.sources.manifests?.addStaticManifestFile(releasePermissionPolicy.absolutePath)
+            if (!lanSecureSettings || variant.name != 'miuixCompatRelease') {
+                variant.sources.manifests?.addStaticManifestFile(releasePermissionPolicy.absolutePath)
+            }
             variant.sources.manifests?.addStaticManifestFile(flutterPocReleaseOverlay.absolutePath)
             // release 只启用 payload 支持的 ABI；debug 的 split 列表保持三 ABI 不变。
             variant.outputs.each { output ->
@@ -1026,6 +1136,7 @@ def quickJsNativeSourceDir = rootProject.file('modules/engine/src/main/cpp')
 def quickJsNativeSources = [
         'CMakeLists.txt',
         'quickjs_jni.cpp',
+        'quickjs_rejections.h',
         'native_frame_store.cpp',
         'native_frame_store.h',
         'color_scan.h',
@@ -1175,6 +1286,8 @@ def reviewedReleaseManifestTasks = [
 ]
 
 tasks.matching { it.name in reviewedReleaseManifestTasks }.configureEach { manifestTask ->
+    def expectManualGrant = lanSecureSettings && manifestTask.name == 'processMiuixCompatReleaseMainManifest'
+    inputs.property('manualSecureSettingsGrant', expectManualGrant)
     doLast {
         def mergedManifests = manifestTask.outputs.files.files.collectMany { output ->
             if (output.isDirectory()) {
@@ -1185,15 +1298,15 @@ tasks.matching { it.name in reviewedReleaseManifestTasks }.configureEach { manif
         if (mergedManifests.isEmpty()) {
             throw new GradleException('Cannot locate merged release AndroidManifest.xml for ' + manifestTask.name)
         }
-        def forbiddenPermissions = ['android.permission.WRITE_SECURE_SETTINGS'] as Set
+        def secureSettings = 'android.permission.WRITE_SECURE_SETTINGS'
         def forbiddenReceivers = ['com.jdkshen.aijspro.flutterpoc.DebugCommandReceiver'] as Set
         def violations = mergedManifests.collectMany { manifest ->
             def merged = new XmlSlurper(false, false).parse(manifest)
-            def permissionViolations = merged.'uses-permission'.findAll { permission ->
-                forbiddenPermissions.contains(permission.attributes()['android:name'])
-            }.collect { permission ->
-                manifest.toString() + ': ' + permission.attributes()['android:name']
-            }
+            def settingsCount = merged.'uses-permission'.findAll { permission ->
+                permission.attributes()['android:name'] == secureSettings
+            }.size()
+            def permissionViolations = settingsCount == (expectManualGrant ? 1 : 0) ? [] :
+                    ["$manifest: $secureSettings count=$settingsCount, expected ${expectManualGrant ? 1 : 0}"]
             def receiverViolations = merged.application.receiver.findAll { receiver ->
                 forbiddenReceivers.contains(receiver.attributes()['android:name'])
             }.collect { receiver ->
@@ -1202,7 +1315,7 @@ tasks.matching { it.name in reviewedReleaseManifestTasks }.configureEach { manif
             permissionViolations + receiverViolations
         }
         if (!violations.isEmpty()) {
-            throw new GradleException('Forbidden privileged permission or debug receiver found in merged release manifest:\n' +
+            throw new GradleException('Unexpected secure settings declaration or debug receiver in merged release manifest:\n' +
                     violations.collect { ' - ' + it }.join('\n'))
         }
     }

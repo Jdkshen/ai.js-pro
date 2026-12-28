@@ -27,7 +27,11 @@ const window = $floaty.window(
         </card>
     </frame>
 );
-window.setSize($device.height / 3, $device.width / 2)
+if ($plugins.getDisplayInfo()) {
+    window.setSize(Math.round($device.width * 0.85), -2);
+} else {
+    window.setSize($device.height / 3, $device.width / 2);
+}
 
 window.exit.on('click', () => {
     serverEngine.emit('exit_button_click');

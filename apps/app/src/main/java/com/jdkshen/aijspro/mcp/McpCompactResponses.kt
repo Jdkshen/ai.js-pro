@@ -24,7 +24,7 @@ internal object McpCompactResponses {
         "apk_read_text" to ToolkitIo.json("maxChars" to McpToolkitCompactResults.DEFAULT_PAGE_CHARS),
         "file_read_text" to ToolkitIo.json("maxChars" to McpToolkitCompactResults.DEFAULT_PAGE_CHARS),
     )
-    private val executionTools = setOf("run_script", "get_execution", "wait_execution")
+    private val executionTools = setOf("run_test", "run_script", "get_execution", "wait_execution")
 
     fun arguments(name: String, args: JsonObject): JsonObject {
         val toolkit = McpToolkitCompactResults.arguments(name, args)
@@ -68,7 +68,17 @@ internal object McpCompactResponses {
             value.isJsonPrimitive && value.asJsonPrimitive.isString && value.asString == text
         } == true
         if (!hasSameBody && text != data?.toString() && text != structured.toString()) return result
-        block.addProperty("text", "调用成功。完整结果见 structuredContent。")
+        // A successful RPC can still be a failed script or an unfinished cleanup.
+        val run = if (structured.has("testCleanup")) structured else data
+        if (run?.get("testCleanup")?.isJsonObject == true && run.has("executionId")) {
+            val receipt = JsonObject()
+            for (field in listOf("executionId", "status", "timedOut", "testCleanup")) {
+                run.get(field)?.let { receipt.add(field, it) }
+            }
+            block.addProperty("text", receipt.toString())
+        } else {
+            block.addProperty("text", "调用成功。完整结果见 structuredContent。")
+        }
         return result
     }
 }

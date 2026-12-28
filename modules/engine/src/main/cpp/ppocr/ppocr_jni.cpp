@@ -196,8 +196,10 @@ std::string jsonEscape(const std::string& value) {
     return out.str();
 }
 
-// Android Bitmap 转 OpenCV BGR Mat。Auto.js Image 最终会走到这里。
-bool bitmapToBgrMat(JNIEnv* env, jobject bitmap, cv::Mat& bgr) {
+// Convert only the requested pixels. cvtColor produces an independent, contiguous
+// Mat, so the recognizer can release the bitmap before inference without cloning.
+bool bitmapToBgrMat(JNIEnv* env, jobject bitmap, cv::Mat& bgr, int& left, int& top,
+                    int& right, int& bottom, int& imageWidth, int& imageHeight) {
     if (!bitmap) return false;
 
     AndroidBitmapInfo info;
@@ -205,22 +207,38 @@ bool bitmapToBgrMat(JNIEnv* env, jobject bitmap, cv::Mat& bgr) {
         LOGE("AndroidBitmap_getInfo failed");
         return false;
     }
-    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) {
+    if (!info.width || !info.height || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) {
         LOGE("Unsupported bitmap format: %d", info.format);
         return false;
     }
 
+    imageWidth = static_cast<int>(info.width);
+    imageHeight = static_cast<int>(info.height);
+    right = right > left ? right : imageWidth;
+    bottom = bottom > top ? bottom : imageHeight;
+    left = std::clamp(left, 0, imageWidth - 1);
+    top = std::clamp(top, 0, imageHeight - 1);
+    right = std::clamp(right, left + 1, imageWidth);
+    bottom = std::clamp(bottom, top + 1, imageHeight);
     void* pixels = nullptr;
     if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) {
         LOGE("AndroidBitmap_lockPixels failed");
         return false;
     }
 
-    cv::Mat rgba(info.height, info.width, CV_8UC4, pixels, info.stride);
-    cv::cvtColor(rgba, bgr, cv::COLOR_RGBA2BGR);
-
-    AndroidBitmap_unlockPixels(env, bitmap);
-    return true;
+    struct Unlock {
+        JNIEnv* env;
+        jobject bitmap;
+        ~Unlock() { AndroidBitmap_unlockPixels(env, bitmap); }
+    } unlock{env, bitmap};
+    try {
+        cv::Mat rgba(imageHeight, imageWidth, CV_8UC4, pixels, info.stride);
+        cv::cvtColor(rgba(cv::Rect(left, top, right - left, bottom - top)), bgr, cv::COLOR_RGBA2BGR);
+        return !bgr.empty();
+    } catch (const std::exception& e) {
+        LOGE("Bitmap ROI conversion failed: %s", e.what());
+        return false;
+    }
 }
 
 // 从 Object 里取最终文字。v6 用 text_value，v5 用字符字典拼接。
@@ -305,12 +323,17 @@ bool hasValidBox(const Object& object, int imageWidth, int imageHeight) {
         return false;
     }
     if (r.size.width < 2.f || r.size.height < 2.f) return false;
-    if (r.size.width > imageWidth * 1.5f || r.size.height > imageHeight * 1.5f) return false;
+    // r.size is in the local (rotated) coordinate system. Horizontal lines
+    // commonly arrive at 90 degrees with the long side in r.size.height.
+    const float maxSide = 1.5f * std::max(imageWidth, imageHeight);
+    if (r.size.width > maxSide || r.size.height > maxSide) return false;
     if (r.center.x < -imageWidth || r.center.x > imageWidth * 2.f ||
         r.center.y < -imageHeight || r.center.y > imageHeight * 2.f) {
         return false;
     }
-    cv::Rect bounds = clampBounds(objectBounds(object), imageWidth, imageHeight);
+    const cv::Rect projected = objectBounds(object);
+    if (projected.width > imageWidth * 1.5f || projected.height > imageHeight * 1.5f) return false;
+    cv::Rect bounds = clampBounds(projected, imageWidth, imageHeight);
     return bounds.width >= 2 && bounds.height >= 2;
 }
 
@@ -369,7 +392,7 @@ std::string objectsToJson(const std::vector<Object>& objects, double elapsedMs, 
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_stardust_autojs_runtime_api_PPOcrBridge_nativeGetVersion(JNIEnv* env, jclass) {
-    return stringToJString(env, "PPOCR ncnn 1.0 (ppocrv5/v6)");
+    return stringToJString(env, "PPOCR ncnn 1.1 (ppocrv5/v6)");
 }
 
 // 初始化模型。这里只做模型加载，运行时参数变化不应该频繁走这里。
@@ -447,7 +470,7 @@ Java_com_stardust_autojs_runtime_api_PPOcrBridge_nativeSetRuntimeOptions(
     return JNI_TRUE;
 }
 
-// OCR 主入口：Bitmap -> BGR Mat -> 裁剪 region -> detect -> recognize -> JSON。
+// OCR 主入口：Bitmap -> 裁剪 region -> BGR Mat -> detect -> recognize -> JSON。
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_stardust_autojs_runtime_api_PPOcrBridge_nativeRecognizeBitmap(
     JNIEnv* env,
@@ -473,36 +496,17 @@ Java_com_stardust_autojs_runtime_api_PPOcrBridge_nativeRecognizeBitmap(
         affinity.reset(new ScopedThreadAffinity(g_cpuPower));
     }
 
-    cv::Mat bgr;
-    if (!bitmapToBgrMat(env, bitmap, bgr)) {
+    cv::Mat input;
+    int left = roiLeft, top = roiTop, right = roiRight, bottom = roiBottom;
+    int imageWidth, imageHeight;
+    if (!bitmapToBgrMat(env, bitmap, input, left, top, right, bottom, imageWidth, imageHeight)) {
         return stringToJString(env, "{\"ok\":false,\"error\":\"Bitmap read failed\"}");
     }
-    if (bgr.empty() || bgr.cols <= 0 || bgr.rows <= 0) {
-        return stringToJString(env, "{\"ok\":false,\"error\":\"Bitmap is empty\"}");
-    }
-
-    // region 参数在 JS 层已经裁剪过，这里再做一次 SO 层兜底。
-    int left = std::max(0, static_cast<int>(roiLeft));
-    int top = std::max(0, static_cast<int>(roiTop));
-    int right = roiRight > roiLeft ? static_cast<int>(roiRight) : bgr.cols;
-    int bottom = roiBottom > roiTop ? static_cast<int>(roiBottom) : bgr.rows;
     int maxItems = maxItemsArg > 0 ? static_cast<int>(maxItemsArg) : 8;
     maxItems = std::max(1, std::min(maxItems, kMaxSafeItems));
     float minScore = minScoreArg >= 0.f ? static_cast<float>(minScoreArg) : 0.20f;
     int recThreads = std::min(static_cast<int>(recThreadsArg), kMaxSafeRecThreads);
     bool singleLine = singleLineArg == JNI_TRUE;
-    left = std::min(left, bgr.cols - 1);
-    top = std::min(top, bgr.rows - 1);
-    right = std::max(left + 1, std::min(right, bgr.cols));
-    bottom = std::max(top + 1, std::min(bottom, bgr.rows));
-    int width = right - left;
-    int height = bottom - top;
-    if (width <= 0 || height <= 0) {
-        return stringToJString(env, "{\"ok\":true,\"elapsedMs\":0,\"rawCount\":0,\"filteredCount\":0,\"recThreads\":1,\"items\":[]}");
-    }
-
-    // region 裁剪后 clone，避免后续处理引用原 Bitmap 内存。
-    cv::Mat input = bgr(cv::Rect(left, top, width, height)).clone();
 
     std::vector<Object> objects;
     size_t rawCount = 0;
@@ -513,7 +517,7 @@ Java_com_stardust_autojs_runtime_api_PPOcrBridge_nativeRecognizeBitmap(
             return stringToJString(env, "{\"ok\":false,\"error\":\"PPOCR not initialized\"}");
         }
         LOGD("PPOCR recognize start image=%dx%d roi=%d,%d,%d,%d maxItems=%d requestedMaxItems=%d minScore=%.3f recThreadsArg=%d capped=%d",
-             bgr.cols, bgr.rows, left, top, right, bottom, maxItems,
+             imageWidth, imageHeight, left, top, right, bottom, maxItems,
              static_cast<int>(maxItemsArg), minScore, static_cast<int>(recThreadsArg), recThreads);
         // 第一步：检测文字框。
         LOGD("PPOCR detect start");
@@ -522,7 +526,6 @@ Java_com_stardust_autojs_runtime_api_PPOcrBridge_nativeRecognizeBitmap(
             LOGE("PPOCR detect failed ret=%d", detRet);
             if (g_ocr) g_ocr->clear_runtime_memory();
             input.release();
-            bgr.release();
             return stringToJString(env, "{\"ok\":false,\"error\":\"PPOCR detect failed\"}");
         }
         LOGD("PPOCR detect done raw=%zu", objects.size());
@@ -629,11 +632,10 @@ Java_com_stardust_autojs_runtime_api_PPOcrBridge_nativeRecognizeBitmap(
     double elapsedMs = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - start).count();
     LOGD("PPOCR json start final=%zu elapsed=%.3f", objects.size(), elapsedMs);
-    std::string json = objectsToJson(objects, elapsedMs, rawCount, filteredCount, actualRecThreads, bgr.cols, bgr.rows);
+    std::string json = objectsToJson(objects, elapsedMs, rawCount, filteredCount, actualRecThreads, imageWidth, imageHeight);
     // 每次识别结束清理 ncnn 临时 allocator，减少长时间运行内存累积。
     if (g_ocr) g_ocr->clear_runtime_memory();
     input.release();
-    bgr.release();
     return stringToJString(env, json);
 }
 

@@ -149,6 +149,7 @@ function hostFind(selector) {
   return state.tree.filter((raw) => hostMatch(raw, selector));
 }
 function guardMatch(raw, selector) {
+  if (raw.displayId && (raw.displayId !== selector.displayId || raw.windowId !== selector.windowId)) return false;
   if (!Object.prototype.hasOwnProperty.call(selector, 'path') || !samePath(raw.path, selector.path)) {
     return false;
   }
@@ -164,7 +165,7 @@ function checkSelector(selector) {
     state.protocolErrors.push('selector 不是对象: ' + JSON.stringify(selector));
     return false;
   }
-  const allowed = new Set(['algorithm', 'id', 'text', 'textContains', 'textStartsWith', 'textMatches',
+  const allowed = new Set(['displayId', 'windowId', 'algorithm', 'id', 'text', 'textContains', 'textStartsWith', 'textMatches',
     'desc', 'descContains', 'className', 'packageName', 'clickable', 'enabled', 'scrollable',
     'depth', 'index', 'bounds', 'path', 'childCount', 'editable', 'indexInParent']);
   for (const key of Object.keys(selector)) {
@@ -326,6 +327,26 @@ test('模块注册与 legacy 面保留', async () => {
   assert.deepEqual(last('click'), { kind: 'automation', action: 'click', x: 12, y: 34 });
   assert.equal(await accessibility.toggleRecents(), true);
   assert.equal(last('recents').action, 'recents');
+});
+
+test('virtual display actions retain display/window identity through navigation', async () => {
+  for (const raw of state.tree) Object.assign(raw, { displayId: 37, windowId: 42 });
+  const title = await select({ text: '日志' }).firstOrNull();
+  const input = await select({ id: 'input' }).firstOrNull();
+  assert.equal(title.click(), true);
+  assert.equal(last('clickNode').selector.displayId, 37);
+  assert.equal(last('clickNode').selector.windowId, 42);
+  assert.equal(title.parent().child(0).click(), true);
+  assert.equal(last('clickNode').selector.windowId, 42);
+  assert.equal(input.setText('vd'), true);
+  assert.equal(last('setTextNode').selector.displayId, 37);
+  const list = await select({id:'list'}).firstOrNull();
+  assert.equal(list.scrollForward(), true);
+  assert.equal(last('nodeAction').selector.windowId, 42);
+  for (const raw of state.tree) raw.windowId = 43;
+  assert.equal(title.parent(), null);
+  assert.equal(title.click(), false);
+  assert.equal(requests('click').length, 0);
 });
 
 test('样例 1：select({text}).firstOrNull() 返回属性式节点并可点击', async () => {

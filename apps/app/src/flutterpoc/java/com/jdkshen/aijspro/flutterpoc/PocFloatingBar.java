@@ -3,45 +3,24 @@ package com.jdkshen.aijspro.flutterpoc;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
-import android.content.res.Configuration;
-import android.graphics.Canvas;
-import android.graphics.Insets;
-import android.graphics.Paint;
-import android.graphics.Path;
-import android.graphics.Rect;
-import android.graphics.Typeface;
-import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.provider.Settings;
-import android.text.TextUtils;
-import android.util.DisplayMetrics;
 import android.util.Log;
-import android.util.TypedValue;
-import android.view.Gravity;
-import android.view.MotionEvent;
 import android.view.View;
-import android.view.ViewConfiguration;
-import android.view.ViewGroup;
-import android.view.WindowInsets;
 import android.view.WindowManager;
-import android.view.WindowMetrics;
-import android.widget.ImageView;
-import android.widget.LinearLayout;
-import android.widget.TextView;
 import android.widget.Toast;
 
-import androidx.core.graphics.ColorUtils;
-
-import com.jdkshen.aijspro.R;
+import com.stardust.autojs.runtime.api.ScriptControllerBar;
 import com.jdkshen.aijspro.external.HostScripts;
+import com.jdkshen.aijspro.mcp.ManualViewHost;
 import com.jdkshen.aijspro.model.sample.SampleFiles;
-import com.jdkshen.aijspro.theme.AppThemePalette;
 import com.jdkshen.aijspro.theme.AppThemeRepository;
 import com.jdkshen.aijspro.ui.editor.ProCodeEditorActivity;
 import com.jdkshen.aijspro.ui.floating.FloatingRunState;
 import com.jdkshen.aijspro.ui.floating.FloatingUiStyle;
+import com.jdkshen.runtime.contract.RunRequest;
 
 import com.jdkshen.aijspro.flutterpoc.scriptproc.PocScriptHost;
 import com.stardust.autojs.ScriptEngineService;
@@ -55,11 +34,12 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.IOException;
 import java.lang.ref.WeakReference;
+import java.util.HashMap;
 
 /**
  * 「悬浮运行」显示的原生悬浮控制条：
  * 可拖动（位置持久化），同一按钮闲置时 ▶ 运行当前脚本，运行时红色 ⏹ 停止全部，
- * 另有编辑、运行日志和关闭。收起后保留可拖动的展开箭头。
+ * 另有托管运行、编辑、运行日志和关闭。收起后保留可拖动的展开箭头。
  *
  * <p>「停止当前」入口已按用户要求移除（task-42）：停止只保留 ⏹ 停止全部，
  * 与音量上键/通知栏停止同一语义；切换脚本/关闭悬浮条时的内部清理不算 UI 入口。
@@ -68,49 +48,98 @@ import java.lang.ref.WeakReference;
  * {@link PocRuntime#stopRunningTaskForNotification}：默认跑在 :script 宿主进程里（崩了不影响主界面），
  * 宿主不可用时回退 :native/主进程；开关关闭时保持 Phase0 的主进程引擎路径。
  */
-final class PocFloatingBar {
+final class PocFloatingBar extends ScriptControllerBar {
 
     private static final String TAG = "GlassFlutterPoc";
     private static final android.os.Handler MAIN = new android.os.Handler(android.os.Looper.getMainLooper());
-    private static final Runnable STATUS_TICK = PocFloatingBar::updateLabel;
-    private static final String PREFS = "flutter-glass";
-    private static final String KEY_X = "floaty_bar.x";
-    private static final String KEY_Y = "floaty_bar.y";
-    private static final int TARGET_DP = 44;
-    private static final int ACTION_MARGIN_DP = 2;
-    private static final int PANEL_WIDTH_DP = 270;
-    private static final int EDGE_DP = 8;
     private static WeakReference<Activity> permissionOwner = new WeakReference<>(null);
     private static File pendingFile;
-    private static long statusVisibleUntil;
-    private static TextView runView;
-    private static Boolean renderedStopAction;
-    private static FloatingRunState runState = new FloatingRunState();
+    // WindowManager owns the attached panel. A delayed detach must not clear a newer bar.
+    private static WeakReference<PocFloatingBar> active = new WeakReference<>(null);
+    // Script handles are independent of the user-opened bar and of one another.
+    // Only the app's main looper accesses this table, including detach callbacks.
+    private static final HashMap<String, PocFloatingBar> controllers = new HashMap<>();
+    private String controllerId;
+    private String controllerOptions;
+    private final ControllerLogSheet logSheet;
+    private final Context appContext;
+    private final AppThemeRepository themes;
+    private final Runnable statusTick = weakStatusTick(this);
+    private final AppThemeRepository.ThemeListener themeListener = ignored -> applyTheme();
+    private boolean released;
 
-    private static WindowManager windowManager;
-    private static LinearLayout barView, actionRow, titleView;
-    private static ImageView dragView, editView, logView, closeView;
-    private static TextView labelView, statusView;
-    private static ChevronView collapseView;
-    private static boolean collapsed;
-    private static WindowManager.LayoutParams params;
-    private static Rect safeBounds;
-    private static Context appContext;
-    private static File scriptFile;
-    private static String ownedToken;
-    private static ScriptExecution execution;
+    private long statusVisibleUntil;
+    private final FloatingRunState runState = new FloatingRunState();
 
-    private static float touchDownX;
-    private static float touchDownY;
-    private static int startX;
-    private static int startY;
-    private static boolean dragging;
+    private File scriptFile;
+    private String ownedToken;
+    private ScriptExecution execution;
 
-    private PocFloatingBar() {
+    private PocFloatingBar(Context appContext, boolean manual) {
+        super(appContext, true, manual, "floaty_bar");
+        this.appContext = appContext;
+        themes = AppThemeRepository.get(appContext);
+        logSheet = new ControllerLogSheet(appContext);
+    }
+
+    private static Runnable weakStatusTick(PocFloatingBar owner) {
+        WeakReference<PocFloatingBar> reference = new WeakReference<>(owner);
+        return () -> {
+            PocFloatingBar bar = reference.get();
+            if (bar != null && active.get() == bar) bar.updateLabel();
+            else if (bar != null && bar.controllerId != null
+                    && controllers.get(bar.controllerId) == bar) bar.updateLabel();
+        };
     }
 
     static boolean isShowing() {
-        return barView != null;
+        PocFloatingBar bar = active.get();
+        return (bar != null && bar.barView != null) || !controllers.isEmpty();
+    }
+
+    static boolean command(Context context, String id, String method, Bundle args) throws Exception {
+        if ("editor".equals(method)) {
+            File file = new File(args.getString("file")).getCanonicalFile();
+            if (!file.isFile() || !file.canRead()) throw new IOException("脚本不存在或不可读：" + file);
+            if (!file.getName().matches("(?i).+\\.(js|mjs)")) throw new IOException("请选择 JavaScript 脚本");
+            if (BuildVersion.overlayForbidden(context)) throw new IOException("请先开启悬浮窗权限");
+            open(context, file);
+            return true;
+        }
+        PocFloatingBar bar = controllers.get(id);
+        if ("open".equals(method)) {
+            if (bar != null) throw new IOException("控制条已打开");
+            if (BuildVersion.overlayForbidden(context)) throw new IOException("请先开启悬浮窗权限");
+            File file = new File(args.getString("file")).getCanonicalFile();
+            if (!file.isFile() || !file.canRead()) throw new IOException("脚本不存在或不可读：" + file);
+            if (!file.getName().matches("(?i).+\\.(js|mjs)")) throw new IOException("请选择 JavaScript 脚本");
+            bar = new PocFloatingBar(context.getApplicationContext(), false);
+            bar.controllerId = id;
+            bar.controllerOptions = args.getString("config");
+            try {
+                bar.selectFile(file);
+                if (bar.released) throw new IOException("控制条已分离");
+                controllers.put(id, bar);
+                return true;
+            } catch (Exception error) {
+                bar.release(true);
+                throw error;
+            }
+        }
+        if (bar == null || bar.released) return false;
+        switch (method) {
+            case "start": return bar.startControlled();
+            case "running": return bar.isRunning();
+            case "stop": return bar.stopControlled();
+            case "close":
+                // Pro's programmatic close detaches only. The visible X stops its own run.
+                bar.ownedToken = null;
+                bar.close();
+                return true;
+            case "logVisible": return bar.logSheet.isShowing();
+            case "log": return bar.logSheet.toggle();
+            default: throw new IllegalArgumentException("未知控制条操作");
+        }
     }
 
     static Object show(Activity activity, String path) throws Exception {
@@ -156,294 +185,42 @@ final class PocFloatingBar {
         pendingFile = null;
     }
 
-    private static void open(Activity activity, File file) throws IOException {
+    private static void open(Context activity, File file) throws IOException {
         if (!file.isFile()) throw new IOException("脚本不存在：" + file.getName());
+        PocFloatingBar bar = active.get();
+        if (bar == null) {
+            bar = new PocFloatingBar(activity.getApplicationContext(), true);
+            active = new WeakReference<>(bar);
+        }
+        try {
+            bar.selectFile(file);
+        } catch (IOException | RuntimeException error) {
+            bar.release(true);
+            throw error;
+        }
+    }
+
+    private void selectFile(File file) throws IOException {
         // 换一个脚本时先停掉控制条上正在跑的那个，避免「标题是 A、跑的是 B」。
         // 这是内部清理，不是用户可见的「停止当前」入口（该按钮已移除）。
         if (scriptFile != null && !scriptFile.getPath().equals(file.getPath())) {
             stopCurrentScript();
         }
+        if (released) return;
         scriptFile = file;
-        appContext = activity.getApplicationContext();
         statusVisibleUntil = 0;
-        install(appContext);
+        install();
         setCollapsed(false);
         updateLabel();
     }
 
-    private static void install(Context context) throws IOException {
-        if (barView != null) return;
-        windowManager = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
-        if (windowManager == null) throw new IOException("无法获取悬浮窗服务");
-
-        LinearLayout panel = new LinearLayout(context) {
-            @Override protected void onConfigurationChanged(Configuration configuration) {
-                super.onConfigurationChanged(configuration);
-                post(() -> { if (barView == this) resizeWindow(); });
-            }
-        };
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setGravity(Gravity.CENTER_VERTICAL);
-        panel.setPadding(dp(context, 8), dp(context, 6), dp(context, 8), dp(context, 6));
-        panel.setElevation(dp(context, 8));
-        LinearLayout headerView = new LinearLayout(context);
-        headerView.setGravity(Gravity.CENTER_VERTICAL);
-        panel.addView(headerView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        dragView = imageAction(context, R.drawable.ic_drag_handle_black_48dp, "拖动脚本控制条", null);
-        dragView.setOnTouchListener(PocFloatingBar::dragBar);
-        headerView.addView(dragView);
-
-        titleView = new LinearLayout(context);
-        titleView.setOrientation(LinearLayout.VERTICAL);
-        titleView.setGravity(Gravity.CENTER_VERTICAL);
-        titleView.setPadding(dp(context, 2), 0, dp(context, 4), 0);
-        titleView.setOnTouchListener(PocFloatingBar::dragBar);
-        headerView.addView(titleView, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        labelView = new TextView(context);
-        labelView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        labelView.setTypeface(null, Typeface.BOLD);
-        labelView.setSingleLine();
-        labelView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        titleView.addView(labelView);
-        statusView = new TextView(context);
-        statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        statusView.setSingleLine();
-        statusView.setEllipsize(TextUtils.TruncateAt.END);
-        titleView.addView(statusView);
-
-        collapseView = new ChevronView(context);
-        collapseView.setOnClickListener(view -> setCollapsed(!collapsed));
-        collapseView.setOnTouchListener(PocFloatingBar::dragBar);
-        collapseView.setLayoutParams(actionSize(context));
-        headerView.addView(collapseView);
-
-        actionRow = new LinearLayout(context);
-        actionRow.setGravity(Gravity.CENTER_VERTICAL);
-        actionRow.setPadding(0, dp(context, 4), 0, 0);
-        panel.addView(actionRow, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        runView = new TextView(context);
-        runView.setGravity(Gravity.CENTER);
-        runView.setSingleLine();
-        runView.setEllipsize(TextUtils.TruncateAt.END);
-        runView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        runView.setTypeface(null, Typeface.BOLD);
-        runView.setIncludeFontPadding(false);
-        runView.setFocusable(true);
-        runView.setOnClickListener(view -> toggleRun());
-        LinearLayout.LayoutParams runParams = actionSize(context);
-        runParams.width = 0;
-        runParams.weight = 1;
-        actionRow.addView(runView, runParams);
-
-        editView = imageAction(context, R.drawable.ic_edit_white_24dp, "编辑当前脚本", view -> openEditor());
-        logView = imageAction(context, R.drawable.ic_log_white_24dp, "查看运行日志", view -> openLog());
-        closeView = imageAction(context, R.drawable.ic_close_gray600_48dp,
-                "关闭控制条并停止当前脚本", view -> close());
-        actionRow.addView(editView);
-        actionRow.addView(logView);
-        actionRow.addView(closeView);
-
-        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        params = new WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                BuildVersion.overlayType(),
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                android.graphics.PixelFormat.TRANSLUCENT);
-        params.gravity = Gravity.TOP | Gravity.LEFT;
-        if (Build.VERSION.SDK_INT >= 30) params.setFitInsetsTypes(0);
-        params.x = prefs.getInt(KEY_X, dp(context, 24));
-        params.y = prefs.getInt(KEY_Y, dp(context, 140));
-        barView = panel;
-        runState = new FloatingRunState();
-        collapsed = false;
-        AppThemeRepository themes = AppThemeRepository.get(context);
-        AppThemeRepository.ThemeListener listener = ignored -> applyTheme();
-        panel.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-            @Override public void onViewAttachedToWindow(View view) { themes.addListener(listener); }
-            @Override public void onViewDetachedFromWindow(View view) {
-                themes.removeListener(listener);
-                if (barView == panel) clearViews();
-            }
-        });
-        try {
-            applyCollapsed();
-            applyTheme();
-            resizeWindow();
-            windowManager.addView(panel, params);
-        } catch (RuntimeException error) {
-            clearViews();
-            throw new IOException("无法打开脚本控制条，请检查悬浮窗权限", error);
-        }
+    private void install() throws IOException {
+        installBar(controllerId == null ? 0 : (controllers.size() % 3) * 110);
     }
 
-    private static LinearLayout.LayoutParams actionSize(Context context) {
-        int size = dp(context, TARGET_DP);
-        LinearLayout.LayoutParams result = new LinearLayout.LayoutParams(size, size);
-        int margin = dp(context, ACTION_MARGIN_DP);
-        result.setMargins(margin, 0, margin, 0);
-        return result;
-    }
-
-    private static ImageView imageAction(Context context, int icon, String description,
-                                         View.OnClickListener listener) {
-        ImageView view = new ImageView(context);
-        view.setImageResource(icon);
-        view.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        int padding = dp(context, 12);
-        view.setPadding(padding, padding, padding, padding);
-        view.setContentDescription(description);
-        view.setTooltipText(description);
-        view.setLayoutParams(actionSize(context));
-        if (listener != null) {
-            view.setFocusable(true);
-            view.setOnClickListener(listener);
-        }
-        return view;
-    }
-
-    private static boolean dragBar(View view, MotionEvent event) {
-        if (params == null || windowManager == null || barView == null) return false;
-        switch (event.getActionMasked()) {
-            case MotionEvent.ACTION_DOWN:
-                touchDownX = event.getRawX();
-                touchDownY = event.getRawY();
-                startX = params.x;
-                startY = params.y;
-                dragging = false;
-                return true;
-            case MotionEvent.ACTION_MOVE: {
-                int dx = Math.round(event.getRawX() - touchDownX);
-                int dy = Math.round(event.getRawY() - touchDownY);
-                if (!dragging && Math.max(Math.abs(dx), Math.abs(dy))
-                        <= ViewConfiguration.get(view.getContext()).getScaledTouchSlop()) return true;
-                dragging = true;
-                params.x = startX + dx;
-                params.y = startY + dy;
-                updateWindowLayout();
-                return true;
-            }
-            case MotionEvent.ACTION_UP:
-                if (dragging) savePosition();
-                else if (view.isClickable()) view.performClick();
-                dragging = false;
-                return true;
-            case MotionEvent.ACTION_CANCEL:
-                if (dragging) savePosition();
-                dragging = false;
-                return true;
-            default:
-                return false;
-        }
-    }
-
-    private static Rect displayBounds() {
-        if (Build.VERSION.SDK_INT >= 30) {
-            try {
-                WindowMetrics metrics = windowManager.getCurrentWindowMetrics();
-                Insets insets = metrics.getWindowInsets().getInsetsIgnoringVisibility(
-                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                Rect bounds = metrics.getBounds();
-                return new Rect(insets.left, insets.top, bounds.width() - insets.right,
-                        bounds.height() - insets.bottom);
-            } catch (RuntimeException error) {
-                Log.w(TAG, "无法读取悬浮窗口安全区域", error);
-            }
-        }
-        DisplayMetrics metrics = new DisplayMetrics();
-        windowManager.getDefaultDisplay().getRealMetrics(metrics);
-        return new Rect(0, 0, metrics.widthPixels, metrics.heightPixels);
-    }
-
-    private static void resizeWindow() {
-        if (barView == null || params == null) return;
-        safeBounds = displayBounds();
-        int edge = dp(appContext, EDGE_DP);
-        int width = dp(appContext, PANEL_WIDTH_DP);
-        if (collapsed) {
-            LinearLayout.LayoutParams arrow = (LinearLayout.LayoutParams) collapseView.getLayoutParams();
-            width = arrow.width + arrow.leftMargin + arrow.rightMargin
-                    + barView.getPaddingLeft() + barView.getPaddingRight();
-        }
-        params.width = Math.max(1, Math.min(width, safeBounds.width() - 2 * edge));
-        barView.measure(View.MeasureSpec.makeMeasureSpec(params.width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        params.height = barView.getMeasuredHeight();
-        updateWindowLayout();
-    }
-
-    private static void updateWindowLayout() {
-        if (barView == null || params == null || safeBounds == null) return;
-        int edge = dp(appContext, EDGE_DP);
-        int left = safeBounds.left + edge;
-        int top = safeBounds.top + edge;
-        params.x = Math.max(left, Math.min(params.x, safeBounds.right - edge - params.width));
-        params.y = Math.max(top, Math.min(params.y, safeBounds.bottom - edge - params.height));
-        if (barView.isAttachedToWindow()) {
-            try {
-                windowManager.updateViewLayout(barView, params);
-            } catch (RuntimeException error) {
-                Log.w(TAG, "无法调整脚本控制条", error);
-            }
-        }
-    }
-
-    private static void savePosition() {
-        if (appContext == null || params == null) {
-            return;
-        }
-        appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putInt(KEY_X, params.x).putInt(KEY_Y, params.y).apply();
-    }
-
-    /** 自绘的收起/展开 chevron：几何居中，不受字体基线影响。 */
-    private static final class ChevronView extends View {
-        private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private boolean mCollapsed;
-
-        ChevronView(Context context) {
-            super(context);
-            mPaint.setStyle(Paint.Style.STROKE);
-            mPaint.setStrokeCap(Paint.Cap.ROUND);
-            mPaint.setStrokeJoin(Paint.Join.ROUND);
-            mPaint.setStrokeWidth(2.1f * context.getResources().getDisplayMetrics().density);
-        }
-
-        void setColor(int color) {
-            mPaint.setColor(color);
-            invalidate();
-        }
-
-        void setCollapsed(boolean collapsed) {
-            mCollapsed = collapsed;
-            invalidate();
-        }
-
-        @Override
-        protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas);
-            float cx = getWidth() / 2f;
-            float cy = getHeight() / 2f;
-            float half = getWidth() * 0.19f;
-            float top = getHeight() * 0.10f;
-            float bottom = getHeight() * 0.10f;
-            canvas.save();
-            if (mCollapsed) {
-                canvas.rotate(180f, cx, cy);
-            }
-            Path path = new Path();
-            path.moveTo(cx - half, cy - top);
-            path.lineTo(cx, cy + bottom);
-            path.lineTo(cx + half, cy - top);
-            canvas.drawPath(path, mPaint);
-            canvas.restore();
-        }
-    }
+    @Override protected void onBarAttached() { themes.addListener(themeListener); }
+    @Override protected void onBarDetached() { release(false); }
+    @Override protected void closeFromButton() { close(); }
 
     /**
      * ▶ 运行当前脚本：默认交给 {@link PocRuntime#runScript} 统一入口（:script / :native / 回退
@@ -457,7 +234,7 @@ final class PocFloatingBar {
      *   <li>{@link PocScriptHost#isEnabled()} 关闭（回退开关）。</li>
      * </ul>
      */
-    private static void start() {
+    private void start() {
         statusVisibleUntil = 0L;
         if (scriptFile == null || !scriptFile.isFile()) {
             runState.startFailed();
@@ -479,14 +256,17 @@ final class PocFloatingBar {
                 && !PocRuntime.isAutoInScriptEnabled();
         if (PocScriptHost.isEnabled() && !autoStaysInMainProcess) {
             try {
-                ownedToken = PocRuntime.runScript(appContext, scriptFile.getPath());
+                ownedToken = PocRuntime.runScript(appContext, scriptFile.getPath(), com.jdkshen.runtime.contract.RunRequest.Origin.FLOATING);
             } catch (Throwable error) {
                 runState.startFailed();
                 Log.w(TAG, "悬浮运行启动失败", error);
                 updateLabel("启动失败：" + error.getMessage());
             } finally {
-                runState.launchReturned(isRunning());
-                updateLabel();
+                if (released) stopCurrentScript(); // detach can precede delivery of the token
+                else {
+                    runState.launchReturned(isRunning());
+                    updateLabel();
+                }
             }
             return;
         }
@@ -504,31 +284,88 @@ final class PocFloatingBar {
             execution = null;
             updateLabel("启动失败：" + error.getMessage());
         } finally {
-            runState.launchReturned(isRunning());
-            updateLabel();
+            if (released) stopCurrentScript();
+            else {
+                runState.launchReturned(isRunning());
+                updateLabel();
+            }
         }
     }
 
     /** 与通知/任务管理同源，含 :script/:native/Node 和主进程；不把旧 execution 引用当运行事实。 */
-    private static boolean isRunning() {
-        return HostScripts.runningNotificationTasks().length() > 0;
+    private boolean isRunning() {
+        return relevantTasks().length() > 0;
     }
 
-    private static void toggleRun() {
+    private JSONArray relevantTasks() {
+        if (controllerId == null) return HostScripts.runningNotificationTasks();
+        JSONArray own = new JSONArray();
+        if (ownedToken == null) return own;
+        JSONArray tasks = HostScripts.runningNotificationTasks();
+        for (int i = 0; i < tasks.length(); i++) {
+            JSONObject task = tasks.optJSONObject(i);
+            if (task != null && ownedToken.equals(task.optString("token"))) {
+                own.put(task);
+                break;
+            }
+        }
+        return own;
+    }
+
+    private boolean startControlled() throws IOException {
+        if (isRunning()) return false;
+        statusVisibleUntil = 0;
+        ownedToken = PocRuntime.runFromController(appContext, scriptFile.getPath(), controllerOptions);
+        if (ownedToken == null) throw new IOException("脚本未提交");
+        runState.launchReturned(true);
+        updateLabel();
+        return true;
+    }
+
+    private boolean stopControlled() throws Exception {
+        JSONObject task = relevantTasks().optJSONObject(0);
+        if (task == null || "stopping".equals(task.optString("state"))) return false;
+        boolean accepted = PocRuntime.stopRunningTaskForNotification(ownedToken);
+        updateLabel();
+        return accepted;
+    }
+
+    @Override protected void launchHosted(View view) {
+        if (collapsed || transitioning() || scriptFile == null
+                || !runState.beginHosted(android.os.SystemClock.elapsedRealtime())) return;
+        // The hosted tab owns this execution. Closing/switching this bar must not stop that tab.
+        ManualViewHost.launch(appContext, scriptFile, RunRequest.Origin.FLOATING);
+        setCollapsed(true);
+    }
+
+    @Override protected void toggleRun() {
+        if (barView == null || collapsed || transitioning()) return;
         long now = android.os.SystemClock.elapsedRealtime();
         boolean displayedStop = runState.stopAction();
         runState.update(isRunning(), now);
         if (displayedStop != runState.stopAction()) { updateLabel(); return; }
-        if (runState.stopAction()) {
+        if (controllerId != null) {
+            try {
+                if (runState.stopAction()) {
+                    if (runState.beginStop(now)) stopControlled();
+                } else if (runState.beginStart(now)) startControlled();
+            } catch (Exception error) {
+                runState.startFailed();
+                updateLabel(error.getMessage() == null ? "操作失败，请重试" : error.getMessage());
+                return;
+            }
+        } else if (runState.stopAction()) {
             if (runState.beginStop(now)) stopAll();
         } else if (runState.beginStart(now)) start();
         updateLabel();
     }
 
     /** 换脚本和关闭时只停止本条启动的实例。同一路径还可能由编辑器、MCP 或定时任务运行。 */
-    private static void stopCurrentScript() {
+    private void stopCurrentScript() {
         String token = ownedToken;
+        ScriptExecution current = execution;
         ownedToken = null;
+        execution = null;
         if (token != null) {
             try {
                 PocRuntime.stopRunningTaskForNotification(token);
@@ -536,8 +373,6 @@ final class PocFloatingBar {
                 Log.w(TAG, "停止宿主进程脚本失败", error);
             }
         }
-        ScriptExecution current = execution;
-        execution = null;
         if (current != null) {
             try {
                 if (!ScriptEngineService.getInstance().stopExecution(current) && current.getEngine() != null) {
@@ -547,14 +382,14 @@ final class PocFloatingBar {
                 Log.w(TAG, "悬浮运行停止失败", error);
             }
         }
-        updateLabel();
+        if (!released) updateLabel();
     }
 
     /** ⏹ 停止全部：宿主进程（:script/:native）里的任务 + 旧主进程引擎任务一起停。 */
     /** task-165：悬浮条 ⏹ 1.2s 防抖，避免连点重复触发停止/通知栏反复刷新。 */
     private static long sLastStopAllAt;
 
-    private static void stopAll() {
+    private void stopAll() {
         long now = android.os.SystemClock.elapsedRealtime();
         if (now - sLastStopAllAt < 1200L) {
             return;
@@ -574,32 +409,17 @@ final class PocFloatingBar {
 
     /** task-166：调试广播复验悬浮菜单停止入口（仅 flutterPoc debug）。 */
     static void debugStopAll() {
-        stopAll();
-    }
-
-    /** Resize the attached window, retaining the launch/stop state and its position. */
-    private static void setCollapsed(boolean value) {
-        if (barView == null || collapsed == value) return;
-        collapsed = value;
-        applyCollapsed();
-        updateLabel();
-        resizeWindow();
-    }
-
-    private static void applyCollapsed() {
-        int optional = collapsed ? View.GONE : View.VISIBLE;
-        dragView.setVisibility(optional);
-        titleView.setVisibility(optional);
-        actionRow.setVisibility(optional);
-        collapseView.setCollapsed(collapsed);
-        String description = collapsed ? "展开脚本控制条" : "收起脚本控制条";
-        collapseView.setContentDescription(description);
-        collapseView.setTooltipText(description);
+        PocFloatingBar bar = active.get();
+        if (bar != null) {
+            bar.stopAll();
+        } else {
+            PocRuntime.stopAllScripts(com.stardust.app.GlobalAppContext.get());
+        }
     }
 
     /** 原厂控制条的 ✎：在原生 Ace 工作区打开当前脚本。 */
-    private static void openEditor() {
-        if (appContext == null || scriptFile == null) {
+    @Override protected void openEditor() {
+        if (released || scriptFile == null) {
             return;
         }
         try {
@@ -619,91 +439,63 @@ final class PocFloatingBar {
         }
     }
 
-    /** Opens the same Flutter log page as the app toolbar. */
-    private static void openLog() {
-        if (appContext != null) com.jdkshen.aijspro.log.UnifiedLogNavigation.open(appContext);
+    @Override protected void openLog() {
+        if (released || transitioning()) return;
+        try {
+            logSheet.toggle();
+        } catch (RuntimeException error) {
+            Log.w(TAG, "无法显示悬浮日志", error);
+            if (!com.jdkshen.aijspro.log.UnifiedLogNavigation.open(appContext)) updateLabel("无法打开运行日志");
+        }
     }
 
-    private static void close() {
-        stopCurrentScript();
-        LinearLayout panel = barView;
-        WindowManager manager = windowManager;
-        clearViews();
+    private void close() {
+        release(true);
+    }
+
+    /** Close and unsolicited detach can call each other synchronously. Unpublish before callbacks. */
+    private void release(boolean removeWindow) {
+        if (released) return;
+        released = true;
+        if (controllerId != null) controllers.remove(controllerId, this);
+        try {
+            logSheet.dismiss();
+        } catch (RuntimeException error) {
+            // Losing overlay permission must not prevent stopping this controller's worker.
+            Log.w(TAG, "无法移除悬浮日志", error);
+        }
+        if (active.get() == this) active.clear();
+        MAIN.removeCallbacks(statusTick);
+        themes.removeListener(themeListener);
+
         scriptFile = null;
-        if (panel != null && manager != null) {
-            try {
-                manager.removeView(panel);
-            } catch (RuntimeException error) {
-                Log.w(TAG, "无法移除脚本控制条", error);
-            }
-        }
+        stopCurrentScript();
+        disposeBar(removeWindow);
     }
 
-    private static void clearViews() {
-        MAIN.removeCallbacks(STATUS_TICK);
-        barView = titleView = actionRow = null;
-        labelView = statusView = runView = null;
-        dragView = editView = logView = closeView = null;
-        collapseView = null;
-        windowManager = null;
-        params = null;
-        safeBounds = null;
-        renderedStopAction = null;
-    }
+    @Override protected void updateLabel() { updateLabel(null); }
 
-    private static void updateLabel() {
-        updateLabel(null);
-    }
-
-    private static void applyTheme() {
+    @Override protected void applyTheme() {
         if (barView == null) return;
-        Context context = barView.getContext();
-        AppThemePalette colors = FloatingUiStyle.palette(context);
-        barView.setBackground(FloatingUiStyle.inspectorPanel(context, 20));
-        barView.setClipToOutline(true);
-        labelView.setTextColor(colors.textPrimary);
-        statusView.setTextColor(colors.textSecondary);
-        dragView.setColorFilter(colors.textSecondary);
-        collapseView.setColor(colors.textPrimary);
-        int neutral = ColorUtils.setAlphaComponent(colors.textPrimary, 14);
-        collapseView.setBackground(FloatingUiStyle.actionBackground(context, neutral, 14));
-        for (ImageView action : new ImageView[]{editView, logView, closeView}) {
-            action.setColorFilter(colors.textPrimary);
-            action.setBackground(FloatingUiStyle.actionBackground(context, neutral, 14));
-        }
-        renderedStopAction = null;
+        paintTheme(FloatingUiStyle.palette(appContext).isDark);
         updateLabel();
     }
 
-    private static void updateLabel(String status) {
-        if (labelView == null || scriptFile == null) return;
+    private void updateLabel(String status) {
+        if (released || barView == null || scriptFile == null) return;
         long now = android.os.SystemClock.elapsedRealtime();
-        JSONArray tasks = HostScripts.runningNotificationTasks();
+        JSONArray tasks = relevantTasks();
         boolean running = tasks.length() > 0;
         runState.update(running, now);
-        MAIN.removeCallbacks(STATUS_TICK);
-        MAIN.postDelayed(STATUS_TICK, runState.nextRefreshDelay(now));
-        AppThemePalette colors = FloatingUiStyle.palette(labelView.getContext());
+        MAIN.removeCallbacks(statusTick);
+        MAIN.postDelayed(statusTick, runState.nextRefreshDelay(now));
         boolean stop = runState.stopAction();
-        if (renderedStopAction == null || renderedStopAction != stop) {
-            renderRunAction(colors, stop);
-            renderedStopAction = stop;
-        }
         boolean enabled = runState.enabled(now);
-        if (runView.isEnabled() != enabled) {
-            runView.setEnabled(enabled);
-            runView.setAlpha(enabled ? 1f : .6f);
-        }
-
-        setTextIfChanged(labelView, scriptFile.getName());
-        if (status != null) {
-            setTextIfChanged(statusView, status);
-            statusView.setTextColor(colors.textSecondary);
-            statusVisibleUntil = now + 8000L;
+        if (status != null) statusVisibleUntil = now + 8000L;
+        if (now < statusVisibleUntil) {
+            render(scriptFile.getName(), status, stop, enabled, false);
             return;
         }
-        if (now < statusVisibleUntil) return;
-
         String currentStatus = null;
         for (int index = 0; index < tasks.length(); index++) {
             JSONObject task = tasks.optJSONObject(index);
@@ -711,63 +503,32 @@ final class PocFloatingBar {
                 switch (task.optString("state")) {
                     case "queued":
                     case "starting":
-                        currentStatus = "当前脚本启动中";
+                        currentStatus = "启动中";
                         break;
                     case "stopping":
-                        currentStatus = "当前脚本停止中";
+                        currentStatus = "停止中";
                         break;
                     default:
-                        currentStatus = "当前脚本运行中";
+                        currentStatus = "运行中";
                 }
                 break;
             }
         }
-        setTextIfChanged(statusView, currentStatus != null ? currentStatus
-                : running ? tasks.length() + " 个脚本运行中" : "待运行");
-        statusView.setTextColor(currentStatus != null ? FloatingUiStyle.accentText(colors) : colors.textSecondary);
-    }
-
-    private static void renderRunAction(AppThemePalette colors, boolean stop) {
-        Context context = runView.getContext();
-        int fill = stop ? colors.danger : colors.accent;
-        int onFill = FloatingUiStyle.onColor(fill);
-        int iconResource = stop ? R.drawable.ic_stop_black_48dp : R.drawable.ic_play_arrow_white_48dp;
-        Drawable icon = context.getDrawable(iconResource).mutate();
-        icon.setTint(onFill);
-        int iconSize = dp(context, 18);
-        icon.setBounds(0, 0, iconSize, iconSize);
-        runView.setCompoundDrawablesRelative(icon, null, null, null);
-        runView.setCompoundDrawablePadding(dp(context, 4));
-        int padding = dp(context, 9);
-        runView.setPadding(padding, 0, padding, 0);
-        runView.setText(stop ? "停止全部" : "运行");
-        runView.setTextColor(onFill);
-        runView.setBackground(FloatingUiStyle.actionBackground(context, fill, 14));
-        String description = stop ? "停止全部脚本" : "运行当前脚本";
-        runView.setContentDescription(description);
-        runView.setTooltipText(description);
-    }
-
-    private static void setTextIfChanged(TextView view, String text) {
-        if (!TextUtils.equals(view.getText(), text)) view.setText(text);
-    }
-
-    private static int dp(Context context, int value) {
-        return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value,
-                context.getResources().getDisplayMetrics()));
+        if (running && controllerId == null && tasks.length() > 1) {
+            currentStatus = tasks.length() + " 项 · 停止全部";
+        }
+        render(scriptFile.getName(), currentStatus != null ? currentStatus
+                : running ? tasks.length() + " 个脚本运行中" : "待运行", stop, enabled, currentStatus != null);
     }
 
     /** 系统版本兼容的小工具，避免在布局代码里散落 Build 判断。 */
     static final class BuildVersion {
         static boolean overlayForbidden(Context context) {
-            return android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M
-                    && !Settings.canDrawOverlays(context);
+            return !Settings.canDrawOverlays(context);
         }
 
         static int overlayType() {
-            return android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O
-                    ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                    : WindowManager.LayoutParams.TYPE_PHONE;
+            return WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
         }
     }
 }

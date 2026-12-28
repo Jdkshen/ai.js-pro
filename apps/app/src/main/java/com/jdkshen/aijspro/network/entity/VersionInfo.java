@@ -25,6 +25,8 @@ public class VersionInfo {
     public int deprecated;
     public String downloadUrl;
     public String downloadDigest;
+    /** Bytes of the selected APK only. Zero for legacy manifests. */
+    public long downloadSize;
     public String updateSource;
     public List<String> updateSources = new ArrayList<>();
     public List<String> sourceWarnings = new ArrayList<>();
@@ -158,6 +160,7 @@ public class VersionInfo {
         public String name;
         public String url;
         public String digest;
+        public long size;
 
         @Override
         public String toString() {

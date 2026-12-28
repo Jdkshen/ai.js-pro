@@ -36,6 +36,13 @@ Object.defineProperty($autojs, 'androidContext', {
 const last = () => calls[calls.length - 1];
 async function test() {
   const power = require('power_manager');
+  assert.equal(power.isScreenOn(), true);
+  assert.equal(last().kind, 'device');
+  assert.equal(last().action, 'isScreenOn');
+  require('toast').showToast('virtual display');
+  assert.equal(last().kind, 'app');
+  assert.equal(last().action, 'toast');
+  assert.deepEqual(last().args, ['virtual display']);
   assert.equal(power.isIgnoringBatteryOptimizations('pkg'), false);
   assert.deepEqual(last().args, ['pkg']);
   power.requestIgnoreBatteryOptimizations(true, 'pkg');
@@ -69,6 +76,17 @@ async function test() {
   assert.equal(received, 13);
   assert.equal(changes, 1);
   const media = require('media');
+  const beforeBadVolume = calls.length;
+  for (const value of [undefined, null, NaN, Infinity, ' ', 'bad', false, []]) {
+    assert.throws(() => media.setVolume(value), /media.setVolume 需要有效音量/);
+  }
+  assert.equal(calls.length, beforeBadVolume);
+  media.setVolume('4', 'ring');
+  assert.equal(last().volume, 4);
+  assert.equal(last().stream, 'ring');
+  media.setVolume(0);
+  assert.equal(last().volume, 0);
+  assert.equal(last().stream, 'music');
   const player = media.playMusic('song.mp3');
   assert.equal(last().path, path.join(root, 'source', 'song.mp3'));
   player.setLooping(false);

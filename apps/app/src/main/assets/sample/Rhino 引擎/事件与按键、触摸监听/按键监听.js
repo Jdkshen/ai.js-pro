@@ -1,5 +1,9 @@
 "auto";
 "rhino";
+if ($plugins.getDisplayInfo()) {
+    toastLog("虚拟屏无法单独监听手机按键，请使用界面内事件。");
+    exit();
+}
 events.observeKey();
 
 var keyNames = {

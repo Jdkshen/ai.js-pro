@@ -43,6 +43,9 @@ public class UpdateManifest {
     /** 上面那个 APK 的 SHA-256，可带 {@code sha256:} 前缀；填了就会在下载后强校验。 */
     public String apkSha256;
 
+    /** Exact on-wire length when known. Old manifests leave it at zero. */
+    public long apkSize;
+
     /** 小于等于该 versionCode 的安装版本会被判定为「太旧」，0 = 不判定。 */
     public int deprecated;
 
@@ -62,6 +65,7 @@ public class UpdateManifest {
         public String abi;
         /** 该 APK 的 SHA-256（可选）。 */
         public String sha256;
+        public long size;
     }
 
     /** 某个历史版本的说明。 */

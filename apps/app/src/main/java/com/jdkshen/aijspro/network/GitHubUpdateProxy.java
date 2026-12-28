@@ -10,11 +10,15 @@ import java.util.List;
 import io.reactivex.Observable;
 import io.reactivex.functions.Function;
 
-/** Built-in public release acceleration and a single direct-download fallback. */
+/** Build bounded, deduplicated mirror lists for public APKs and custom sources. */
 public final class GitHubUpdateProxy {
     public static final String PREFIX = "https://gh-proxy.com/";
     public static final String UPDATE_SOURCE = PREFIX
             + "https://github.com/Jdkshen/ai.js-pro/releases/latest/download/update-gh-proxy.json";
+
+    static final String DIRECT_MANIFEST =
+            "https://github.com/Jdkshen/ai.js-pro/releases/latest/download/update.json";
+    private static final String OFFICIAL = "https://github.com/Jdkshen/ai.js-pro/releases/download/";
 
     private GitHubUpdateProxy() {
     }
@@ -31,7 +35,7 @@ public final class GitHubUpdateProxy {
         int fragmentAt = url.indexOf('#');
         String resource = fragmentAt < 0 ? url : url.substring(0, fragmentAt);
         String fragment = fragmentAt < 0 ? "" : url.substring(fragmentAt);
-        if (isDefaultProxySource(resource)) {
+        if (isDefaultProxySource(resource) || DIRECT_MANIFEST.equals(resource)) {
             return resource + (resource.contains("?") ? "&" : "?")
                     + "_aijs_update=" + now + fragment;
         }
@@ -70,14 +74,23 @@ public final class GitHubUpdateProxy {
     /** Alternate sources were already bound to the same artifact SHA during the check. */
     public static <T> Observable<T> downloadFromSources(Iterable<String> urls,
             Function<String, Observable<T>> downloader) {
+        return downloadNext(routes(urls), 0, downloader, null);
+    }
+
+    public static List<String> routes(Iterable<String> urls) {
         LinkedHashSet<String> unique = new LinkedHashSet<>();
         for (String url : urls) {
             if (url == null || url.trim().isEmpty()) continue;
             unique.add(url);
             String direct = directDownloadUrl(url);
             if (direct != null) unique.add(direct);
+            // Never forward custom hosts, private query strings or credentials to the proxy.
+            if (url.startsWith(OFFICIAL) && url.substring(OFFICIAL.length())
+                    .matches("[A-Za-z0-9_-][A-Za-z0-9_.+-]*/[A-Za-z0-9_.+-]+[.]apk")) {
+                unique.add(PREFIX + url);
+            }
         }
-        return downloadNext(new ArrayList<>(unique), 0, downloader, null);
+        return new ArrayList<>(unique);
     }
 
     private static <T> Observable<T> downloadNext(List<String> urls, int index,

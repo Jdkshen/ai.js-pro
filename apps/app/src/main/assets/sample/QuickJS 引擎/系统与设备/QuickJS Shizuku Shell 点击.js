@@ -4,14 +4,15 @@
 // 前置：Shizuku 服务或 root
 // 覆盖：shizuku / shell
 
-const x = 500;
-const y = 800;
+const vdTarget = $plugins.getDisplayInfo();
+const x = vdTarget ? Math.floor(vdTarget.width / 2) : 500;
+const y = vdTarget ? Math.floor(vdTarget.height / 2) : 800;
 
-if (!shizuku.isAvailable()) {
+if (!vdTarget && !shizuku.isAvailable()) {
     throw new Error('Shizuku 未运行。请先打开 Shizuku 并启动服务，再重新运行本例。');
 }
 
-if (!shizuku.hasPermission()) {
+if (!vdTarget && !shizuku.hasPermission()) {
     console.log('正在请求 AI.js Pro 的 Shizuku 权限……');
     if (!shizuku.requestPermission(60000)) {
         throw new Error('未获得 Shizuku 权限，请到 Shizuku 的“已授权应用”中检查。');

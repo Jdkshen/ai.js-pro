@@ -14,6 +14,15 @@ public final class AutomationStateProvider extends ContentProvider {
     @Override public boolean onCreate() { return true; }
     @Override public Bundle call(String method,String argument,Bundle extras) {
         if (Binder.getCallingUid()!=Process.myUid()) throw new SecurityException("Same UID required");
+        if ("disableSelf".equals(method)) {
+            // Same UID only. Ask our bound :script instance to stop itself, never alter other services.
+            com.stardust.view.accessibility.AccessibilityService service =
+                    com.stardust.view.accessibility.AccessibilityService.Companion.getInstance();
+            Bundle result = new Bundle();
+            if (service != null) service.disableSelf();
+            result.putBoolean("requested", service != null);
+            return result;
+        }
         if (!"status".equals(method)) throw new IllegalArgumentException("Unknown automation status method");
         Bundle result=new Bundle();
         try {

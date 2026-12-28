@@ -19,6 +19,101 @@ import static org.junit.Assert.*;
 /** Pure-JVM checks for the Node24 automation request normalization. */
 public class Node24AutomationBridgeTest {
 
+    @Test public void nodeWireBindsDisplayAndRejectsMissingOrForeignIdentity() throws Exception {
+        JSONObject selector = new JSONObject().put("text", "shared");
+        JSONObject request = new JSONObject().put("action", "findNodes").put("selector", selector);
+        JSONObject sent = new JSONObject(Node24AutomationBridge.selectorForDisplay(request, 37));
+        assertEquals(37, sent.getInt("displayId"));
+        assertFalse(selector.has("displayId"));
+        assertFalse(new JSONObject(Node24AutomationBridge.selectorForDisplay(request, 0)).has("displayId"));
+
+        request.put("action", "clickNode").put("index", 0);
+        selector.put("path", new JSONArray().put(0));
+        for (int screen : new int[]{0, 40}) {
+            if (screen > 0) selector.put("displayId", screen).put("windowId", 42);
+            try {
+                Node24AutomationBridge.selectorForDisplay(request, 37);
+                fail("missing/foreign window must fail");
+            } catch (IllegalArgumentException expected) {
+                assertTrue(expected.getMessage().contains("虚拟屏"));
+            }
+        }
+        selector.put("displayId", 37);
+        assertEquals(42, new JSONObject(Node24AutomationBridge.selectorForDisplay(request, 37)).getInt("windowId"));
+    }
+
+    @Test public void displayStopInterruptsWaitAndRejectsSubsequentRequests() throws Exception {
+        Node24AutomationBridge.GestureWaiter waiter = new Node24AutomationBridge.GestureWaiter();
+        java.util.concurrent.CountDownLatch ready = new java.util.concurrent.CountDownLatch(1);
+        AtomicInteger interrupted = new AtomicInteger();
+        Thread thread = new Thread(() -> {
+            waiter.enter();
+            try {
+                ready.countDown();
+                new java.util.concurrent.CountDownLatch(1).await(3, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException expected) {
+                interrupted.incrementAndGet();
+            } finally {
+                waiter.leave();
+            }
+        });
+        thread.start();
+        assertTrue(ready.await(2, java.util.concurrent.TimeUnit.SECONDS));
+        waiter.stop();
+        thread.join(2000);
+        assertFalse(thread.isAlive());
+        assertEquals(1, interrupted.get());
+        try {
+            waiter.enter();
+            fail("cancelled job must refuse new gestures");
+        } catch (IllegalStateException expected) {
+            assertEquals("VD_GESTURE_CANCELLED", expected.getMessage());
+        }
+    }
+
+    @Test public void displayStopDoesNotInterruptAnAlreadyReleasedWorker() {
+        Node24AutomationBridge.GestureWaiter waiter = new Node24AutomationBridge.GestureWaiter();
+        waiter.enter();
+        waiter.leave();
+        waiter.stop();
+        assertFalse(Thread.interrupted());
+    }
+
+    @Test public void displayGestureKeepsSingleStrokeCoordinatesAndDuration() throws Exception {
+        JSONArray strokes = new JSONArray().put(new JSONArray()
+                .put(new JSONObject().put("x", 40).put("y", 56).put("t", 0))
+                .put(new JSONObject().put("x", 71).put("y", 26).put("t", 721)));
+        JSONArray result = new JSONArray(Node24AutomationBridge.displayGesture(strokes)).getJSONArray(0);
+        assertEquals(40, result.getJSONObject(0).getInt("x"));
+        assertEquals(26, result.getJSONObject(1).getInt("y"));
+        assertEquals(721, result.getJSONObject(1).getInt("t"));
+        JSONArray held = new JSONArray(Node24AutomationBridge.pressGestureJson(30, 60, 800));
+        JSONArray press = new JSONArray(Node24AutomationBridge.displayGesture(held)).getJSONArray(0);
+        assertEquals(800, press.getJSONObject(1).getInt("t"));
+    }
+
+    @Test public void displayGesturePreservesDelayCurvesAndOverlappingFingers() throws Exception {
+        JSONArray inputs = new JSONArray("[[{'x':4,'y':7,'t':60},{'x':50,'y':10,'t':75},"
+                + "{'x':22,'y':40,'t':180}],[{'x':16,'y':90,'t':100},{'x':11,'y':11,'t':210}]]");
+        JSONArray paths = new JSONArray(Node24AutomationBridge.displayGesture(inputs));
+        assertEquals(2, paths.length());
+        assertEquals(60, paths.getJSONArray(0).getJSONObject(0).getInt("startTime"));
+        assertEquals(15, paths.getJSONArray(0).getJSONObject(1).getInt("t"));
+        assertEquals(50, paths.getJSONArray(0).getJSONObject(1).getInt("x"));
+        assertEquals(120, paths.getJSONArray(0).getJSONObject(2).getInt("t"));
+        assertEquals(100, paths.getJSONArray(1).getJSONObject(0).getInt("startTime"));
+        assertEquals(110, paths.getJSONArray(1).getJSONObject(1).getInt("t"));
+    }
+
+    @Test public void displayGestureRejectsZeroDuration() throws Exception {
+        try {
+            Node24AutomationBridge.displayGesture(new JSONArray(Node24AutomationBridge.pressGestureJson(1, 1, 0)));
+            fail("zero duration");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains("持续时间"));
+        }
+    }
+
     @Test public void pressUsesOneStrokeWithExplicitDuration() throws Exception {
         JSONArray strokes = new JSONArray(Node24AutomationBridge.pressGestureJson(120, 240, 350L));
         assertEquals(1, strokes.length());

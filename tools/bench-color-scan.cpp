@@ -96,6 +96,35 @@ void correctness() {
     equal(rotated, {0xff112233, {{0, -1, 0xffaabbcc}}, 0, 0, 0, rotated.width, rotated.height, 20000}, "90-degree frame");
     std::cout << "correctness: 3000 seeded frames + ROI/alpha/stride/rotation/extreme-offset cases PASS\n";
 }
+void vectorCorrectness() {
+    // Every possible 16-lane hit pattern, including adjacent hits and the last
+    // lane. Start unaligned, with padding before and after the search region.
+    Frame lanes(22, 1, 4, 7);
+    for (unsigned bits = 0; bits < 65536; ++bits) {
+        for (int x = 0; x < 16; ++x)
+            lanes.set(x + 3, 0, ((bits >> x) & 1) ? 0x00ff01fe : 0xffff01ff);
+        equal(lanes, {0xffff01fe, {}, 0, 3, 0, 16, 1, 16}, "lane mask");
+    }
+    for (bool bgra : {false, true}) {
+        Frame f(131, 81, 4, 25, bgra);
+        for (int y = 0; y < f.height; ++y) {
+            for (int x = 0; x < f.width; ++x) f.set(x, y, 0xff00ff00);
+            for (int x : {1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 130})
+                f.set(x, y, y % 2 ? 0x12fe0102 : 0x00fc0304);
+        }
+        for (int threshold : {-1, 0, 1, 2, 3, 4, 252, 254, 255, 256}) {
+            equal(f, {0xfffe0102, {}, threshold, 1, 1, 130, 80, 12000}, "channel order");
+            equal(f, {0xff00ff00, {{1, 0, 0xffff0000}, {0, -1, 0xff00ff00}},
+                      threshold, 0, 1, 130, 80, 79}, "rare offset and clamped threshold");
+            if (!bgra) {
+                const Query query{0xffff0000, {}, threshold, 1, 1, 130, 80, 12000};
+                if (aijs_color::countRgba(f.data(), f.stride, query.color, threshold, 1, 1, 130, 80)
+                        != reference(f, query).size() / 2) throw std::runtime_error("channel count");
+            }
+        }
+    }
+    std::cout << "vector correctness: 65536 hit masks, RGBA/BGRA, thresholds and anchor swaps PASS\n";
+}
 void premultipliedCorrectness() {
     std::vector<uint8_t> straight(256 * 256);
     for (int alpha = 1; alpha <= 255; ++alpha) {
@@ -186,9 +215,11 @@ void benchmark() {
             << " speedup=" << before.first / after.first << " matches=" << optimized(frame, query).size() / 2 << '\n';
     };
     bench("random-miss-8-offsets", random, {0xffaabbcc, {{1,0,1},{2,0,2},{3,0,3},{4,0,4},{5,0,5},{6,0,6},{7,0,7},{8,0,8}}, 4, 0,0,1280,720,20000});
+    bench("exact-first-near-end", dense, {0xff102030, {}, 0,0,0,1280,720,1});
+    bench("exact-miss", dense, {0xff102031, {}, 0,0,0,1280,720,1});
     bench("dense-prefix-rare-offset", dense, {0xffaabbcc, {{2,0,0xff102030},{0,-1,0xffaabbcc}}, 4,0,0,1280,720,20000});
     bench("dense-first-near-end", dense, {0xffaabbcc, {{2,0,0xff102030}},4,0,0,1280,720,1});
     bench("pure-color-max-20000", dense, {0xffaabbcc, {},4,0,0,1280,720,20000});
     bench("small-roi-negative-offset", dense, {0xffaabbcc, {{-3,-1,0xffaabbcc}},0,100,100,60,50,20000});
 }
-int main() { correctness(); premultipliedCorrectness(); benchmark(); return 0; }
+int main() { correctness(); vectorCorrectness(); premultipliedCorrectness(); benchmark(); return 0; }

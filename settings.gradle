@@ -1,6 +1,10 @@
 rootProject.name = 'ai-js-pro'
 
 include ':app', ':automator', ':common', ':engine', ':rhino-language', ':engine-rhino', ':inrt'
+include ':adb-keepalive'
+project(':adb-keepalive').projectDir = new File(rootProject.projectDir, 'modules/adb-keepalive')
+include ':runtime-contract'
+project(':runtime-contract').projectDir = new File(rootProject.projectDir, 'modules/runtime-contract')
 include ':xiangqi-plugin'
 include ':apkbuilder-plugin'
 include ':ocr-plugin'

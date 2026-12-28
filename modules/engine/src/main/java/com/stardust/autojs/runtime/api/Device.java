@@ -1,12 +1,10 @@
 package com.stardust.autojs.runtime.api;
 
-import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.ActivityManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.content.pm.PackageManager;
 import android.media.AudioManager;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
@@ -26,14 +24,7 @@ import android.view.WindowManager;
 
 import com.stardust.autojs.R;
 import com.stardust.autojs.runtime.exception.ScriptException;
-import com.stardust.pio.PFiles;
-import com.stardust.pio.UncheckedIOException;
 import com.stardust.util.ScreenMetrics;
-
-import java.net.NetworkInterface;
-import java.net.SocketException;
-import java.util.Collections;
-import java.util.List;
 
 import ezy.assist.compat.SettingsCompat;
 
@@ -218,10 +209,14 @@ public class Device {
     @SuppressLint("HardwareIds")
     @Nullable
     public String getIMEI() {
-        checkReadPhoneStatePermission();
         try {
-            return ((TelephonyManager) mContext.getSystemService(Context.TELEPHONY_SERVICE)).getDeviceId();
-        } catch (SecurityException e) {
+            // The platform checks the caller and carrier privileges. READ_PHONE_STATE
+            // alone cannot predict whether a device identifier will be available.
+            TelephonyManager phone = (TelephonyManager) mContext.getSystemService(Context.TELEPHONY_SERVICE);
+            if (phone == null) return null;
+            return DeviceIdentifiers.imei(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ? phone.getImei() : phone.getDeviceId());
+        } catch (SecurityException | UnsupportedOperationException | IllegalStateException unavailable) {
             return null;
         }
     }
@@ -435,16 +430,6 @@ public class Device {
     }
 
 
-    private void checkReadPhoneStatePermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            if (mContext.checkSelfPermission(Manifest.permission.READ_PHONE_STATE)
-                    != PackageManager.PERMISSION_GRANTED) {
-                throw new SecurityException(mContext.getString(R.string.no_read_phone_state_permissin));
-            }
-        }
-    }
-
-
     // just to avoid warning of null pointer to make android studio happy..
     @NonNull
     @SuppressWarnings("unchecked")
@@ -456,59 +441,16 @@ public class Device {
         return (T) systemService;
     }
 
-    private static final String FAKE_MAC_ADDRESS = "02:00:00:00:00:00";
-
     @SuppressLint("HardwareIds")
-    public String getMacAddress() throws Exception {
-        WifiManager wifiMan = (WifiManager) mContext.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-        if (wifiMan == null) {
-            return null;
-        }
-        WifiInfo wifiInf = wifiMan.getConnectionInfo();
-        if (wifiInf == null) {
-            return getMacByFile();
-        }
-
-        String mac = wifiInf.getMacAddress();
-        if (FAKE_MAC_ADDRESS.equals(mac)) {
-            mac = null;
-        }
-        if (mac == null) {
-            mac = getMacByInterface();
-            if (mac == null) {
-                mac = getMacByFile();
-            }
-        }
-        return mac;
-    }
-
-    private static String getMacByInterface() throws SocketException {
-        List<NetworkInterface> networkInterfaces = Collections.list(NetworkInterface.getNetworkInterfaces());
-        for (NetworkInterface networkInterface : networkInterfaces) {
-            if (networkInterface.getName().equalsIgnoreCase("wlan0")) {
-                byte[] macBytes = networkInterface.getHardwareAddress();
-                if (macBytes == null) {
-                    return null;
-                }
-
-                StringBuilder mac = new StringBuilder();
-                for (byte b : macBytes) {
-                    mac.append(String.format("%02X:", b));
-                }
-
-                if (mac.length() > 0) {
-                    mac.deleteCharAt(mac.length() - 1);
-                }
-                return mac.toString();
-            }
-        }
-        return null;
-    }
-
-    private static String getMacByFile() throws Exception {
+    @Nullable
+    public String getMacAddress() {
         try {
-            return PFiles.read("/sys/class/net/wlan0/address");
-        } catch (UncheckedIOException e) {
+            Context app = mContext.getApplicationContext();
+            if (app == null) return null;
+            WifiManager wifi = (WifiManager) app.getSystemService(Context.WIFI_SERVICE);
+            WifiInfo info = wifi == null ? null : wifi.getConnectionInfo();
+            return info == null ? null : DeviceIdentifiers.wifiMac(info.getMacAddress());
+        } catch (SecurityException | UnsupportedOperationException | IllegalStateException unavailable) {
             return null;
         }
     }

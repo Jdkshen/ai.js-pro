@@ -91,7 +91,6 @@ internal class ToolkitComponentsProvider(private val context: Context) {
             "note" to "本次只检查两个源的清单，不下载或替换组件；读取状态可查看可用版本")
     }
     fun install(args: JsonObject): JsonObject {
-        require(Build.VERSION.SDK_INT >= 26) { "可选MCP组件需要Android8或更高" }
         val id = args.tString("component")
         val progress = ByteArrayOutputStream()
         val result = try {

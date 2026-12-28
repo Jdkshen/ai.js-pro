@@ -82,6 +82,29 @@ public class TaskEngineReceiptTest {
         callNativeStarted("1", "probe", JavaScriptSource.ENGINE_NODE24);
         JSONObject row = rowFor(runningTasks(NATIVE), "native:1");
         assertEquals("Node", row.getString("engine"));
+        assertEquals("running", row.getString("state"));
+    }
+
+    @Test public void nativeStopRetainsTaskUntilFinishedDespiteLateStarted() throws Exception {
+        putNativeTask("2", "Rhino");
+        setField(tasks(NATIVE).get("2"), "state", "stopping");
+        callNativeStarted("2", "late", JavaScriptSource.ENGINE_QUICKJS);
+        JSONObject row = rowFor(runningTasks(NATIVE), "native:2");
+        assertEquals("QuickJS", row.getString("engine"));
+        assertEquals("stopping", row.getString("state"));
+        assertEquals("正在停止", row.getString("detail"));
+
+        Method finished = Class.forName(NATIVE).getDeclaredMethod("onFinished", String.class);
+        finished.setAccessible(true);
+        finished.invoke(null, "2");
+        assertEquals(0, runningTasks(NATIVE).length());
+    }
+
+    @Test public void nativeStopAllWithoutConnectionCannotHideSubmittedTask() throws Exception {
+        putNativeTask("3", "Rhino");
+        callNativeStarted("3", "probe", JavaScriptSource.ENGINE_RHINO);
+        assertFalse(PocNativeRunner.requestStopAll());
+        assertEquals("running", rowFor(runningTasks(NATIVE), "native:3").getString("state"));
     }
 
     @Test public void nativeHostLateStartedDoesNotResurrectOrOverwrite() throws Exception {

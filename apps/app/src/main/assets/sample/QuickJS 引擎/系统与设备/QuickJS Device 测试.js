@@ -38,12 +38,15 @@ console.log('  亮度: ' + device.getBrightness());
 assert('getBrightnessMode 返回数字', typeof device.getBrightnessMode() === 'number');
 console.log('  亮度模式: ' + device.getBrightnessMode());
 
-// vibrate 测试 (100ms 短震动)
-device.vibrate(100);
-assert('vibrate 无异常', true);
+if ($plugins.getDisplayInfo()) {
+    console.log('振动由手机共享，虚拟屏跳过振动测试。');
+} else {
+    // vibrate 测试 (100ms 短震动)
+    device.vibrate(100);
+    assert('vibrate 无异常', true);
 
-// cancelVibration 测试
-device.cancelVibration();
-assert('cancelVibration 无异常', true);
-
+    // cancelVibration 测试
+    device.cancelVibration();
+    assert('cancelVibration 无异常', true);
+}
 console.log('\n=== DEVICE 测试完成: ' + pass + ' 通过, ' + fail + ' 失败 ===');

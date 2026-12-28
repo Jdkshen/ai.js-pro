@@ -154,12 +154,12 @@ LogPalette _logPalette(WorkspacePalette colors) {
     dark: dark,
     background: colors.sheet,
     bodyText: colors.ink,
-    trace: dark ? const Color(0xff9e9e9e) : const Color(0xff616161),
-    debug: dark ? const Color(0xffe6e6e6) : const Color(0xff212121),
-    info: dark ? const Color(0xff64dd17) : const Color(0xff2e7d32),
-    warn: dark ? const Color(0xffffd54f) : const Color(0xffbf360c),
-    error: dark ? const Color(0xffff5252) : const Color(0xffc62828),
-    fatal: dark ? const Color(0xffff7043) : const Color(0xffb71c1c),
+    trace: colors.muted,
+    debug: colors.ink,
+    info: dark ? const Color(0xff83d9b6) : const Color(0xff166448),
+    warn: dark ? const Color(0xffffcf81) : const Color(0xff924809),
+    error: dark ? const Color(0xffff969e) : const Color(0xffad223a),
+    fatal: dark ? const Color(0xffffaa83) : const Color(0xff961527),
     rawText: colors.muted,
     timestamp: colors.date,
     secondaryText: colors.muted,
@@ -216,9 +216,20 @@ const double _logFollowThreshold = 24;
 /// 1. 能匹配 LOG_PATTERN **且**级别被承认 → 新建一条，文字是
 ///    `时间戳/级别缩写: 正文`，时间戳取 `substring(start(2), end(7))`（**不含年份**）；
 /// 2. 匹配不上、或级别不认识的 → 并入**上一条**（堆栈续行）；
-/// 3. 没有上一条可并 → **整行丢弃**（原版 `return-object p3` 时 p3 为 null）。
-List<LogItem> parseLogItems(String text) {
-  final items = <LogItem>[];
+/// 3. 没有上一条可并 → 保留非空的原始行。
+List<LogItem> parseLogItems(String text) => _appendLogItems(const [], text);
+
+List<LogItem> _appendLogItems(List<LogItem> previous, String text) {
+  final items = List<LogItem>.of(previous);
+  StringBuffer? continuation;
+  void flushContinuation() {
+    final pending = continuation;
+    if (pending == null) return;
+    // 不改动上一帧的条目，长堆栈一次拼接。
+    items.last = LogItem(pending.toString(), items.last.level);
+    continuation = null;
+  }
+
   for (final raw in text.split('\n')) {
     // 原版用 RandomAccessFile.readLine()：**只去掉行终止符**，保留行内和行尾空格。
     // 这里绝不能 trimRight —— 消息为空的记录（`.../TRACE: `）去掉尾空格后
@@ -241,6 +252,7 @@ List<LogItem> parseLogItems(String text) {
         final cut = noYear.indexOf(marker);
         final stamp = cut >= 0 ? noYear.substring(0, cut) : noYear;
         final body = pro.group(9) ?? '';
+        flushContinuation();
         items.add(LogItem('$stamp/${_levelShort[level]}: $body', level));
         continue;
       }
@@ -255,6 +267,7 @@ List<LogItem> parseLogItems(String text) {
         final stamp = '${script.group(1)}:${script.group(2)}:${script.group(3)}'
             '.${script.group(4)}';
         final body = script.group(6) ?? '';
+        flushContinuation();
         items.add(LogItem('$stamp/$short: $body', level));
         continue;
       }
@@ -263,19 +276,18 @@ List<LogItem> parseLogItems(String text) {
     // 其余行（堆栈续行、文件头/尾分隔线）：有上一条就并进去；**没有上一条时保留为
     // 普通行**（灰色、级别未知）。旧实现直接丢弃，导致整份格式不认识的日志整页空白。
     if (items.isNotEmpty) {
-      items.last.text += '\n$line';
+      final buffer = continuation ??= StringBuffer(items.last.text);
+      buffer..writeln()..write(line);
     } else if (line.trim().isNotEmpty) {
       items.add(LogItem(line, null));
     }
   }
+  flushContinuation();
   return items;
 }
 
 class LogPage extends StatefulWidget {
-  /// 只看某个运行中任务（任务页「查看日志」入口）：统一实时流的 token，如 `script:3` / `native:3`。
-  ///
-  /// 非空时页面标题为「日志 - <脚本名>」，只显示该 token 的实时行；无实时行时回退该任务最近
-  /// 一次运行日志文件，再不行显示空态提示。为 null 时保持原来的「最近一次脚本运行日志文件」行为。
+  /// 任务入口只订阅该 token，普通入口显示全部日志。无输出时读取对应的运行日志文件。
   final String? token;
 
   /// 脚本名/任务名：标题与「回退运行日志文件」时按文件名匹配用；仅 [token] 非空时生效。
@@ -286,33 +298,13 @@ class LogPage extends StatefulWidget {
   State<LogPage> createState() => _LogPageState();
 }
 
-/// 日志页。视觉/行为对齐 Auto.js Pro 的 FileConsoleView / LogView：
-///
-/// * 列表：Pro 是 RecyclerView + Adapter 虚拟化（global_console_view.xml），这里用
-///   ListView.builder；item 整行按等级着色、文本可选（Pro 对 item TextView
-///   setTextIsSelectable(true)），长按即系统选择/复制菜单；
-/// * 等宽字体 + 行格式 `时间戳/级别缩写: 正文` 与 Pro parseLog 一致（task-22 已对齐）；
-/// * 等级过滤：ConsoleActions.logLevels 共 6 档（Verbose/Debug/Info/Warn/Error/Assert），
-///   默认 Verbose=全部，语义「>= 选中级别」；不在 Toolbar 下方再放自定义过滤条（Pro 没有）；
-/// * 搜索：Pro 是 Toolbar 内 SearchView，这里展开时把 AppBar 标题替换成搜索框；
-/// * 下拉刷新：Pro 是 SwipeRefreshLayout（global_console_view.xml），这里用
-///   RefreshIndicator 包 ListView.builder（P1 对齐项）；
-/// * 自动跟随：reverse 列表天然停在最新；用户上翻后新日志不会抢滚动位置。
-///
-/// 数据来源（task-28 日志统一）：
-/// * 默认「实时」：统一实时流 liveLogs 增量拉取——普通页不传 token = 主进程 + :script + :native
-///   全部行；任务页（「查看日志」带 token）只显示该任务的行；
-/// * 无实时行时回退运行日志文件（任务页按 token 过滤该任务文件，普通页=最近一次脚本运行日志），
-///   再不行显示空态提示；
-/// * 顶部「实时/历史」切换：历史模式任务页读该任务运行日志文件，普通页沿用原有文件增量读取
-///   （含加载更早/256KB 窗口），行为与 task-22 一致。
+/// 主入口与任务入口共用一条日志流。文件仅在无输出时用作回退，清空不删除文件。
 class _LogPageState extends State<LogPage>
     with WidgetsBindingObserver, RouteAware {
   String? error;
-  bool truncated = false, loading = false;
-  bool foreground = true, currentRoute = false, reread = false;
+  bool foreground = true, currentRoute = false;
   int observationEpoch = 0;
-  Future<void>? reading;
+  final _reads = BridgeReadScope();
   Timer? timer;
   StreamSubscription<dynamic>? logSubscription;
   ModalRoute<dynamic>? route;
@@ -324,10 +316,6 @@ class _LogPageState extends State<LogPage>
   bool followTail = true;
   bool unseenLogs = false;
 
-  /// 历史文件/任务日志“清空显示”后暂停自动重读，直到手动刷新或切模式；
-  /// 否则任务历史模式 500ms 轮询会把刚清掉的文件内容立刻刷回来。
-  bool historySuppressed = false;
-
   /// 非空 = 任务维度日志（任务页「查看日志」）：只显示该 token 的统一实时流。
   String? get taskToken {
     final value = widget.token;
@@ -336,10 +324,6 @@ class _LogPageState extends State<LogPage>
 
   bool get taskMode => taskToken != null;
 
-  /// 任务模式当前是否看「历史运行日志文件」（false = 实时统一流）。
-  bool historyMode = false;
-
-  /// 任务模式当前显示的原始文本（实时行拼接，或回退的运行日志文件内容）。
   String liveText = '';
 
   /// 实时流增量位置：liveLogs 返回的 version，下次作为 since 传回。
@@ -354,31 +338,15 @@ class _LogPageState extends State<LogPage>
   /// 用户点过「清空显示」：实时流暂时没有新行时不要立刻把回退文件又刷回来。
   bool liveSuppressFallback = false;
 
-  /// 任务模式内容区上方的状态提示（回退/空态原因）。
-  String? liveHint;
-
-  /// 上次 applyLiveText 显示出去的提示，用来避免无变化时的 setState 重刷。
-  String? appliedLiveHint;
-
+  /// 内容相同但来源从文件变成了任务流时也要更新显示。
+  bool appliedShowingFile = false;
   Future<void>? liveReading;
 
-  /// 任务模式加载期间又发起了新请求（如刚切「实时/历史」）：等当前请求结束后补一次。
+  /// 合并当前请求期间的增量通知。
   bool liveReread = false;
+  bool refreshPending = false;
 
-  /// 尾部窗口内容（原版：首次读尾部 256 KB，之后只按增量追加）。
-  String tail = '';
-
-  /// 往上翻出来的更早内容，显示在 tail 之前。
-  String earlier = '';
-  int tailStart = 0;
-  int earlierFrom = 0;
-  int fileLength = 0;
-  String? historyFilePath;
-
-  /// 增量读取的位置：下次从第几个字节接着读。0 表示还没读过。
-  int readOffset = 0;
-  bool loadingEarlier = false;
-
+  List<LogItem> allLines = const [];
   /// 解析结果缓存。必须在数据变化时算一次，而不是每次 build 都算。
   List<LogItem> parsed = const [];
 
@@ -410,11 +378,11 @@ class _LogPageState extends State<LogPage>
     WidgetsBinding.instance.addObserver(this);
     scroll.addListener(_onLogScroll);
     logSubscription = LocalBridge.logEvents.listen((event) {
-      if (!mounted || !observing || historyMode || clearingLive) return;
+      if (!mounted || !observing || clearingLive) return;
       if (event is Map && event['version'] == liveVersion &&
           event['generation'] == liveGeneration) return;
       if (liveReading != null) liveReread = true;
-      else loadLive(silent: true);
+      else loadLive();
     }, onError: (Object error) {
       // Older hosts keep working through the bounded fallback timer.
     });
@@ -478,44 +446,21 @@ class _LogPageState extends State<LogPage>
     timer?.cancel();
     timer = null;
     ++observationEpoch;
+    _reads.cancelPending();
     if (!observing) {
-      reread = false;
+      liveReread = false;
       return;
     }
-    if (historyMode) {
-      // 清空历史显示后保持空态，但计时器继续跑；手动刷新解除抑制后会自然恢复轮询。
-      if (historySuppressed) {
-        timer = Timer.periodic(const Duration(milliseconds: 500), (_) {
-          if (historySuppressed) return;
-          if (taskMode) {
-            loadLive(silent: true);
-          } else {
-            load(silent: true);
-          }
-        });
-        return;
-      }
-      if (taskMode) {
-        // 任务维度的历史：一次性读该任务的运行日志文件（logs 桥按 token 过滤），刷新可重读。
-        loadLive(fresh: true);
-        timer = Timer.periodic(const Duration(milliseconds: 500), (_) {
-          if (!historySuppressed) loadLive(silent: true);
-        });
-        return;
-      }
-      // 普通日志页的历史：沿用原有文件增量读取 + 轮询，行为与旧版一致（含加载更早）。
-      load(silent: tail.isNotEmpty, fresh: true);
-      timer = Timer.periodic(const Duration(milliseconds: 500), (_) {
-        if (!historySuppressed) load(silent: true);
-      });
-      return;
+    // 弹出菜单、切换前后台后沿用已读位置，避免重新拉取、解析整份日志。
+    if (liveReading == null) {
+      loadLive();
+    } else {
+      liveReread = true;
     }
-    // 默认实时统一流（任务页=该 token 的行；普通页=全部行，token 不传）。
-    loadLive(fresh: true);
     // Native notifications update immediately; this also recovers missed events
     // and supports older APKs without the event channel.
     timer = Timer.periodic(const Duration(seconds: 1), (_) {
-      loadLive(silent: true);
+      loadLive();
     });
   }
 
@@ -560,6 +505,7 @@ class _LogPageState extends State<LogPage>
   @override
   void dispose() {
     ++observationEpoch;
+    _reads.dispose();
     timer?.cancel();
     logSubscription?.cancel();
     logRouteObserver.unsubscribe(this);
@@ -585,136 +531,21 @@ class _LogPageState extends State<LogPage>
     } catch (_) { /* Keep the existing palette with older hosts. */ }
   }
 
-  // ---- 历史模式的文件加载（普通日志页沿用 task-22 修复后的增量/回退逻辑） ----------
-
-  Future<void> load(
-      {bool silent = false, bool fresh = false, bool force = false}) {
-    if (historySuppressed && !force) return Future.value();
-    if (!observing && !force) return Future.value();
-    if (reading != null) {
-      if (fresh) reread = true;
-      return reading!;
-    }
-    if (fresh) readOffset = 0;
-    final request = read(observationEpoch, silent: silent, force: force);
-    reading = request;
-    request.whenComplete(() {
-      if (identical(reading, request)) reading = null;
-      if (mounted && reread && observing) {
-        reread = false;
-        load(silent: tail.isNotEmpty, fresh: true);
-      }
-    });
-    return request;
-  }
-
-  /// 首次无 from → 读尾部窗口；之后带 from → 只取新增字节（Pro seek(lastFileSize)）。
-  Future<void> read(int epoch,
-      {required bool silent, bool force = false}) async {
-    // 空文件也读过一次后 loaded=true；静默轮询不要再每 500ms 亮一次 loading。
-    // 已报错且没有内容时同样不闪 loading，错误条本身就是反馈。
-    final showLoading = !silent || (!loaded && error == null);
-    if (showLoading) setState(() => loading = true);
-    try {
-      final incremental = readOffset > 0;
-      final value = await LocalBridge.call('logs', {
-        if (incremental) 'from': readOffset else 'window': logWindowBytes,
-      });
-      if (!mounted || epoch != observationEpoch || (!observing && !force))
-        return;
-      if (value is! Map ||
-          value['content'] is! String ||
-          value['truncated'] is! bool) {
-        throw StateError('日志数据格式异常');
-      }
-      final nextPath = value['path'] is String ? value['path'] as String : null;
-      if (incremental && historyFilePath != null && nextPath != null && nextPath != historyFilePath) {
-        historyFilePath = nextPath;
-        readOffset = 0;
-        reread = true;
-        return;
-      }
-      historyFilePath = nextPath;
-      final chunk = value['content'] as String;
-      final nextTruncated = value['truncated'] as bool;
-      final nextLength = value['length'] is num
-          ? (value['length'] as num).toInt()
-          : fileLength;
-      final nextStart =
-          value['start'] is num ? (value['start'] as num).toInt() : tailStart;
-      final nextEnd =
-          value['end'] is num ? (value['end'] as num).toInt() : readOffset;
-      // 文件被轮转/清空：之前的位置已经失效，退回重新读一个完整窗口。
-      final rewound = incremental && nextLength < readOffset;
-      final appended = incremental && !rewound && chunk.isNotEmpty;
-      if (!appended && !rewound && incremental) {
-        // 没有新内容：什么都不改，保持选中内容和滚动位置。
-        if (mounted && showLoading) setState(() => loading = false);
-        return;
-      }
-      if (appended) {
-        tail = tail + chunk;
-      } else {
-        tail = chunk;
-        earlier = '';
-        earlierFrom = 0;
-      }
-      if (earlier.isEmpty) earlierFrom = nextStart;
-      tailStart = nextStart;
-      fileLength = nextLength;
-      readOffset = nextEnd;
-      if (nextEnd == 0) readOffset = nextStart;
-      final previousVisible = parsed.length;
-      reparseIfNeeded();
-      // 历史文件增量只会在末尾追加，用户上翻时不要被新行拽走。
-      _noteIncoming(previousVisible, contentChanged: appended);
-      setState(() {
-        truncated = nextTruncated || earlierFrom > 0;
-        loaded = true;
-        error = null;
-      });
-    } catch (e) {
-      if (mounted &&
-          epoch == observationEpoch &&
-          (observing || force) &&
-          error != e.toString()) {
-        setState(() => error = e.toString());
-      }
-    } finally {
-      if (mounted && showLoading) setState(() => loading = false);
-    }
-  }
-
-  // ---- 统一实时流（普通页=全部行 / 任务页=token 过滤）+ 运行日志文件回退 ---------
-
-  /// 实时/历史的数据加载入口（普通日志页与任务日志页共用）：
-  /// 默认拉统一实时流；「历史」模式普通页走原文件增量管线、任务页读该任务运行日志文件。
-  Future<void> loadLive(
-      {bool silent = false, bool fresh = false, bool force = false}) {
-    if (clearingLive) return Future.value();
-    if (clearingLive) return Future.value();
-    // 历史/任务历史模式里“清空显示”之后，轮询不要再把文件内容刷回来；
-    // 手动刷新或切换实时/历史会清掉这个抑制标记。
-    if (historySuppressed && !force && !fresh) return Future.value();
-    if (!observing && !force) return Future.value();
+  Future<void> loadLive({bool fresh = false, bool force = false}) {
+    if (clearingLive || (!observing && !force)) return Future.value();
     if (liveReading != null) {
-      if (fresh) liveReread = true;
+      if (fresh) refreshPending = true;
       return liveReading!;
     }
     final epoch = observationEpoch;
-    final showLoading =
-        !silent || (!loaded && liveText.isEmpty && error == null);
-    if (showLoading) setState(() => loading = true);
     late Future<void> request;
-    request = (historyMode
-            ? readTaskHistory(epoch, fresh: fresh)
-            : readLiveStream(epoch, fresh: fresh, force: force))
-        .whenComplete(() {
+    request = readLiveStream(epoch, fresh: fresh, force: force).whenComplete(() async {
       if (identical(liveReading, request)) liveReading = null;
-      if (mounted && showLoading) setState(() => loading = false);
-      if (mounted && liveReread && observing) {
-        liveReread = false;
-        loadLive(silent: liveText.isNotEmpty);
+      if (!mounted || !observing || clearingLive) return;
+      if (liveReread || refreshPending) {
+        final refresh = refreshPending;
+        liveReread = refreshPending = false;
+        return loadLive(fresh: refresh);
       }
     });
     liveReading = request;
@@ -727,39 +558,38 @@ class _LogPageState extends State<LogPage>
   /// 无实时行时回退运行日志文件（任务页按 token 过滤、普通页=最近一次脚本运行日志）；
   /// 都拿不到就给空态提示。
   Future<void> readLiveStream(int epoch, {required bool fresh, bool force = false}) async {
-    if (fresh && !taskLiveCleared) {
-      liveVersion = 0;
-      liveText = '';
-      liveShowingFile = false;
-      liveSuppressFallback = false;
-      liveHint = null;
-    }
+    // 刷新成功才替换旧内容，读取失败不能让用户正在查看的日志消失。
+    final reload = fresh && !taskLiveCleared;
     try {
-      final value = await LocalBridge.call('liveLogs', {
+      final value = await _reads.read('liveLogs', {
         'textOnly': true,
         // 任务页只订阅该 token 的行；普通日志页不传 token = 主进程/:script/:native 全部行。
         if (taskToken != null) 'token': taskToken,
         if (liveGeneration != null) 'generation': liveGeneration,
-        if (liveVersion > 0) 'since': liveVersion else 'window': logMaxLines,
+        if (!reload && liveVersion > 0)
+          'since': liveVersion
+        else
+          'window': logMaxLines,
       });
       if (!mounted || epoch != observationEpoch || (!observing && !force)) return;
-      if (value is! Map) throw StateError('实时日志数据格式异常');
+      if (value is! Map || value['content'] is! String) {
+        throw StateError('日志数据格式异常');
+      }
       final version = value['version'] is num
           ? (value['version'] as num).toInt()
           : liveVersion;
-      final chunk =
-          value['content'] is String ? value['content'] as String : '';
+      final chunk = value['content'] as String;
       final generation = value['generation'] is num
           ? (value['generation'] as num).toInt() : liveGeneration;
       final reset = value['reset'] == true ||
           (liveGeneration != null && generation != liveGeneration);
-      if (reset) {
+      if (reset || reload) {
         liveText = '';
         liveShowingFile = false;
-        liveSuppressFallback = true;
+        liveSuppressFallback = reset;
       }
       liveGeneration = generation;
-      if (version < liveVersion) {
+      if (!reload && version < liveVersion) {
         // 主进程环形缓冲被清空/回绕：从头重拉，避免把新行接在旧文本后面。
         liveVersion = 0;
         liveText = '';
@@ -774,7 +604,6 @@ class _LogPageState extends State<LogPage>
         liveText = liveShowingFile ? chunk : appendLiveText(liveText, chunk);
         liveShowingFile = false;
         liveSuppressFallback = false;
-        liveHint = value['truncated'] == true ? '较早日志已超出实时缓存，可切换历史查看' : null;
         applyLiveText();
         return;
       }
@@ -784,21 +613,14 @@ class _LogPageState extends State<LogPage>
         if (file != null) {
           liveText = file.text;
           liveShowingFile = true;
-          liveHint =
-              taskMode ? '实时日志暂空，显示该脚本最近一次运行日志文件' : '实时日志暂空，显示最近一次运行日志文件';
-        } else {
-          liveHint = taskMode ? '该任务暂无实时日志' : '暂无实时日志（脚本还没有输出）';
         }
-      } else if (liveText.isEmpty) {
-        liveHint = taskMode ? '该任务暂无实时日志' : '暂无实时日志（脚本还没有输出）';
       }
       applyLiveText();
     } catch (e) {
       if (!mounted || epoch != observationEpoch) return;
-      final failure = e.toString();
+      final failure = BridgeCall.readable(e);
       // 轮询偶发失败时不能把已经显示的行清空（旧实现会整页变空），先保留内容并报错。
       if (liveText.isNotEmpty) {
-        liveHint = '实时日志刷新失败，保留当前内容';
         if (error != failure) setState(() => error = failure);
         return;
       }
@@ -808,48 +630,12 @@ class _LogPageState extends State<LogPage>
       liveText = file?.text ?? '';
       liveShowingFile = file != null;
       if (file != null) {
-        liveHint = taskMode ? '实时日志通道不可用，显示运行日志文件' : '实时日志通道不可用，显示最近一次运行日志文件';
         applyLiveText();
       } else {
-        liveHint = '实时日志通道不可用，暂无日志';
         // 保留 error 避免下一轮同一错误时 applyLiveText 先清空再设回造成闪动。
         applyLiveText(clearError: false);
         if (error != failure) setState(() => error = failure);
       }
-    }
-  }
-
-  /// 「历史」模式：读该任务最近一次运行日志文件（logs 桥带 name/token 过滤）。
-  Future<void> readTaskHistory(int epoch, {required bool fresh}) async {
-    if (fresh) {
-      liveText = '';
-      liveHint = null;
-    }
-    try {
-      final file = await readRunLogFile(epoch);
-      if (!mounted || epoch != observationEpoch || !observing) return;
-      if (file == null) {
-        liveText = '';
-        liveShowingFile = true;
-        liveHint = '未找到该脚本的运行日志文件';
-      } else {
-        liveText = file.text;
-        liveShowingFile = true;
-        liveHint =
-            file.text.trim().isEmpty ? '该脚本的运行日志文件是空的' : '历史：该脚本最近一次运行日志文件';
-      }
-      applyLiveText();
-    } catch (e) {
-      if (!mounted || epoch != observationEpoch) return;
-      final failure = e.toString();
-      if (liveText.isNotEmpty) {
-        liveHint = '历史日志刷新失败，保留当前内容';
-        if (error != failure) setState(() => error = failure);
-        return;
-      }
-      liveText = '';
-      applyLiveText(clearError: false);
-      if (error != failure) setState(() => error = failure);
     }
   }
 
@@ -862,7 +648,7 @@ class _LogPageState extends State<LogPage>
       final token = taskToken;
       final hostToken = token != null &&
           (token.startsWith('script:') || token.startsWith('native:'));
-      final value = await LocalBridge.call('logs', {
+      final value = await _reads.read('logs', {
         'window': logWindowBytes,
         if (token != null) 'token': token,
         if (!hostToken && widget.name != null && widget.name!.isNotEmpty)
@@ -922,22 +708,25 @@ class _LogPageState extends State<LogPage>
   /// [clearError] 为 false 时保留上一轮错误（调用方随后按需设置），避免轮询失败时
   /// “先清空再设回”导致每秒重建两次。
   void applyLiveText({bool clearError = true}) {
-    // 实时流每 500ms 轮询一次，没有新行时不要 setState 整页重刷。
-    final contentChanged = tail != liveText && liveText.isNotEmpty;
-    final unchanged = loaded &&
-        tail == liveText &&
-        earlier.isEmpty &&
-        (clearError ? error == null : true) &&
-        appliedLiveHint == liveHint;
+    final contentChanged = parsedFrom != liveText;
+    if (loaded &&
+        !contentChanged &&
+        appliedShowingFile == liveShowingFile &&
+        (!clearError || error == null)) {
+      return;
+    }
+    appliedShowingFile = liveShowingFile;
     final previousVisible = parsed.length;
-    tail = liveText;
-    earlier = '';
-    earlierFrom = 0;
-    truncated = false;
+    final previousLast = parsed.lastOrNull;
     reparseIfNeeded();
-    _noteIncoming(previousVisible, contentChanged: contentChanged);
-    if (unchanged) return;
-    appliedLiveHint = liveHint;
+    // A hidden log (below the selected level or outside the search) must
+    // not light up the new-message indicator while reading older results.
+    _noteIncoming(
+      previousVisible,
+      contentChanged: contentChanged &&
+          (levelFilter == null && searchText == null ||
+              parsed.lastOrNull?.text != previousLast?.text),
+    );
     if (mounted) {
       setState(() {
         loaded = true;
@@ -957,91 +746,37 @@ class _LogPageState extends State<LogPage>
     return name;
   }
 
-  /// 实时流 ↔ 运行日志文件（历史）切换：两种模式在任务页/普通页都可用，
-  /// 切换时把实时增量位置与文件读取位置一起复位，再按新模式重新加载。
-  void toggleHistory() {
-    historyMode = !historyMode;
-    historySuppressed = false;
-    taskLiveCleared = false;
-    liveText = '';
-    liveVersion = 0;
-    liveGeneration = null;
-    liveShowingFile = false;
-    liveSuppressFallback = false;
-    liveHint = null;
-    liveReread = false;
-    followTail = true;
-    unseenLogs = false;
-    // 历史模式的文件增量状态（普通页用；任务页历史是一次性读文件，同样复位更稳）。
-    tail = '';
-    earlier = '';
-    earlierFrom = 0;
-    readOffset = 0;
-    fileLength = 0;
-    tailStart = 0;
-    parsedFrom = '';
-    parsed = const [];
-    truncated = false;
-    loadingEarlier = false;
-    error = null;
-    loaded = false;
-    setState(() {});
-    observe();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && scroll.hasClients) scroll.jumpTo(0);
-    });
-  }
-
-  /// 往前翻一屏（Pro 用 SwipeRefreshLayout 重载首屏，这里保留 task-22 的增量加载）。
-  Future<void> loadEarlier() async {
-    // 只有「普通页 + 历史（文件增量）」才有字节窗口可回翻；实时流与任务维度没有。
-    if (!historyMode || taskMode) return;
-    final end = earlierFrom > 0 ? earlierFrom : tailStart;
-    if (loadingEarlier || end <= 0) return;
-    setState(() => loadingEarlier = true);
-    try {
-      final value = await LocalBridge.call(
-          'logs', {'window': logWindowBytes, 'end': end});
-      if (!mounted) return;
-      if (value is! Map || value['content'] is! String) {
-        throw StateError('日志数据格式异常');
-      }
-      final chunk = value['content'] as String;
-      final start = value['start'] is num ? (value['start'] as num).toInt() : 0;
-      earlier = chunk + earlier;
-      earlierFrom = start;
-      reparseIfNeeded();
-      setState(() {
-        truncated = start > 0;
-        error = null;
-      });
-    } catch (e) {
-      if (mounted) message(context, e.toString());
-    } finally {
-      if (mounted) setState(() => loadingEarlier = false);
-    }
-  }
-
   /// 只在原始文本真的变了才重新解析，并把条目总数压到上限内（Pro console_max_log_count=10000）。
   void reparseIfNeeded() {
-    final source = earlier + tail;
-    if (source == parsedFrom &&
-        levelFilter == parsedFilter &&
-        searchText == parsedSearch) {
+    if (liveText != parsedFrom) {
+      // 仅在原始文本完整保留且按行追加时复用解析结果。
+      // 环形缓冲截断、清空或切换来源均由完整解析兜底。
+      final offset = parsedFrom.length;
+      final appending = offset > 0 &&
+          liveText.length > offset &&
+          liveText.codeUnitAt(offset) == 10 &&
+          liveText.startsWith(parsedFrom);
+      final items = appending
+          ? _appendLogItems(allLines, liveText.substring(offset + 1))
+          : parseLogItems(liveText);
+      allLines = items.length > logMaxLines
+          ? items.sublist(items.length - logMaxLines)
+          : items;
+      parsedFrom = liveText;
+    } else if (levelFilter == parsedFilter && searchText == parsedSearch) {
       return;
     }
-    parsedFrom = source;
     parsedFilter = levelFilter;
     parsedSearch = searchText;
-    final items = parseLogItems(source);
-    final capped = items.length > logMaxLines
-        ? items.sublist(items.length - logMaxLines)
-        : items;
+    if (levelFilter == null && searchText == null) {
+      parsed = allLines;
+      return;
+    }
     final floor =
         levelFilter == null ? null : (logLevelOrder[levelFilter] ?? 0);
     final keyword = searchText;
     // 级别过滤 + 搜索过滤后的结果直接作为要显示的列表（Pro 也是过滤后再进 RecyclerView）。
-    parsed = capped.where((item) {
+    parsed = allLines.where((item) {
       if (floor != null && (logLevelOrder[item.level] ?? 0) < floor)
         return false;
       if (keyword != null &&
@@ -1055,7 +790,7 @@ class _LogPageState extends State<LogPage>
 
   List<LogItem> get visibleLines => parsed;
 
-  bool get ready => tail.isNotEmpty || earlier.isNotEmpty;
+  bool get ready => liveText.isNotEmpty;
 
   /// 成功读过一次（即便读到的是空文件）——用来区分"还没读到"和"确实没有日志"。
   bool loaded = false;
@@ -1063,8 +798,8 @@ class _LogPageState extends State<LogPage>
   // ---- 工具栏动作 -------------------------------------------------------
 
   /// Pro ConsoleActions 的等级 Spinner：6 档，下拉文案 Verbose/Debug/Info/Warn/Error/Assert，
-  /// 默认 Verbose（TRACE=全部）。Toolbar 位置紧张，收起状态显示级别缩写。
-  Widget _levelButton() {
+  /// 默认 Verbose（TRACE=全部）。
+  Widget _levelButton({required bool narrow}) {
     final effective = levelFilter ?? 'TRACE';
     return PopupMenuButton<String>(
       tooltip: '日志级别（6 档：Verbose/Debug/Info/Warn/Error/Assert）',
@@ -1084,21 +819,25 @@ class _LogPageState extends State<LogPage>
             ),
         ];
       },
-      child: Builder(builder: (context) {
-        final palette = LogPalette.of(context);
-        return ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 44),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: narrow ? 64 : 96, minHeight: 48),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
             child: Row(mainAxisSize: MainAxisSize.min, children: [
-              Text(logLevelLabel(effective),
-                  style: TextStyle(
-                      fontSize: 14, color: palette.levelColor(effective))),
-              Icon(Icons.expand_more, size: 19, color: palette.secondaryText),
+              Text(
+                logLevelLabel(effective),
+                style: TextStyle(
+                  fontSize: 15,
+                  color: LogPalette.of(context).levelColor(effective),
+                ),
+              ),
+              const Icon(Icons.arrow_drop_down, size: 20),
             ]),
           ),
-        );
-      }),
+        ),
+      ),
     );
   }
 
@@ -1131,85 +870,68 @@ class _LogPageState extends State<LogPage>
 
   Future<void> _clearDisplay() async {
     if (clearingLive) return;
-    if (!historyMode) {
-      ++observationEpoch;
-      if (taskMode) {
-        // Keep the task's cursor so the next poll only displays subsequent rows.
-        taskLiveCleared = true;
-      } else {
-        setState(() => clearingLive = true);
-        try {
-          final result = await LocalBridge.call('clearLiveLogs');
-          if (!mounted) return;
-          if (result is! Map || result['cleared'] != true) {
-            throw StateError('清空结果未确认');
-          }
-          liveVersion = (result['version'] as num?)?.toInt() ?? liveVersion;
-          liveGeneration =
-              (result['generation'] as num?)?.toInt() ?? liveGeneration;
-        } catch (e) {
-          if (mounted) message(context, '清空日志失败：$e');
-          return;
-        } finally {
-          if (mounted) setState(() => clearingLive = false);
-        }
-      }
-      liveText = '';
-      liveShowingFile = false;
-      liveSuppressFallback = true;
-      liveHint = null;
+    ++observationEpoch;
+    if (taskMode) {
+      // Keep the task's cursor so the next poll only displays subsequent rows.
+      taskLiveCleared = true;
     } else {
-      historySuppressed = true;
-      liveHint = '已清空显示，下拉可重新读取';
+      setState(() => clearingLive = true);
+      try {
+        final result = await LocalBridge.call('clearLiveLogs');
+        if (!mounted) return;
+        if (result is! Map || result['cleared'] != true) {
+          throw StateError('清空结果未确认');
+        }
+        liveVersion = (result['version'] as num?)?.toInt() ?? liveVersion;
+        liveGeneration =
+            (result['generation'] as num?)?.toInt() ?? liveGeneration;
+      } catch (e) {
+        if (mounted) message(context, '清空日志失败：$e');
+        return;
+      } finally {
+        if (mounted) setState(() => clearingLive = false);
+      }
     }
-
     setState(() {
       followTail = true;
       unseenLogs = false;
-      appliedLiveHint = null;
-      tail = '';
-      earlier = '';
-      earlierFrom = 0;
-      tailStart = 0;
-      readOffset = 0;
-      fileLength = 0;
-      truncated = false;
-      loadingEarlier = false;
-      parsedFrom = '';
-      parsed = const [];
+      liveText = '';
+      liveShowingFile = appliedShowingFile = false;
+      liveSuppressFallback = true;
+      refreshPending = false;
+      error = null;
       reparseIfNeeded();
     });
-    if (!historyMode) {
-      if (liveReading == null) {
-        loadLive(silent: true);
-      } else {
-        liveReread = true;
-      }
+    if (liveReading == null) {
+      loadLive();
+    } else {
+      liveReread = true;
     }
-    if (mounted) {
-      message(context, taskMode ? '已清空该任务的日志显示' : '已清空日志显示');
-    }
+    message(context, taskMode ? '已清空该任务的日志显示' : '已清空日志显示');
   }
 
   Future<void> _refresh() {
-    historySuppressed = false;
     taskLiveCleared = false;
-    if (!historyMode || taskMode) return loadLive(fresh: true, force: true);
-    return load(fresh: true, force: true);
+    return loadLive(fresh: true, force: true);
   }
 
-  Future<void> _copyAll() async {
-    if (visibleLines.isEmpty) {
+  // Use the current task's parsed buffer, not the virtualized rows or their
+  // shortened source paths. Capture the list before a live refresh replaces it.
+  Future<void> _copyLogs({required bool all}) async {
+    final lines = all ? allLines : visibleLines;
+    if (lines.isEmpty || clearingLive) {
       if (mounted) message(context, '当前没有可复制的日志');
       return;
     }
+    final text = lines.map((item) => item.text).join('\n');
     try {
-      await Clipboard.setData(ClipboardData(text: _visibleText));
-      if (mounted) {
-        message(context, '已复制 ${visibleLines.length} 条显示日志');
-      }
-    } catch (e) {
-      if (mounted) message(context, '复制日志失败：$e');
+      await Clipboard.setData(ClipboardData(text: text));
+    } catch (_) {
+      if (mounted) message(context, '复制日志失败，请缩小筛选范围后复制显示日志');
+      return;
+    }
+    if (mounted) {
+      message(context, all ? '已复制全部 ${lines.length} 条日志' : '已复制 ${lines.length} 条显示日志');
     }
   }
 
@@ -1227,96 +949,57 @@ class _LogPageState extends State<LogPage>
     }
   }
 
-  Widget _buildLogControls(LogPalette palette) {
-    final theme = Theme.of(context);
-    final hint = ready ? liveHint : null;
-    final taskName = taskMode ? scriptDisplayName : '';
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-      child: GlassSurface(
-        radius: 16,
-        padding: const EdgeInsets.fromLTRB(10, 2, 6, 2),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (taskName.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(4, 8, 6, 2),
-                child: Text(
-                  taskName,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.titleSmall,
-                ),
-              ),
-            Wrap(
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: 4,
-              children: [
-                SegmentedButton<bool>(
-                  key: const ValueKey('log-source'),
-                  segments: const [
-                    ButtonSegment(value: false, label: Text('实时')),
-                    ButtonSegment(value: true, label: Text('历史')),
-                  ],
-                  selected: {historyMode},
-                  showSelectedIcon: false,
-                  style: SegmentedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    minimumSize: const Size(0, 36),
-                  ),
-                  onSelectionChanged: clearingLive
-                      ? null
-                      : (value) {
-                          if (value.single != historyMode) toggleHistory();
-                        },
-                ),
-                _levelButton(),
-                ActionIcon(
-                  tooltip: '刷新日志',
-                  icon: const Icon(Icons.refresh_rounded, size: 21),
-                  width: 44,
-                  height: 44,
-                  onPressed: loading || clearingLive ? null : _refresh,
-                ),
-              ],
-            ),
-            if (hint != null || visibleLines.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(4, 0, 6, 6),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        hint ?? '',
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: palette.secondaryText,
-                        ),
-                      ),
-                    ),
-                    if (visibleLines.isNotEmpty)
-                      Text(
-                        '${visibleLines.length} 条',
-                        key: const ValueKey('log-visible-count'),
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: palette.secondaryText,
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-          ],
-        ),
+  Widget _logMenu({required bool includeClear, required bool includeCopy}) {
+    PopupMenuItem<VoidCallback> action(
+      IconData icon,
+      String label,
+      VoidCallback? run,
+    ) => PopupMenuItem<VoidCallback>(
+      value: run,
+      enabled: run != null,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 20),
+          const SizedBox(width: 12),
+          Flexible(child: Text(label)),
+        ],
       ),
+    );
+    return PopupMenuButton<VoidCallback>(
+      tooltip: '更多日志操作',
+      icon: const Icon(Icons.more_vert),
+      onSelected: (run) => run(),
+      itemBuilder: (context) => [
+        if (includeCopy)
+          action(Icons.copy_all_outlined, '复制全部日志',
+              allLines.isEmpty || clearingLive ? null : () => _copyLogs(all: true)),
+        action(Icons.content_copy_outlined, '复制显示日志',
+            visibleLines.isEmpty || clearingLive ? null : () => _copyLogs(all: false)),
+        action(Icons.share_outlined, '分享显示日志',
+            visibleLines.isEmpty ? null : _shareLogs),
+        action(Icons.refresh, '刷新日志', clearingLive ? null : _refresh),
+        if (includeClear)
+          action(Icons.delete_outline, '清空日志显示',
+              ready && !clearingLive ? _clearDisplay : null),
+      ],
     );
   }
 
   Widget _buildTitle(LogPalette palette) {
     if (!searching) {
-      return const Text('运行日志', maxLines: 1, overflow: TextOverflow.ellipsis);
+      final title = taskMode && scriptDisplayName.isNotEmpty
+          ? scriptDisplayName
+          : '日志';
+      return Tooltip(
+        message: title,
+        child: Text(
+          title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 18),
+        ),
+      );
     }
     return TextField(
       controller: searchInput,
@@ -1353,6 +1036,12 @@ class _LogPageState extends State<LogPage>
   Widget build(BuildContext context) {
     // Theme.of(context) 建立依赖：系统/App 切换深色浅色主题时本页立即重建并换调色板。
     final palette = LogPalette.of(context);
+    // 在小窗或放大字体下给标题留空间，清空仍能从更多菜单访问。
+    final width = MediaQuery.sizeOf(context).width -
+        MediaQuery.paddingOf(context).horizontal;
+    final narrow = width < 320 || MediaQuery.textScalerOf(context).scale(20) > 26;
+    final compact = narrow || width < 360;
+    final menuCopy = width < 280;
     return PopScope(
       canPop: !searching,
       onPopInvokedWithResult: (didPop, _) {
@@ -1378,7 +1067,8 @@ class _LogPageState extends State<LogPage>
             titleSpacing: 0,
             title: _buildTitle(palette),
             actions: [
-              if (!searching)
+              if (!searching) ...[
+                _levelButton(narrow: narrow),
                 ActionIcon(
                   tooltip: '搜索日志',
                   icon: const Icon(Icons.search),
@@ -1386,41 +1076,30 @@ class _LogPageState extends State<LogPage>
                   height: 48,
                   onPressed: _toggleSearch,
                 ),
-              ActionIcon(
-                tooltip: '复制显示日志',
-                icon: const Icon(Icons.content_copy_outlined, size: 20),
-                width: 44,
-                height: 48,
-                onPressed: visibleLines.isEmpty ? null : _copyAll,
-              ),
-              if (!searching)
+              ],
+              if (!menuCopy)
+                ActionIcon(
+                  tooltip: '复制全部日志',
+                  icon: const Icon(Icons.copy_all_outlined),
+                  width: 44,
+                  height: 48,
+                  onPressed: allLines.isEmpty || clearingLive
+                      ? null
+                      : () => _copyLogs(all: true),
+                ),
+              if (!searching && !compact)
                 ActionIcon(
                   tooltip: '清空日志显示',
                   icon: const Icon(Icons.delete_outline),
                   width: 44,
                   height: 48,
-                  onPressed: !ready || clearingLive ? null : _clearDisplay,
+                  onPressed: ready && !clearingLive ? _clearDisplay : null,
                 ),
-              ActionIcon(
-                tooltip: '分享显示日志',
-                icon: const Icon(Icons.share_outlined, size: 21),
-                width: 44,
-                height: 48,
-                onPressed: visibleLines.isEmpty ? null : _shareLogs,
-              ),
-              if (searching)
-                ActionIcon(
-                  tooltip: '关闭搜索',
-                  icon: const Icon(Icons.close),
-                  width: 44,
-                  height: 48,
-                  onPressed: _toggleSearch,
-                ),
+              _logMenu(includeClear: searching || compact, includeCopy: menuCopy),
             ],
           ),
           body: Column(
             children: [
-              _buildLogControls(palette),
               if (error != null)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(12, 8, 4, 0),
@@ -1429,6 +1108,8 @@ class _LogPageState extends State<LogPage>
                       Expanded(
                         child: Text(
                           ready ? '读取日志失败，保留上次日志：$error' : '读取日志失败：$error',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             fontSize: 12,
                             color: palette.errorText,
@@ -1439,27 +1120,12 @@ class _LogPageState extends State<LogPage>
                     ],
                   ),
                 ),
-              if (truncated)
+              if (liveShowingFile && ready)
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 4, 4, 0),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          '显示最近 ${logWindowBytes ~/ 1024} KB；可往回翻，完整日志保留在本机',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: palette.secondaryText,
-                          ),
-                        ),
-                      ),
-                      TextButton(
-                        onPressed: loadingEarlier ? null : loadEarlier,
-                        child: Text(loadingEarlier ? '读取中…' : '加载更早'),
-                      ),
-                    ],
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Text(
+                    '上次运行的日志',
+                    style: TextStyle(fontSize: 12, color: palette.secondaryText),
                   ),
                 ),
               Expanded(
@@ -1503,30 +1169,10 @@ class _LogPageState extends State<LogPage>
       );
     }
     if (!ready) {
-      if (!historyMode) {
-        return _stateView(
-          palette,
-          Text(
-            liveHint ?? (taskMode ? '该任务暂无日志' : '暂无实时日志（脚本还没有输出）'),
-            textAlign: TextAlign.center,
-            style: TextStyle(color: palette.secondaryText),
-          ),
-        );
-      }
-      if (taskMode) {
-        return _stateView(
-          palette,
-          Text(
-            liveHint ?? '该任务暂无运行日志',
-            textAlign: TextAlign.center,
-            style: TextStyle(color: palette.secondaryText),
-          ),
-        );
-      }
       return _stateView(
         palette,
         Text(
-          liveHint ?? '暂无运行日志',
+          taskMode ? '该任务暂无日志' : '暂无日志',
           textAlign: TextAlign.center,
           style: TextStyle(color: palette.secondaryText),
         ),
@@ -1571,12 +1217,12 @@ class _LogPageState extends State<LogPage>
             physics: const AlwaysScrollableScrollPhysics(),
             slivers: [
               // Keep short logs at the top and retain a virtual list as they grow.
-              if (visibleLines.length <= 8 &&
+              if (visibleLines.length <= 24 &&
                   visibleLines.every((item) => item.text.length <= 512))
                 SliverFillRemaining(
                   hasScrollBody: false,
                   child: Padding(
-                    padding: const EdgeInsets.all(12),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                     child: Align(
                       alignment: AlignmentDirectional.topStart,
                       child: Column(
@@ -1592,7 +1238,7 @@ class _LogPageState extends State<LogPage>
                 )
               else
                 SliverPadding(
-                  padding: const EdgeInsets.all(12),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                   sliver: SliverList.builder(
                     itemCount: visibleLines.length,
                     itemBuilder: (context, index) => _logRow(
@@ -1608,20 +1254,50 @@ class _LogPageState extends State<LogPage>
     );
   }
 
-  Widget _stateView(LogPalette palette, Widget child) => Container(
+  Widget _stateView(LogPalette palette, Widget child) => ColoredBox(
     color: palette.background,
-    child: Center(child: child),
+    child: RefreshIndicator(
+      onRefresh: _refresh,
+      color: palette.refreshIndicator,
+      backgroundColor: palette.refreshBackground,
+      child: CustomScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        slivers: [
+          SliverFillRemaining(hasScrollBody: false, child: Center(child: child)),
+        ],
+      ),
+    ),
   );
 
   Widget _logRow(LogItem item, LogPalette palette) => Padding(
-    padding: const EdgeInsets.only(bottom: 3),
+    padding: const EdgeInsets.only(bottom: 1),
     child: SelectableText.rich(
       _logLineSpan(item, palette),
+      contextMenuBuilder: (context, editable) {
+        final items = editable.contextMenuButtonItems.toList();
+        final copy = items.indexWhere((item) => item.type == ContextMenuButtonType.copy);
+        items.insert(
+          copy + 1,
+          ContextMenuButtonItem(
+            label: '复制全部日志',
+            onPressed: () {
+              editable.hideToolbar();
+              _copyLogs(all: true);
+            },
+          ),
+        );
+        return AdaptiveTextSelectionToolbar.buttonItems(
+          anchors: editable.contextMenuAnchors,
+          buttonItems: items,
+        );
+      },
       style: const TextStyle(
-        fontFamily: 'monospace',
-        fontFamilyFallback: monoFontFallback,
-        fontSize: 13,
-        height: 1.45,
+        // Match the standard 15sp Android console row, including CJK fallback.
+        fontFamily: 'sans-serif',
+        fontWeight: FontWeight.normal,
+        letterSpacing: 0,
+        fontSize: 15,
+        height: 1.25,
       ),
     ),
   );
@@ -1641,7 +1317,6 @@ class _LogPageState extends State<LogPage>
     // Shorten live source paths in the preview. Keep the original for search,
     // copy and sharing, and show it whenever a search matches the hidden path.
     if (match != null &&
-        !historyMode &&
         !liveShowingFile &&
         body.startsWith('/')) {
       final delimiter = body.indexOf(': ');
@@ -1748,7 +1423,7 @@ class GuidePage extends StatelessWidget {
           ),
           _GuideEntry(
             '编辑和运行',
-            '顶部 <> 打开工作区，文件树可打开多个文档。切换标签保留各自草稿、光标和撤销记录，可全部保存。运行前保存当前脚本；保存失败会保留内容并显示错误。搜索定位代码，底部符号栏在光标处插入字符。Rhino、QuickJS 和 Node.js 使用本机脚本引擎。',
+            '点顶部 <> 进入编辑器，可从文件树打开多个文档。切换标签会保留草稿、光标和撤销记录。运行前会保存当前脚本，保存失败时保留内容并显示错误。可用查找定位代码，用底部符号栏在光标处插入字符。Rhino、QuickJS 和 Node.js 使用本机脚本引擎。',
           ),
           _GuideEntry(
             '资源和组件',
@@ -1756,7 +1431,7 @@ class GuidePage extends StatelessWidget {
           ),
           _GuideEntry(
             '设备权限',
-            '权限开关会进入系统设置，返回后同步真实授权状态。设备连接页的“Shizuku 启动无障碍”可通过已启动的 Shizuku 授权并开启本应用的无障碍服务；首次使用在 Shizuku 弹窗中允许，拒绝时不会修改无障碍设置。',
+            '打开侧栏，在“服务”里控制无障碍和悬浮窗。展开“权限管理”可逐项查看或调整授权，回到应用后会刷新状态。位置、麦克风和电话状态请在应用详情的“权限”里调整。截图与录屏由脚本按需申请。',
           ),
           _GuideEntry(
             'MCP 服务',
@@ -1772,7 +1447,7 @@ class GuidePage extends StatelessWidget {
           ),
           _GuideEntry(
             '运行日志',
-            '工具栏、设置页和悬浮条都打开同一个 Flutter「运行日志」页：默认显示统一实时流（主进程 + :script + :native），可切「实时/历史」；支持 6 档等级过滤、搜索、复制和清空。任务页每个运行中任务的日志图标会带上任务 token，只显示该任务的输出。上翻查看旧日志时不会被新日志拽回，右下角“有新日志/回到最新”可回到最新；清空只清显示，不删日志文件。读取失败保留上次日志并可重试。',
+            '打开即可查看所有脚本的输出。点击顶部级别筛选日志，点搜索查找内容。更多菜单可复制或分享当前显示的日志。任务页的日志图标只显示该任务的输出。上翻时新日志不会打断阅读，点右下角按钮回到最新。下拉刷新，清空不会删除日志文件。读取失败保留上次日志并可重试。',
           ),
           _GuideEntry(
             '导航',

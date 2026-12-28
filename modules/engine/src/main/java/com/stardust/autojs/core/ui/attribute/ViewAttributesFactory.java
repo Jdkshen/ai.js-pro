@@ -11,7 +11,9 @@ import com.google.android.material.bottomnavigation.BottomNavigationView;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.floatingactionbutton.FloatingActionButton;
 import com.google.android.material.slider.Slider;
+import com.stardust.autojs.core.console.ConsoleView;
 import com.stardust.autojs.core.ui.inflater.ResourceParser;
+import com.stardust.autojs.core.ui.inflater.util.Colors;
 
 import java.util.HashMap;
 
@@ -31,6 +33,13 @@ public class ViewAttributesFactory {
         sViewAttributesCreators.put(ImageView.class, ImageViewAttributes::new);
         sViewAttributesCreators.put(AppBarLayout.class, AppbarAttributes::new);
         sViewAttributesCreators.put(TextView.class, TextViewAttributes::new);
+        sViewAttributesCreators.put(ConsoleView.class, (parser, view) -> new ViewAttributes(parser, view) {
+            @Override protected void onRegisterAttrs() {
+                super.onRegisterAttrs();
+                registerAttrs(new String[]{"textColor", "color"},
+                        value -> ((ConsoleView) getView()).setTextColor(Colors.parse(getView(), value)));
+            }
+        });
         sViewAttributesCreators.put(CardView.class, CardAttributes::new);
         sViewAttributesCreators.put(FloatingActionButton.class, FabViewAttributes::new);
         // dev-1017：MaterialButton（ExtendedFAB 继承它）的 app:icon/iconTint/… + 无法 framework 应用的 style 手工解释

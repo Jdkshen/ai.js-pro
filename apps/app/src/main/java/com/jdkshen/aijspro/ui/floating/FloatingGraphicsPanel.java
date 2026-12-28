@@ -1,5 +1,6 @@
 package com.jdkshen.aijspro.ui.floating;
 
+import com.jdkshen.aijspro.R;
 import android.app.Dialog;
 import android.content.ContentResolver;
 import android.content.ContentValues;
@@ -103,6 +104,7 @@ final class FloatingGraphicsPanel {
     void close() {
         if (closed) return;
         closed = true;
+        if (captureConsent != null) captureConsent.cancel();
         main.removeCallbacks(startCapture);
         if (captureTask != null) captureTask.cancel(true);
         worker.shutdown();
@@ -115,6 +117,8 @@ final class FloatingGraphicsPanel {
         }
     }
 
+    private com.stardust.autojs.core.accessibility.AccessibilityRequest.Session captureConsent;
+
     private void capture() {
         if (closed || capturing || saving) return;
         if (Build.VERSION.SDK_INT < 30) {
@@ -123,6 +127,19 @@ final class FloatingGraphicsPanel {
             showDialog();
             return;
         }
+        if (captureConsent != null) return;
+        if (!AccessibilityServiceTool.isConnected(context)) {
+            captureConsent = com.jdkshen.aijspro.tool.AccessibilityConsentHost.forTool(context,
+                    "悬浮窗图色截图", () -> {
+                        captureConsent = null;
+                        if (!closed) captureAfterConsent();
+                    }, this::close);
+            return;
+        }
+        captureAfterConsent();
+    }
+
+    private void captureAfterConsent() {
         needsPermission = false;
         capturing = true;
         message = null;
@@ -379,7 +396,8 @@ final class FloatingGraphicsPanel {
         } else if (message != null) {
             details.setText(message);
         } else if (choosingRegion && hasSelection) {
-            details.setText(region.width() + " × " + region.height() + " px  ·  (" + region.left + ", " + region.top + ")");
+        details.setText(context.getString(R.string.host_region_details, region.width(), region.height(),
+                region.left, region.top));
         } else if (!choosingRegion && hasSelection) {
             int color = preview.pixelColor();
             swatchBackground.setColor(color);

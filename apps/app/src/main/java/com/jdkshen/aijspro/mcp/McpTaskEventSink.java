@@ -22,12 +22,17 @@ public final class McpTaskEventSink {
     private McpTaskEventSink() {
     }
 
-    public static void setListener(Listener value) {
+    public static synchronized void setListener(Listener value) {
         listener = value;
     }
 
-    public static void clearListener() {
+    public static synchronized void clearListener() {
         listener = null;
+    }
+
+    /** A previous activity can be destroyed after a new task page attached. */
+    public static synchronized void clearListener(Listener owner) {
+        if (listener == owner) listener = null;
     }
 
     /** 事件出口；listener 抛异常不影响脚本执行（也不能影响）。 */

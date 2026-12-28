@@ -6,6 +6,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -81,11 +83,25 @@ class FileCrossProcessPrefsStoreTest {
         assertEquals("2", after["key_during_lock"])
     }
 
+    @Test
+    fun failedReplaceKeepsOriginalTargetAndRemovesTemp() {
+        val root = newRoot()
+        val target = File(root, "settings.pref")
+        assertTrue(target.mkdir())
+        val error = runCatching {
+            FileCrossProcessPrefsStore(root).writeAtomically(target.name, byteArrayOf(1))
+        }.exceptionOrNull()
+        assertTrue("必须报告替换失败", error is IOException)
+        assertTrue("替换失败不能先删除原目标", target.isDirectory)
+        assertEquals(0, root.listFiles()!!.count { it.name.contains(".tmp-") })
+    }
+
     /** 并发写不同 key（8 线程 × 25 key）：一个都不能丢。 */
     @Test
     fun concurrentWritersDoNotLoseKeys() {
         val root = newRoot()
         val total = AtomicInteger()
+        val failures = ConcurrentLinkedQueue<Throwable>()
         val threads = ArrayList<Thread>()
         for (worker in 0 until 8) {
             val thread = Thread {
@@ -95,10 +111,13 @@ class FileCrossProcessPrefsStoreTest {
                     total.incrementAndGet()
                 }
             }
+            thread.setUncaughtExceptionHandler { _, error -> failures.add(error) }
             threads.add(thread)
             thread.start()
         }
         threads.forEach { it.join(15000) }
+        failures.peek()?.let { throw AssertionError("设置写入线程失败", it) }
+        assertTrue("设置写入线程未结束", threads.none { it.isAlive })
         val snapshot = CrossProcessPrefs(FileCrossProcessPrefsStore(root), "settings.pref").snapshot()
         assertEquals(200, total.get())
         assertEquals("200 个 key 一个都不能丢", 200, snapshot.size)

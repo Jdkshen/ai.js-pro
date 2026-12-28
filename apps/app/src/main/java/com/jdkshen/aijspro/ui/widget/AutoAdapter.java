@@ -54,8 +54,8 @@ public class AutoAdapter<DT> extends RecyclerView.Adapter<BindableViewHolder<DT>
     }
 
     public void addAll(Collection<? extends DT> c) {
-        mData.addAll(c);
-        notifyItemRangeInserted(mData.size() - c.size() - 1, mData.size() - 1);
+        int start = mData.size();
+        if (mData.addAll(c)) notifyItemRangeInserted(start, mData.size() - start);
     }
 
     public DT get(int index){
@@ -63,9 +63,12 @@ public class AutoAdapter<DT> extends RecyclerView.Adapter<BindableViewHolder<DT>
     }
 
     public void setData(Collection<? extends DT> c) {
+        // Callers may pass getData() or a subList backed by it.
+        List<DT> replacement = new ArrayList<>(c);
+        int previousCount = mData.size();
         mData.clear();
-        mData.addAll(c);
-        notifyDataSetChanged();
+        mData.addAll(replacement);
+        AdapterUpdates.replace(this, previousCount);
     }
 
     public void add(DT item) {
@@ -78,13 +81,13 @@ public class AutoAdapter<DT> extends RecyclerView.Adapter<BindableViewHolder<DT>
     }
 
     public void removeAll() {
+        int count = mData.size();
+        if (count == 0) return;
         mData.clear();
-        notifyDataSetChanged();
+        notifyItemRangeRemoved(0, count);
     }
 
     public void notifyDataSetChanged(List<DT> result) {
-        mData.clear();
-        mData.addAll(result);
-        notifyDataSetChanged();
+        setData(result);
     }
 }

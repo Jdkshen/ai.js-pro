@@ -6,7 +6,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.os.Build;
+import androidx.core.content.ContextCompat;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
@@ -18,6 +18,7 @@ import android.util.Log;
 
 import com.stardust.autojs.engine.node24.NodeUiActivityClient;
 import com.stardust.autojs.engine.node24.NodeUiProtocol;
+import com.stardust.autojs.execution.ScriptUiDisplay;
 
 import org.autojs.source.engine.android.Node24Service;
 import org.json.JSONObject;
@@ -294,8 +295,7 @@ public class NodeUiBridgeService extends Service {
                 android.view.WindowManager manager = (android.view.WindowManager)
                         getSystemService(android.content.Context.WINDOW_SERVICE);
                 if ("show".equals(action)) {
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M
-                            && !android.provider.Settings.canDrawOverlays(this)) {
+                    if (!android.provider.Settings.canDrawOverlays(this)) {
                         throw new IllegalStateException("缺少悬浮窗权限，请在系统设置中允许「显示在其他应用上层」");
                     }
                     String xml = request.optString("xml", "").trim();
@@ -358,9 +358,7 @@ public class NodeUiBridgeService extends Service {
                     android.view.WindowManager.LayoutParams params = new android.view.WindowManager.LayoutParams(
                             width > 0 ? width : android.view.WindowManager.LayoutParams.WRAP_CONTENT,
                             height > 0 ? height : android.view.WindowManager.LayoutParams.WRAP_CONTENT,
-                            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O
-                                    ? android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                                    : android.view.WindowManager.LayoutParams.TYPE_PHONE,
+                            android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                             android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                                     // task-168：浮窗是辅助窗，不能让遮挡区域把 AI 球/菜单的触摸吞掉；
                                     // 即使 JS focusableOnTouch 移除 NOT_FOCUSABLE，也保持非模态。
@@ -719,8 +717,11 @@ public class NodeUiBridgeService extends Service {
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
                 intent.putExtra(NodeUiProtocol.K_SESSION, session);
                 intent.putExtra(NodeUiProtocol.K_REQUEST, requestJson);
-                startActivity(intent);
-                Log.i(TAG, "dialog shown session=" + session + " request=" + requestJson);
+                ScriptUiDisplay target = ScriptUiDisplay.read(new JSONObject(requestJson));
+                if (target == null) startActivity(intent);
+                else target.launch(this, intent);
+                Log.i(TAG, "dialog requested session=" + session
+                        + " display=" + (target == null ? "default" : target.getId()));
             } catch (Throwable error) {
                 DIALOG_SESSIONS.remove(session);
                 Bundle bundle = new Bundle();
@@ -1084,11 +1085,7 @@ public class NodeUiBridgeService extends Service {
         };
         try {
             IntentFilter filter = new IntentFilter(Node24Service.ACTION_NODE24_STATE);
-            if (Build.VERSION.SDK_INT >= 33) {
-                registerReceiver(mNodeStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-            } else {
-                registerReceiver(mNodeStateReceiver, filter);
-            }
+            ContextCompat.registerReceiver(this, mNodeStateReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
             Log.i(TAG, "C-BACK: Node job registry installed");
         } catch (Throwable error) {
             Log.w(TAG, "C-BACK: register Node state receiver failed", error);

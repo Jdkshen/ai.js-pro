@@ -27,13 +27,15 @@ object NativeLibPolicy {
     data class Verdict(val decision: Decision, val reason: String, val source: String)
 
     /** 工程侧上下文（全部来自 project.json / 工程源码扫描，纯数据，便于单测）。 */
-    data class ProjectNeeds(
+    data class ProjectNeeds @JvmOverloads constructor(
         val removeOpenCv: Boolean = false,
         val declaredPlugins: List<String> = emptyList(),
         /** 工程被复制进包的文本里是否出现 pikafish/xiangqi/象棋（由调用方扫描后传入）。 */
         val usesPuzzleEngine: Boolean = false,
         /** task-101：optimization.removeOcr（默认 false）→ 不带内建 OCR 的 so 与模型。 */
         val removeOcr: Boolean = false,
+        /** Only drop the pair after the dependency plan ruled out JS, vision and native drawing users. */
+        val removeQuickJsBridge: Boolean = false,
     ) {
         fun wantsPuzzleEngine(): Boolean = usesPuzzleEngine ||
             declaredPlugins.any { plugin -> PUZZLE_HINTS.any { hint -> plugin.lowercase().contains(hint) } }
@@ -43,6 +45,8 @@ object NativeLibPolicy {
     fun classify(entryName: String, needs: ProjectNeeds): Verdict {
         val name = entryName.substringAfterLast('/').lowercase()
         return when {
+            needs.removeQuickJsBridge && (name == "libquickjs.so" || name == "libquickjs_jni.so") ->
+                Verdict(Decision.DROP, "未使用 QuickJS、图色和原生绘图桥", "project")
             name in TEMPLATE_REQUIRED ->
                 Verdict(Decision.KEEP, "inrt 运行时必需（模板瘦身补齐）", "template")
             name == PUZZLE_ENGINE ->
@@ -53,13 +57,13 @@ object NativeLibPolicy {
                 }
             name.startsWith(OPENCV_PREFIX) || name.startsWith(TBB_PREFIX) ->
                 if (needs.removeOpenCv) {
-                    Verdict(Decision.DROP, "project.json optimization.removeOpenCv=true → 不带 OpenCV/TBB", "project")
+                    Verdict(Decision.DROP, "运行库策略 removeOpenCv=true，省略 OpenCV/TBB", "project")
                 } else {
                     Verdict(Decision.KEEP, "工程未声明 removeOpenCv → 保留 OpenCV/TBB（宿主形态是拆库）", "project")
                 }
             name in OCR_LIBS ->
                 if (needs.removeOcr) {
-                    Verdict(Decision.DROP, "project.json optimization.removeOcr=true → 不带内建 OCR（ppocr/mlkit pipeline）", "project")
+                    Verdict(Decision.DROP, "运行库策略 removeOcr=true，省略内建 OCR", "project")
                 } else {
                     Verdict(Decision.KEEP, "内建 OCR（ppocr/mlkit pipeline）覆盖 Pro 的 mlkit 插件能力", "template")
                 }

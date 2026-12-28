@@ -48,6 +48,9 @@ class LayoutInspector(private val mContext: Context) {
     interface CaptureTransport {
         fun capture(windows: Boolean, budget: NodeCaptureBudget): RemoteCapture
     }
+    interface DisplayCaptureTransport : CaptureTransport {
+        fun captureDisplay(displayId: Int, budget: NodeCaptureBudget): RemoteCapture
+    }
     data class RemoteCapture(val root: NodeInfo?, val windows: List<CapturedWindow>)
 
     private data class CaptureResult(val root: NodeInfo?, val windows: List<CapturedWindow>)
@@ -60,11 +63,14 @@ class LayoutInspector(private val mContext: Context) {
     private inner class Job(val ticket: CaptureRequestGate.Ticket,
                             val listener: WindowsAvailableListener?,
                             val listeners: List<CaptureAvailableListener>,
-                            val once: CaptureAvailableListener?) : CaptureRequest {
+                            val once: CaptureAvailableListener?,
+                            val displayId: Int?) : CaptureRequest {
         override val id: Long get() = ticket.id
         val budget = NodeCaptureBudget(CAPTURE_TIMEOUT_MS, MAX_CAPTURE_NODES, MAX_CAPTURE_DEPTH)
         val started = SystemClock.uptimeMillis()
-        val details = StringBuilder("AI.js Pro 节点分析诊断\nrequest=$id kind=${if (listener == null) "CURRENT" else "WINDOWS"}\n")
+        private val kind = if (displayId != null) "DISPLAY displayId=$displayId"
+            else if (listener == null) "CURRENT" else "WINDOWS"
+        val details = StringBuilder("AI.js Pro 节点分析诊断\nrequest=$id kind=$kind\n")
         @Volatile var deadline: ScheduledFuture<*>? = null
         override fun cancel() {
             budget.cancel()
@@ -96,20 +102,31 @@ class LayoutInspector(private val mContext: Context) {
 
     fun captureCurrentWindowRequest(listener: CaptureAvailableListener): CaptureRequest? = start(null, listener)
 
+    /** Target only a secondary display, even when the phone owns input focus. */
+    fun captureDisplayRequest(displayId: Int, listener: CaptureAvailableListener): CaptureRequest? {
+        if (displayId <= 0) {
+            captureLog = "status=INVALID_DISPLAY\n请选择已启动的虚拟屏。"
+            return null
+        }
+        return start(null, listener, displayId)
+    }
+
     fun cancelCurrentCapture() {
         val request = active
         if (request != null && request.listener == null) request.cancel()
     }
 
-    @Synchronized private fun start(listener: WindowsAvailableListener?, once: CaptureAvailableListener? = null): Job? {
+    @Synchronized private fun start(listener: WindowsAvailableListener?, once: CaptureAvailableListener? = null,
+                                    displayId: Int? = null): Job? {
         val ticket = gate.begin()
         if (ticket == null) {
             captureLog = "status=BUSY\n上一轮系统节点调用尚未退出。请稍后重试；取消等待不会强杀 Android Binder。"
             return null
         }
-        val listeners = mCaptureAvailableListeners.toMutableList()
+        // Current-window listeners (e.g. IDE requests) must never receive another display's nodes.
+        val listeners = if (displayId == null) mCaptureAvailableListeners.toMutableList() else mutableListOf()
         if (once != null && !listeners.contains(once)) listeners.add(once)
-        val request = Job(ticket, listener, listeners, once)
+        val request = Job(ticket, listener, listeners, once, displayId)
         active = request
         if (listener == null) { isDumping = true; capture = null; capturedWindows = emptyList() }
         trace(request.details, "status=CAPTURING")
@@ -132,9 +149,16 @@ class LayoutInspector(private val mContext: Context) {
 
     private fun execute(request: Job) {
         try {
+            val displayId = request.displayId
+            if (displayId != null && Build.VERSION.SDK_INT < 30) {
+                finish(request, null, "DISPLAY_CAPTURE_REQUIRES_ANDROID_11")
+                return
+            }
             val transport = remoteTransport
             if (transport != null) {
-                val result = transport.capture(request.listener != null, request.budget)
+                val result = if (displayId == null) transport.capture(request.listener != null, request.budget)
+                    else (transport as? DisplayCaptureTransport)?.captureDisplay(displayId, request.budget)
+                        ?: error("DISPLAY_CAPTURE_UNSUPPORTED")
                 request.budget.check()
                 val status = if (request.listener == null) rootStatus(result.root)
                     else if (result.windows.isEmpty()) "NO_READABLE_ROOT" else "SUCCESS"
@@ -159,8 +183,12 @@ class LayoutInspector(private val mContext: Context) {
                     request.budget.check()
                     trace(request.details, "attempt=${attempt + 1}")
                     service.clearNodeCache()
-                    val current = captureForegroundWindow(service, request.details, request.budget)
-                    if (current.root != null) result = current
+                    if (displayId == null) {
+                        val current = captureForegroundWindow(service, request.details, request.budget)
+                        if (current.root != null) result = current
+                    } else if (Build.VERSION.SDK_INT >= 30) {
+                        result = captureOnDisplay(service, displayId, request.details, request.budget)
+                    }
                     if (result.root?.let { it.isReadable() || it.truncated } == true) break
                     if (attempt < 2) SystemClock.sleep(120)
                 }
@@ -221,6 +249,53 @@ class LayoutInspector(private val mContext: Context) {
 
     fun removeCaptureAvailableListener(l: CaptureAvailableListener): Boolean {
         return mCaptureAvailableListeners.remove(l)
+    }
+
+    /** Resolve roots lazily. Fetching a root can block on its application's Binder. */
+    @android.annotation.TargetApi(30)
+    @Suppress("DEPRECATION")
+    private fun captureOnDisplay(service: AccessibilityService, displayId: Int, details: StringBuilder,
+                                 budget: NodeCaptureBudget): CaptureResult {
+        val all = service.windowsOnAllDisplays
+        try {
+            budget.check()
+            val candidates = all[displayId].orEmpty().map { window ->
+                LayoutCaptureSelector.Window(window, window.id, window.type == AccessibilityWindowInfo.TYPE_APPLICATION,
+                    window.isActive, window.isFocused, window.layer, window.type == AccessibilityWindowInfo.TYPE_SYSTEM &&
+                        (window.isFocused || window.isActive), window.displayId)
+            }
+            val ordered = LayoutCaptureSelector.onDisplay(candidates, displayId)
+            trace(details, "displayId=$displayId windows=${candidates.size} eligible=${ordered.size}")
+            var fallback = CaptureResult(null, emptyList())
+            for (entry in ordered.take(MAX_WINDOWS)) {
+                budget.check()
+                val window = entry.root
+                val root = try {
+                    window.root
+                } catch (error: RuntimeException) {
+                    rethrowBudget(error, budget)
+                    trace(details, "windowException id=${entry.id} ${error.javaClass.simpleName}")
+                    null
+                } ?: continue
+                try {
+                    budget.check()
+                    if (root.windowId != entry.id || !entry.application &&
+                        root.packageName?.toString() == mContext.packageName) continue
+                    val snapshot = captureSnapshot(root, details, budget) ?: continue
+                    val metadata = CapturedWindow(entry.id, window.type, entry.active, entry.focused, entry.layer, snapshot)
+                    val result = CaptureResult(snapshot, listOf(metadata))
+                    if (snapshot.isReadable() || snapshot.truncated) return result
+                    if (fallback.root == null) fallback = result
+                } finally {
+                    if (Build.VERSION.SDK_INT < 33) root.recycle()
+                }
+            }
+            return fallback
+        } finally {
+            if (Build.VERSION.SDK_INT < 33) {
+                for (index in 0 until all.size()) all.valueAt(index).forEach { it.recycle() }
+            }
+        }
     }
 
     private fun captureForegroundWindow(service: AccessibilityService, details: StringBuilder,

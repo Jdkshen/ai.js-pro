@@ -8,6 +8,7 @@ import com.jdkshen.aijspro.Pref;
 import com.jdkshen.aijspro.mcp.ToolkitFileComponentRemover;
 import com.stardust.autojs.components.ComponentApkTemplate;
 import com.stardust.autojs.components.ComponentAutoProvisioner;
+import com.stardust.autojs.components.ComponentPluginAliases;
 import com.stardust.autojs.components.ComponentDescriptor;
 import com.stardust.autojs.components.ComponentException;
 import com.stardust.autojs.components.ComponentInstaller;
@@ -18,6 +19,7 @@ import com.stardust.autojs.components.ComponentStore;
 import com.stardust.autojs.project.ProjectConfig;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -388,8 +390,9 @@ final class ComponentsBridge {
     private static JSONObject fileList(Activity activity, JSONObject args) throws Exception {
         File root = componentRoot(activity);
         ComponentStore.ScanResult scan = ComponentRegistry.scan(activity);
+        List<String> installedIds = scan.ids();
         JSONArray items = new JSONArray();
-        for (String id : componentIds(root, activity)) {
+        for (String id : componentIds(root, activity, installedIds)) {
             items.put(fileItem(activity, root, scan, id));
         }
         JSONObject data = new JSONObject();
@@ -397,15 +400,19 @@ final class ComponentsBridge {
         data.put("deviceAbi", ComponentRegistry.deviceAbi());
         data.put("exists", root.isDirectory());
         data.put("measuredAt", System.currentTimeMillis());
-        data.put("items", items);
-        // 前端约定：items 是**主键**；components 是同一数组的别名（两个键都能读，测试钉 items）。
-        data.put("components", items);
+        putItems(data, items, "components", args);
         data.put("problems", new JSONArray(scan.problems));
         data.put("ignored", new JSONArray(scan.ignored));
-        data.put("installedIds", new JSONArray(ComponentRegistry.installedIds(activity)));
+        data.put("installedIds", new JSONArray(installedIds));
         data.put("note", "installed=true 表示 active 标记有效（本进程可直接加载）；"
                 + "sizeBytes = active 版本目录内的文件总字节，totalBytes = 整个 <id>/ 目录（含旧版本，等启动期 GC）");
         return data;
+    }
+
+    /** 新页面只读 items，按需省掉序列化后内容重复的兼容别名。 */
+    static void putItems(JSONObject data, JSONArray items, String alias, JSONObject args) throws JSONException {
+        data.put("items", items);
+        if (!args.optBoolean("compact", false)) data.put(alias, items);
     }
 
     /** 组件根目录（唯一来源：{@link ComponentRegistry#root}，本类不自己拼路径）。 */
@@ -422,7 +429,7 @@ final class ComponentsBridge {
      * {@code lastError} 里点名（{@code COMPONENT_ID_MISMATCH} 之类），页面据此提示重装/删除；
      * 这里如果把它们过滤掉，坏组件就从页面上消失了（比不显示更糟）。</p>
      */
-    private static List<String> componentIds(File root, Activity activity) {
+    private static List<String> componentIds(File root, Activity activity, List<String> installedIds) {
         java.util.TreeSet<String> ids = new java.util.TreeSet<>();
         File[] children = root == null ? null : root.listFiles();
         if (children != null) {
@@ -437,14 +444,19 @@ final class ComponentsBridge {
                 ids.add(name);
             }
         }
-        try {
-            ids.addAll(ComponentRegistry.installedIds(activity));
-        } catch (Throwable error) {
-            // 扫描失败也不静默：problems 里会有原因，这里至少把目录里的 id 列出来
-            Log.w(TAG, "C-COMP: componentsFileList 扫描 active 失败", error);
+        if (installedIds != null) {
+            ids.addAll(installedIds);
+        } else if (children == null) {
+            // 状态轮询逐项读取 active。正常列出根目录时，所有已安装组件都已包含在内。
+            // 根目录无法枚举时仍尝试从激活记录恢复可用的组件。
+            try {
+                ids.addAll(ComponentRegistry.installedIds(activity));
+            } catch (Throwable error) {
+                Log.w(TAG, "C-COMP: componentsAutoStatus 扫描 active 失败", error);
+            }
         }
         ids.addAll(ComponentAutoProvisioner.knownIds(activity));
-        return android.os.Build.VERSION.SDK_INT >= 26 ? visibleComponentIds(ids, root) : visibleComponentIds(ids);
+        return visibleComponentIds(ids, root);
     }
 
     /** Filter every discovery source, including provision snapshots; retain visible broken entries for diagnosis. */
@@ -460,7 +472,7 @@ final class ComponentsBridge {
     static List<String> visibleComponentIds(Iterable<String> ids, File root) {
         List<String> visible = new ArrayList<>();
         for (String id : visibleComponentIds(ids)) {
-            if ("ocr".equals(id) || "apkbuilder".equals(id) || "xiangqi".equals(id)
+            if (ComponentPluginAliases.isKnownId(id)
                     || "apk-template".equals(id) || "yolo-sample".equals(id)
                     || !ToolkitFileComponentRemover.isRemovalShell(root, id)) visible.add(id);
         }
@@ -490,8 +502,9 @@ final class ComponentsBridge {
             }
         }
         String pending = installed ? pendingUpgrade(activity, root, id, active.version()) : null;
-        long sizeBytes = installed ? dirBytes(active.versionDir()) : 0L;
-        long totalBytes = dirBytes(idDir);
+        File activeDir = installed ? active.versionDir() : null;
+        long sizeBytes = installed ? dirBytes(activeDir, null, 0L) : 0L;
+        long totalBytes = dirBytes(idDir, activeDir, sizeBytes);
 
         JSONObject item = new JSONObject();
         item.put("id", id);
@@ -499,13 +512,13 @@ final class ComponentsBridge {
                 : "ocr".equals(id) ? "OCR 组件" : "apkbuilder".equals(id) ? "打包组件"
                 : "apk-template".equals(id) ? "APK 运行时模板"
                 : "yolo-sample".equals(id) ? "YOLO 示例模型"
+                : "ffmpeg".equals(id) ? "FFmpeg 音视频组件"
                 : "xiangqi".equals(id) ? "象棋组件" : id);
         item.put("version", installed ? active.version() : "");
         item.put("versionCode", installed ? active.metadata().versionCode()
                 : (newest == null ? 0 : newest.metadata().versionCode()));
         item.put("installed", installed);
-        boolean hasLocalFiles = android.os.Build.VERSION.SDK_INT >= 26
-                ? ToolkitFileComponentRemover.hasLocalFiles(root, id) : totalBytes > 0;
+        boolean hasLocalFiles = ToolkitFileComponentRemover.hasLocalFiles(root, id);
         item.put("hasLocalFiles", hasLocalFiles);
         item.put("removable", hasLocalFiles);
         item.put("active", activeVersion == null ? JSONObject.NULL : activeVersion);
@@ -521,7 +534,10 @@ final class ComponentsBridge {
         item.put("pendingUpgrade", pending == null ? JSONObject.NULL : pending);
         item.put("readyRaw", installed ? active.readyRaw() : "");
         item.put("lastError", lastError);
-        item.put("note", fileNote(installed, activeVersion, pending, installedVersions.size(), sizeBytes, totalBytes));
+        String source = installed ? com.stardust.autojs.components.ComponentTransaction.sourceLabel(root, active) : "";
+        String note = fileNote(installed, activeVersion, pending, installedVersions.size(), sizeBytes, totalBytes);
+        item.put("sourceLabel", source);
+        item.put("note", source.isEmpty() ? note : (note.isEmpty() ? source : source + " · " + note));
         // 打包模板只在 apkbuilder 组件上有意义：复用 ComponentApkTemplate 的既有判定（不新造一套）
         item.put("template", ComponentApkTemplate.DEFAULT_APKBUILDER_ID.equals(id) ? templateOf(root, id) : JSONObject.NULL);
         return item;
@@ -547,9 +563,9 @@ final class ComponentsBridge {
             return "active 版本目录里没有文件（异常，建议重装该组件）";
         }
         if (versions > 1) {
-            return "另有 " + (versions - 1) + " 个旧版本目录（可回收约 "
+            return "另有 " + (versions - 1) + " 个版本目录（占用约 "
                     + String.format(Locale.ROOT, "%.1f", ApkSizeBreakdown.toMiB(Math.max(0L, totalBytes - sizeBytes)))
-                    + " MiB），下次启动由 GC 回收";
+                    + " MiB），运行中与回滚所需版本会保留";
         }
         return "";
     }
@@ -727,24 +743,20 @@ final class ComponentsBridge {
                 retried = idFilter;
             }
         }
-        List<String> ids = componentIds(root, activity);
-        if (!idFilter.isEmpty() && !ids.contains(idFilter)) {
-            // 页面上还没有这一行（例如组件目录还没建）：照样把它查出来，免得「重试了但看不到状态」
-            ids.add(idFilter);
-        }
         JSONArray items = new JSONArray();
-        for (String id : ids) {
-            if (!idFilter.isEmpty() && !idFilter.equals(id)) {
-                continue;
+        if (!idFilter.isEmpty()) {
+            // 单项查询也支持目录尚未创建的组件，无需先枚举其他组件。
+            items.put(ComponentAutoProvisioner.status(activity, idFilter).toJson());
+        } else {
+            for (String id : componentIds(root, activity, null)) {
+                items.put(ComponentAutoProvisioner.status(activity, id).toJson());
             }
-            items.put(ComponentAutoProvisioner.status(activity, id).toJson());
         }
         JSONObject data = new JSONObject();
         data.put("root", root.getAbsolutePath());
         data.put("checkedAt", System.currentTimeMillis());
         data.put("catalogUrl", ComponentAutoProvisioner.catalogUrl());
-        data.put("items", items);
-        data.put("states", items);
+        putItems(data, items, "states", values);
         data.put("retried", retried);
         data.put("error", error);
         data.put("note", "state=idle 表示未装且没在跑（code 非空 = 上次瞬态失败，退避后可再试）；"
@@ -830,8 +842,8 @@ final class ComponentsBridge {
         return path.equals(base) || path.startsWith(base + File.separator);
     }
 
-    /** 目录内**文件**总字节（不跟符号链接、不抛；读不到就当 0）。 */
-    private static long dirBytes(File dir) {
+    /** 统计目录总字节，同一次清单请求中已统计过的 active 子目录直接计入。 */
+    static long dirBytes(File dir, File measuredDir, long measuredBytes) {
         if (dir == null) {
             return 0L;
         }
@@ -842,10 +854,12 @@ final class ComponentsBridge {
         long total = 0L;
         for (File child : children) {
             try {
-                if (child.isFile()) {
+                if (child.equals(measuredDir)) {
+                    total += measuredBytes;
+                } else if (child.isFile()) {
                     total += child.length();
                 } else if (child.isDirectory()) {
-                    total += dirBytes(child);
+                    total += dirBytes(child, null, 0L);
                 }
             } catch (Throwable ignored) {
                 // 单个条目读失败不影响整行统计
@@ -918,6 +932,8 @@ final class ComponentsBridge {
     private static String installHint(String code, String deviceAbi) {
         String effective = code == null ? "" : code;
         switch (effective) {
+            case "COMPONENT_MIN_APP_VERSION":
+                return "请先升级 AI.js Pro，或选择支持当前宿主版本的组件包";
             case "COMPONENT_VERSION_EXISTS":
                 return "该版本目录已存在：勾选「替换安装」（replace=true）重试，或让组件包 bump component.json 的 version 后重新打包";
             case "NATIVE_ABI_MISMATCH":

@@ -27,9 +27,77 @@ declare function clearInterval(id: number): void;
 declare const module: { exports: any };
 declare const exports: any;
 declare const java: any, android: any, Packages: any, context: any, activity: any, runtime: any;
-declare const ui: any, floaty: any, events: any, engines: any, dialogs: any, app: any;
+declare const events: any, app: any;
 declare const colors: any, http: any, storages: any, sensors: any, media: any, shell: any;
-declare const $shell: any, $settings: any, $plugins: any, $images: any, $ocr: any, $yolo: any;
+declare const automator: any, continuation: any, io: any, web: any, timers: any, util: any;
+declare const plugins: any, ocr: any, yolo: any, RootAutomator: any, sqlite: any, crypto: any, zips: any;
+declare const settings: any, work_manager: any;
+
+interface ScriptExecutionOptions {
+    path?: string | string[];
+    arguments?: Record<string, any>;
+    delay?: number;
+    interval?: number;
+    loopTimes?: number;
+    [name: string]: any;
+}
+interface FloatingController {
+    start(): boolean;
+    stop(): boolean;
+    isRunning(): boolean;
+    toggleLog(): boolean;
+    isLogVisible(): boolean;
+    getPath(): string;
+    close(): void;
+}
+declare const engines: {
+    /** 打开脚本悬浮控制条。默认等待手动启动，第三个参数可传 { runImmediately: true }。 */
+    startFloatingController(path: string, config?: ScriptExecutionOptions, options?: { runImmediately?: boolean }): FloatingController;
+    execScript(name: string, script: string, config?: ScriptExecutionOptions): any;
+    execScriptFile(path: string, config?: ScriptExecutionOptions): any;
+    execAutoFile(path: string, config?: ScriptExecutionOptions): any;
+    myEngine(): any;
+    all(): any;
+    stopAll(): number;
+    stopAllAndToast(): void;
+    [name: string]: any;
+};
+declare const floaty: {
+    checkPermission(): boolean;
+    requestPermission(): void;
+    window(xml: any, options?: object): any;
+    rawWindow(xml: any, options?: object): any;
+    closeAll(): void;
+    [name: string]: any;
+};
+declare const ui: {
+    layout(xml: any): void;
+    layoutFile(file: string): void;
+    inflate(xml: any, parent?: any, attachToParent?: boolean): any;
+    run<T>(action: () => T): T;
+    post(action: () => void, delay?: number): void;
+    finish(): void;
+    [viewId: string]: any;
+};
+declare const dialogs: {
+    setDefaultDialogType(type: string): void;
+    confirm(title: string, content?: string, callback?: (ok: boolean) => void): any;
+    [name: string]: any;
+};
+
+// Keep the Pro aliases bound to their modules so completion and diagnostics agree.
+declare const $ui: typeof ui, $floaty: typeof floaty, $engines: typeof engines, $dialogs: typeof dialogs;
+declare const $app: typeof app, $auto: typeof auto, $automator: typeof automator, $console: typeof console;
+declare const $images: typeof images, $threads: typeof threads, $events: typeof events, $files: typeof files;
+declare const $http: typeof http, $storages: typeof storages, $sensors: typeof sensors, $media: typeof media;
+declare const $plugins: typeof plugins, $yolo: typeof yolo, $ocr: typeof ocr, $continuation: typeof continuation;
+declare const $shell: typeof shell, $selector: typeof selector, $web: typeof web, $io: typeof io;
+declare const $timers: typeof timers, $util: typeof util, $device: typeof device, $sqlite: typeof sqlite;
+declare const $crypto: typeof crypto, $zips: typeof zips, $zip: typeof zips, $colors: typeof colors;
+declare const $RootAutomator: typeof RootAutomator, $settings: typeof settings, $work_manager: typeof work_manager;
+declare const $debug: any, $power_manager: any, $base64: any, $tasks: any, $notifications: any;
+declare const $autojs: any, $java: any, $pikafish: any, $keys: any;
+declare const opencv: any, $opencv: typeof opencv;
 declare const threads: { start(action: () => void): any; shutDownAll(): void; [name: string]: any };
 declare const console: {
     log(...values: any[]): void; info(...values: any[]): void; warn(...values: any[]): void;

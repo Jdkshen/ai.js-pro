@@ -9,8 +9,10 @@ import android.widget.Toast;
 
 import com.stardust.app.GlobalAppContext;
 import com.stardust.autojs.execution.ExecutionConfig;
+import com.stardust.autojs.script.ScriptSource;
 
 import com.jdkshen.aijspro.autojs.AutoJs;
+import com.jdkshen.aijspro.flutterpoc.PocProjectEntry;
 import com.jdkshen.aijspro.model.script.ScriptFile;
 import com.jdkshen.aijspro.timing.IntentTask;
 import com.jdkshen.aijspro.timing.TimedTaskManager;
@@ -39,10 +41,13 @@ public class BaseBroadcastReceiver extends BroadcastReceiver {
         Log.d(LOG_TAG, "runTask: action = " + intent.getAction() + ", script = " + task.getScriptPath());
         ScriptFile file = new ScriptFile(task.getScriptPath());
         ExecutionConfig config = new ExecutionConfig();
+        config.setLaunchOrigin(com.jdkshen.runtime.contract.RunRequest.Origin.INTENT);
         config.setArgument("intent", intent.clone());
         config.setWorkingDirectory(file.getParent());
         try {
-            AutoJs.getInstance().getScriptEngineService().execute(file.toSource(), config);
+            ScriptSource source = file.toSource();
+            PocProjectEntry.configure(file, source, config);
+            AutoJs.getInstance().getScriptEngineService().execute(source, config);
         } catch (Exception e) {
             e.printStackTrace();
             Toast.makeText(context, e.getMessage(), Toast.LENGTH_LONG).show();

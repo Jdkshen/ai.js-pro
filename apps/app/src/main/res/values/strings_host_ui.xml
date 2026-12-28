@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="host_drawer_moved">请使用 Flutter 主界面的侧边栏</string>
+    <string name="host_terminal_app_label">应用后端（app）</string>
+    <string name="host_terminal_app_description">应用后端（app） · UID %1$d\n文件与编译工具使用应用身份。系统操作可选择外部 Shizuku 或内置 ADB。</string>
+    <string name="host_terminal_detecting">正在检测 %1$s（%2$s）…</string>
+    <string name="host_terminal_state_error">%1$s 状态不可用（%2$s）\n当前后端仍为 %3$s</string>
+    <string name="host_terminal_last_exit">上次命令 · %1$s · exit=%2$d · %3$s · %4$s s · cwd %5$s</string>
+    <string name="host_terminal_last">上次命令 · %1$s · %2$s · %3$s s · cwd %4$s</string>
+    <string name="host_terminal_backend">后端 %1$s</string>
+    <string name="host_terminal_unstarted">未启动（请求 %1$s）</string>
+    <string name="host_terminal_requested">请求后端 %1$s</string>
+    <string name="host_terminal_starting">启动中</string>
+    <string name="host_terminal_ok">成功</string>
+    <string name="host_terminal_nonzero">非零退出</string>
+    <string name="host_terminal_failed">失败 %1$s</string>
+    <string name="host_terminal_job">运行中 · job=%1$s · %2$s · %3$s s · %4$s</string>
+    <string name="host_terminal_idle">空闲 · 后端 %1$s · cwd %2$s</string>
+    <string name="host_guest_loading">正在获取 %1$s 画面…</string>
+    <string name="host_guest_screen">%1$s 画面</string>
+    <string name="host_inspector_search">节点搜索</string>
+    <string name="host_inspector_search_close">关闭节点搜索</string>
+    <string name="host_inspector_search_running">节点搜索 · 正在搜索…</string>
+    <string name="host_inspector_search_none">节点搜索 · 0/0 个 · 无匹配</string>
+    <string name="host_inspector_search_count">节点搜索 · %1$d/%2$d 个</string>
+    <string name="host_inspector_invisible">%1$s\n系统标记不可见</string>
+    <string name="host_inspector_properties">已选 %1$d 项\n长按属性可复制</string>
+    <string name="host_layout_compile_hint">%1$s\n\n先编译，再按系统提示安装。在虚拟屏运行需授权 Shizuku，并使用本机已安装的同一份 APK。</string>
+    <string name="host_layout_compile_ok">编译与验签通过</string>
+    <string name="host_layout_compile_error">编译失败</string>
+    <string name="host_layout_compiling">正在编译</string>
+    <string name="host_layout_dark">深色</string>
+    <string name="host_layout_light">浅色</string>
+    <string name="host_layout_failure">画布未更新 · %1$s</string>
+    <string name="host_rpc_approval_timeout">20 秒内未确认将自动拒绝。确认后会记住这台电脑。</string>
+    <string name="host_sample_running">正在检查 AI.js Pro 示例…</string>
+    <string name="host_sample_completed">已检查 %1$d 个示例，失败 %2$d 个</string>
+    <string name="host_sample_failed">示例检查失败</string>
+    <string name="host_notification_style">实况样式 · %1$s</string>
+    <string name="host_read_failed">读取失败 · %1$s</string>
+    <string name="host_studio_total">%1$s · %2$d 个控件</string>
+    <string name="host_studio_location">保存到 %1$s</string>
+    <string name="host_studio_preview_head">%1$s\n… 仅显示开头，保存时写入完整文件</string>
+    <string name="host_studio_export_error">生成失败 · %1$s</string>
+    <string name="host_studio_layer_hidden">隐藏 · %1$s</string>
+    <string name="host_studio_layer_locked">已锁定 · %1$s</string>
+    <string name="host_studio_layer_template">模板 · %1$s</string>
+    <string name="host_studio_layer_resize">拖动控件 · 右下角调大小</string>
+    <string name="host_studio_layer_order">在图层调整顺序</string>
+    <string name="host_studio_layer_order_h">左右拖动排序</string>
+    <string name="host_studio_layer_order_v">上下拖动排序</string>
+    <string name="host_studio_drag_h">横排 · 第 %1$s 位</string>
+    <string name="host_studio_drag_v">纵排 · 第 %1$s 位</string>
+    <string name="host_caption_expanded" translatable="false">"%1$s  ▾"</string>
+    <string name="host_caption_collapsed" translatable="false">"%1$s  ▸"</string>
+    <string name="host_log_level" translatable="false">"%1$s ▾"</string>
+    <string name="host_markdown_title" translatable="false">"Markdown"</string>
+    <string name="host_region_details" translatable="false">"%1$d × %2$d px · (%3$d, %4$d)"</string>
+    <string name="host_modified_title" translatable="false">"• %1$s"</string>
+    <string name="host_view_size" translatable="false">"%1$d × %2$d"</string>
+    <string name="host_joined_label" translatable="false">"%1$s · %2$s"</string>
+    <string name="host_build_details" translatable="false">"%1$s · %2$s\n%3$s\n\n%4$s\n%5$s"</string>
+    <string name="host_tree_title" translatable="false">"▾  %1$s"</string>
+    <string name="host_version" translatable="false">"v%1$s"</string>
+    <string name="host_gradient_default" translatable="false">"linear-gradient(180deg,#7C5CFF,#22D3A6)"</string>
+    <string name="host_event_mode" translatable="false">"%1$s  ﹀"</string>
+    <string name="host_studio_page" translatable="false">"%1$d/%2$d   %3$s  ▾"</string>
+    <string name="host_studio_selection" translatable="false">"%1$s%2$s   %3$d × %4$d   %5$s"</string>
+    <string name="host_studio_layer" translatable="false">"#%1$s"</string>
+    <string name="host_studio_position" translatable="false">"X %1$d   Y %2$d"</string>
+    <string name="host_studio_drag" translatable="false">"%1$s#%2$s   %3$s"</string>
+    <string name="host_studio_drag_position" translatable="false">"%1$d × %2$d   X %3$d   Y %4$d"</string>
+</resources>

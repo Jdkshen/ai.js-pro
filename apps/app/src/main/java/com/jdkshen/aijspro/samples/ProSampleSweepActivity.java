@@ -1,5 +1,6 @@
 package com.jdkshen.aijspro.samples;
 
+import com.jdkshen.aijspro.R;
 import android.app.Activity;
 import android.content.res.AssetManager;
 import android.os.Bundle;
@@ -146,7 +147,7 @@ public class ProSampleSweepActivity extends Activity {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         final TextView text = new TextView(this);
-        text.setText("AI.js Pro 示例扫描…");
+        text.setText(R.string.host_sample_running);
         setContentView(text);
         final int from = getIntent().getIntExtra("from", 0);
         final int size = getIntent().getIntExtra("size", 60);
@@ -155,9 +156,17 @@ public class ProSampleSweepActivity extends Activity {
             try {
                 JSONObject report = runBatch(from, size);
                 writeReport(round, report);
-                text.setText("done: " + report.optInt("executed") + " samples, failures " + report.optJSONArray("failures").length());
+                int executed = report.optInt("executed");
+                int failures = report.getJSONArray("failures").length();
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed())
+                        text.setText(getString(R.string.host_sample_completed, executed, failures));
+                });
             } catch (Throwable error) {
                 Log.e(TAG, "sweep failed", error);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) text.setText(R.string.host_sample_failed);
+                });
             }
         }, "pro-sample-sweep").start();
     }

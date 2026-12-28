@@ -1,6 +1,8 @@
 (function (global) {
     'use strict';
-    function create(scope) {
+    function create(scope, runtime) {
+        var displayShell = typeof __aiDisplayShell !== 'undefined' && __aiDisplayShell === true;
+        var nativeShell = displayShell ? scope.shell : null;
         function backend() { return scope.Packages.com.stardust.autojs.runtime.api.shizuku.ShizukuFacade; }
         function timeout(value) {
             if (value === undefined) return 60000;
@@ -17,6 +19,16 @@
                 if (typeof command !== 'string') throw new TypeError('command必须为字符串');
                 if (options !== undefined && (options === null || typeof options !== 'object' || Array.isArray(options)))
                     throw new TypeError('options必须为对象');
+                var displayRuntime = runtime && runtime.getScriptDisplay();
+                if ((displayShell || displayRuntime) && options && (options.shell || options.cwd || options.env ||
+                        options.display != null || options.displayId != null)) {
+                    throw new Error('VD_SHELL_UNSUPPORTED：虚拟屏使用脚本工作目录和目标屏');
+                }
+                if (displayShell) return nativeShell(command, {shizuku:true});
+                if (displayRuntime) {
+                    var result = runtime.shell(command, 0);
+                    return {code:Number(result.code), result:String(result.result), error:String(result.error)};
+                }
                 return JSON.parse(String(backend().executeJson(command, JSON.stringify(options || {}))));
             }
         });

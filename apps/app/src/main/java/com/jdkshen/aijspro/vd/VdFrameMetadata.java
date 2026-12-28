@@ -32,7 +32,7 @@ final class VdFrameMetadata {
 
     final String epoch;
     final long sequence;
-    private final int displayId;
+    final int displayId;
     private final Source source;
     private final long observedUptimeMs;
     private final long rawSourceTimestampNanos;

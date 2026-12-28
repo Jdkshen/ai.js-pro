@@ -12,7 +12,7 @@ ui.callback.click(() => {
     dialogs.confirm("要弹出输入框吗?", "", function(b) {
         if (b) {
             dialogs.rawInput("输入", "", function(str) {
-                alert("您输入的是:" + str);
+                if (str != null) alert("您输入的是:" + str);
             });
         } else {
             ui.finish();
@@ -29,24 +29,37 @@ ui.promise.click(() => {
                 ui.finish();
             }
         }).then(function(str) {
-            alert("您输入的是:" + str);
+            if (str != null) alert("您输入的是:" + str);
         });
 });
 
 
+function readNumber(title) {
+    return dialogs.rawInput(title).then(input => {
+        if (input == null) return null;
+        if (!String(input).trim() || !isFinite(Number(input))) {
+            alert("请输入有效数字");
+            return null;
+        }
+        return Number(input);
+    });
+}
+
 ui.calc.click(() => {
-    let num1, num2, op;
-    dialogs.rawInput("请输入第一个数字")
+    let num1, op;
+    readNumber("请输入第一个数字")
         .then(n => {
-            num1 = parseInt(n);
+            if (n == null) return null;
+            num1 = n;
             return dialogs.singleChoice("请选择运算", ["加", "减", "乘", "除", "幂"]);
         })
         .then(o => {
+            if (o == null || o < 0) return null;
             op = o;
-            return dialogs.rawInput("请输入第二个数字");
+            return readNumber("请输入第二个数字");
         })
-        .then(n => {
-            num2 = parseInt(n);
+        .then(num2 => {
+            if (num2 == null) return;
             var result;
             switch (op) {
                 case 0:
@@ -59,12 +72,16 @@ ui.calc.click(() => {
                     result = num1 * num2;
                     break;
                 case 3:
+                    if (num2 === 0) {
+                        alert("除数不能为零");
+                        return;
+                    }
                     result = num1 / num2;
                     break;
                 case 4:
                     result = Math.pow(num1, num2);
                     break;
             }
-            alert("运算结果", result);
+            alert("运算结果", String(result));
         });
 });

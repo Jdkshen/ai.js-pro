@@ -15,6 +15,9 @@ import com.stardust.autojs.engine.LoopBasedJavaScriptEngine;
 import com.stardust.autojs.engine.ScriptEngine;
 import com.stardust.autojs.engine.ScriptEngineManager;
 import com.stardust.autojs.execution.ExecutionConfig;
+import com.stardust.autojs.execution.ScriptUiDisplay;
+import com.jdkshen.runtime.contract.RunState;
+import com.jdkshen.runtime.contract.RunRequest;
 import com.stardust.autojs.execution.LoopedBasedJavaScriptExecution;
 import com.stardust.autojs.execution.RunnableScriptExecution;
 import com.stardust.autojs.execution.ScriptExecuteActivity;
@@ -104,7 +107,9 @@ public class ScriptEngineService {
             }
             // task-191 P0：开始行与 Pro 一致（开始运行[source]），写入进程 GlobalConsole；
             // :script 宿主另行转发到主进程统一日志页（见 ScriptHostService RunListener）。
-            verboseGlobal("开始运行[" + execution.getSource().toString() + "]");
+            if (!execution.getSource().toString().startsWith("no-log##")) {
+                verboseGlobal("开始运行[" + execution.getSource().toString() + "]");
+            }
             EVENT_BUS.post(new ScriptExecutionEvent(ScriptExecutionEvent.ON_START, execution.getSource().toString()));
         }
 
@@ -154,7 +159,15 @@ public class ScriptEngineService {
                 }
             }
             if (message != null) {
-                EVENT_BUS.post(new ScriptExecutionEvent(ScriptExecutionEvent.ON_EXCEPTION, message));
+                ExecutionConfig config = execution.getConfig();
+                ScriptUiDisplay target = config == null ? null : config.getUiDisplay();
+                String notice = ScriptErrorNotice.summary(message);
+                if (target == null) {
+                    EVENT_BUS.post(new ScriptExecutionEvent(ScriptExecutionEvent.ON_EXCEPTION, notice));
+                } else if (sInstance != null) {
+                    Context context = sInstance.mContext;
+                    target.toast(context, context.getString(R.string.text_error) + ": " + notice);
+                }
             }
         }
 
@@ -260,6 +273,9 @@ public class ScriptEngineService {
         if (source instanceof JavaScriptSource) {
             int mode = ((JavaScriptSource) source).getExecutionMode();
             boolean uiMode = (mode & JavaScriptSource.EXECUTION_MODE_UI) != 0;
+            if (task.getConfig().getUiDisplay() != null && headlessUi) {
+                throw new IllegalStateException("虚拟屏需要有界面宿主的 UI 脚本");
+            }
             if (uiMode && !headlessUi && isNode24 && !mLoggedNode24UiRoute) {
                 mLoggedNode24UiRoute = true;
                 Log.i(LOG_TAG, "Node24 UI 由 NodeUiHost 承载，跳过 ScriptExecuteActivity");
@@ -321,7 +337,8 @@ public class ScriptEngineService {
         } else {
             task.setExecutionListener(mScriptExecutionObserver);
         }
-        task.setExecutionListener(new NoEngineExecutionCleanupListener(task.getListener()));
+        RunRequest request = task.getConfig().claimRun(task.getSource().getName(), task.getSource().getEngineName());
+        task.setExecutionListener(new NoEngineExecutionCleanupListener(task.getListener(), request));
     }
 
     /**
@@ -337,22 +354,34 @@ public class ScriptEngineService {
 
         private final ScriptExecutionListener mDelegate;
 
-        NoEngineExecutionCleanupListener(ScriptExecutionListener delegate) {
+        private final RunState run;
+
+        NoEngineExecutionCleanupListener(ScriptExecutionListener delegate, RunRequest request) {
             mDelegate = delegate;
+            run = new RunState(request);
+            run.advance(RunState.Phase.STARTING);
         }
 
         @Override
         public void onStart(ScriptExecution execution) {
+            run.started(execution.getId(), execution.getSource().getEngineName());
+            if (execution.getEngine() != null) {
+                execution.getEngine().setTag("host.runId", run.request.runId);
+                execution.getEngine().setTag("host.runOrigin", run.request.origin.name());
+            }
             mDelegate.onStart(execution);
         }
 
         @Override
         public void onSuccess(ScriptExecution execution, Object result) {
+            run.advance(RunState.Phase.SUCCEEDED);
             mDelegate.onSuccess(execution, result);
         }
 
         @Override
         public void onException(ScriptExecution execution, Throwable e) {
+            run.advance(com.stardust.autojs.runtime.exception.ScriptInterruptedException.causedByInterrupted(e)
+                    ? RunState.Phase.CANCELLED : RunState.Phase.FAILED);
             try {
                 mDelegate.onException(execution, e);
             } finally {
@@ -471,6 +500,28 @@ public class ScriptEngineService {
         } else if (event.getCode() == ScriptExecutionEvent.ON_EXCEPTION) {
             mUiHandler.toast(mContext.getString(R.string.text_error) + ": " + event.getMessage());
         }
+    }
+
+    /** Display-local script requests must never reach the global overlay or stop-all hooks. */
+    public int stopOnDisplay(int id, Set<ScriptExecution> excluded) {
+        if (id <= 0) return 0;
+        int count = 0;
+        for (ScriptExecution execution : getScriptExecutions()) {
+            ExecutionConfig config = execution.getConfig();
+            ScriptUiDisplay target = config == null ? null : config.getUiDisplay();
+            if (target == null || target.getId() != id || excluded.contains(execution)) continue;
+            try {
+                if (!stopExecution(execution)) {
+                    ScriptEngine engine = execution.getEngine();
+                    if (engine == null) continue;
+                    engine.forceStop();
+                }
+                count++;
+            } catch (RuntimeException error) {
+                Log.w(LOG_TAG, "Stopping execution on display " + id, error);
+            }
+        }
+        return count;
     }
 
     public int stopAll() {
@@ -764,7 +815,7 @@ public class ScriptEngineService {
             if (runtime.threads != null && runtime.threads.hasRunningThreads()) {
                 return true;
             }
-            return hasOpenFloatyWindows(runtime);
+            return runtime.floaty != null && runtime.floaty.hasOpenWindows();
         }
 
         /** 停止：可从任意线程调用。主线程上直接收尾；后台线程调用则 post 到主线程收尾。 */
@@ -848,36 +899,6 @@ public class ScriptEngineService {
             }
         }
     }
-
-    /**
-     * Floaty 没有公开的「还有几个窗口」API，而「脚本顶层返回但悬浮窗还开着」是 UI 模式的常见形态
-     * （脚本靠窗口 + 事件活着），所以这里读一次 Floaty 内部的窗口集合来判断要不要继续养着引擎。
-     * 读取失败按「没有窗口」处理，绝不能因为观测失败反过来把脚本干掉。
-     */
-    private static java.lang.reflect.Field sFloatyWindowsField;
-    private static boolean sFloatyWindowsFieldResolved;
-
-    private static boolean hasOpenFloatyWindows(ScriptRuntime runtime) {
-        try {
-            if (!sFloatyWindowsFieldResolved) {
-                sFloatyWindowsFieldResolved = true;
-                try {
-                    sFloatyWindowsField = runtime.floaty.getClass().getDeclaredField("mWindows");
-                    sFloatyWindowsField.setAccessible(true);
-                } catch (Throwable ignored) {
-                    sFloatyWindowsField = null;
-                }
-            }
-            if (sFloatyWindowsField == null) {
-                return false;
-            }
-            Object windows = sFloatyWindowsField.get(runtime.floaty);
-            return windows instanceof Collection && !((Collection<?>) windows).isEmpty();
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
 
     private static class EngineLifecycleObserver implements ScriptEngineManager.EngineLifecycleCallback {
 

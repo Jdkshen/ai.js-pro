@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="340" height="129" viewBox="0 0 340 129" role="img" aria-label="姓名输入与确认按钮">
+<title>姓名输入与确认按钮</title>
+<rect width="100%" height="100%" rx="16" fill="#f3f2fc"/>
+<g font-family="system-ui, sans-serif" font-size="17" fill="#242542">
+<rect x="14" y="10" width="312" height="51" rx="7" fill="white"/>
+<text x="25" y="43" fill="#232340">小明</text><path d="M14 60H326" stroke="#6454be" stroke-width="2"/><rect x="14" y="72" width="312" height="44" rx="10" fill="#5746ba"/><text x="170" y="100" text-anchor="middle" fill="white">确定</text>
+</g>
+</svg>

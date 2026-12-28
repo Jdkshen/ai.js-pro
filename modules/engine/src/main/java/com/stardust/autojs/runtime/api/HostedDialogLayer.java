@@ -131,9 +131,9 @@ final class HostedDialogLayer {
         return modal == null ? (external ? null : decor) : modal.card;
     }
 
-    private static final class Modal extends FrameLayout implements ViewTreeObserver.OnGlobalLayoutListener {
+    static class Modal extends FrameLayout implements ViewTreeObserver.OnGlobalLayoutListener {
         private static final int MUTED = FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE;
-        private final MaterialDialog dialog;
+        private final android.app.Dialog dialog;
         private final Window window;
         private final View decor;
         private final ViewGroup parent;
@@ -146,7 +146,7 @@ final class HostedDialogLayer {
         private final FrameLayout card;
         private final HostedDialogBack back = new HostedDialogBack();
 
-        Modal(MaterialDialog dialog, Window window, View decor, View content) {
+        Modal(android.app.Dialog dialog, Window window, View decor, View content) {
             super(content.getContext());
             this.dialog = dialog;
             this.window = window;
@@ -206,7 +206,7 @@ final class HostedDialogLayer {
             decor.getViewTreeObserver().addOnGlobalLayoutListener(this);
             plane.addView(this, new LayoutParams(MATCH_PARENT, MATCH_PARENT));
             if (isShown()) {
-                View input = dialog.getInputEditText();
+                View input = dialog instanceof MaterialDialog ? ((MaterialDialog) dialog).getInputEditText() : null;
                 if (input != null) input.requestFocus();
                 else requestFocus();
             }

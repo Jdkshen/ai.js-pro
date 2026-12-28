@@ -5,6 +5,8 @@ import android.os.*;
 import android.util.Log;
 import android.widget.Toast;
 import com.jdkshen.aijspro.autojs.AutoJs;
+import com.jdkshen.aijspro.vd.VdFloatingPreview;
+import com.jdkshen.aijspro.vd.VdInspectionTarget;
 import com.jdkshen.aijspro.autojs.key.GlobalKeyObserver;
 import com.jdkshen.aijspro.external.HostProcess;
 import com.jdkshen.aijspro.ui.floating.FloatyWindowManger;
@@ -22,6 +24,7 @@ public final class InspectorProcessBridge {
     static final int OPEN = 1, READY = 2, CLOSE = 3, CLOSED = 4, REFRESH = 5,
             WINDOWS = 6, CANCEL_REFRESH = 7, ERROR = 8, THEME = 9;
     static final String OWNER = "owner", TOKEN = "token", ERROR_TEXT = "error";
+    static final String PREVIEW = "vdProjection";
     private static final String TAG = "InspectorProcess";
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final ThreadPoolExecutor IO = executor("InspectorBrokerIO");
@@ -58,8 +61,34 @@ public final class InspectorProcessBridge {
 
     /** Child UI receives only detached snapshots; the accessibility query remains in main. */
     public static LayoutInspector.CaptureRequest refreshWindows(LayoutInspector.WindowsAvailableListener listener) {
+        return refreshWindows(listener, null);
+    }
+
+    static LayoutInspector.CaptureRequest refreshWindows(LayoutInspector.WindowsAvailableListener listener,
+                                                          VdInspectionTarget target) {
         if (HostProcess.name().endsWith(PROCESS_SUFFIX)) return InspectorHostService.requestWindows(listener);
-        return AutoJs.getInstance().getLayoutInspector().captureVisibleWindowsRequest(listener);
+        return captureWindows(listener, target);
+    }
+
+    private static LayoutInspector.CaptureRequest captureWindows(LayoutInspector.WindowsAvailableListener listener,
+                                                                  VdInspectionTarget target) {
+        LayoutInspector inspector = AutoJs.getInstance().getLayoutInspector();
+        if (target == null) return inspector.captureVisibleWindowsRequest(listener);
+        if (target.equals(VdFloatingPreview.inspectionTarget(target.getDisplayId()))) {
+            LayoutInspector.CaptureRequest request = inspector.captureDisplayRequest(target.getDisplayId(), root ->
+                    MAIN.post(() -> {
+                        if (root == null || !target.equals(VdFloatingPreview.inspectionTarget(target.getDisplayId()))) {
+                            listener.onWindowsAvailable(Collections.emptyList());
+                        } else {
+                            LayoutInspector.CapturedWindow current = new LayoutInspector.CapturedWindow(
+                                    root.getWindowId(), 0, false, false, 0, root);
+                            listener.onWindowsAvailable(Collections.singletonList(current));
+                        }
+                    }));
+            if (request != null) return request;
+        }
+        listener.onWindowsAvailable(Collections.emptyList());
+        return null;
     }
 
     public static boolean isOpen() { Session session = active; return session != null && !session.closed; }
@@ -92,6 +121,8 @@ public final class InspectorProcessBridge {
         final Runnable openingTimeout = () -> dispose(true, "分析界面启动超时，请重新打开");
         final IBinder.DeathRecipient death = () -> MAIN.post(() -> dispose(false, "分析界面进程已结束，可重新打开"));
         final InspectorFloatyWindow fallback;
+        final VdInspectionTarget target;
+        Runnable unwatch;
         volatile boolean closed;
         volatile int rendererPid;
         Messenger renderer;
@@ -102,9 +133,21 @@ public final class InspectorProcessBridge {
         LayoutInspector.CaptureRequest captureRequest;
         int refreshId;
 
-        Session(Context context, InspectorFloatyWindow fallback) { this.context = context; this.fallback = fallback; }
+        Session(Context context, InspectorFloatyWindow fallback) {
+            this.context = context;
+            this.fallback = fallback;
+            this.target = fallback == null ? null : fallback.session.target;
+        }
 
         void prepare(NodeInfo root, List<LayoutInspector.CapturedWindow> windows, boolean hierarchy) {
+            if (target != null) {
+                unwatch = VdFloatingPreview.watchInspection(target, () -> dispose(true, null));
+                if (unwatch == null) {
+                    dispose(false, null);
+                    Toast.makeText(context, "虚拟屏位置已变化，请重新分析", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+            }
             InspectorSnapshotTransport.cleanupOrphans(context);
             GlobalKeyObserver.getSingleton().addVolumeDownListener(volumeDown);
             AppThemeRepository.get(context).addListener(themeListener);
@@ -141,6 +184,7 @@ public final class InspectorProcessBridge {
             try {
                 service.linkToDeath(death, 0);
                 Message open = message(OPEN, owner, 0); open.replyTo = replies;
+                if (target != null) open.getData().putIntArray(PREVIEW, target.encode());
                 MAIN.postDelayed(openingTimeout, 12000);
                 open.getData().putString(TOKEN, openingToken); putTheme(context, open); renderer.send(open);
             } catch (RemoteException | RuntimeException error) { dispose(false, "分析界面连接已失效"); }
@@ -168,7 +212,7 @@ public final class InspectorProcessBridge {
 
         void refresh(int requestId) {
             cancelRefresh(); refreshId = requestId;
-            captureRequest = AutoJs.getInstance().getLayoutInspector().captureVisibleWindowsRequest(windows -> MAIN.post(() -> {
+            captureRequest = captureWindows(windows -> MAIN.post(() -> {
                 if (closed || active != this || refreshId != requestId) return;
                 captureRequest = null;
                 if (windows.isEmpty()) { sendWindows(requestId, null); return; }
@@ -190,7 +234,7 @@ public final class InspectorProcessBridge {
                         }
                     });
                 } catch (RejectedExecutionException busy) { sendWindows(requestId, null); }
-            }));
+            }), target);
         }
 
         void cancelRefresh() {
@@ -217,7 +261,9 @@ public final class InspectorProcessBridge {
 
         void dispose(boolean tellRenderer, String error) {
             if (closed) return; closed = true;
-            final InspectorFloatyWindow fallbackWindow = error == null ? null : fallback;
+            if (unwatch != null) { unwatch.run(); unwatch = null; }
+            // A stale virtual preview must never be rendered over the phone as an unscoped fallback.
+            final InspectorFloatyWindow fallbackWindow = error == null || target != null ? null : fallback;
             if (fallbackWindow != null) {
                 MAIN.post(() -> {
                     try {

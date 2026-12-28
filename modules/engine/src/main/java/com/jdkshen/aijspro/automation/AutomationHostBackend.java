@@ -246,7 +246,7 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
                 List<NodeMatch> matches = findMatches(service, spec, position + 1, deadline);
                 if (position >= matches.size()) return "";
                 NodeMatch match = matches.get(position);
-                return nodeJson(match.node, match.path, match.depth).toString();
+                return nodeJson(match.node, match.path, match.depth, spec).toString();
             });
         }
 
@@ -749,6 +749,10 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
             return onMain(TIMEOUT_MS, false, deadline -> {
                 AccessibilityService service = accessibilityService();
                 if (service == null) return false;
+                if (action == AccessibilityService.GLOBAL_ACTION_ACCESSIBILITY_BUTTON
+                        && android.os.Build.VERSION.SDK_INT >= 31) {
+                    return AccessibilityButtonAction.perform(service, deadline);
+                }
                 return service.performGlobalAction(action);
             });
         }
@@ -926,6 +930,27 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
         return null;
     }
 
+    /** A display-bound query must never fall through to the active window on another display. */
+    private static AccessibilityNodeInfo selectorRoot(AccessibilityService service, SelectorSpec spec) {
+        if (spec == null || spec.displayId == 0) return activeRoot(service);
+        if (android.os.Build.VERSION.SDK_INT < 30) return null;
+        List<AccessibilityWindowInfo> windows = service.getWindowsOnAllDisplays().get(spec.displayId);
+        if (windows == null) return null;
+        for (AccessibilityWindowInfo window : windows) {
+            if (window == null || window.getDisplayId() != spec.displayId) continue;
+            AccessibilityNodeInfo root = window.getRoot();
+            if (root == null) continue;
+            int id = window.getId();
+            // Never click through a new foreground window to a previously selected one.
+            if (id < 0 || root.getWindowId() != id || (spec.windowId >= 0 && spec.windowId != id)) {
+                return null;
+            }
+            spec.windowId = id;
+            return root;
+        }
+        return null;
+    }
+
     /** BFS 纯遍历辅助的节点访问器；异常语义与下面 DFS 的 try/catch 保持一致。 */
     private static final SelectorTraversal.Tree<AccessibilityNodeInfo> NODE_TREE =
             new SelectorTraversal.Tree<AccessibilityNodeInfo>() {
@@ -961,7 +986,7 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
                                                int max, long deadline) {
         List<NodeMatch> matches = new ArrayList<>();
         if (max <= 0) return matches;
-        AccessibilityNodeInfo root = activeRoot(service);
+        AccessibilityNodeInfo root = selectorRoot(service, spec);
         if (root == null) return matches;
         if (spec.bfs) {
             List<SelectorTraversal.Match<AccessibilityNodeInfo>> found =
@@ -1017,13 +1042,14 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
     private static String findNodesJson(SelectorSpec spec, long deadline) {
         AccessibilityService service = accessibilityService();
         if (service == null) return "[]";
+        if (spec.snapshot) return dumpAllNodes(deadline, spec);
         List<NodeMatch> matches = findMatches(service, spec, MAX_FIND_RESULTS, deadline);
         JSONArray array = new JSONArray();
         int chars = 2;
         for (NodeMatch match : matches) {
             JSONObject json;
             try {
-                json = nodeJson(match.node, match.path, match.depth);
+                json = nodeJson(match.node, match.path, match.depth, spec);
             } catch (Throwable error) {
                 continue;
             }
@@ -1037,25 +1063,29 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
 
     /** getLatestNodeDump：把当前根窗口树按 findNodes 元素格式拍平成 JSON 数组。 */
     private static String dumpAllNodes(long deadline) {
+        return dumpAllNodes(deadline, null);
+    }
+
+    private static String dumpAllNodes(long deadline, SelectorSpec spec) {
         AccessibilityService service = accessibilityService();
         if (service == null) return "[]";
-        AccessibilityNodeInfo root = activeRoot(service);
+        AccessibilityNodeInfo root = selectorRoot(service, spec);
         if (root == null) return "[]";
         JSONArray array = new JSONArray();
         int[] chars = {2};
         int[] path = new int[MAX_DEPTH];
-        dumpTraverse(root, 0, path, array, chars, deadline, new int[]{0});
+        dumpTraverse(root, 0, path, array, chars, deadline, new int[]{0}, spec);
         return array.toString();
     }
 
     private static void dumpTraverse(AccessibilityNodeInfo node, int depth, int[] path,
-                                     JSONArray array, int[] chars, long deadline, int[] visited) {
+                                     JSONArray array, int[] chars, long deadline, int[] visited, SelectorSpec spec) {
         if (node == null || visited[0] >= MAX_TRAVERSE_NODES || SystemClock.uptimeMillis() > deadline) {
             return;
         }
         visited[0]++;
         try {
-            JSONObject json = nodeJson(node, path, depth);
+            JSONObject json = nodeJson(node, path, depth, spec);
             String text = json.toString();
             if (chars[0] + text.length() > MAX_JSON_CHARS) return;
             chars[0] += text.length() + 1;
@@ -1084,14 +1114,18 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
             }
             if (child == null) continue;
             path[depth] = i;
-            dumpTraverse(child, depth + 1, path, array, chars, deadline, visited);
+            dumpTraverse(child, depth + 1, path, array, chars, deadline, visited, spec);
         }
     }
 
     /** 节点 -> 契约 JSON。path 取前 depth 个元素（根节点为空数组）。 */
-    private static JSONObject nodeJson(AccessibilityNodeInfo node, int[] path, int depth)
+    private static JSONObject nodeJson(AccessibilityNodeInfo node, int[] path, int depth, SelectorSpec spec)
             throws JSONException {
         JSONObject json = new JSONObject();
+        if (spec != null && spec.displayId > 0) {
+            if (node.getWindowId() != spec.windowId) throw new JSONException("节点窗口已变化");
+            json.put("displayId", spec.displayId).put("windowId", spec.windowId);
+        }
         JSONArray pathJson = new JSONArray();
         for (int i = 0; i < depth; i++) {
             pathJson.put(path[i]);
@@ -1420,6 +1454,9 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
 
     /** 解析后的选择器（字段与 UiSelector 对齐，AND 组合；缺省字段不参与过滤）。 */
     private static final class SelectorSpec {
+        private int displayId;
+        private int windowId = -1;
+        private boolean snapshot;
 
         private String id;
         private String text;
@@ -1447,6 +1484,15 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
                 return spec; // 空选择器 = 匹配全部节点（与 UiSelector 无过滤条件一致）
             }
             JSONObject json = new JSONObject(selectorJson);
+            if (json.has("displayId")) {
+                spec.displayId = json.getInt("displayId");
+                if (spec.displayId <= 0) throw new JSONException("虚拟屏 displayId 必须为正数");
+                if (json.has("windowId")) {
+                    spec.windowId = json.getInt("windowId");
+                    if (spec.windowId < 0) throw new JSONException("windowId 无效");
+                }
+                spec.snapshot = json.optBoolean("_displaySnapshot");
+            }
             if (json.has("id")) spec.id = json.optString("id", null);
             if (json.has("text")) spec.text = json.optString("text", null);
             if (json.has("textContains")) spec.textContains = json.optString("textContains", null);
@@ -1497,6 +1543,7 @@ final class AutomationHostBackend extends android.content.ContextWrapper {
         }
 
         boolean matches(AccessibilityNodeInfo node, int nodeDepth, int indexInParent, int[] nodePath) {
+            if (displayId > 0 && node.getWindowId() != windowId) return false;
             if (id != null) {
                 String fullId = node.getViewIdResourceName();
                 if (fullId == null) return false;

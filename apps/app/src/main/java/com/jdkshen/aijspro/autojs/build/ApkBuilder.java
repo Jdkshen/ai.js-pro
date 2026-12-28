@@ -4,7 +4,6 @@ import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.os.Build;
 import android.util.Log;
 
 import com.google.gson.JsonParseException;
@@ -113,6 +112,10 @@ public class ApkBuilder {
         default void onCompile(ApkBuilder builder, String engine) {
         }
 
+        /** Invoked from an explicit compilation on its worker; discovery never downloads. */
+        default void onDependencies(JSONObject summary, Set<String> ids) throws IOException {
+        }
+
         void onBuild(ApkBuilder builder);
 
         void onSign(ApkBuilder builder);
@@ -128,6 +131,8 @@ public class ApkBuilder {
     private AppConfig mAppConfig;
     private final Set<String> mFileComponentIds = new LinkedHashSet<>();
     private JSONObject mFileComponents = new JSONObject();
+    private FileComponentPackaging.Selection mBuildComponents;
+    private ScriptRuntimePlan mRuntimePlan;
     private String mArscPackageName;
     private String mTemplateResourcesDigest;
     private ProjectResSidecarPolicy.HostTableRename mResourceTableRename;
@@ -559,6 +564,7 @@ public class ApkBuilder {
         // 等级 × 引擎的实际载荷形态记一条：等级 2 对 Node 不是字节码，日志里必须能看出来。
         Log.i("C-PKG", "script protection level=" + mEncryptLevel
                 + " storage=" + mScriptStorage + " payload=" + mPayloadKind);
+        if (mEntryEngine != null) report("entryEngine", entryEngineId(mEntryEngine));
         if (mAppConfig != null && mAppConfig.compileSource && mEntryEngine != null) {
             boolean nodeEntry = JavaScriptSource.ENGINE_NODE24.equals(mEntryEngine);
             boolean quickJsEntry = JavaScriptSource.ENGINE_QUICKJS.equals(mEntryEngine);
@@ -588,15 +594,16 @@ public class ApkBuilder {
     private void stageFileComponents() throws Exception {
         mFileComponentIds.clear();
         if (mAppConfig == null || mAppConfig.sourcePath == null) return;
-        JSONObject result = FileComponentPackaging.stage(
-                com.stardust.autojs.components.ComponentRegistry.root(GlobalAppContext.get()),
-                new File(mAppConfig.sourcePath), new File(mWorkspacePath));
+        File root = com.stardust.autojs.components.ComponentRegistry.root(GlobalAppContext.get());
+        JSONObject result = mBuildComponents == null
+                ? FileComponentPackaging.stage(root, new File(mAppConfig.sourcePath), new File(mWorkspacePath))
+                : FileComponentPackaging.stage(root, mBuildComponents, new File(mWorkspacePath));
         mFileComponents = result;
         JSONArray items = result.optJSONArray("components");
         if (items != null) for (int i = 0; i < items.length(); i++) {
             mFileComponentIds.add(items.getJSONObject(i).getString("id"));
         }
-        if (!result.optBoolean("inferenceComplete", true)) {
+        if (mBuildComponents == null && !result.optBoolean("inferenceComplete", true)) {
             mPackagingWarnings.add("组件静态引用检查达到预算；大型工程或动态组件名请在 project.json 声明 components 数组。");
         }
         report("fileComponents", result);
@@ -627,7 +634,7 @@ public class ApkBuilder {
      *   <li>{@code features.nodejs=disabled} ⇒ 删 {@code assets/node24/**} 与
      *       {@code assets/source-engine-upgrade/**}（含与 lib/ 重复的 libc++_shared.so）。</li>
      * </ul>
-     * 只在开关明确打开时动手；否则一条日志都不加（保证默认产物逐条不变）。
+     * 编译模式还会按明文依赖扫描结果裁剪未使用的模板资源。
      */
     private void pruneDisabledPackagingAssets() throws IOException {
         File projectFile = new File(mAppConfig.sourcePath, "project.json");
@@ -643,7 +650,8 @@ public class ApkBuilder {
         }
         JSONObject optimization = project.optJSONObject("optimization");
         boolean removeOcr = optimization != null && optimization.optBoolean("removeOcr", false);
-        boolean nodejsDisabled = isNodeJsDisabled(project);
+        boolean nodejsDisabled = mRuntimePlan == null ? isNodeJsDisabled(project) : !mRuntimePlan.node;
+        if (mRuntimePlan != null) removeOcr = !mRuntimePlan.ocr;
         // task-104 ③：四个字段**两态都写**（关时写 0/空串）——报告消费方不必区分「没有」与「0」。
         int[] ocrRemoved = new int[2];
         String ocrPrefix = "";
@@ -699,12 +707,28 @@ public class ApkBuilder {
             if (ocrTargets.isEmpty() && stubBytes == 0) {
                 Log.w("C-PKG", "ocr removed: 工作区里没找到任何 OCR 资产（模板可能改名）——前缀发现为空");
             }
-            mPackagingWarnings.add("optimization.removeOcr=true：产物不含内建 OCR（$ocr 会点名报错）");
+            if (optimization != null && optimization.optBoolean("removeOcr")) {
+                mPackagingWarnings.add("optimization.removeOcr=true：产物不含内建 OCR（$ocr 会点名报错）");
+            }
+        }
+        // The QuickJS bridge links OpenCV even for text-only code. Its optional classifiers
+        // are independent, so only remove this fixed template folder, never project assets.
+        if (mRuntimePlan != null && !mRuntimePlan.cascades) {
+            File models = new File(mWorkspacePath, "assets/opencv-cascades");
+            if (models.isDirectory() && models.getAbsoluteFile().equals(models.getCanonicalFile())) {
+                int[] removed = new int[2];
+                deletePathRecursively(models, removed);
+                Log.i("C-PKG", "cascade models omitted files=" + removed[0] + " bytes=" + removed[1]);
+            }
         }
         int[] node24Skipped = new int[2];
         if (nodejsDisabled) {
             deletePathRecursively(new File(mWorkspacePath, "assets/node24"), node24Skipped);
-            deletePathRecursively(new File(mWorkspacePath, "assets/source-engine-upgrade"), node24Skipped);
+            File runtimeDir = new File(mWorkspacePath, "assets/source-engine-upgrade/node24");
+            deletePathRecursively(runtimeDir, node24Skipped);
+            if (runtimeDir.exists() || new File(mWorkspacePath, "assets/node24").exists()) {
+                throw new IOException("打包工作区未能移除 Node.js 运行库");
+            }
             Log.i("C-PKG", "node24 assets skipped (nodejs=disabled) entries=" + node24Skipped[0]
                     + " bytes=" + node24Skipped[1]);
         }
@@ -1089,15 +1113,23 @@ public class ApkBuilder {
             JSONObject pluginConfig = project.optJSONObject("plugins");
             if (pluginConfig != null) {
                 java.util.Iterator<String> keys = pluginConfig.keys();
-                while (keys.hasNext()) plugins.add(keys.next());
+                while (keys.hasNext()) {
+                    String name = keys.next();
+                    if (!Boolean.FALSE.equals(pluginConfig.opt(name))) plugins.add(name);
+                }
             }
             org.json.JSONArray abis = project.optJSONArray("abis");
             if (abis != null) {
                 for (int index = 0; index < abis.length(); index++) declaredAbis.add(String.valueOf(abis.opt(index)));
             }
         }
-        boolean usesPuzzleEngine = projectReferencesPuzzleEngine(projectRoot);
-        NativeLibPolicy.ProjectNeeds needs = new NativeLibPolicy.ProjectNeeds(removeOpenCv, plugins, usesPuzzleEngine, removeOcr);
+        if (mRuntimePlan != null) {
+            removeOpenCv = !mRuntimePlan.vision;
+            removeOcr = !mRuntimePlan.ocr;
+        }
+        boolean usesPuzzleEngine = mFileComponentIds.contains("xiangqi") || projectReferencesPuzzleEngine(projectRoot);
+        NativeLibPolicy.ProjectNeeds needs = new NativeLibPolicy.ProjectNeeds(removeOpenCv, plugins, usesPuzzleEngine,
+                removeOcr, mRuntimePlan != null && !mRuntimePlan.vision);
 
         File libRoot = new File(mWorkspacePath, "lib");
         List<String> availableAbis = new ArrayList<>();
@@ -1115,8 +1147,9 @@ public class ApkBuilder {
                         String entry = "lib/" + abiDir.getName() + "/" + lib.getName();
                         NativeLibPolicy.Verdict verdict = NativeLibPolicy.classify(entry, needs);
                         if (verdict.getDecision() == NativeLibPolicy.Decision.DROP) {
-                            //noinspection ResultOfMethodCallIgnored
-                            lib.delete();
+                            if (!lib.delete() && lib.exists()) {
+                                throw new IOException("无法从打包工作区移除 " + entry);
+                            }
                             dropped++;
                             droppedEntries.put(entry + " :: " + verdict.getReason());
                             Log.i("C-PKG", "native lib dropped " + entry + " reason=" + verdict.getReason());
@@ -1229,6 +1262,38 @@ public class ApkBuilder {
         return false;
     }
 
+    /** Scan the actual filtered snapshot, before entry compilation or module encryption removes source. */
+    private void checkScriptDependencies() throws Exception {
+        File staged = new File(mWorkspacePath, "assets/project");
+        ScriptBuildDependencies plan = ScriptBuildDependencies.analyze(staged, mMainScriptFile);
+        JSONObject summary = plan.summary();
+        JSONArray missing = summary.getJSONArray("missing");
+        if (missing.length() > 0) {
+            throw new IOException("项目内缺少模块或资源，请补齐文件并检查排除项：" + missing.join("、"));
+        }
+        mBuildComponents = FileComponentPackaging.select(staged, plan);
+        JSONObject project = new JSONObject(new String(PFiles.readBytes(
+                new File(staged, "project.json").getPath()), StandardCharsets.UTF_8));
+        if (SjbcPackaging.findSourceDir(new File(mAppConfig.sourcePath)) != null || hasImGuiMarker(staged, 0)) {
+            // A native bridge or precompiled script can call APIs invisible to the source scanner.
+            summary.put("complete", false);
+        }
+        mRuntimePlan = ScriptRuntimePlan.resolve(project, entryEngineId(mEntryEngine), summary, mBuildComponents.ids);
+        JSONObject runtime = mRuntimePlan.report();
+        summary.put("runtime", runtime);
+        Log.i("C-PKG", "runtime modules=" + runtime);
+        for (String id : plan.inferredComponents()) {
+            if (!mBuildComponents.ids.contains(id)) {
+                mPackagingWarnings.add("代码引用 " + id + "，已按 components 或精简配置排除，请确认运行时可用。");
+            }
+        }
+        JSONArray warnings = summary.getJSONArray("warnings");
+        for (int i = 0; i < warnings.length(); i++) mPackagingWarnings.add(warnings.getString(i));
+        summary.put("selectedComponents", new JSONArray(mBuildComponents.ids));
+        report("dependencies", summary);
+        if (mProgressCallback != null) mProgressCallback.onDependencies(summary, mBuildComponents.ids);
+    }
+
     private void copyProjectToWorkspace() throws Exception {
         if (mAppConfig == null || mAppConfig.sourcePath == null) {
             if (mScriptFile != null) {
@@ -1237,6 +1302,8 @@ public class ApkBuilder {
             return;
         }
         File source = new File(mAppConfig.sourcePath);
+        mBuildComponents = null;
+        mRuntimePlan = null;
         if (source.isDirectory()) {
             // task-63 ②：默认排除「打包产物目录」（工程根 build/ + 产物目录若在工程内 + 显式 ignoredDirs），
             // 判据与理由见 PackageOutputExclusions（device4 实测：产物在工程外时旧逻辑什么都没排 → +59MB 套娃）。
@@ -1248,7 +1315,9 @@ public class ApkBuilder {
                 report("excludedProjectPaths", new org.json.JSONArray(excluded));
             }
             copyDir(source.getPath(), mWorkspacePath + "/assets/project", excluded);
-            writeEntryScript(syncProjectJsonAndDeriveKeys(null));
+            JavaScriptFileSource entry = syncProjectJsonAndDeriveKeys(null);
+            if (mAppConfig.compileSource) checkScriptDependencies();
+            writeEntryScript(entry);
             // 除入口外的所有脚本收进加密容器：解包 APK 不该能读到工程源码。
             packProjectScripts();
         } else {
@@ -1316,12 +1385,12 @@ public class ApkBuilder {
                 }
             }
         }
-        if (isNodeJsDisabled(project)) {
+        if (mRuntimePlan != null ? !mRuntimePlan.node : isNodeJsDisabled(project)) {
             // task-101：features.nodejs=disabled ⇒ 运行资产已在 pruneDisabledPackagingAssets() 里剪掉，
             // 这里必须「跳过并说明」，既不去宿主补一份、也不把缺失当失败（否则工程直接打不出包）。
             Log.i("C-PKG", "node24 runtime copy skipped (nodejs=disabled): assets/node24/** 与 "
                     + "assets/source-engine-upgrade/** 不随包；node24 相关校验一并跳过");
-        } else if (Node24PackagingAssets.requiresRuntime(nodeEntry, project)) {
+        } else if (mRuntimePlan != null || Node24PackagingAssets.requiresRuntime(nodeEntry, project)) {
             File hostApk = hostApkFile(GlobalAppContext.get());
             File workspace = new File(mWorkspacePath);
             // 先记下模板自带的 Node 运行时哈希，再让宿主的运行资产覆盖它——否则漂移就看不出来了。
@@ -1333,7 +1402,7 @@ public class ApkBuilder {
             // 只是版本漂移（已被宿主覆盖）就记日志。
             // 入口确实是 Node 脚本（或工程 type=node）时，运行资产不完整 = 产物必崩，直接失败；
             // 只开了 nodejs 特性位的工程按旧行为只告警，不把本来能出的包打死。
-            boolean strictRuntime = nodeEntry || Node24PackagingAssets.isNodeProject(project);
+            boolean strictRuntime = mRuntimePlan != null || nodeEntry || Node24PackagingAssets.isNodeProject(project);
             Node24TemplateConsistency.verifyWorkspace(hostApk, workspace, templateRuntime,
                     strictRuntime);
         }
@@ -1435,9 +1504,6 @@ public class ApkBuilder {
     }
 
     private void checkNodeEntry(File entry, File workingDirectory) throws Exception {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-            throw new IOException("Node 入口语法校验需要 Android 8.0 或更新版本");
-        }
         Context context = GlobalAppContext.get();
         String node = new JSONObject(Node24Tools.prepare(context)).getString("node");
         File output = File.createTempFile("node-apk-check-", ".txt", context.getCacheDir());
@@ -1546,7 +1612,7 @@ public class ApkBuilder {
         for (File child : children) {
             if (child.isDirectory()) {
                 collectScriptFiles(child, out);
-            } else if (child.getName().toLowerCase(Locale.ROOT).endsWith(".js")) {
+            } else if (ScriptBuildDependencies.script(child.getName())) {
                 out.add(child);
             }
         }
@@ -1697,7 +1763,7 @@ public class ApkBuilder {
         return mScriptSalt;
     }
 
-    /** 本次打包写入产物的签名证书指纹（未使用新方案时为 null）。 */
+    /** 用于成品验签的预期证书指纹，明文脚本无需将其写入项目配置。 */
     public String getSignatureFingerprint() {
         return mSignatureFingerprint;
     }
@@ -1843,41 +1909,45 @@ public class ApkBuilder {
         return lower.startsWith("ic_launcher") && lower.endsWith(".png");
     }
 
-    private void buildArsc() {
+    private void buildArsc() throws IOException {
         mResourceTableRename = null;
         try {
             File arsc = new File(mWorkspacePath, "resources.arsc");
-            if (mArscPackageName == null || mArscPackageName.isEmpty() || !arsc.isFile()) {
-                Log.i("C-PKG", "arsc rewrite skipped package=" + mArscPackageName + " exists=" + arsc.isFile());
-                return;
+            if (!arsc.isFile()) throw new IOException("模板缺少 resources.arsc");
+            if (mArscPackageName.isEmpty() || mArscPackageName.length() > 127) {
+                throw new IOException("资源表包名不能为空或超过 127 个字符");
             }
             byte[] data = readAll(arsc);
             ProjectResSidecarPolicy.HostTableRename rename =
                     ProjectResSidecarPolicy.renameHostTable(data, mArscPackageName);
             if (rename == null && !rewriteFirstResourcePackage(data, mArscPackageName)) {
-                Log.w("C-PKG", "arsc package chunk not found; suppress package rewrite");
-                return;
+                throw new IOException("模板中未找到有效的资源包区块");
             }
             writeAll(arsc, data);
             mResourceTableRename = rename;
             Log.i("C-PKG", "arsc package=" + mArscPackageName + " rewritten bytes=" + data.length);
-        } catch (Throwable error) {
-            Log.w("C-PKG", "arsc rewrite failed", error);
+        } catch (Exception error) {
+            throw new IOException("无法改写 resources.arsc：" + error.getMessage(), error);
         }
     }
 
     // Custom templates retain their original rename behavior. They do not get a rebase proof.
-    private static boolean rewriteFirstResourcePackage(byte[] data, String packageName) {
+    static boolean rewriteFirstResourcePackage(byte[] data, String packageName) {
         java.nio.ByteBuffer table = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-        for (int offset = 12; offset <= data.length - 12; ) {
+        if (data.length < 12 || table.getShort(0) != 2 || table.getInt(4) != data.length
+                || table.getInt(8) < 1 || packageName.isEmpty() || packageName.length() > 127) return false;
+        int header = Short.toUnsignedInt(table.getShort(2));
+        if (header < 12) return false;
+        for (int offset = header; offset <= data.length - 12; ) {
             long size = Integer.toUnsignedLong(table.getInt(offset + 4));
-            if (size < 8 || size > data.length - offset) return false;
+            int chunkHeader = Short.toUnsignedInt(table.getShort(offset + 2));
+            if (chunkHeader < 8 || chunkHeader > size || size > data.length - offset) return false;
             if (Short.toUnsignedInt(table.getShort(offset)) == 0x0200) {
-                if (size < 268) return false;
+                if (chunkHeader < 268) return false;
                 int nameOffset = offset + 12;
                 byte[] encoded = packageName.getBytes(StandardCharsets.UTF_16LE);
                 java.util.Arrays.fill(data, nameOffset, nameOffset + 256, (byte) 0);
-                System.arraycopy(encoded, 0, data, nameOffset, Math.min(encoded.length, 254));
+                System.arraycopy(encoded, 0, data, nameOffset, encoded.length);
                 return true;
             }
             offset += (int) size;
@@ -2027,7 +2097,7 @@ public class ApkBuilder {
                 launchConfig.put("hideLogs", config.hideLogs);
                 launchConfig.put("logBridge", config.logBridge);
                 launchConfig.put("showSplash", config.showSplash);
-                if (config.requestPermissions != null && !config.requestPermissions.isEmpty()) {
+                if (config.requestPermissions != null) {
                     JSONArray requestPermissions = new JSONArray();
                     for (String permission : config.requestPermissions) {
                         if (permission != null && permission.length() > 0) {
@@ -2144,7 +2214,7 @@ public class ApkBuilder {
             // 里没有盐/指纹，就会（在新方案下）直接点名报错。
             String fingerprint = resolveSigningCertificateFingerprint();
             boolean needsScriptKey = mEncryptLevel > 0;
-            if (ScriptKeyDerivation.hasCertificateFingerprint(fingerprint)) {
+            if (needsScriptKey && ScriptKeyDerivation.hasCertificateFingerprint(fingerprint)) {
                 String salt = json.optString("scriptSalt", null);
                 if (salt == null || salt.isEmpty()) {
                     salt = ScriptKeyDerivation.randomSaltHex();
@@ -2167,7 +2237,8 @@ public class ApkBuilder {
                 json.remove("signatureFingerprint");
             }
             mScriptSalt = json.optString("scriptSalt", null);
-            mSignatureFingerprint = json.optString("signatureFingerprint", null);
+            // Keep the signing expectation for post-build verification, even for plaintext entries.
+            mSignatureFingerprint = fingerprint;
 
             FileOutputStream fos = new FileOutputStream(jsonFile);
             try {

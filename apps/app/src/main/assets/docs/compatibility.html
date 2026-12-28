@@ -10,9 +10,8 @@
     .compat-note { padding: 12px 16px; border-left: 4px solid #22a6b3; background: #eef8fa; }
     .compat-table { width: 100%; border-collapse: collapse; }
     .compat-table th, .compat-table td { padding: 8px; border: 1px solid #d8d8d8; text-align: left; }
-    .supported { color: #16833f; font-weight: 600; }
-    .excluded { color: #b3483e; font-weight: 600; }
-    code { overflow-wrap: anywhere; }
+    code, .compat-table td { overflow-wrap: anywhere; }
+    @media screen and (max-width: 1024px) { #content { font-size: 1.6em; } }
   </style>
 </head>
 <body class="alt apidoc">
@@ -56,37 +55,31 @@
     <div id="column1" class="interior">
       <header>
         <h1>当前项目 API 兼容说明</h1>
-        <div id="gtoc"><p><a href="index.html">返回索引</a></p></div>
+        <div id="gtoc"><p><a href="api-reference.html">三引擎 API 文档</a> · <a href="index.html">传统目录</a></p></div>
         <hr>
       </header>
       <div id="apicontent">
         <p class="compat-note">
-          APK 的普通脚本以 Rhino/Auto.js 4.x 运行时为准。教程页只收录本项目能运行的示例，
-          不把第二代引擎、Node.js、npm 或 <code>node_modules</code> 内容打进示例目录。
+          AI.js Pro 提供 Rhino、QuickJS 和 Node.js。传统目录主要介绍 Rhino 写法。
+          迁移脚本时，请先在<a href="api-reference.html">三引擎 API 文档</a>选择目标引擎，再搜索方法名。
         </p>
         <h2>脚本写法</h2>
         <table class="compat-table">
-          <thead><tr><th>能力</th><th>当前写法</th><th>状态</th></tr></thead>
+          <thead><tr><th>引擎</th><th>脚本首行</th><th>界面脚本</th></tr></thead>
           <tbody>
-            <tr><td>界面</td><td><code>ui</code></td><td class="supported">支持</td></tr>
-            <tr><td>线程</td><td><code>threads.start(...)</code></td><td class="supported">支持</td></tr>
-            <tr><td>文件</td><td><code>files.read/write/listDir(...)</code></td><td class="supported">支持</td></tr>
-            <tr><td>脚本引擎</td><td><code>engines.execScriptFile(...)</code></td><td class="supported">支持</td></tr>
-            <tr><td>Root 多点触控</td><td><code>new RootAutomator()</code></td><td class="supported">需要 Root</td></tr>
-            <tr><td>新版美元前缀 API</td><td><code>$ui</code>、<code>$threads</code>、<code>$engines</code></td><td class="excluded">不要用于当前 Rhino 示例</td></tr>
+            <tr><td>Rhino</td><td><code>"rhino";</code></td><td>先写 <code>"ui";</code>，下一行写 <code>"rhino";</code>。可直接在 <code>ui.layout</code> 里写 XML。</td></tr>
+            <tr><td>QuickJS</td><td><code>"quickjs";</code></td><td><code>"ui quickjs";</code>，传给 <code>ui.layout</code> 的 XML 要写成字符串。</td></tr>
+            <tr><td>Node.js</td><td><code>"nodejs";</code></td><td><code>"ui nodejs";</code>，通过 <code>require('ui')</code> 创建 Activity。</td></tr>
           </tbody>
         </table>
-        <h2>暂不收录的新版模块</h2>
-        <p>
-          当前运行时尚未提供 <code>$work_manager</code>、<code>$zip</code>、<code>$crypto</code>、
-          <code>sqlite</code>、<code>RootAutomator2</code>、<code>$ocr</code>、新版特征匹配和新版
-          WebSocket API。对应教程需要先实现底层模块并通过测试，之后才能加入可运行示例。
-        </p>
-        <h2>教程来源</h2>
-        <p>
-          本次以本地“教程文档”中的第一代引擎官方例子为参考；同名文件优先保留仓库里已经修正过的版本。
-          教程标签页中的示例可直接查看、运行或导入到“我的脚本”。
-        </p>
+        <h2>移植前先核对这三项</h2>
+        <ul>
+          <li>入口。三个引擎都可用 <code>engines.startFloatingController</code> 和 <code>$engines.startFloatingController</code>。其他模块是否提供美元前缀别名要逐项查看。</li>
+          <li>返回值。Rhino 和 QuickJS 的传统选择器同步查询。Node.js 的 <code>select()</code> 查询需要等待 Promise，得到节点后再操作。</li>
+          <li>运行条件。查节点要启用无障碍，显示控制条要允许悬浮窗。OCR、YOLO 等功能还要检查对应组件和模型。已打包的独立 APK 沿用打包时的运行时。</li>
+        </ul>
+        <h2>从配套示例开始</h2>
+        <p>打开「示例」，选择相应的引擎目录，再打开「三引擎统一示例」。点文件名查看代码，点右侧运行按钮执行。要改代码时，先导入到自己的脚本目录，保留文件开头的引擎标记。</p>
       </div>
     </div>
   </div>

@@ -82,6 +82,22 @@ class McpViewHostLaunchTest {
         assertTrue(started.isEmpty())
     }
 
+    @Test fun onlyReadyControllersCanLaunchAndTheWholeOperationUsesOneGeneration() {
+        for (phase in listOf("STARTING", "CLOSING", "CLOSED", "CLEANUP_FAILED")) {
+            sent.clear()
+            current.addProperty("lifecycle", phase)
+            assertThrows(ToolkitException::class.java) { runLaunch() }
+        }
+        assertTrue(started.isEmpty())
+        sent.clear()
+        current.addProperty("lifecycle", "READY")
+        current.addProperty("generation", "first")
+        hosted.getAsJsonObject("data").addProperty("generation", "second")
+        assertFalse(runLaunch().get("ok").asBoolean)
+        assertEquals("first", sent.last()["generation"].asString)
+        assertEquals(listOf("my-id"), stopped)
+    }
+
     @Test fun neverTreatsUnconfirmedAttachAsSuccess() {
         hosted.getAsJsonObject("data").addProperty("unknownOutcome",true)
         val out = runLaunch()

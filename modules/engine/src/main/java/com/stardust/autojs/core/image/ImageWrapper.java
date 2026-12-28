@@ -417,11 +417,7 @@ public class ImageWrapper {
         if (bitmap == null) {
             throw new IllegalStateException("image has no readable pixel backend");
         }
-        int[] pixels = new int[width * height];
-        bitmap.getPixels(pixels, 0, width, x, y, width, height);
-        ByteBuffer copy = ByteBuffer.allocateDirect(width * height * 4);
-        copy.asIntBuffer().put(pixels);
-        copy.clear();
+        ByteBuffer copy = ArgbPixelBands.copy(bitmap::getPixels, x, y, width, height);
         return new PixelBuffer(this, copy, width, height, width * 4, 4,
                 PixelBuffer.FORMAT_ARGB_8888, true);
     }

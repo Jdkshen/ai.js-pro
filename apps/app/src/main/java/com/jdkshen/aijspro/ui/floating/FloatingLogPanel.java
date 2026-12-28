@@ -1,10 +1,7 @@
 package com.jdkshen.aijspro.ui.floating;
 
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Color;
-import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
@@ -16,13 +13,15 @@ import android.view.WindowManager;
 import android.widget.BaseAdapter;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
-import android.widget.Toast;
 
 import com.afollestad.materialdialogs.MaterialDialog;
+import com.jdkshen.aijspro.R;
 import com.jdkshen.aijspro.autojs.AutoJs;
+import com.jdkshen.aijspro.log.LogClipboard;
 import com.jdkshen.aijspro.log.UnifiedConsoleLogBridge;
 import com.jdkshen.aijspro.log.UnifiedConsoleLogBridge.Line;
 import com.jdkshen.aijspro.theme.AppThemePalette;
@@ -37,7 +36,6 @@ import java.util.Locale;
 final class FloatingLogPanel extends LinearLayout implements UnifiedConsoleLogBridge.Listener {
     private static final String[] LEVELS = {"全部级别", "调试及以上", "信息及以上", "警告及以上", "错误及以上", "致命"};
     private static final int MAX_LINES = 400;
-    private static final int MAX_COPY_CHARS = 96_000;
     private static final int REFRESH_DELAY_MS = 120;
 
     private final AppThemePalette colors;
@@ -65,6 +63,7 @@ final class FloatingLogPanel extends LinearLayout implements UnifiedConsoleLogBr
         int room = getResources().getDisplayMetrics().heightPixels - dp(226);
         int height = Math.max(dp(96), Math.min(dp(340), room));
         if (!UnifiedConsoleLogBridge.isAvailable()) {
+            addView(copyAllButton(context), new LayoutParams(dp(48), dp(48)));
             legacy = new ConsoleView(context);
             legacy.setInputEnabled(false);
             addView(legacy, new LayoutParams(-1, height));
@@ -91,14 +90,17 @@ final class FloatingLogPanel extends LinearLayout implements UnifiedConsoleLogBr
             }
             @Override public void afterTextChanged(Editable value) { }
         });
-        addView(search, new LayoutParams(-1, dp(48)));
+        LinearLayout searchRow = new LinearLayout(context);
+        searchRow.addView(search, new LayoutParams(0, -1, 1));
+        searchRow.addView(copyAllButton(context), new LayoutParams(dp(48), -1));
+        addView(searchRow, new LayoutParams(-1, dp(48)));
 
         LinearLayout actions = new LinearLayout(context);
         actions.setGravity(Gravity.CENTER_VERTICAL);
         TextView level = action("全部级别", actions);
         level.setOnClickListener(view -> chooseLevel(level));
-        copy = action("复制", actions);
-        copy.setContentDescription("复制筛选后的日志");
+        copy = action("复制所示", actions);
+        copy.setContentDescription("复制显示日志");
         copy.setOnClickListener(view -> copyVisible());
         action("最新", actions).setOnClickListener(view -> scrollToEnd());
         action("清空", actions).setOnClickListener(view -> confirmClear());
@@ -113,7 +115,7 @@ final class FloatingLogPanel extends LinearLayout implements UnifiedConsoleLogBr
         list.setPadding(dp(4), dp(6), dp(4), dp(6));
         list.setAdapter(adapter);
         list.setOnItemLongClickListener((parent, row, position, id) -> {
-            copyText(adapter.getItem(position).formatted());
+            LogClipboard.copyText(getContext(), adapter.getItem(position).formatted());
             return true;
         });
         output.addView(list, new FrameLayout.LayoutParams(-1, -1));
@@ -163,11 +165,12 @@ final class FloatingLogPanel extends LinearLayout implements UnifiedConsoleLogBr
         for (Line line : snapshot) {
             if (line.level >= minimumLevel && (query.isEmpty() || containsQuery(line))) matches.add(line);
         }
-        adapter.replace(matches);
-        empty.setText(snapshot.isEmpty() ? "还没有运行日志" : "没有符合筛选条件的日志");
+        String hint = snapshot.isEmpty() ? "还没有运行日志" : "没有符合筛选条件的日志";
+        if (!hint.contentEquals(empty.getText())) empty.setText(hint);
+        boolean changed = adapter.replace(matches);
         copy.setEnabled(!matches.isEmpty());
         copy.setAlpha(matches.isEmpty() ? 0.45f : 1f);
-        if (follow) scrollToEnd();
+        if (changed && follow) scrollToEnd();
     }
 
     private boolean containsQuery(Line line) {
@@ -222,23 +225,20 @@ final class FloatingLogPanel extends LinearLayout implements UnifiedConsoleLogBr
         return view;
     }
 
-    private void copyVisible() {
-        StringBuilder text = new StringBuilder();
-        for (int i = 0; i < adapter.getCount(); i++) {
-            if (i > 0) text.append('\n');
-            text.append(adapter.getItem(i).formatted());
-        }
-        if (text.length() > 0) copyText(text.toString());
+    private View copyAllButton(Context context) {
+        ImageView button = new ImageView(context);
+        button.setImageResource(R.drawable.ic_content_copy_white_24dp);
+        button.setColorFilter(FloatingUiStyle.accentText(colors));
+        button.setBackground(FloatingUiStyle.actionBackground(context, Color.TRANSPARENT, 10));
+        button.setPadding(dp(12), dp(12), dp(12), dp(12));
+        button.setContentDescription("复制全部日志");
+        button.setTooltipText("复制全部日志");
+        button.setOnClickListener(view -> LogClipboard.copyAll(getContext()));
+        return button;
     }
 
-    private void copyText(String text) {
-        ClipboardManager clipboard = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
-        if (clipboard == null) return;
-        boolean shortened = text.length() > MAX_COPY_CHARS;
-        String content = shortened ? "…\n" + text.substring(text.length() - MAX_COPY_CHARS) : text;
-        clipboard.setPrimaryClip(ClipData.newPlainText("运行日志", content));
-        Toast.makeText(getContext(), shortened ? "已复制最近的日志内容" : "已复制日志",
-                Toast.LENGTH_SHORT).show();
+    private void copyVisible() {
+        LogClipboard.copyRows(getContext(), adapter.rows);
     }
 
     private int dp(float value) { return FloatingUiStyle.dp(getContext(), value); }
@@ -246,9 +246,16 @@ final class FloatingLogPanel extends LinearLayout implements UnifiedConsoleLogBr
     private final class LogAdapter extends BaseAdapter {
         private List<Line> rows = new ArrayList<>();
 
-        void replace(List<Line> lines) {
+        boolean replace(List<Line> lines) {
+            // A snapshot may wrap the same immutable entries in new Line objects.
+            if (rows.size() == lines.size()) {
+                int i = 0;
+                while (i < lines.size() && rows.get(i).seq == lines.get(i).seq) i++;
+                if (i == lines.size()) return false;
+            }
             rows = lines;
             notifyDataSetChanged();
+            return true;
         }
 
         @Override public int getCount() { return rows.size(); }
@@ -261,8 +268,7 @@ final class FloatingLogPanel extends LinearLayout implements UnifiedConsoleLogBr
             if (row == null) {
                 row = new TextView(getContext());
                 row.setPadding(dp(8), dp(3), dp(8), dp(3));
-                row.setTypeface(Typeface.MONOSPACE);
-                row.setTextSize(FloatingUiStyle.SECONDARY_SP);
+                row.setTextSize(15f);
             }
             Line line = getItem(position);
             row.setTextColor(ConsoleLogStyle.color(line.level, colors.isDark));

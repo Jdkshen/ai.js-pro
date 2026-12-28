@@ -26,9 +26,11 @@ public final class ComponentCatalogSources {
         public final String catalogUrl;
         public final String kind;
         public final ComponentDownloader.Catalog.Entry entry;
+        final ComponentDownloader.Catalog catalog;
         private final int priority;
-        Candidate(String url,String defaultUrl,ComponentDownloader.Catalog.Entry entry,int priority) {
+        Candidate(String url,String defaultUrl,ComponentDownloader.Catalog.Entry entry,int priority,ComponentDownloader.Catalog catalog) {
             catalogUrl=url; kind=url.equals(defaultUrl)?"default":"custom";this.entry=entry;this.priority=priority;
+            this.catalog = catalog;
         }
         public String attachmentUrl() { return entry.resolvedUrl(ComponentDownloader.baseUrlOf(catalogUrl)); }
         public List<String> attachmentUrls() { return entry.resolvedDownloadUrls(ComponentDownloader.baseUrlOf(catalogUrl)); }
@@ -69,6 +71,11 @@ public final class ComponentCatalogSources {
     }
 
     static Search query(String configured,String defaultUrl,String id,String abi,int appVersion,Fetcher fetcher,long budgetMs) {
+        return query(configured,defaultUrl,id,abi,appVersion,fetcher,budgetMs,false);
+    }
+
+    static Search query(String configured,String defaultUrl,String id,String abi,int appVersion,Fetcher fetcher,
+                        long budgetMs,boolean preferSigned) {
         List<String> urls=urls(configured,defaultUrl), warnings=new ArrayList<>();
         if(urls.isEmpty()) return new Search(Collections.emptyList(),warnings,ComponentDownloader.CODE_CATALOG_FETCH_FAILED);
         ExecutorService executor=Executors.newFixedThreadPool(urls.size(), task -> {
@@ -104,9 +111,9 @@ public final class ComponentCatalogSources {
                     if(!entry.abiCompatible(abi)) continue;
                     anyAbi=true;
                     if(appVersion>0&&entry.minAppVersion>appVersion) continue;
-                    if(best==null||compare(entry,best)>0) best=entry;
+                    if(best==null||compareCandidate(entry,best,preferSigned)>0) best=entry;
                 }
-                if(best!=null) candidates.add(new Candidate(loaded.url,defaultUrl,best,loaded.priority));
+                if(best!=null) candidates.add(new Candidate(loaded.url,defaultUrl,best,loaded.priority,loaded.catalog));
             }
         } catch(InterruptedException interrupted) {
             Thread.currentThread().interrupt();ComponentCancellation.check();
@@ -118,7 +125,7 @@ public final class ComponentCatalogSources {
         }
         for(String url:urls) if(!received.contains(url)) warnings.add("组件目录源超时（共享预算"+budgetMs+"ms）："+url);
         candidates.sort((left,right) -> {
-            int version=compare(right.entry,left.entry);
+            int version=compareCandidate(right.entry,left.entry,preferSigned);
             return version!=0?version:Integer.compare(left.priority,right.priority);
         });
         String error="";
@@ -129,6 +136,14 @@ public final class ComponentCatalogSources {
             else error=anyAbi?ComponentDownloader.CODE_MIN_APP_VERSION:ComponentDownloader.CODE_CATALOG_ABI_UNAVAILABLE;
         }
         return new Search(candidates,warnings,error);
+    }
+
+    // A legacy mirror (or row) must not mask the signed migration release. Verification
+    // still happens in the transaction, and failure there never retries an unsigned row.
+    private static int compareCandidate(ComponentDownloader.Catalog.Entry left,
+                                        ComponentDownloader.Catalog.Entry right, boolean preferSigned) {
+        if (preferSigned && (left.release == null) != (right.release == null)) return left.release == null ? -1 : 1;
+        return compare(left, right);
     }
 
     static int compare(ComponentDownloader.Catalog.Entry left,ComponentDownloader.Catalog.Entry right) {

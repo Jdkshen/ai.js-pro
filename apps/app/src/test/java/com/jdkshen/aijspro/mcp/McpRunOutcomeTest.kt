@@ -16,9 +16,27 @@ class McpRunOutcomeTest {
 
     @Test
     fun treatsQuickJsInterruptMessageAsNormalStop() {
-        // QuickJS 引擎在中断时抛的是通用异常，message 里带 interrupted
-        assertTrue(McpRunOutcome.isInterrupt(RuntimeException("Script execution interrupted")))
-        assertTrue(McpRunOutcome.isInterrupt(IllegalStateException("JS execution Interrupted by user")))
+        val oldSignals = listOf(RuntimeException("Script execution interrupted"),
+            IllegalStateException("JS execution Interrupted by user"))
+        for (signal in oldSignals) {
+            assertTrue(McpRunOutcome.isInterrupt(signal, legacyQuickJs = true))
+            assertFalse(McpRunOutcome.isInterrupt(signal))
+        }
+    }
+
+    @Test
+    fun arbitraryScriptMessagesDoNotCancelRuns() {
+        for (msg in listOf("QA_UNINTERRUPTED_FAILURE", "uninterrupted operation failed",
+                "interrupted", "Error: Script execution interrupted", "InternalError: interrupted")) {
+            assertFalse(McpRunOutcome.isInterrupt(IllegalStateException(msg)))
+            assertFalse(McpRunOutcome.isInterrupt(RuntimeException(msg), legacyQuickJs = true))
+        }
+        val signal = McpExecutionSignal()
+        assertTrue(signal.start {})
+        assertTrue(signal.requestStop {})
+        val error = IllegalStateException("JS execution Interrupted by user")
+        val outcome = if (McpRunOutcome.isInterrupt(error)) "STOPPED" else "FAILED"
+        org.junit.Assert.assertEquals("FAILED", signal.finish(outcome) {})
     }
 
     @Test

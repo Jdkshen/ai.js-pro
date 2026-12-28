@@ -9,6 +9,7 @@ import com.stardust.autojs.components.ComponentInstaller;
 import com.stardust.autojs.components.ComponentMetadata;
 import com.stardust.autojs.components.ComponentProvisionState;
 import com.stardust.autojs.components.ComponentStore;
+import com.stardust.autojs.components.ComponentTransaction;
 import com.stardust.autojs.components.ComponentUseLease;
 
 import org.json.JSONArray;
@@ -31,13 +32,19 @@ public final class ToolkitFileComponentRemover {
     private static final String REMOVAL_MARKER = ".removed-by-manager";
     private ToolkitFileComponentRemover() { }
 
+    // Shared with MCP validation. Leading dots denote internal directories/locks;
+    // even "." is accepted by the lower-level version-name pattern.
+    static boolean isPublicComponentId(String id) {
+        return ComponentMetadata.isSafeName(id) && !id.startsWith(".");
+    }
+
     /**
      * Lock order: runtime -> target auto -> download -> install. All acquisitions are nonblocking.
      * The installer/downloader use the same files, so overlapping in-process FileLocks are busy too.
      * Keep every lock inode: deleting a locked directory would let another process lock a new inode.
      */
     static JSONObject remove(File requestedRoot, String id, Runnable clearLocalSession) {
-        if (id == null || !id.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,79}") || id.contains("..")) {
+        if (!isPublicComponentId(id)) {
             throw error("COMPONENT_BAD_ID", id, requestedRoot, "组件 id 无效", null);
         }
         try {
@@ -99,6 +106,7 @@ public final class ToolkitFileComponentRemover {
         if (children == null) throw new IOException("无法读取组件目录");
         long[] removedBytes = {0};
         int removedEntries = 0;
+        ComponentTransaction.removeLocked(root, id);
         Files.deleteIfExists(new File(target, REMOVAL_MARKER).toPath());
         // Unpublish first: a crash or IO failure must not leave an active pointer into partial files.
         File active = ComponentStore.activeFile(root, id);
@@ -134,7 +142,7 @@ public final class ToolkitFileComponentRemover {
 
     /** Physical payload, including malformed/inactive entries, excluding only known manager metadata. */
     public static boolean hasLocalFiles(File root, String id) {
-        if (root == null || id == null || !id.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,79}") || id.contains("..")) return false;
+        if (root == null || !isPublicComponentId(id)) return false;
         File dir = new File(root, id);
         if (!Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) return false;
         File[] files = dir.listFiles();
@@ -148,12 +156,12 @@ public final class ToolkitFileComponentRemover {
 
     /** Hide only our completed removal shells; never hide a pre-existing broken component. */
     public static boolean isRemovalShell(File root, String id) {
-        if (root == null || id == null || !id.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,79}") || id.contains("..")) return false;
+        if (root == null || !isPublicComponentId(id)) return false;
         try {
             File dir = new File(root, id);
             if (!Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) return false;
             File marker = new File(dir, REMOVAL_MARKER);
-            if (!Files.isRegularFile(marker.toPath(), LinkOption.NOFOLLOW_LINKS) || marker.length() > 80
+            if (!Files.isRegularFile(marker.toPath(), LinkOption.NOFOLLOW_LINKS) || marker.length() != id.length()
                     || !id.equals(new String(Files.readAllBytes(marker.toPath()), StandardCharsets.UTF_8))) return false;
             File statusFile = new File(dir, ComponentProvisionState.STATUS_FILE);
             if (!Files.isRegularFile(statusFile.toPath(), LinkOption.NOFOLLOW_LINKS)) return false;

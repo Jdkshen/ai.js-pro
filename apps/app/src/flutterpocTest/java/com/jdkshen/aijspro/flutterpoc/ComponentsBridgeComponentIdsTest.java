@@ -1,5 +1,7 @@
 package com.jdkshen.aijspro.flutterpoc;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
 import org.junit.Test;
 import org.junit.Rule;
 import org.junit.rules.TemporaryFolder;
@@ -10,6 +12,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.TreeSet;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 
 public class ComponentsBridgeComponentIdsTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
@@ -38,5 +41,38 @@ public class ComponentsBridgeComponentIdsTest {
         broken.mkdir();
         assertEquals(Arrays.asList("ocr", "broken"),
                 ComponentsBridge.visibleComponentIds(Arrays.asList("own", "ocr", "broken"), root));
+    }
+
+    @Test public void compactRepliesOmitOnlyTheDuplicateArray() throws Exception {
+        for (String alias : Arrays.asList("components", "states")) {
+            JSONArray items = new JSONArray().put(new JSONObject().put("id", "ocr"));
+            JSONObject legacy = new JSONObject();
+            ComponentsBridge.putItems(legacy, items, alias, new JSONObject());
+            assertEquals(items.toString(), legacy.getJSONArray("items").toString());
+            assertEquals(items.toString(), legacy.getJSONArray(alias).toString());
+
+            JSONObject compact = new JSONObject();
+            ComponentsBridge.putItems(compact, items, alias, new JSONObject().put("compact", true));
+            assertEquals(items.toString(), compact.getJSONArray("items").toString());
+            assertFalse(compact.has(alias));
+        }
+    }
+
+    @Test public void totalsReuseActiveMeasurementOnlyWithinOneInventory() throws Exception {
+        File root = temporary.newFolder("component");
+        File active = temporary.newFolder("component", "v2");
+        File old = temporary.newFolder("component", "v1");
+        File nested = temporary.newFolder("component", "v2", "assets");
+        File payload = new File(nested, "model");
+        Files.write(payload.toPath(), new byte[11]);
+        Files.write(new File(old, "model").toPath(), new byte[7]);
+        Files.write(new File(root, "active").toPath(), new byte[2]);
+
+        long measured = ComponentsBridge.dirBytes(active, null, 0L);
+        assertEquals(11L, measured);
+        // 后续文件变化不应使同一清单中的总大小与已测的 active 大小不一致。
+        Files.write(payload.toPath(), new byte[13]);
+        assertEquals(20L, ComponentsBridge.dirBytes(root, active, measured));
+        assertEquals(22L, ComponentsBridge.dirBytes(root, null, 0L));
     }
 }

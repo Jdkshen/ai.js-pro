@@ -309,6 +309,80 @@ test("a minimized edge window moves back inside the display but a new drag wins"
     assert.equal(x,1080-w.root.width);assert.equal(y,2160-80-w.root.height);
     h.c.toggleBar();h.c.toggleBar();x=938;h.drain();assert.equal(x,938);
 });
+test("hidden tabs never constrain selected tab scale, including grip preview", function () {
+    const h=harness(),c=h.c;
+    const a=h.item("Rhino",720,1280), b=h.item("Node",1440,2560);
+    c.stackMode=false; c.showTabs=true; c.uniFit=true;
+    c.applyFit(a); h.drain(); approx(a.v.sx,648/720);
+    c.applyDragGeomNow(720,1280); h.drain(); approx(a.v.sx,1);
+    c.cur=1;c.applyFit(b);h.drain();approx(b.v.sx,648/1440);
+    c.cur=0;c.applyFit(a);h.drain();approx(a.v.sx,648/720);
+});
+test("toolbar fold expands inside visible bounds even after moving to bottom right", function () {
+    const h=foldedHarness(),c=h.c,w=h.win;
+    let x=870,y=1950;
+    w.getX=()=>x;w.getY=()=>y;w.setPosition=(left,top)=>{x=left;y=top;};
+    c.barMode="full"; w.root.height=1234;
+    c.fold();h.drain();
+    assert(!c.collapsed);assert.equal(w.bResize.getVisibility(),0);
+    assert.equal(x+w.root.width,1080); assert.equal(y+80+w.root.height,2160);
+});
+test("a tiny explicit height keeps the grip clear of the close button and tabs", function () {
+    const h=harness(), c=h.c;
+    h.item("Tiny",1080,20);h.item("Hidden",720,1080);
+    h.win.root.isShown=()=>true;
+    c.stackMode=false;c.showTabs=true;
+    c.cmdResize({w:648,h:1},{});h.drain();
+    assert.equal(c.setH,1);assert.equal(h.win.panel.getMinimumHeight(),90+57);
+    c.fold();h.drain();assert.equal(h.win.panel.getMinimumHeight(),0);
+    c.fold();h.drain();assert.equal(h.win.panel.getMinimumHeight(),90+57);
+});
+test("oversized MCP resize and zoom reserve status, toolbar, tabs and Node grip", function () {
+    const h=harness(),c=h.c,r={},w=h.win;
+    c.stackMode=false; c.showTabs=true;
+    const a=h.item("Node",1080,2400);a.nodeTab=true;
+    h.item("QuickJS",720,1280);
+    c.panelFrame={left:101,right:2355,top:60,bottom:1000};
+    c.dividerPx=4;
+    c.cmdResize({w:16000,h:16000},r);h.drain();
+    // 940 usable pixels less 110 toolbar, 4 divider, 90 tab row, 95 Node grip.
+    assert.equal(r.data.calcW,2254);assert.equal(r.data.calcH,641);
+    assert.equal(c.setW,2254);assert.equal(w.hostArea.height,641);
+    c.cmdResize({w:1800},r);h.drain();
+    assert.equal(c.setH,0);assert.equal(w.hostArea.height,641);
+    c.cur=1;c.fitHosted(c.currentItem());h.drain();
+    assert.equal(w.hostArea.height,736);
+    c.cur=0;c.fitHosted(a);h.drain();
+    assert.equal(w.hostArea.height,641);
+});
+test("display rotation clamps overflow while preserving a user-sized viewport that fits", function () {
+    const h=foldedHarness(),c=h.c,w=h.win;
+    let callback,dm={widthPixels:1080,heightPixels:2400};
+    c.android.view.ViewTreeObserver={OnGlobalLayoutListener:function(o){return o;}};
+    w.root.getViewTreeObserver=()=>({addOnGlobalLayoutListener:o=>{callback=o.onGlobalLayout;}});
+    w.root.getResources=()=>({getDisplayMetrics:()=>dm});
+    w.barLine={getLayoutParams:()=>({height:3})};
+    w.root.getWindowVisibleDisplayFrame=rect=>{
+        rect.right=dm.widthPixels;rect.bottom=dm.heightPixels-80;
+    };
+    c.watchPanelBounds(); c.toggleBar();h.drain();
+    c.cmdResize({w:780,h:620},{});h.drain();callback();h.drain();
+    dm={widthPixels:2400,heightPixels:1080}; callback(); h.drain();
+    assert.equal(c.setW,780);assert.equal(c.setH,620);
+    c.cmdResize({w:1960,h:620},{});h.drain();
+    dm={widthPixels:1080,heightPixels:2400}; callback(); h.drain();
+    assert.equal(c.setW,1080); assert.equal(c.setH,620);
+});
+test("selected tab is revealed after layout on width change, stale selection is ignored", function () {
+    const h=harness(),c=h.c;
+    let scroll=0,right=0;
+    const chip={getParent:()=>({}),getLayoutParams:()=>({width:196}),getLeft:()=>right-196,getRight:()=>right};
+    c.hostTabs=Array.from({length:5},()=>({chip}));
+    c.selectedTab=c.hostTabs[4]; c.setW=500;
+    c.tabScroll={getWidth:()=>500,getScrollX:()=>scroll,scrollTo:x=>{scroll=x;}};
+    c.sizeTabStrip();h.frame();right=1022;h.drain();assert.equal(scroll,532);
+    c.revealSelectedTab();h.frame();right=328;c.selectedTab=null;h.drain();assert.equal(scroll,532);
+});
 test("old drag frame cannot overwrite later RPC resize", function () {
     var h = harness(), a = h.item("page", 1080, 1800);
     h.c.applyStack(); h.drain(); h.c.applyDragGeom(800, 1300);

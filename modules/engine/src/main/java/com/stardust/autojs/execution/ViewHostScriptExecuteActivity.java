@@ -22,6 +22,11 @@ public final class ViewHostScriptExecuteActivity extends ScriptExecuteActivity {
     private static final Map<ViewHostScriptExecuteActivity, Boolean> LIVE = new WeakHashMap<>();
     private String ticket;
 
+    @Override public Object getSystemService(String name) {
+        Context isolated = ViewHostActivityOwner.autofillContextFor(this, name);
+        return isolated == null ? super.getSystemService(name) : isolated.getSystemService(name);
+    }
+
     static boolean requested(ExecutionConfig config) {
         // Also recognize the standalone ViewHost client's existing explicit marker.
         Object marker = config.getArgument("viewhost_headless");

@@ -308,6 +308,7 @@ public final class ComponentApkTemplate {
         ComponentDescriptor descriptor;
         try {
             descriptor = ComponentStore.requireActive(componentRoot, effectiveId);
+            ComponentTransaction.checkPublisher(componentRoot, effectiveId, descriptor.version());
         } catch (ComponentException error) {
             return notInstalled(effectiveId, error.describe(), new ArrayList<String>());
         } catch (Throwable error) {

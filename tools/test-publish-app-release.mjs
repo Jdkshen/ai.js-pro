@@ -37,6 +37,13 @@ function run(t, scenario, ...args) {
     import assert from 'node:assert/strict';
     const { main, tag, draft, moved, annotated, missing, renamed } = ${JSON.stringify({ main: head, ...scenario })};
     childProcess.execFileSync = (cmd, argv, opts) => {
+      if (cmd === 'python' || cmd === 'python3') {
+        assert.ok(argv[0].endsWith('check_release.py'));
+        assert.deepEqual(argv.slice(1, 6), ['--source', 'github', '--code', '1731', '--apk']);
+        console.log('verify host', argv.slice(6).join(' '));
+        if (${Boolean(scenario.rejectPins)}) throw new Error('bad component pin');
+        return;
+      }
       assert.equal(cmd, 'git');
       assert.deepEqual(argv, ['rev-parse', '--verify', 'HEAD^{commit}']);
       assert.equal(opts.cwd.href, ${JSON.stringify(new URL('../', import.meta.url).href)});
@@ -104,7 +111,7 @@ for (const lan of ['stale', 'corrupt']) {
     const result = run(t, { lan });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /不一致/);
-    assert.doesNotMatch(result.stdout, /read HEAD|GET |POST |PATCH /);
+    assert.doesNotMatch(result.stdout, /verify host|read HEAD|GET |POST |PATCH /);
   });
 }
 
@@ -112,7 +119,7 @@ test('offline preparation never resolves Git or GitHub, including CI assets', t 
   const result = run(t, {}, '--prepare-only', '--version-code', '1731', '--version-name', 'dev-1731',
     '--assets', 'apkbuilder-plugin.apk');
   assert.equal(result.status, 0, result.stderr);
-  assert.doesNotMatch(result.stdout, /read HEAD|GET |POST |PATCH /);
+  assert.doesNotMatch(result.stdout, /verify host|read HEAD|GET |POST |PATCH /);
   assert.match(readFileSync(join(result.cwd, 'out', 'SHA256SUMS'), 'utf8'), /  apkbuilder-plugin\.apk/);
   for (const name of ['update.json', 'update-gh-proxy.json']) {
     const manifest = JSON.parse(readFileSync(join(result.cwd, 'out', name)));
@@ -129,6 +136,14 @@ for (const args of [[], ['--target', 'main']]) {
     assert.doesNotMatch(result.stdout, /POST |PATCH /);
   });
 }
+
+test('component preflight blocks mutation and excludes plugin attachments', t => {
+  const result = run(t, { rejectPins: true }, '--assets', 'apkbuilder-plugin.apk');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /bad component pin/);
+  assert.match(result.stdout, /verify host app\.apk\r?\n/);
+  assert.doesNotMatch(result.stdout, /GET |POST |PATCH /);
+});
 
 test('new draft and final publication both pin local HEAD', t => {
   const result = run(t, {});

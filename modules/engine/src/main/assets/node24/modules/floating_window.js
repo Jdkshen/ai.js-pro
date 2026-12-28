@@ -120,6 +120,8 @@
     this._xml = '';
     this._views = Object.create(null);
     this._viewHandlers = Object.create(null);
+    this._logPredicates = Object.create(null);
+    this._logFilters = null;
     this._bindingCache = Object.create(null);
     this._clickNames = Object.create(null);
     this._dragAnchor = 0;
@@ -209,12 +211,16 @@
     return this;
   };
   FloatingWindowImpl.prototype._applyViewMap = function (result) {
+    releaseLogFilters(this);
     this._views = Object.create(null);
     var rawViews = result && result.views && typeof result.views === 'object' ? result.views : {};
     for (var viewName in rawViews) {
       if (Object.prototype.hasOwnProperty.call(rawViews, viewName)) { this._views[viewName] = Number(rawViews[viewName]); }
     }
     this._bindingCache = Object.create(null);
+    Object.keys(this._logPredicates).forEach(function (name) {
+      if (this._views[name]) applyLogFilter(this, name, this._logPredicates[name]);
+    }, this);
     Object.keys(this._clickNames).forEach(function (name) {
       var id = this._views[name];
       if (id) {
@@ -328,6 +334,8 @@
   FloatingWindowImpl.prototype.hide = function () { return this._hideNow(true); };
   FloatingWindowImpl.prototype.close = function () {
     if (this._closed) { return true; }
+    releaseLogFilters(this);
+    this._logPredicates = Object.create(null);
     if (this._overlayId) {
       try { overlayCall('close', { overlayId: this._overlayId }); } catch (ignored) { }
     }
@@ -425,10 +433,38 @@
     return globalThis.__ajsRawValue(response.value);
   }
 
+  function releaseLogFilters(window) {
+    if (window._logFilters) window._logFilters.release();
+    window._logFilters = null;
+  }
+
+  function applyLogFilter(window, name, predicate) {
+    if (!window._overlayId) return; // Replay pre-show bindings when the view map arrives.
+    var id = window._views[name];
+    if (!id) throw apiError('找不到浮窗日志控件：' + name);
+    if (!window._logFilters) window._logFilters = require('ui').__createOverlayLogFilters();
+    window._logFilters.set(overlayRawView(window, id), predicate, function (handle) {
+      return overlayCall('startLogFilter', { overlayId: window._overlayId, viewId: id, handle: handle }).token;
+    });
+  }
+
   function bindingFor(window, name) {
     if (window._bindingCache[name]) { return window._bindingCache[name]; }
     var binding = {
       __name: name,
+      setLogFilter: function (predicate) {
+        if (window._closed) throw apiError('浮窗已关闭');
+        if (predicate != null && typeof predicate !== 'function') throw new TypeError('setLogFilter 需要函数或 null');
+        applyLogFilter(window, name, predicate);
+        if (predicate == null) delete window._logPredicates[name];
+        else window._logPredicates[name] = predicate;
+        return binding;
+      },
+      getLogFilter: function () { return window._logPredicates[name] || null; },
+      setSearchQuery: function (text) { binding.raw().setSearchQuery(text); return binding; },
+      setLogLevel: function (level) { binding.raw().setLogLevel(level); return binding; },
+      getContentView: function () { return binding.raw().getContentView(); },
+      reload: function () { binding.raw().reload(); return binding; },
       on: function (eventName, handler) {
         if (String(eventName) !== 'click') { throw apiError('浮窗控件目前只支持 click 事件'); }
         if (typeof handler !== 'function') { throw new TypeError('click 监听需要一个函数'); }
@@ -637,6 +673,10 @@
   globalThis.__ajsStopOverlayPolling = stopOverlayPolling;
   function dispatchOverlayEvent(window, event) {
     if (!event || !event.type) { return; }
+    if (event.type === 'console_filter_ready') {
+      if (window._logFilters) window._logFilters.process(event);
+      return;
+    }
     if (event.type === 'touch') {
       var touch = wrapTouchEvent(event);
       window._emit('touch', touch);

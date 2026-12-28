@@ -11,8 +11,9 @@ var boardWindow = floaty.rawWindow(`
         <button id="boardClose" text="关闭" w="80" h="48" layout_gravity="top|right" />
     </frame>
 `);
-boardWindow.setSize(Math.min(device.width - 40, 720), 550);
-boardWindow.setPosition(20, 250);
+var boardHeight = Math.min(550, Math.floor(device.height * 0.8));
+boardWindow.setSize(Math.max(1, Math.min(device.width - 40, 720)), boardHeight);
+boardWindow.setPosition(20, Math.min(250, Math.floor((device.height - boardHeight) / 2)));
 boardWindow.exitOnClose();
 boardWindow.boardClose.on("click", function() { boardWindow.close(); });
 var board = boardWindow.board;

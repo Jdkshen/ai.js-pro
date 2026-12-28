@@ -86,6 +86,15 @@ public class ScreenMetrics {
     }
 
 
+    // A script may be bound to a secondary display. Never change process-wide metrics.
+    private int mTargetWidth;
+    private int mTargetHeight;
+
+    public void setTargetSize(int width, int height) {
+        mTargetWidth = width;
+        mTargetHeight = height;
+    }
+
     private int mDesignWidth;
     private int mDesignHeight;
 
@@ -106,10 +115,12 @@ public class ScreenMetrics {
     }
 
     public int scaleX(int x) {
+        if (mTargetWidth > 0) return mDesignWidth <= 0 ? x : (int) ((long) x * mTargetWidth / mDesignWidth);
         return scaleX(x, mDesignWidth);
     }
 
     public int scaleY(int y) {
+        if (mTargetHeight > 0) return mDesignHeight <= 0 ? y : (int) ((long) y * mTargetHeight / mDesignHeight);
         return scaleY(y, mDesignHeight);
     }
 
@@ -120,11 +131,13 @@ public class ScreenMetrics {
     }
 
     public int rescaleX(int x) {
+        if (mTargetWidth > 0) return mDesignWidth <= 0 ? x : (int) ((long) x * mDesignWidth / mTargetWidth);
         return rescaleX(x, mDesignWidth);
     }
 
 
     public int rescaleY(int y) {
+        if (mTargetHeight > 0) return mDesignHeight <= 0 ? y : (int) ((long) y * mDesignHeight / mTargetHeight);
         return rescaleY(y, mDesignHeight);
     }
 }

@@ -293,6 +293,15 @@ try {
     assert.equal(report.catalog.count, 1);
     assert.equal(report.rows[0].ok, true);
   });
+  check('重复登记相同组件的同一版，即使校验值正确也必须拒绝', () => {
+    const path = join(rootOnly.comp, 'components.json');
+    const catalog = JSON.parse(readFileSync(path, 'utf8'));
+    catalog.components.push(catalog.components[0]);
+    writeFileSync(path, JSON.stringify(catalog));
+    const result = run(CHECKER, ['--json', '--root', rootOnly.root]);
+    assert.notEqual(result.code, 0);
+    assert.ok(JSON.parse(result.stdout).problems.some(issue => issue.detail.includes('重复登记')));
+  });
 } finally {
   rmSync(rootOnly.root, { recursive: true, force: true });
 }

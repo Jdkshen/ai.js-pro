@@ -14,8 +14,10 @@ import com.jdkshen.aijspro.model.sample.SampleRepository
 import com.jdkshen.aijspro.model.script.ScriptFile
 import com.jdkshen.aijspro.model.script.ScriptRepository
 import com.jdkshen.aijspro.ui.editor.StudioBridge
+import com.jdkshen.runtime.contract.RunRequest
 import com.stardust.autojs.core.console.ConsoleImpl
 import com.stardust.autojs.engine.JavaScriptEngine
+import com.stardust.autojs.engine.ScriptEngine
 import com.stardust.autojs.overlay.OverlayRegistry
 import com.stardust.autojs.execution.ExecutionConfig
 import com.stardust.autojs.execution.ScriptExecution
@@ -39,7 +41,7 @@ internal object McpTerminalHelp {
     private const val MARKER = "shell_rish"
     private val SUPPLEMENT = """
         ## 终端后端补充（Shizuku）
-        - terminal_exec 支持 backend=app（默认，普通应用 UID）、backend=shizuku（外部 Shizuku）或 backend=adb（内置 ADB，UID 2000）。后两者失联不会回退 app；内置后端先用 privilege_control 查看并启动。
+        - terminal_exec 支持 backend=app（默认，普通应用 UID）、backend=shizuku（外部 Shizuku）或 backend=adb（内置 ADB，UID 2000）。后两者失联时不会回退 app。请直接输入设备命令（如 id -u），省略电脑端的 adb shell 前缀。先用 privilege_control 查看状态，backendOnDemand=true 时可直接执行。
         - shell_rish 是 shizuku 后端的异步兼容入口，立即返回 jobId；与 terminal_exec 共用任务表，用 terminal_read/terminal_write/terminal_stop 管理，不进行同步 600 秒等待。
         - app 后端仍为每条命令独立 setsid 进程组，并注入 rish/i 函数入口；RISH_APPLICATION_ID 固定为当前应用包名。shizuku 后端的 raw 命令不二次包装，停止时由 Shizuku UserService 销毁远端进程组。
         - terminal_read/terminal_list 返回 backend 和可信 executionBackend，取值 app/shizuku/adb；普通应用权限的任务默认仍为 app。
@@ -56,6 +58,11 @@ internal class McpTools(private val context: Context, private val event: (String
     }
     private val toolkitStore = File(File(context.filesDir, "apk-toolkit"), ToolkitIo.version(root.path.toByteArray()).take(16))
     private val baselineVersion = McpBaselineVersion()
+    private val transferFiles by lazy { McpFileToolkit(root) }
+    val transfers = McpFileTransfers(File(toolkitStore, "transfers-v1")) { path ->
+        requireAdmission()
+        transferFiles.resolveTransferPath(path)
+    }
     /** §6.4：首个 tools/call（或 get_status）成功后就不再重复挂 baseline（省上下文）。 */
     private val entryBaselineDelivered = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var jobsSummaryCache: JsonObject? = null
@@ -73,10 +80,12 @@ internal class McpTools(private val context: Context, private val event: (String
     private val runs = ConcurrentHashMap<String, RunRecord>()
     private val executionIdentity = McpExecutionIdentity()
     private val shutdownStarted = AtomicBoolean(false)
+    private val accessibilityRequest = com.stardust.autojs.core.accessibility.AccessibilityRequest.Session()
+    private val requestingAccessibility = AtomicBoolean(false)
     @Volatile private var accepting = true
     private var nextRun = 1
     private val executionPages = McpExecutionPages()
-    private val viewHost = McpViewHostBridge(context, root, toolkitStore)
+    private val viewHost = McpViewHostBridge(context, root, toolkitStore) { id -> runs[id]?.status }
     private val cursors = LinkedHashMap<String, CursorPage>()
     private val apiDocs = McpApiDocs {
         context.assets.open("docs/api-reference-data.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -86,8 +95,9 @@ internal class McpTools(private val context: Context, private val event: (String
     private val reverseGuide by lazy { ToolkitReverseGuide(reverseMarkdown,reverseWorkflows,McpToolCatalog.names.toSet()) }
     private val knowledge by lazy { ToolkitKnowledge(reverseMarkdown,reverseWorkflows) }
 
-    private class RunRecord(val id: String, val sequence: Int, val path: String, val createdAt: Long) {
-        val signal = McpExecutionSignal()
+    private class RunRecord(val id: String, val sequence: Int, val path: String, val createdAt: Long,
+                            request: RunRequest, val displayId: Int?, val test: McpTestWorkspace?) {
+        val signal = McpExecutionSignal(request)
         val status: String get() = signal.state
         @Volatile var startedAt = 0L
         @Volatile var finishedAt = 0L
@@ -145,7 +155,7 @@ internal class McpTools(private val context: Context, private val event: (String
             rpcError(id, -32602, e.message ?: "Invalid params")
         } catch (e: ToolError) {
             event("$eventName · 失败 · ${e.message.orEmpty().take(100)}")
-            if (method == "tools/call") rpcResult(id, toolFailure(withArgumentHint(eventName, e.message ?: "工具调用失败"), "TOOL_FAILED", details = argumentDetailsOrNull(eventName, e.message)))
+            if (method == "tools/call") rpcResult(id, toolFailure(withArgumentHint(eventName, e.message ?: "工具调用失败"), "TOOL_FAILED", details = e.runDetails ?: argumentDetailsOrNull(eventName, e.message)))
             else rpcError(id, -32602, e.message ?: "Invalid params")
         } catch (e: ToolkitException) {
             // 必须先于 IllegalArgumentException 捕获（ToolkitException 是它的子类），否则 code 会被丢成纯文本。
@@ -189,6 +199,7 @@ internal class McpTools(private val context: Context, private val event: (String
     fun stopRuns() {
         beginShutdown()
         if (!shutdownStarted.compareAndSet(false, true)) return
+        accessibilityRequest.cancel()
         viewHost.closeAsync()
         terminals.close()
         runs.values.forEach { record ->
@@ -230,8 +241,10 @@ internal class McpTools(private val context: Context, private val event: (String
 
         if (profile == McpDiscoveryProfile.CORE) {
             addProperty("instructions", listOf(
+                McpTestWorkspace.HINT,
                 "AI.js Pro MCP 轻量连接，支持 Rhino、QuickJS 和 Node24。常用工具的完整参数见 tools/list，单项参数见 tool_schema。",
-                "指南默认读目录，按 section 取所需章节。代码接口用 search_api_docs 搜索，再按 ID 与章节读取。",
+                "learn_aijspro_skill 按 section 读章节。写代码先读 skill_read(name=aijs-code-edit,source=builtin)，支持按行或原文插入。三屏与内置 ADB 查 aijs-virtual-display。其余用 skills_list、search_api_docs。",
+                McpFileTransferGuide.HINT,
                 McpUiStudio.HINT,
                 "脚本轮询默认返回状态、结果与错误。要读日志，传 includeLogs:true，下一次把 nextAfterLogId 传回 afterLogId。",
                 "文件、文档、日志和任务输出按返回的 offset 或游标续读。收到短摘要时，从 structuredContent 读取完整结果。",
@@ -242,9 +255,12 @@ internal class McpTools(private val context: Context, private val event: (String
         }
 
         addProperty("instructions", listOf(
+            McpTestWorkspace.HINT,
             "AI.js Pro MCP（Rhino / QuickJS / Node24）。learn_aijspro_skill 默认只返回章节目录，按 section=<标题关键词> 读取所需章节。参数以 tools/list 的 inputSchema 为准。",
+            "技能书用 skills_list 查询。写代码与插入先读 skill_read(name=aijs-code-edit,source=builtin)，三屏与内置 ADB 查 aijs-virtual-display。",
             "连接 /mcp/core 可自动获取常用工具的完整参数表。当前 /mcp 默认公布全量，也支持 tools/list 的 tier=core 或 groups 过滤。组 ID 见 initialize 的 toolCategories。",
             McpOutputConventions.INSTRUCTION,
+            McpFileTransferGuide.HINT,
             McpUiStudio.HINT,
             "逆向任务首次连接：reverse_guide({topic:index}) → reverse_capabilities({}) → reverse_plan({goal:inspect|decode|rebuild|native|dynamic|fingerprint|emulate|compare})。指南与步骤也可通过 resources/list/read、prompts/list/get 发现；URI aijs://reverse/guide、aijs://reverse/workflows。",
             "逆向组件按需安装，工具注册不代表已安装；apk_component_status查询后显式apk_component_install。后台返回jobId后apk_job_status到终态，再apk_job_result按nextOffset读完；失败保留error.code，不要把排队/启动当成功。免Root Frida先apk_inject_gadget生成重签APK，安装打开后用返回的endpoint/token连接；无需Root/Server。",
@@ -253,22 +269,23 @@ internal class McpTools(private val context: Context, private val event: (String
             "- JSON 的布尔/数字用原生类型（true / 100，不要字符串 \"true\" / \"100\"）。",
             "- 写代码前先 search_api_docs(query,engine) 查接口，再 read_api_doc(id,indexSha256) 读参数/兼容范围/示例；与 App API 文档共用离线索引。传统 Rhino 参考不能当作 QuickJS/Node 的支持证明。",
             "- path 是相对操作目录的路径，不要写 /sdcard 绝对路径；先用 list_scripts 查看。",
-            "- run_script 的 path/file/source 三选一；path/file 只支持存在的 .js 文件（.mjs/.auto/.xml 只能从手机运行）；要结果和错误日志必须 wait:true。timeoutSeconds 是 MCP 等待上限（1..600 秒），不是脚本生命周期：path 脚本在 Node 宿主可运行最长 1 小时；等待超过 600 秒请 wait:false 后用 wait_execution/get_execution 继续。",
+            "- run_script 的 path/file/source 三选一；path/file 只支持存在的 .js 文件（虚拟屏 .mjs 或项目目录用 vd_control 的 vdscript）；要结果和错误日志必须 wait:true。timeoutSeconds 是 MCP 等待上限（1..600 秒），不是脚本生命周期：path 脚本在 Node 宿主可运行最长 1 小时；等待超过 600 秒请 wait:false 后用 wait_execution/get_execution 继续。",
+            "- MCP 任务查询、等待、停止使用 executionId。跨进程关联使用 runId，虚拟屏脚本可用 vd_control 的 vdscripts 查 runId 后按屏 vdscriptstop。eventSequence 只在本次执行内递增。详情 runState 的 STARTING 对应 status=QUEUED，CANCELLED 对应 STOPPED。",
             "- wait 超时返回 timedOut=true，任务仍可能在跑：用 wait_execution/get_execution 继续，不要当成成功。",
             "- stop_script 返回 stopRequested=true 且 status 多为 STOPPING：这只表示停止已受理，不是终态；用 get_execution/wait_execution 确认 STOPPED（或 SUCCEEDED/FAILED）。",
-            "- 脚本工程修改：workspace_open → workspace_read/write/delete → workspace_diff → workspace_request_apply。独立文件工具 file_* 通过 targetVersion 防旧写，直接作用于操作目录；APK 工具先建不可变快照/编辑会话，再导出新包。",
+            "- 脚本工程修改：workspace_open → workspace_read → workspace_edit_file 或 workspace_write_files → workspace_diff → workspace_request_apply。独立文件工具 file_edit_text 通过 targetVersion 防旧写，直接作用于操作目录。APK 工具先建不可变快照或编辑会话，再导出新包。",
             "- 文件与APK工具全部由 AI.js Pro 自己实现，不需要 MT。先 toolkit_status；文件/ZIP用 file_*/zip_*，APK先 apk_list_available_apks → apk_workspace_open → apk_session_create。读取后用返回的 locator/targetVersion 修改，apk_session_check 后再 apk_build；有 nextCursor 用 apk_continue，修改后重查。签名读取是元数据，不是密码学验签。旧 mt_* 名称仅为本地兼容别名；多架构汇编按需安装终端 C/C++ 组件，能力与限制见 toolkit_status 和本指南。",
             "- locator 必须带命名空间前缀，缺前缀会被拒：zip_entry:（ZIP 条目）、dex_class:（类）、dex_method:（方法，原始 descriptor）、resource:（资源）。示例：zip_entry:assets/project/main.js、dex_method:LVShell;->open([BLjava/lang/String;Ljava/lang/String;)[B。跨 DEX 同名类用返回的 uniqueLocator（形如 dex_entry:classes.dex!dex_class:…）。apk_workspace_open 只接受 APK 结构（ZIP 魔数 + AndroidManifest.xml）；独立 DEX/SO/ELF/APKS 用 artifact_open（会建 syntheticContainer，artifactType=dex/elf）。",
             "- job 层错误码：JOB_NOT_FOUND（registry 无该记录）、JOB_EVICTED（结果因保留窗口被淘汰，清单见 apk_job_list.evicted[]，带 code/reason/recordedAt）；service.restarted + service.previousInstance 可直接判定服务是否换过实例，lostByRestart 表示结果因此丢失；tombstoneCount/retention{…} 说明保留策略；storage.metadataAndResultSeparated 表示输出缓存与元数据分开存放。errorCode/errorHint 只在基础设施级失败时填——操作级失败（如 Frida 连不上）时它们为 null，真原因在 reason 字段里，不要因为 errorCode=null 就当成功。",
             "- 以下返回失败是保护机制生效，不是工具坏了：file_edit_text/file_patch_bytes 的 targetVersion/expectedHex 不一致会直接拒绝写入；binary_transform 的 expectMagic/expectCrc32 不通过会回 verified=false（只说明证据不足，不等于算法或密钥被证伪）；apk_verify 对未签名产出回 verdict=invalid 是预期结果；file_access_diagnose 在无法区分“不存在/不可见”时回 UNCERTAIN 并给 uncertainty 文本，不要当成结论。",
             "- 读取控件/截图需无障碍服务；capture_screen 缩小后坐标按 sourceWidth/scale 换算。",
-            "- 手机终端：terminal_exec（backend 默认 app，可选 shizuku 或 adb）→ terminal_read(offset=nextOffset) → terminal_write/terminal_stop；shell_rish 是 Shizuku 后端的异步兼容入口，同样返回 jobId，不阻塞等待。app 为普通应用 UID，shizuku 固定外部 Shizuku，adb 为已激活的内置 ADB UID2000；失联均不回退，共用同一任务表。先 get_build_tools 确认工具链，非 PTY。",
+            "- 手机终端：terminal_exec（backend 默认 app，可选 shizuku 或 adb）→ terminal_read(offset=nextOffset) → terminal_write/terminal_stop；shell_rish 是 Shizuku 后端的异步兼容入口，同样返回 jobId，不阻塞等待。app 为普通应用 UID，shizuku 固定外部 Shizuku，adb 为内置 ADB UID2000，支持按需连接。失联均不回退，共用同一任务表。先 get_build_tools 确认工具链，非 PTY。",
             "- 冷进程：换 .so / 做对照实验前先停止自己拥有的执行；全部停止需用户任务范围包含其他运行任务。脚本进程会复用，已 dlopen 的库和 isAvailable() 结果会粘住；不要在其他任务运行时擅自重启整个应用。",
-            "- terminal 大输出：按 terminal_read(offset=上次 nextOffset, maxChars≤65536) 轮询到 running=false 且 nextOffset==outputEnd；二进制/特殊后缀文件用 base64 分块写入，workspace 只收部分文本类型。",
+            "- terminal 大输出按 terminal_read(offset=上次 nextOffset, maxChars≤65536) 读取。",
             "- 借目标 App 的解密/校验函数时优先选无状态自包含入口；长度/字节序等关键数字先实测再信旧文档；两次结果不同先怀疑进程复用与 native 全局状态。更多实战要点与坑表见 learn_aijspro_skill 末尾「MCP 实战要点」。",
             "",
             "常用示例：",
-            "run_script 内存脚本：{\"name\":\"run_script\",\"arguments\":{\"engine\":\"quickjs\",\"source\":\"console.log(1)\",\"wait\":true,\"timeoutSeconds\":30}}",
+            "临时测试：{\"name\":\"run_test\",\"arguments\":{\"engine\":\"quickjs\",\"source\":\"console.log(1)\",\"includeLogs\":true}}",
             "run_script 现有文件：{\"name\":\"run_script\",\"arguments\":{\"file\":\"main.js\",\"wait\":true,\"timeoutSeconds\":60}}",
             "查看文件：{\"name\":\"list_scripts\",\"arguments\":{}}；{\"name\":\"read_script\",\"arguments\":{\"path\":\"main.js\",\"maxBytes\":65536}}",
             "语法检查：{\"name\":\"check_syntax\",\"arguments\":{\"engine\":\"nodejs\",\"code\":\"console.log(1)\"}}",
@@ -346,7 +363,8 @@ internal class McpTools(private val context: Context, private val event: (String
             add(tool("get_execution", "读取任务状态、结果与错误。includeLogs 开关日志，传 afterLogId 从上次 nextAfterLogId 继续。", objSchema("executionId", "includeLogs", "afterLogId", "logLimit", "maxLogChars", required = arrayOf("executionId"))))
             add(tool("wait_execution", "等待任务结束并返回状态、结果与错误。按需传 includeLogs 与 afterLogId 翻阅日志。", objSchema("executionId", "timeoutSeconds", "includeLogs", "afterLogId", "logLimit", "maxLogChars", required = arrayOf("executionId"))))
             add(tool("read_apk_logs", "按 afterId 和 limit 读取全局控制台增量。maxChars 限制单页字符总数。", objSchema("afterId", "limit", "maxChars")))
-            add(tool("run_script", "运行现有文件或内存源码（path/file/source 三选一）。path/file 只支持操作目录内存在的 .js 文件（.mjs/.auto/.xml 目前只能从手机运行）。wait=true 等待执行结果，轻量地址加 includeLogs=true 读取日志。timeoutSeconds 限制 MCP 等待时间（1..600 秒，默认 60），长任务用 wait=false 启动后查询 get_execution。Node 并发、排队与错误说明见 learn_aijspro_skill 的运行章节。", McpToolSchema.runSchema()))
+            add(tool("run_test", McpTestWorkspace.TEST_HINT + "只需 source 或 code，默认 wait:true。临时文件写相对路径，失败时保留 evidence/。用 testCleanup.state 确认清理，等待超时用 executionId 续查。需要日志传 includeLogs:true。运行项目或保留输出用 run_script。", McpToolSchema.testRunSchema()))
+            add(tool("run_script", McpTestWorkspace.RUN_HINT + "path/file/source 三选一。默认保留输出。path/file 只支持操作目录内存在的 .js 文件（虚拟屏 .mjs 或项目目录用 vd_control 的 vdscript）。wait=true 等待执行结果，轻量地址加 includeLogs=true 读取日志。timeoutSeconds 限制 MCP 等待时间（1..600 秒，默认 60），长任务用 wait=false 启动后查询 get_execution。Node 并发、排队与错误说明见 learn_aijspro_skill 的运行章节。", McpToolSchema.runSchema()))
             add(tool("list_engine_api", "枚举三引擎实际全局或 require(module) 的 API。**默认只回前 maxItems(80) 条**并省略逐项对账（省上下文；原来单次 37,678B≈11.8k token ✗），截断时给 truncated/returned 与完整 count；**要全量传 details=true + 调大 maxItems**。无论摘要还是全量都给 undocumentedNames（有实现没文档的那几个，最常需要看 ✓）与 documentedCount/undocumentedCount/build/note。", objSchema("engine", "module", "maxItems", "details")))
             add(tool("probe_engine_api", "按 descriptor/shape 探测三引擎 API 的 present/accessor/missing/unverified、成员和函数 arity；module 可选，includeInherited 默认 true；探针不执行 getter（call_engine_api 才真实求值与调用）", objSchema("engine", "module", "name", "includeInherited", required = arrayOf("engine", "name"))))
             add(tool("engine_api_diff", "对比三个引擎的全局 API；保留旧 Rhino/QuickJS 字段，增加 Node 与三引擎交集"))
@@ -360,14 +378,10 @@ internal class McpTools(private val context: Context, private val event: (String
             add(tool("workspace_read", "读取工作区文件", objSchema("workspaceId", "path", "offset", "maxBytes", required = arrayOf("workspaceId", "path"))))
             add(tool("workspace_write", "修改工作区，不会直接覆盖真实脚本；示例：{\"workspaceId\":\"...\",\"path\":\"main.js\",\"content\":\"...\"}", objSchema("expectedStagedRevision", "workspaceId", "path", "content", required = arrayOf("workspaceId", "path", "content"))))
             add(tool("workspace_delete", "在工作区中标记删除文件", objSchema("expectedStagedRevision", "workspaceId", "path", required = arrayOf("workspaceId", "path"))))
-            add(tool("workspace_edit_file", "局部暂存。mode 为 replace_match、insert_before_match、insert_after_match、replace_regex(RE2，替换为字面文本) 或 replace_lines(从1开始，含首尾行)。文件摘要取 workspace_read。",
-                objSchema("workspaceId","path","expectedStagedRevision","expectedFileRevision","mode","matchText","writeText","startLine","endLine",
-                    required=arrayOf("workspaceId","path","expectedStagedRevision","expectedFileRevision","writeText"))))
+            add(tool("workspace_edit_file", "暂存代码插入或替换。两项版本取 workspace_read，按行插入用 insert_before_line 或 insert_after_line，唯一原文用 insert_before_match 或 insert_after_match。审阅差异后再申请应用。",
+                McpToolSchema.workspaceEditSchema()))
             add(tool("workspace_write_files", "整批暂存 1–32 个文件。每项 path、expectedFileRevision(新增传 <missing>)、op=write/content、edit/局部编辑参数或 delete。",
-                objSchema("workspaceId","expectedStagedRevision","files", required=arrayOf("workspaceId","expectedStagedRevision","files")).apply {
-                    getAsJsonObject("properties").add("files",ToolkitIo.json("type" to "array","minItems" to 1,"maxItems" to 32,
-                        "items" to objSchema("path","op","expectedFileRevision","content","mode","matchText","writeText","startLine","endLine",required=arrayOf("path","expectedFileRevision"))))
-                }))
+                McpToolSchema.workspaceBatchSchema()))
             add(tool("workspace_diff", "按实际变更返回统一差异。details=true 读结构化行号和分页，cursor 续读，应用时回传 stagedRevision。",
                 objSchema("workspaceId","cursor","details","expectedStagedRevision",required=arrayOf("workspaceId"))))
             add(tool("workspace_request_apply", "按 expectedStagedRevision 写入已审阅的变更，校验原稿并备份。reviewOnPhone=true 仅申请手机确认。",
@@ -388,21 +402,27 @@ internal class McpTools(private val context: Context, private val event: (String
                 objSchema("projectPath","source","query","offset","limit","expectedProjectId")))
             add(tool("skill_read", "只读参考，续读固定 name、source、expectedSha256，项目还传 projectPath 和 expectedProjectId。",
                 objSchema("name","projectPath","source","offset","maxChars","expectedSha256","expectedProjectId",required=arrayOf("name"))))
-            add(tool("stop_all_scripts", "停止应用全部脚本（包括非 MCP 脚本）；普通任务应使用 stop_script"))
+            add(tool("stop_all_scripts", "停止应用全部脚本（包括非 MCP 脚本）。success 表示投递，completed 表示原任务已退出，pending 和 pendingMcp 不可相加。单任务使用 stop_script"))
             add(tool("get_mcp_log", "读取脚本日志尾部或 MCP 服务请求记录；executionId 可限制为指定任务；maxChars 默认 20000，最大 200000", objSchema("maxChars", "executionId", "channel")))
             add(tool("list_engines", "列出三个引擎与 MCP 支持的运行、查询、调用及语法检查能力"))
             add(tool("call_engine_api", "在指定真实引擎调用全局或模块函数，支持 JSON args 和 Promise；回调、UI、Java 对象组合使用 run_script", McpToolSchema.callApiSchema()))
-            add(tool("vd_control", "虚拟屏。内置操作 vdstart/vdstop/vdstatus/vdgrab/vdshot/vdtap/vdswipe/vdkey/vdmulti 使用外部 Shizuku，启动后从 vdstatus 获取显示 ID。" +
-                "pip{on,w?,h?,dpi?,fullscreen?} 打开或请求关闭预览，已有 PiP 时复用。PiP 窗口触摸由 Android 管理，远程输入使用 vdtap/vdswipe。" +
-                "vdtap/vdswipe 使用虚拟屏像素坐标。vdshot 或 vdgrab{outPath} 成功后返回 path/bytes；includeFrame=true 同时返回本次导出帧的来源、ID 和缓存状态。虚拟屏窗口读取文字可使用离线 OCR。" +
+            add(tool("vd_control", "虚拟屏使用所选的内置 ADB（支持按需连接）或已授权的外部 Shizuku，vdlist 返回当前 backend、三屏和手机尺寸。单屏用 slot=1～3 或 displayId，vdcompare 保存对比 JPEG。" +
+                "vdtriple{mode,sizes?} 一键并排三窗，show 只显示，run 加 path 三屏各运行一次。sizes 中每项含 slot,w,h,dpi。已有屏不重建。" +
+                "vdscript{displayId,path,showPreview?} 传 showPreview=true 一起打开手机交互小窗，支持 .js/.mjs 和项目目录，复用 get_execution/stop_script。STARTED 仅表示已启动，ATTACHED 表示界面已挂载。" +
+                "vdscripts{displayId} 查本屏手机或 MCP 启动的脚本。vdscriptstop{displayId,runId} 只停一条，STOPPING 表示已受理，再查 vdscripts 确认。" +
+                "vdstatus.floating/previewOnly/collapsed 分别指交互小窗、锁定和收起为图标。vdfps 指定 displayId 或 slot 按需测当前应用图层 appLayerFps，小窗 previewFps 单列。" +
+                "vdstart{slot,w,h,dpi} 新屏默认匹配手机，已有屏省略沿用现屏，vdstatus 查 displayId、尺寸和帧统计，vdstop 才销毁。核对 stopVerified 及 systemCheck.verified 和 residuals，勿把槽位空闲当成系统已清空。" +
+                "pip{on:true} 优先打开该屏小窗，systemPip:true 请求与小窗互斥的单实例画中画。vdfloat{displayId,mode} 可同时显示三个独立小窗，按屏用 show/tile/hide/collapse/expand/small/medium/large。tile 将本窗并排，三屏各调一次。vdmulti 传 displayId、package 切换应用，showPreview=true 同时打开小窗。" +
+                "vdtree 按屏跨页精确匹配 text 或描述，snapshotTruncated 表示采集不全，outputLimited 表示仅限制返回条数。vdclick{text} 仅点唯一匹配。无节点可用 vdshot+OCR，vdtap/vdswipe 坐标按裁边前的虚拟屏像素，vdkey 发按键。" +
+                "vdshot 默认存项目 _vd/，vdgrab 不写盘除非传 outPath。includeFrame=true 返回同帧 ID、来源及缓存状态。" +
                 "外部 dsh.vd/VD2 HTTP 操作含 status/start/stop/apps/uitree/shot/launch/appstop/tap/long/swipe/key/text/uiclick/uisettext/uiscroll/a11y/battery，" +
                 "默认本机端口 17801，可选 17802，需先安装并授权对应服务。详见 learn_aijspro_skill 的虚拟屏章节。", McpToolSchema.vdControlSchema()))
             add(tool("android_vm", "控制 Android 客体。先查 capabilities、status。internal 与宿主共享权限，仅用可信镜像和应用。runtimeAvailable=true 且 runtimeInstalled=false 时用 install_runtime 下载运行组件 ZIP，download_rom 下载镜像。分步执行并分别确认 runtimeInstalled 和 imageInstalled。支持 create/select/rename、start/stop、pause/resume。create 可选 localeMode=phone/zh-CN/image。start 可选 resolution=phone 和 graphics=auto/software/gfxstream，bootCompleted 表示客体启动标志，servicesReady 和 screenAvailable 分别表示服务响应和画面可用，diagnose 查首错。两端均可 screenshot、按客体像素 tap/swipe、key 和 float。两端支持 install_apk 和 files/push/pull。internal 须传已启动的 instanceId 和 sessionId，仅限 Download/AIjsPro 单层文件，最大 512 MiB。仅 vmos 通过客体 ADB 执行 shell 和投屏设置。", McpToolSchema.androidVmSchema()))
-            add(tool("viewhost_control", "原生 View 托管。start → launch(sessionId,path) 后台运行 Rhino/QuickJS/Node.js UI，返回 targetId 和 executionId。已有 :script 界面用 targets → host。按 sessionId/targetId 操作 query/tap/setText/snap/resize/fit/restore。snap 默认原尺寸，whole:true 截当前展开小窗含弹窗。query 看 vis 和 visibleBounds，setText.index 用 editIndex。离屏先滚动或 host 选中，tap 仅确认投递，query 回读。restore 保留脚本，close 停止本会话 launch 且仍在托管的脚本，外部 host 仅还原。用 get_execution 确认终态。超时查 state，卡住用 reset(sessionId) 再 start。详见 learn_aijspro_skill section=ViewHost。", McpToolSchema.viewhostControlSchema()))
-            add(tool("privilege_control", "内置 ADB 组件：state 只读真实 UID/服务状态；install 按需下载组件；discover 查本机无线调试端口；activate 使用已有配对身份及连接端口启动应用自用服务；select 设置三引擎公共 Shizuku API 的默认 provider；stop 清理服务和进程。首次配对必须由用户在本机组件界面输入系统配对码，MCP 不接收配对码。终端显式 backend=adb，失联不降级。虚拟屏仍使用外部 Shizuku。", McpToolSchema.privilegeControlSchema()))
+            add(tool("viewhost_control", "三引擎原生界面托管。start → launch(sessionId,path) 返回 targetId、executionId。已有界面 targets → host。用 sessionId 和 targetId 指定页面。query 按 scope/offset/limit 分页，查看 vis、visibleBounds、editIndex。tap 用 id、text 或 x/y，重名可传 occurrence，遮挡看 NODE_OCCLUDED 与 topmost，queued 后 query 回读。scroll 用 dy。setText.index 用 editIndex。snap 默认原尺寸，whole:true 截展开小窗含弹窗。restore 保留脚本，closeTarget 关闭单页，close 关闭整场会话且禁止带目标。仅停本会话 launch 的脚本，含已还原目标。查 stillRunningExecutionIds。超时先查 state 和 get_execution，勿重复写入。详见 learn_aijspro_skill section=ViewHost。", McpToolSchema.viewhostControlSchema()))
+            add(tool("privilege_control", "内置 ADB 组件。state 仅查询，不启动服务。backendOnDemand=true 时，执行命令或启动虚拟屏会尝试连接。active=true 才表示已连接。idleTimeoutMs 为空闲释放时长。install 下载组件，discover 查本机无线调试端口，activate 用现有配对激活。select 选择三引擎和内置虚拟屏的后端，切换前先保存并停止所有屏。stop 停止服务并关闭重连。首次配对及开启自动重连只允许在本机界面操作。终端显式 backend=adb，失联不降级。", McpToolSchema.privilegeControlSchema()))
             add(tool("list_overlays", "列出各进程登记中的浮窗（pid/ownerEngineId/engine/kind/touchable/ageMs），用于诊断 stop 后是否有 View 残留"))
             add(tool("close_overlays", "关闭登记浮窗：无参只清理MCP所在进程的浮窗，保留运行脚本；指定executionId定向停止对应MCP任务并清理其浮窗；overlayCount统计跨进程剩余登记项。停止全部脚本用stop_all_scripts。", objSchema("executionId")))
-            add(tool("terminal_exec", "在手机终端底层异步运行 shell 命令，立即返回 jobId（同时在 structuredContent.data.jobId 给一份镜像；顶层 jobId 保留）；backend=app（默认，普通应用 UID，注入 rish/i 函数入口）、shizuku（外部 Shizuku 已运行并授权）或 adb（内置 ADB 已激活、UID2000），失联不回退 app。非 PTY，stdout/stderr 合并。workingDirectory 在操作目录内；命令本身可访问应用有权限的文件。env 为字符串对象，不能包含内部后端变量。timeoutSeconds 默认 300、最大 3600，到期终止进程组（shizuku 由远端 UserService 清理）；先 get_build_tools 查编译器。" + ToolkitBackendRouting.capabilitySummary() + "；用错后端时输出首行会写明「该命令需要 X 后端」（autoRoute=true 时仅对只读白名单自动切换并标注 routedFrom/routedTo）", McpToolSchema.terminalSchema()))
+            add(tool("terminal_exec", "在手机终端底层异步运行 shell 命令，立即返回 jobId（同时在 structuredContent.data.jobId 给一份镜像；顶层 jobId 保留）；backend=app（默认，普通应用 UID，注入 rish/i 函数入口）、shizuku（外部 Shizuku 已运行并授权）或 adb（内置 ADB UID2000，可按需连接），失联不回退 app。非 PTY，stdout/stderr 合并。workingDirectory 在操作目录内；命令本身可访问应用有权限的文件。env 为字符串对象，不能包含内部后端变量。timeoutSeconds 默认 300、最大 3600，到期终止进程组（shizuku 由远端 UserService 清理）；先 get_build_tools 查编译器。" + ToolkitBackendRouting.capabilitySummary() + "；用错后端时输出首行会写明「该命令需要 X 后端」（autoRoute=true 时仅对只读白名单自动切换并标注 routedFrom/routedTo）", McpToolSchema.terminalSchema()))
             add(tool("terminal_read", "从 structuredContent.data 读取终端状态与输出。offset 传上次 nextOffset（UTF-16），maxChars 最大 65536，默认轻量地址 8192、全量地址 16384。waitMillis 范围 0..10000，truncated 表示旧输出已淘汰，processActive=false 表示清理完成。", objSchema("jobId", "offset", "maxChars", "waitMillis", required = arrayOf("jobId"))))
             add(tool("terminal_write", "向运行中的终端排队写入 stdin；input 不自动添加换行，eof=true 关闭输入。返回 accepted 仅表示入队，写入失败见 terminal_read.inputError", objSchema("jobId", "input", "eof", required = arrayOf("jobId"))))
             add(tool("terminal_stop", "停止指定终端任务及其同组编译子进程（structuredContent.data 镜像 jobId/status，顶层保留）；不会停止三个脚本引擎。shizuku 任务调用 ShizukuShell 的 process.destroy() 由 UserService 终止远端进程组；processActive 反映清理状态", objSchema("jobId", required = arrayOf("jobId"))))
@@ -431,7 +451,7 @@ internal class McpTools(private val context: Context, private val event: (String
             add(tool("ui_wait", "等待匹配节点出现（阻塞轮询，上限 15s）", McpToolSchema.uiWaitSchema()))
             add(tool("ui_scroll", "按 up/down/left/right 执行滑动手势滚动", McpToolSchema.uiScrollSchema()))
             add(tool("search_api_docs", "搜索 App 同源离线 API 文档，不启动脚本；query 可省略以浏览目录，engine=all/rhino/quickjs/nodejs（兼容 node/node24），category 精确匹配返回的 categories，kind=all/guide/legacy。offset 默认 0，limit 默认 10/最大 20；返回 id、摘要、来源、引擎标注和 indexSha256；再用 read_api_doc 读说明与示例。文档不是运行验证", McpToolSchema.searchApiDocsSchema()))
-            add(tool("read_api_doc", "读取文档 id 的 Markdown、sectionTitles/sections 目录及 examples 代码数组；section 可按目录只读参数/返回值/权限等，includeExamples 默认 true，完整页才返回原文代码和 language；分段时 examplesOmittedReason=paged_content。建议带 indexSha256 防旧 ID 错配；offset/nextOffset 为 UTF-16 字符，maxChars 默认16000、128..32000；不执行示例", McpToolSchema.readApiDocSchema()))
+            add(tool("read_api_doc", "读取文档 id 的 Markdown、sectionTitles/sections 目录及 examples 代码数组；模块速查用 matchedSection 或成员全名作 section 查询单个方法的参数、返回值、示例与验证范围，includeExamples 默认 true，完整页才返回原文代码和 language；分段时 examplesOmittedReason=paged_content。建议带 indexSha256 防旧 ID 错配；offset/nextOffset 为 UTF-16 字符，maxChars 默认16000、128..32000；不执行示例", McpToolSchema.readApiDocSchema()))
             add(tool("app_exit_info", "一次性读取目标应用的进程/日志证据并分类退出原因（java 异常/native 崩溃/主动 exit/SIGKILL/系统回收/启动失败/无法判断）；不建立会话，不改系统设置", objSchema("packageName", "pid", "withLogs", required = arrayOf("packageName"))))
             add(tool("app_trace_start", "建立应用启动/日志/退出 trace 会话（TTL 10 分钟，最多 4 个）；普通应用 UID 只能看到有限日志，证据不足会返回 unknown", objSchema("packageName", "reason", "withLogs", required = arrayOf("packageName"))))
             add(tool("app_trace_read", "分页读取 trace 日志与退出分类；会话过期/不存在时明确报错", objSchema("traceSessionId", "offset", "limit", required = arrayOf("traceSessionId"))))
@@ -443,6 +463,18 @@ internal class McpTools(private val context: Context, private val event: (String
             add(tool("shell_classify_failure", "把 shell 失败输出分类成能力缺口/后端问题/文件不存在/未知；结合所选后端 PATH 探测给出替代路线，不把内嵌 Node 当 CLI", McpToolSchema.shellClassifyFailureSchema()))
             add(tool("node_script_command", "按所选后端的实际 Node CLI 状态给出文件运行命令；未找到或探测失败时不推荐 node 命令，另给内嵌 run_script 路线及真实 file_edit_text 写入模板", McpToolSchema.nodeScriptCommandSchema()))
             add(tool("crash_buffer_semantics", "解释 logcat -b crash -c 的清理语义：只清 crash 环形缓冲、不是同步屏障、旧条目可能仍被读到；给出可核对的时间窗/PID 过滤方法", objSchema()))
+            add(tool("file_transfer_guide", "电脑与手机大文件上传、下载、续传指南，无需安装助手。返回本地 curl 命令与校验步骤，不执行命令。Windows 选 powershell，Linux/macOS 选 posix。", McpToolSchema.fileTransferGuideSchema()))
+            add(tool("file_upload", "上传大文件到手机，先看 file_transfer_guide。path 在手机操作目录内，size 为字节数，sha256 为整文件摘要，targetVersion 默认 missing，覆盖传旧 SHA-256。本地 curl 同源 PUT streamPath，最后 file_resume(action=finish)。endpoint 保留分块协议。",
+                objSchema("path", "size", "sha256", "targetVersion", required = arrayOf("path", "size", "sha256")).apply {
+                    getAsJsonObject("properties").add("size", ToolkitIo.json("type" to "integer", "minimum" to 0))
+                }))
+            add(tool("file_download", "从手机下载大文件，先看 file_transfer_guide。path 为手机文件，重试可传相同 requestId。本地 curl 同源 GET streamPath 到临时文件，核对 size 和 sha256 后 file_resume(action=finish)。endpoint 保留分块协议。",
+                objSchema("path", "targetVersion", "requestId", required = arrayOf("path"))))
+            add(tool("file_resume", "续传大文件，先看 file_transfer_guide。status 返回 streamPath 和上传已确认字节数 offset，下载按本地临时文件长度续传。上传和下载都需 finish，cancel 放弃未完成的传输。闲置 24 小时过期。",
+                objSchema("transferId", "action", required = arrayOf("transferId")).apply {
+                    getAsJsonObject("properties").add("action", ToolkitIo.json("type" to "string",
+                        "enum" to listOf("status", "finish", "cancel"), "default" to "status"))
+                }))
             McpToolkitBridge.definitions(context, root).forEach { add(it) }
             // P1-6/P1-7：终端描述把「权限不足」与「需要换后端」分开，并说明 app 后端看不到 shell 进程是正常现象。
             val terminalDescriptionSuffixes = mapOf(
@@ -505,8 +537,8 @@ internal class McpTools(private val context: Context, private val event: (String
 
     /** 工具目录指纹 = 工具数 + build（用于识别"升级后宿主未刷新工具表"）。 */
     private fun toolCatalogFingerprint(): String = McpToolCatalogSignal.fingerprint(
-        McpToolCatalog.names.size, com.jdkshen.aijspro.BuildConfig.VERSION_CODE,
-        com.jdkshen.aijspro.BuildConfig.VERSION_NAME)
+        McpToolCatalog.names.size, McpServerMetadata.versionCode(),
+        McpServerMetadata.versionName())
 
     private fun catalogPrefs() = context.getSharedPreferences("mcp-tool-catalog", Context.MODE_PRIVATE)
 
@@ -518,7 +550,7 @@ internal class McpTools(private val context: Context, private val event: (String
     private fun toolCatalogStatus(recordedFingerprint: String? = null): JsonObject = JsonObject().apply {
         val current = toolCatalogFingerprint()
         addProperty("toolCount", McpToolCatalog.names.size)
-        addProperty("build", com.jdkshen.aijspro.BuildConfig.VERSION_NAME)
+        addProperty("build", McpServerMetadata.versionName())
         addProperty("fingerprint", current)
         McpToolDefinitions.counts().entrySet().forEach { (key, value) -> add(key, value) }
         add("categories", McpToolDefinitions.categoryCounts())
@@ -535,7 +567,7 @@ internal class McpTools(private val context: Context, private val event: (String
         val previous = prefs.getString("fingerprint", null)
         prefs.edit().putString("fingerprint", current).apply()
         return McpToolCatalogSignal.notice(previous, current, McpToolCatalog.names.size,
-            com.jdkshen.aijspro.BuildConfig.VERSION_NAME)
+            McpServerMetadata.versionName())
     }
 
     private fun call(invocation: McpToolCall, profile: McpDiscoveryProfile): JsonObject {
@@ -574,8 +606,35 @@ internal class McpTools(private val context: Context, private val event: (String
                 }
             }
         }
-        if (McpAutomationTransport.supports(name)) return McpAutomationTransport.call(context, name, args, compact = compact)
+        if (McpAutomationTransport.supports(name)) {
+            // Only live, main-display accessibility operations. Cached snapshots, diagnostic probes,
+            // alternate screenshot backends and virtual displays must never raise a foreground dialog.
+            if ((name.startsWith("ui_") || (name == "get_ui_layout" && !args.has("cursor"))) &&
+                !args.has("displayId") && !args.has("windowId") &&
+                !com.jdkshen.aijspro.tool.AccessibilityServiceTool.isConnected(context)) {
+                if (!requestingAccessibility.compareAndSet(false, true)) {
+                    return toolFailure("已有无障碍申请等待手机确认。未执行操作。", "ACCESSIBILITY_PENDING")
+                }
+                try {
+                    accessibilityRequest.requestIfNeeded(context, "MCP 远程操作（$name）", 12000L)
+                } catch (error: com.stardust.autojs.runtime.exception.ScriptException) {
+                    return toolFailure(error.message ?: "请在手机上开启无障碍服务", "ACCESSIBILITY_REQUIRED")
+                } finally {
+                    requestingAccessibility.set(false)
+                }
+                // The active window may have changed during consent. Do not replay input on it.
+                return toolFailure("无障碍已连接，原操作未执行。请重新读取页面并确认目标。", "UI_TARGET_RECHECK_REQUIRED")
+            }
+            return McpAutomationTransport.call(context, name, args, compact = compact)
+        }
         return when (name) {
+            "file_transfer_guide" -> toolOk(McpFileTransferGuide.read(args))
+            "file_upload", "file_download", "file_resume" -> try {
+                val data = transfers.call(name, args)
+                toolOk(data, McpFileTransferGuide.statusText(data))
+            } catch (failure: TransferFailure) {
+                toolFailure(failure.message.orEmpty(), failure.code, retrySameArguments = failure.status == 503)
+            }
             "tool_schema" -> toolJson(toolSchema(args, profile))
             "get_baseline" -> toolJson(baselineSnapshot(force = args.booleanOr("refresh", false)))
             "get_status" -> toolJsonSummary(JsonObject().apply {
@@ -611,10 +670,10 @@ internal class McpTools(private val context: Context, private val event: (String
                 }.getOrNull()
                 add("app", JsonObject().apply {
                     addProperty("packageName", context.packageName)
-                    addProperty("versionName", packageInfo?.versionName ?: com.jdkshen.aijspro.BuildConfig.VERSION_NAME)
-                    addProperty("build", packageInfo?.versionName ?: com.jdkshen.aijspro.BuildConfig.VERSION_NAME)
+                    addProperty("versionName", packageInfo?.versionName ?: McpServerMetadata.versionName())
+                    addProperty("build", packageInfo?.versionName ?: McpServerMetadata.versionName())
                     val versionCode = if (Build.VERSION.SDK_INT >= 28) packageInfo?.longVersionCode else packageInfo?.versionCode?.toLong()
-                    addProperty("versionCode", versionCode ?: com.jdkshen.aijspro.BuildConfig.VERSION_CODE.toLong())
+                    addProperty("versionCode", versionCode ?: McpServerMetadata.versionCode().toLong())
                     addProperty("lastUpdateTime", packageInfo?.lastUpdateTime ?: 0L)
                 })
                 add("limits", McpLimits.describe())
@@ -623,6 +682,7 @@ internal class McpTools(private val context: Context, private val event: (String
                 add("outputConventions", outputConventions)
                 addProperty("canonicalToolCount", McpToolCatalog.canonicalNames.size)
                 addProperty("scriptRoot", root.path); addProperty("writeAllowed", McpService.allowWrite)
+                addProperty("testGuidance", McpTestWorkspace.HINT)
                 addProperty("executionAllowed", McpService.allowExecution)
                 addProperty("activeMcpRuns", runs.values.count { it.status in ACTIVE_STATES })
                 addProperty("retainedExecutions", runs.size); addProperty("workspaces", workspaces.list().size)
@@ -655,7 +715,7 @@ internal class McpTools(private val context: Context, private val event: (String
                         add("APK 工作区另可用 apk_workspace_inventory / apk_workspace_gc 单独回收")
                     })
                 }
-            }, "AI.js Pro MCP 就绪：build=" + (toolCatalogStatus().get("build")?.asString ?: "?") + "，工具 " + (toolCatalogStatus().get("toolCount")?.asInt ?: 0) + " 个；完整状态见 structuredContent（含 mcp/engineDiagnostics/template/baseline），本 text 只是摘要以省上下文。")
+            }, "AI.js Pro MCP 就绪：build=" + (toolCatalogStatus().get("build")?.asString ?: "?") + "，工具 " + (toolCatalogStatus().get("toolCount")?.asInt ?: 0) + " 个。临时测试用 run_test，自动启用 testMode:true 并清理。完整状态见 structuredContent。")
             "list_scripts" -> toolJson(listFiles(resolveScript(args.stringOr("path", "")), args.intOr("offset", 0), args.intOr("limit", 100), args.booleanOr("recursive", false)))
             "read_script" -> structuredCall { toolOk(readBytes(readTextFile(resolveScript(args.string("path"))), args.intOr("offset", 0), args.intOr("maxBytes", 65536))) }
             "search_scripts" -> toolJson(searchScripts(args.string("query"), args.stringOr("path", ""), args.intOr("limit", 50),
@@ -682,6 +742,7 @@ internal class McpTools(private val context: Context, private val event: (String
                 toolJson(waitFor(record, args.intOr("timeoutSeconds", 60), args, compact))
             }
             "read_apk_logs" -> toolJson(readApkLogs(args))
+            "run_test" -> runScript(McpRunInput.testArguments(args), compact)
             "run_script" -> runScript(args, compact)
             "list_engines" -> toolJson(JsonObject().apply { add("items", JsonArray().apply {
                 McpEngines.names.forEach { engine -> add(JsonObject().apply {
@@ -702,8 +763,34 @@ internal class McpTools(private val context: Context, private val event: (String
             "call_engine_api" -> callEngineApi(args)
             "list_overlays" -> listOverlays()
             "vd_control" -> {
-                val response = McpVdTool.call(args)
-                toolJson(response).apply { if (McpVdTool.isFailure(response)) addProperty("isError", true) }
+                val operation = args.get("op")?.takeIf { it.isJsonPrimitive }?.asString?.trim()?.lowercase()
+                if (operation == "vdtriple" && args["mode"]?.takeIf { it.isJsonPrimitive }?.asString?.trim().equals("run", true)) {
+                    requireExecution()
+                }
+                @Suppress("DEPRECATION")
+                val downloads = if (root == scriptsRoot && args.has("outPath")) File(
+                    android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),
+                    "AIjsPro"
+                ) else null
+                val response = McpVdTool.call(args, root, toolkitStore, downloads) { request ->
+                    if (!McpVdScript.taskOperation(request)) return@call launchVdScript(request)
+                    McpVdScript.tasks(request, ::requireExecution, accepted = { display, runId ->
+                        // The host already received the exact token. Only update this session's
+                        // projection when the target was launched here, never send a second stop.
+                        runs.values.firstOrNull { it.displayId == display && it.signal.request.runId == runId }
+                            ?.let { requestRunStop(it, "vd_script_stopped") }
+                    })
+                }
+                if (operation == "vdtriple" ||
+                    operation in setOf("vdstart", "vdstop", "pip", "vdfloat") && !McpVdTool.isFailure(response)) {
+                    McpTaskEventSink.emit("vd_changed", "", operation)
+                }
+                // Suppress isError only for a usable backend with no screen. An unavailable
+                // or unauthorized backend stays isError and points at backendError.
+                val stopped = McpVdTool.idleVdStatus(args, response)
+                toolJson(response).apply {
+                    if (!stopped && McpVdTool.isFailure(response)) addProperty("isError", true)
+                }
             }
             "android_vm" -> structuredCall {
                 val action = args.stringOr("action", "")
@@ -958,12 +1045,30 @@ internal class McpTools(private val context: Context, private val event: (String
         return true
     }
 
+    private fun launchVdScript(args: JsonObject): JsonObject {
+        requireExecution()
+        val launch = McpVdScript.prepare(root, args)
+        val job = launch.job
+        requireRhinoCompat(job.request.requestedEngine)
+        val path = File(job.request.entry).relativeTo(root).invariantSeparatorsPath
+        return launch.run(context, submit = {
+            executeScript(path, job.source, job.config.workingDirectory, false, 0, job.config,
+                vdLaunch = launch).getAsJsonObject("structuredContent")
+        }, state = { id -> runs[id]?.status }, stop = { id ->
+            val record = runs[id]
+            if (record == null || !requestRunStop(record, "vd_launch_failed")) false else {
+                stopOwnedExecution(record, "vd_launch_failed")
+                true
+            }
+        })
+    }
+
     private fun runScript(args: JsonObject, compact: Boolean): JsonObject {
         requireExecution()
         val input = McpRunInput(args)
         requireRhinoCompat(input.engine)
         val file = input.path?.let { path -> resolveScript(path).also {
-            if (!it.isFile || !it.name.endsWith(".js", true)) throw ToolError("只能运行存在的 .js 文件；.mjs/.auto/.xml 目前只能从手机运行")
+            if (!it.isFile || !it.name.endsWith(".js", true)) throw ToolError("run_script 只能运行存在的 .js 文件；虚拟屏 .mjs 或项目目录请用 vd_control 的 vdscript")
         } }
         val workingDirectory = input.workingDirectory?.let { resolveScript(it) }
             ?: file?.parentFile ?: root
@@ -982,9 +1087,14 @@ internal class McpTools(private val context: Context, private val event: (String
             val name = input.name.removeSuffix(".js")
             val body = if (input.engine.isEmpty()) input.source else
                 McpEngines.directive(input.engine) + "\n" + input.source.removePrefix("\uFEFF")
-            val source = StringScriptSource(File(workingDirectory, name).path, body)
-            return executeScript("$name.js (source)", source, workingDirectory.path,
-                input.wait, input.timeoutSeconds, config, logArgs = args, compact = compact)
+            // Construct the in-memory entry under the same private cwd (Node resolves
+            // process.cwd from the entry filename, Rhino/QuickJS use ExecutionConfig).
+            val test = if (input.testMode) McpTestWorkspace.create(context.noBackupFilesDir) else null
+            val cwd = test?.directory ?: workingDirectory
+            config.workingDirectory = cwd.path
+            val source = StringScriptSource(File(cwd, name).path, body)
+            return executeScript("$name.js (source)", source, cwd.path,
+                input.wait, input.timeoutSeconds, config, logArgs = args, compact = compact, test = test)
         }
         requireNotNull(file)
         // engine=quickjs/rhino：不改原文件，临时副本保留到脚本实际结束（等待超时不会删）。
@@ -1015,6 +1125,8 @@ internal class McpTools(private val context: Context, private val event: (String
                               wait: Boolean, timeoutSeconds: Int,
                               config: ExecutionConfig = ExecutionConfig(workingDirectory = workingDirectory),
                               logArgs: JsonObject = JsonObject(), compact: Boolean = false,
+                              vdLaunch: McpVdScript.Launch? = null,
+                              test: McpTestWorkspace? = null,
                               cleanup: () -> Unit = {}): JsonObject {
         val record = try {
             // Initialization failures can happen before the listener receives onStart.
@@ -1030,12 +1142,16 @@ internal class McpTools(private val context: Context, private val event: (String
                 }
                 // Sequence order matches publication order so keyset paging never skips a late insertion.
                 val sequence = nextRun++
-                RunRecord(executionIdentity.id(sequence), sequence, path, System.currentTimeMillis()).apply {
+                // Virtual-display acknowledgement is keyed by the same runId forwarded to :script.
+                val request = vdLaunch?.job?.request ?: RunRequest(path, RunRequest.Origin.MCP, engineName)
+                RunRecord(executionIdentity.id(sequence), sequence, path, System.currentTimeMillis(),
+                    request, vdLaunch?.displayId, test).apply {
                     engine = engineName
                     runs[id] = this
                 }
             }
         } catch (error: Throwable) {
+            test?.finish(failed = true)
             cleanup()
             throw error
         }
@@ -1067,6 +1183,7 @@ internal class McpTools(private val context: Context, private val event: (String
                     val value = runCatching { result?.toString().orEmpty().take(4096) }.getOrDefault("")
                     val logs = runCatching { runLogs(record, execution) }.getOrDefault(emptyList())
                     val status = record.signal.finish("SUCCEEDED") {
+                        test?.finish(failed = false)
                         record.result = value
                         record.logs = logs
                         record.finishedAt = System.currentTimeMillis()
@@ -1079,8 +1196,11 @@ internal class McpTools(private val context: Context, private val event: (String
             override fun onException(execution: ScriptExecution, error: Throwable) {
                 try {
                     val logs = runCatching { runLogs(record, execution) }.getOrDefault(emptyList())
-                    val outcome = if (isInterrupt(error)) "STOPPED" else "FAILED"
+                    val outcome = if (McpRunOutcome.isInterrupt(error)) "STOPPED" else "FAILED"
                     val status = record.signal.finish(outcome) { terminal ->
+                        test?.finish(failed = terminal == "FAILED", confirmed =
+                            execution.engine.getTag("host.errorType") != "HOST_OUTCOME_UNKNOWN" &&
+                                !error.message.orEmpty().contains("Node service response timeout"))
                         if (terminal == "STOPPED") {
                             if (record.stopReason.isEmpty()) record.stopReason = "interrupted"
                         } else {
@@ -1104,21 +1224,25 @@ internal class McpTools(private val context: Context, private val event: (String
         }
         // A queued record can be stopped while the launch inputs are being prepared.
         if (!accepting) requestRunStop(record, "service_stopped")
-        if (record.status != "QUEUED") {
+        if (!record.signal.starting()) {
+            test?.finish(failed = false)
             cleanup()
             record.signal.finish("STOPPED") { record.finishedAt = System.currentTimeMillis() }
             return toolJson(executionResult(record, logArgs, compact))
         }
         try {
+            config.forwardRun(record.signal.request)
             val execution = com.jdkshen.aijspro.external.HostScripts.execute(
-                com.stardust.app.GlobalAppContext.get(), source, listener, config)
+                com.stardust.app.GlobalAppContext.get(), source, vdLaunch?.observe(listener) ?: listener, config)
             record.execution = execution; record.engineExecutionId = execution.id
             if (!accepting) requestRunStop(record, "service_stopped")
             // If shutdown took its snapshot while launch was returning the remote handle, cancel it now.
-            if (record.status == "STOPPING") stopOwnedExecution(record, "mcp_late_stop")
+            if (record.status == "STOPPING" && record.stopReason.isNotEmpty())
+                stopOwnedExecution(record, "mcp_late_stop")
         } catch (error: Exception) {
             cleanup()
             val status = record.signal.finish("FAILED") { terminal ->
+                test?.finish(failed = true, confirmed = record.execution == null)
                 record.finishedAt = System.currentTimeMillis()
                 if (terminal == "FAILED") {
                     record.errorType = error.javaClass.name
@@ -1128,7 +1252,7 @@ internal class McpTools(private val context: Context, private val event: (String
             }
             if (status == "STOPPED") return toolJson(executionResult(record, logArgs, compact))
             McpEngineDiagnostics.recordFailure(record.engine, record.id, record.finishedAt, record.errorType)
-            throw ToolError("脚本启动失败：${record.errorMessage}")
+            throw ToolError("脚本启动失败：${record.errorMessage}", runJson(record, summary = true))
         }
         if (wait) return toolJson(waitFor(record, timeoutSeconds, logArgs, compact))
         return toolJson(runJson(record))
@@ -1291,16 +1415,20 @@ internal class McpTools(private val context: Context, private val event: (String
         })
     }
 
-    /** 中止类异常（QuickJS 的 interrupted / Rhino 的 ScriptInterruptedException）。 */
-    private fun isInterrupt(error: Throwable): Boolean = McpRunOutcome.isInterrupt(error)
-
     private fun waitFor(record: RunRecord, timeoutSeconds: Int, args: JsonObject, compact: Boolean): JsonObject {
         // P3-1 A 类归一：边界照抄原处（1..600），行为逐字不变；夹紧事实带进信封顶层。
         val timeoutClamp = McpArgClamp.clampInt(timeoutSeconds, timeoutSeconds, 1, 600)
         val timeout = timeoutClamp.value
         var interrupted = false
         val completed = try {
-            record.signal.await(timeout.toLong(), TimeUnit.SECONDS)
+            val budget = TimeUnit.SECONDS.toNanos(timeout.toLong())
+            val start = System.nanoTime()
+            val ended = record.signal.await(budget, TimeUnit.NANOSECONDS)
+            // Never extend the caller's deadline for housekeeping. get_execution can
+            // subsequently distinguish a pending cleanup from a still-running script.
+            if (ended) record.test?.await((budget - (System.nanoTime() - start)).coerceAtLeast(0L),
+                TimeUnit.NANOSECONDS)
+            ended
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             interrupted = true
@@ -1318,11 +1446,15 @@ internal class McpTools(private val context: Context, private val event: (String
 
     private fun runJson(run: RunRecord, summary: Boolean = false) = JsonObject().apply {
         addProperty("executionId", run.id); addProperty("engineExecutionId", run.engineExecutionId)
-        if (!summary) run.execution?.engine?.let { engine ->
+        // 任务页/通知使用宿主令牌；MCP stop_script 仍按 executionId 定向停止。
+        val owner = run.execution?.engine
+        (owner?.getTag("host.taskToken") as? String)?.let { addProperty("taskToken", it) }
+        if (!summary) owner?.let { engine ->
             addProperty("executionState", engine.executionState)
             (engine.getTag("host.process") as? String)?.let { addProperty("hostProcess", it) }
             (engine.getTag("host.pid") as? Number)?.let { addProperty("hostPid", it) }
         }
+        run.displayId?.let { addProperty("displayId", it) }
         if (run.engine.isNotEmpty()) addProperty("engine", run.engine)
         val path = run.path
         if (summary && path.length > 512) {
@@ -1330,11 +1462,23 @@ internal class McpTools(private val context: Context, private val event: (String
             addProperty("path", path.substring(0, end))
             addProperty("pathTruncated", true)
         } else addProperty("path", path)
-        addProperty("status", run.status); addProperty("createdAt", run.createdAt)
+        // Read the remote actor's sticky flag, including while cleanup is waiting for its final receipt.
+        val snapshot = run.signal.observeHostStop(owner?.getTag("host.runId") as? String,
+            (owner as? ScriptEngine.AbstractScriptEngine<*>)?.executionLifecycle()?.stopRequested() == true)
+        addProperty("runId", run.signal.request.runId)
+        addProperty("eventStream", "mcp")
+        addProperty("eventSequence", snapshot.eventSequence)
+        if (!summary) {
+            addProperty("runState", snapshot.phase.name)
+            addProperty("trigger", run.signal.request.origin.name)
+            addProperty("requestedEngine", run.signal.request.requestedEngine)
+        }
+        addProperty("status", snapshot.phase.legacy()); addProperty("createdAt", run.createdAt)
+        run.test?.let { add("testCleanup", it.receipt()) }
         if (run.startedAt > 0) addProperty("startedAt", run.startedAt)
         if (run.finishedAt > 0) addProperty("finishedAt", run.finishedAt)
         if (!summary && run.result.isNotEmpty()) addProperty("result", run.result)
-        if (run.status == "STOPPED") addProperty("stopReason", run.stopReason.ifEmpty { "user_stopped" })
+        if (snapshot.phase.legacy() == "STOPPED") addProperty("stopReason", run.stopReason.ifEmpty { "user_stopped" })
         if (!summary && run.errorType.isNotEmpty()) add("error", JsonObject().apply {
             addProperty("type", run.errorType); addProperty("message", run.errorMessage); addProperty("stack", run.errorStack)
         })
@@ -1454,16 +1598,38 @@ internal class McpTools(private val context: Context, private val event: (String
         })
     }
 
+    private fun runningTokens(): Set<String> {
+        val rows = com.jdkshen.aijspro.external.HostScripts.runningNotificationTasks()
+        return (0 until rows.length()).mapNotNull { rows.optJSONObject(it)?.optString("token") }
+            .filter { it.isNotEmpty() }.toSet()
+    }
+
     private fun stopAllScripts(): JsonObject {
         requireExecution()
-        runs.values.forEach { record -> requestRunStop(record, "all_scripts_stopped") }
-        val stopped = com.jdkshen.aijspro.external.HostScripts.runningNotificationTasks().length()
-        com.jdkshen.aijspro.external.HostScripts.stopAllScripts(context)
+        val before = runningTokens()
+        val active = runs.values.filter { it.status in ACTIVE_STATES }
+        active.forEach { requestRunStop(it, "all_scripts_stopped") }
+        val accepted = com.jdkshen.aijspro.external.HostScripts.requestStopAllScripts(context)
         val overlayClosed = OverlayRegistry.closeAll("mcp_stop_all")
-        try { Thread.sleep(300) } catch (_: InterruptedException) {}
+        val after = runningTokens()
+        val pending = before.intersect(after).size
+        val pendingMcp = active.count { it.status in ACTIVE_STATES }
+        val stopped = before.size - pending
         val overlayCount = OverlayStateReader.countAggregated(context)
-        event("stop_all_scripts · 停止全部脚本 · $stopped · overlay=$overlayClosed/$overlayCount")
-        return toolJson(JsonObject().apply { addProperty("success", true); addProperty("stopped", stopped); addProperty("scope", "all_scripts"); addProperty("overlayClosed", overlayClosed); addProperty("overlayCount", overlayCount) })
+        event("stop_all_scripts · accepted=$accepted · stopped=$stopped · pending=$pending · overlay=$overlayClosed/$overlayCount")
+        return toolJson(JsonObject().apply {
+            addProperty("success", accepted)
+            addProperty("stopRequested", accepted)
+            addProperty("requested", before.size)
+            addProperty("stopped", stopped)
+            addProperty("pending", pending)
+            addProperty("pendingMcp", pendingMcp)
+            addProperty("completed", accepted && pending == 0 && pendingMcp == 0)
+            if (!accepted) addProperty("errorCode", "STOP_DELIVERY_UNCONFIRMED")
+            addProperty("scope", "all_scripts")
+            addProperty("overlayClosed", overlayClosed)
+            addProperty("overlayCount", overlayCount)
+        })
     }
 
     private fun getMcpLog(args: JsonObject): JsonObject {
@@ -1828,7 +1994,7 @@ internal class McpTools(private val context: Context, private val event: (String
                 val sb = StringBuilder()
                 sb.append("AI.js Pro MCP 使用说明——**章节目录**（共 ").append(sections.size).append(" 节）\n")
                 sb.append("用 learn_aijspro_skill{section=\"<标题关键词>\"} 按需读章节。\n")
-                sb.append("（不要一次要全量：全文 331KB≈10万 token，会吃掉整个上下文。）\n\n")
+                sb.append("优先按章节读取。手机内置技能书用 skills_list 和 skill_read 查询。\n\n")
                 val lines = guide.split("\n")
                 sections.forEach { (title, range) ->
                     val first = range.drop(1).map { lines[it].trim() }
@@ -1845,7 +2011,7 @@ internal class McpTools(private val context: Context, private val event: (String
                 if (hit == null) {
                     val titles = sections.joinToString("、") { it.first }
                     return "没有标题包含「" + section + "」的章节。可用的章节：" + titles +
-                        "\n（也可以不带 section 拿目录，或 section=all 拿全文——慎用，全文约 10 万 token。）"
+                        "\n省略 section 可读目录，传 all 会请求完整手册。"
                 }
                 val lines = guide.split("\n")
                 val body = hit.second.map { lines[it] }.joinToString("\n")
@@ -2274,7 +2440,7 @@ internal class McpTools(private val context: Context, private val event: (String
     private fun JsonObject.intOr(name: String, fallback: Int) = get(name)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asInt ?: fallback
     private fun JsonObject.booleanOr(name: String, fallback: Boolean) = get(name)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean ?: fallback
     private fun sha256(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-    private class ToolError(message: String) : Exception(message)
+    private class ToolError(message: String, val runDetails: JsonObject? = null) : Exception(message)
 
     companion object {
         private val SUPPORTED_PROTOCOLS = setOf("2024-11-05", "2025-03-26", "2025-06-18")

@@ -2,7 +2,6 @@ package com.jdkshen.aijspro.ui.main.drawer;
 
 import android.annotation.SuppressLint;
 import android.content.Intent;
-import android.os.Build;
 import android.os.Bundle;
 import android.preference.PreferenceManager;
 import android.provider.Settings;
@@ -60,6 +59,8 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
     private static final String URL_PROJECT_HOME = "https://github.com/Jdkshen/ai.js-pro";
 
     private Disposable mConnectionStateDisposable;
+    private final io.reactivex.disposables.CompositeDisposable mActions =
+            new io.reactivex.disposables.CompositeDisposable();
 
     /** 抽屉里显示的用户名（未登录为 null）。 */
     private String mDrawerUserName;
@@ -83,7 +84,7 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
     public View onCreateView(@NonNull LayoutInflater inflater, ViewGroup container, Bundle savedInstanceState) {
         android.widget.FrameLayout placeholder = new android.widget.FrameLayout(inflater.getContext());
         android.widget.TextView notice = new android.widget.TextView(inflater.getContext());
-        notice.setText("旧抽屉已退役，请使用 Flutter 玻璃界面");
+        notice.setText(R.string.host_drawer_moved);
         notice.setGravity(android.view.Gravity.CENTER);
         placeholder.addView(notice);
         return placeholder;
@@ -100,6 +101,7 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
 
     @Override
     public void onDestroy() {
+        mActions.clear();
         super.onDestroy();
         if (mConnectionStateDisposable != null) {
             mConnectionStateDisposable.dispose();
@@ -124,9 +126,14 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
         if (checked && !enabled) {
             enableAccessibilityService();
         } else if (!checked && enabled) {
-            if (!AccessibilityService.Companion.disable()) {
-                AccessibilityServiceTool.goToAccessibilitySetting();
-            }
+            android.content.Context app = requireContext().getApplicationContext();
+            mActions.add(Observable.fromCallable(() -> AccessibilityServiceTool.disableAndConfirm(app))
+                    .subscribeOn(Schedulers.io())
+                    .observeOn(AndroidSchedulers.mainThread())
+                    .onErrorReturnItem(false)
+                    .subscribe(stopped -> {
+                        if (!stopped) Toast.makeText(app, "未确认无障碍已关闭，请检查系统设置", Toast.LENGTH_SHORT).show();
+                    }));
         }
     }
 
@@ -143,29 +150,21 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
     }
 
     public boolean isNotificationEnabled() {
-        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2
-                && NotificationListenerService.Companion.getInstance() != null;
+        return getContext() != null && NotificationListenerService.hasAccess(requireContext());
     }
 
     public void openNotificationSettings(boolean checked) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP_MR1) {
-            return;
-        }
-        boolean enabled = NotificationListenerService.Companion.getInstance() != null;
+        boolean enabled = isNotificationEnabled();
         if ((checked && !enabled) || (!checked && enabled)) {
             startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
         }
     }
 
     public boolean isUsageStatsEnabled() {
-        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP
-                && AppOpsKt.isOpPermissionGranted(getContext(), android.app.AppOpsManager.OPSTR_GET_USAGE_STATS);
+        return getContext() != null && AppOpsKt.isOpPermissionGranted(requireContext(), android.app.AppOpsManager.OPSTR_GET_USAGE_STATS);
     }
 
     public void openUsageStats(boolean checked) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
-            return;
-        }
         boolean enabled = isUsageStatsEnabled();
         if (checked && !enabled) {
             if (new NotAskAgainDialog.Builder(getContext(), "DrawerFragment.usage_stats")
@@ -205,7 +204,6 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
         }
         if (checked && !showing) {
             FloatyWindowManger.showCircularMenu();
-            enableAccessibilityServiceByRootIfNeeded();
         } else if (!checked && showing) {
             FloatyWindowManger.hideCircularMenu();
         }
@@ -348,7 +346,7 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
     // ---- 内部动作 ----
 
     private void loginOrShowUserInfo() {
-        UserService.getInstance()
+        mActions.add(UserService.getInstance()
                 .me()
                 .subscribeOn(Schedulers.io())
                 .observeOn(AndroidSchedulers.mainThread())
@@ -365,12 +363,12 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
                                 return;
                             startActivity(new Intent(getActivity(), LoginActivity.class));
                         }
-                );
+                ));
     }
 
     /** 抽屉里显示的用户名：异步取一次，失败/未登录按 null 处理（界面显示「未登录」）。 */
     private void refreshDrawerUserName() {
-        UserService.getInstance()
+        mActions.add(UserService.getInstance()
                 .me()
                 .subscribeOn(Schedulers.io())
                 .observeOn(AndroidSchedulers.mainThread())
@@ -379,7 +377,7 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
                         },
                         error -> {
                             mDrawerUserName = null;
-                        });
+                        }));
     }
 
     private void enableAccessibilityService() {
@@ -395,7 +393,7 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
     }
 
     private void enableAccessibilityServiceFast() {
-        Observable.fromCallable(() ->
+        mActions.add(Observable.fromCallable(() ->
                         AccessibilityServiceTool.enableAccessibilityServiceByShizukuAndWaitFor(4000, true))
                 .subscribeOn(Schedulers.io())
                 .observeOn(AndroidSchedulers.mainThread())
@@ -414,30 +412,20 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
                     Toast.makeText(getContext(), R.string.text_enable_accessibility_service_fast_failed,
                             Toast.LENGTH_SHORT).show();
                     AccessibilityServiceTool.goToAccessibilitySetting();
-                });
+                }));
     }
 
     private void enableAccessibilityServiceByRoot() {
-        Observable.fromCallable(() -> AccessibilityServiceTool.enableAccessibilityServiceByRootAndWaitFor(4000))
+        mActions.add(Observable.fromCallable(() -> AccessibilityServiceTool.enableAccessibilityServiceByRootAndWaitFor(4000))
+                .onErrorReturnItem(false)
                 .subscribeOn(Schedulers.io())
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(succeed -> {
-                    if (!succeed) {
+                    if (!succeed && getContext() != null) {
                         Toast.makeText(getContext(), R.string.text_enable_accessibitliy_service_by_root_failed, Toast.LENGTH_SHORT).show();
                         AccessibilityServiceTool.goToAccessibilitySetting();
                     }
-                });
-    }
-
-    @SuppressLint("CheckResult")
-    private void enableAccessibilityServiceByRootIfNeeded() {
-        Observable.fromCallable(() -> Pref.shouldEnableAccessibilityServiceByRoot() && !isAccessibilityServiceEnabled())
-                .observeOn(AndroidSchedulers.mainThread())
-                .subscribe(needed -> {
-                    if (needed) {
-                        enableAccessibilityServiceByRoot();
-                    }
-                });
+                }));
     }
 
     private void inputRemoteHost() {
@@ -446,8 +434,8 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
                 .title(R.string.text_server_address)
                 .input("", host, (dialog, input) -> {
                     Pref.saveServerAddress(input.toString());
-                    DevPluginService.getInstance().connectToServer(input.toString())
-                            .subscribe(Observers.emptyConsumer(), this::onConnectException);
+                    mActions.add(DevPluginService.getInstance().connectToServer(input.toString())
+                            .subscribe(Observers.emptyConsumer(), this::onConnectException));
                 })
                 .neutralText(R.string.text_help)
                 .onNeutral((dialog, which) -> IntentUtil.browse(getActivity(), URL_PROJECT_HOME))
@@ -455,6 +443,7 @@ public class DrawerFragment extends androidx.fragment.app.Fragment {
     }
 
     private void onConnectException(Throwable e) {
+        if (!isAdded()) return;
         Toast.makeText(GlobalAppContext.get(), getString(R.string.error_connect_to_remote, e.getMessage()),
                 Toast.LENGTH_LONG).show();
     }

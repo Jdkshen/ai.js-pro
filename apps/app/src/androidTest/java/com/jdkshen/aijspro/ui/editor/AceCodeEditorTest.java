@@ -803,6 +803,49 @@ public class AceCodeEditorTest {
         assertTrue("Actual worker must resolve the sibling tab's unsaved text: "+result,found);
         assertEquals("exports.savedProperty = 1;",FileUtils.readFileToString(helper,"UTF-8"));
     }
+    private android.view.View hostedRunButton() throws Exception {
+        Field field = ProCodeEditorActivity.class.getDeclaredField("mHostedRunTool");
+        field.setAccessible(true);
+        return (android.view.View) field.get(activity);
+    }
+
+    @Test public void hostedRunSavesQueuedEditsWithoutStartingAnOrdinaryNonUiScript() throws Exception {
+        android.view.View hosted = hostedRunButton();
+        String source = "// 普通脚本，不应回退到普通运行\nlog('not a UI script');\n";
+        instrumentation.runOnMainSync(() -> {
+            assertEquals("托管运行", hosted.getContentDescription());
+            assertTrue(hosted.isShown() && hosted.isEnabled());
+            editor.setText(source);
+            assertTrue(hosted.performClick());
+            assertFalse(hosted.isEnabled());
+        });
+        snapshot();
+        instrumentation.waitForIdleSync();
+        assertEquals(source, FileUtils.readFileToString(file, "UTF-8"));
+        instrumentation.runOnMainSync(() -> {
+            assertTrue(hosted.isEnabled());
+            assertFalse(editor.isTextChanged());
+            assertEquals(false, call("hasEditorExecution", new Class<?>[0]));
+        });
+    }
+
+    @Test public void switchingTabsCancelsPendingHostedRunAndPreservesBothFiles() throws Exception {
+        android.view.View hosted = hostedRunButton();
+        String original = FileUtils.readFileToString(file, "UTF-8");
+        File other = new File(file.getParentFile(), "other.js");
+        FileUtils.writeStringToFile(other, "// other", "UTF-8");
+        instrumentation.runOnMainSync(() -> {
+            editor.setText("// unsaved");
+            hosted.performClick();
+            call("attachFileTab", new Class<?>[]{File.class, String.class}, other, "// other");
+        });
+        snapshot();
+        instrumentation.waitForIdleSync();
+        assertEquals(original, FileUtils.readFileToString(file, "UTF-8"));
+        assertEquals("// other", FileUtils.readFileToString(other, "UTF-8"));
+        assertEquals("// unsaved", editor.getText());
+    }
+
     @Test public void immediateRunExecutesTheLatestQueuedText() throws Exception{
         File output=new File(file.getParentFile(),"run-result.txt");
         String source="files.write("+JSONObject.quote(output.getAbsolutePath())+", 'latest queued edit');\n";

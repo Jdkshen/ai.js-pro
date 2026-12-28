@@ -92,6 +92,58 @@ public final class LatestFramePumpTest {
     }
     void first() { offer("A"); loop.ready(); }
   }
+  @Test public void identicalBytesRefreshMetadataWithoutAliasingEncoderOrExport() throws Exception {
+    Fixture f = new Fixture();
+    f.override = new byte[] { 65, 65 };
+    f.first();
+    LatestFramePump.Snapshot first = f.pump.peek();
+    f.loop.advance(1400);
+    f.offer("A2");
+    f.pump.flush();
+    LatestFramePump.Snapshot next = f.pump.peek();
+    java.lang.reflect.Field jpeg = LatestFramePump.Snapshot.class.getDeclaredField("jpeg");
+    jpeg.setAccessible(true);
+    check(first != next && next.sequence == 2 && next.observedUptimeMillis == 1400,
+        "a new image needs its own observation");
+    check(jpeg.get(first) == jpeg.get(next), "duplicated immutable storage");
+    next.copyJpeg()[1] = 66;
+    f.override[1] = 67;
+    f.offer("changed");
+    f.pump.flush();
+    check(first.copyJpeg()[1] == 65 && next.copyJpeg()[1] == 65, "mutable old JPEG");
+    check(f.pump.peek().copyJpeg()[1] == 67, "changed bytes reused by identity");
+  }
+
+  @Test public void previewBorrowDoesNotConsumeOrFlushTheJpegTail() {
+    Fixture f = new Fixture();
+    f.first();
+    f.loop.advance(1100);
+    Frame b = f.offer("B");
+    for (int i = 0; i < 4; i++) {
+      String copy = f.pump.readPending((image, sequence, observed) -> {
+        check(image.closed == 0 && sequence == 2 && observed == 1100, "wrong borrowed frame");
+        return image.text;
+      });
+      check("B".equals(copy) && "A".equals(f.latest()), "read flushed JPEG");
+    }
+    f.loop.advance(1300);
+    Frame c = f.offer("C");
+    check(b.closed == 1 && c.closed == 0, "reader leaked an Image");
+    check("C".equals(f.pump.readPending((image, seq, time) -> image.text)), "not latest");
+    f.loop.advance(1700);
+    check(c.closed == 1 && "C".equals(f.latest()) && f.encoded.size() == 2, "missed JPEG tail");
+    check(f.pump.readPending((image, seq, time) -> image.text) == null, "borrowed after encoding");
+  }
+
+  @Test public void previewCannotBorrowFromAnInvalidatedSource() {
+    Fixture f = new Fixture();
+    Frame pending = f.offer("A");
+    f.pump.invalidate();
+    check(f.pump.readPending((image, seq, time) -> image.text) == null, "revoked source");
+    f.pump.closeOnOwner();
+    check(pending.closed == 1, "close did not release pending");
+  }
+
   @Test public void latestFrameSchedulingAndInvalidation() {
     test("legacy-700ms-final-frame-loss-reproduced",()->{
       String cache=null;

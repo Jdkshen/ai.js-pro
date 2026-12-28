@@ -7,6 +7,20 @@ import java.util.concurrent.*;
 import static org.junit.Assert.*;
 
 public class ConsoleLogStyleTest {
+    @Test public void scriptPredicatesReadImmutableLevelAndTextWithoutChangingTheSource() {
+        StringBuilder value = new StringBuilder("中文\n内容");
+        ConsoleImpl.LogEntry entry = new ConsoleImpl.LogEntry(7, 5, value, true, 123L);
+        LogItem item = new LogItem(entry);
+        assertEquals(5, entry.level);
+        assertEquals("WARN", item.level);
+        assertEquals(item.level, item.getLevel());
+        value.append("追加");
+        assertEquals("中文\n内容", item.content);
+        assertEquals(item.content, item.getContent());
+        assertEquals(123L, item.getTime());
+        assertEquals("", new LogItem(new ConsoleImpl.LogEntry(8, 6, null)).content);
+    }
+
     @Test public void allSixLevelsKeepTheirShortAndLongNamesAndOpaqueThemeColors() {
         String[] shortNames = {"V", "D", "I", "W", "E", "A"};
         String[] longNames = {"TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"};

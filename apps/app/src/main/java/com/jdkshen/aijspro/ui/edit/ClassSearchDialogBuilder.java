@@ -1,6 +1,5 @@
 package com.jdkshen.aijspro.ui.edit;
 
-import android.annotation.SuppressLint;
 import android.content.Context;
 import android.os.Handler;
 import androidx.annotation.NonNull;
@@ -23,6 +22,7 @@ import com.jdkshen.aijspro.ui.widget.BindableViewHolder;
 import com.jdkshen.aijspro.ui.widget.SimpleTextWatcher;
 
 import io.reactivex.android.schedulers.AndroidSchedulers;
+import io.reactivex.disposables.Disposable;
 import me.zhanghai.android.materialprogressbar.MaterialProgressBar;
 
 public class ClassSearchDialogBuilder extends ThemeColorMaterialDialogBuilder {
@@ -36,6 +36,7 @@ public class ClassSearchDialogBuilder extends ThemeColorMaterialDialogBuilder {
     private EditText mKeywords;
     private OnItemClickListener mOnItemClickListener;
     private int mSearchId = 0;
+    private Disposable mPendingSearch;
     private final Handler mHandler;
     private MaterialDialog mDialog;
 
@@ -61,6 +62,15 @@ public class ClassSearchDialogBuilder extends ThemeColorMaterialDialogBuilder {
         View view = View.inflate(context, R.layout.dialog_class_search, null);
         customView(view, true);
         mKeywords = view.findViewById(R.id.keywords);
+        view.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View v) {}
+
+            @Override public void onViewDetachedFromWindow(View v) {
+                mHandler.removeCallbacksAndMessages(null);
+                ++mSearchId;
+                if (mPendingSearch != null) mPendingSearch.dispose();
+            }
+        });
         mKeywords.addTextChangedListener(new SimpleTextWatcher(this::postSearch));
         mProgressBar = view.findViewById(R.id.progress_bar);
         initResultList(view, context);
@@ -81,27 +91,29 @@ public class ClassSearchDialogBuilder extends ThemeColorMaterialDialogBuilder {
     }
 
     private void postSearch(CharSequence s) {
-        mSearchId++;
-        int searchId = mSearchId;
+        if (mPendingSearch != null) mPendingSearch.dispose();
+        mHandler.removeCallbacksAndMessages(null);
+        String keywords = s.toString();
+        int searchId = ++mSearchId;
         mHandler.postDelayed(() -> {
             if (searchId == mSearchId) {
-                search(s);
+                search(keywords, searchId);
             }
         }, 300);
     }
 
-    @SuppressLint("CheckResult")
-    private void search(CharSequence s) {
+    private void search(String keywords, int searchId) {
         mResultListAdapter.removeAll();
         mProgressBar.setVisibility(View.VISIBLE);
-        String keywords = s.toString();
-        AndroidClassIndices.getInstance(getContext())
+        mPendingSearch = AndroidClassIndices.getInstance(getContext())
                 .search(keywords)
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(result -> {
-                    mResultListAdapter.notifyDataSetChanged(result);
+                    if (searchId != mSearchId) return;
+                    mResultListAdapter.setData(result);
                     mProgressBar.setVisibility(View.GONE);
                 }, t -> {
+                    if (searchId != mSearchId) return;
                     t.printStackTrace();
                     mProgressBar.setVisibility(View.GONE);
                     Toast.makeText(context, t.getMessage(), Toast.LENGTH_LONG).show();
@@ -117,7 +129,7 @@ public class ClassSearchDialogBuilder extends ThemeColorMaterialDialogBuilder {
             mLabel = itemView.findViewById(R.id.label);
             itemView.setOnClickListener(v -> {
                 int pos = getAdapterPosition();
-                if (mOnItemClickListener != null) {
+                if (pos >= 0 && pos < mResultListAdapter.getItemCount() && mOnItemClickListener != null) {
                     mOnItemClickListener.onItemClick(mDialog, mResultListAdapter.get(pos), pos);
                 }
             });

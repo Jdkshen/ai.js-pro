@@ -1,0 +1,7 @@
+[
+  {"method": "run", "args": {"path": "/scripts/demo/main.js"}, "data": true},
+  {"method": "hostedRun", "args": {"path": "/scripts/demo"}, "data": true},
+  {"method": "stopTasks", "args": {"tokens": ["script:1"]}, "data": true},
+  {"method": "projectBuild", "args": {"path": "/scripts/demo", "compileSource": true}, "data": {"id": "abcd1234ef56", "projectPath": "/scripts/demo", "status": "running"}},
+  {"method": "projectBuildInstall", "args": {"id": "abcd1234ef56"}, "data": {"installationId": "attempt-1", "pending": true, "status": "waiting_confirmation"}}
+]

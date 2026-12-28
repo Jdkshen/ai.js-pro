@@ -325,7 +325,7 @@ public final class CodeGenerateDialog {
     }
 
     private void section(String label, View content, boolean expanded) {
-        TextView heading = text(label + (expanded ? "  ▾" : "  ▸"), 14, palette.accent);
+        TextView heading = text(context.getString(expanded ? R.string.host_caption_expanded : R.string.host_caption_collapsed, label), 14, palette.accent);
         heading.setTypeface(null, Typeface.BOLD);
         heading.setGravity(Gravity.CENTER_VERTICAL);
         heading.setMinHeight(dp(48));
@@ -334,7 +334,7 @@ public final class CodeGenerateDialog {
         heading.setOnClickListener(v -> {
             boolean open = content.getVisibility() != View.VISIBLE;
             content.setVisibility(open ? View.VISIBLE : View.GONE);
-            heading.setText(label + (open ? "  ▾" : "  ▸"));
+            heading.setText(context.getString(open ? R.string.host_caption_expanded : R.string.host_caption_collapsed, label));
             fitBody();
         });
         options.addView(heading);

@@ -47,6 +47,20 @@ public class McpTaskEventSinkTest {
     }
 
     @Test
+    public void closingAnOldActivityDoesNotRemoveItsSuccessor() {
+        Recording old = new Recording();
+        Recording active = new Recording();
+        McpTaskEventSink.setListener(old);
+        McpTaskEventSink.setListener(active);
+        McpTaskEventSink.clearListener(old);
+        McpTaskEventSink.emit("script_started", null, "running");
+        McpTaskEventSink.clearListener(active);
+        McpTaskEventSink.emit("script_finished", null, "finished");
+        assertEquals(0, old.events.size());
+        assertEquals(1, active.events.size());
+    }
+
+    @Test
     public void listenerFailuresDoNotPropagateAndClearStopsDelivery() {
         McpTaskEventSink.setListener((reason, path, state) -> {
             throw new IllegalStateException("listener boom");

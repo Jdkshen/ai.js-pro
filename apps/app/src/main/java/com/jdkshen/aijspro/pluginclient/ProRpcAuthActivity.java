@@ -1,5 +1,6 @@
 package com.jdkshen.aijspro.pluginclient;
 
+import com.jdkshen.aijspro.R;
 import android.app.Activity;
 import android.graphics.Typeface;
 import android.os.Bundle;
@@ -86,7 +87,7 @@ public class ProRpcAuthActivity extends Activity {
         root.addView(code, codeParams);
 
         TextView hint = new TextView(this);
-        hint.setText("20 秒内未确认将自动拒绝；确认后这台电脑会被记住。");
+        hint.setText(R.string.host_rpc_approval_timeout);
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         root.addView(hint, matchWidth());
 

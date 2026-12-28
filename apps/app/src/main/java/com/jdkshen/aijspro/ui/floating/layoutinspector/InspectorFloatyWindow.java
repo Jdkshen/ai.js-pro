@@ -175,7 +175,7 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
         row.addView(query, new LinearLayout.LayoutParams(0, dp(48), 1));
         row.addView(action("搜索", this::search), new LinearLayout.LayoutParams(dp(48), dp(48)));
         TextView close = action("×", this::hideSearch);
-        close.setContentDescription("关闭节点搜索");
+        close.setContentDescription(context.getString(R.string.host_inspector_search_close));
         row.addView(close, new LinearLayout.LayoutParams(dp(48), dp(48)));
         panel.addView(row, new LinearLayout.LayoutParams(-1, dp(48)));
     }
@@ -201,7 +201,7 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
         session.selected = node;
         matchIndex = session.matchIndex = matches.indexOf(node);
         if (resultList != null) {
-            resultCount.setText("节点搜索 · " + (matchIndex + 1) + "/" + matches.size() + " 个");
+            resultCount.setText(context.getString(R.string.host_inspector_search_count, matchIndex + 1, matches.size()));
             if (resultList.getAdapter() != null) ((ArrayAdapter<?>) resultList.getAdapter()).notifyDataSetChanged();
         }
         updateSelectedDetail();
@@ -237,10 +237,12 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
             overlapMenuItem = addMenuItem(panel, "同位置节点", palette.textPrimary, this::showOverlappingNodes);
         }
         addMenuItem(panel, hierarchy ? "在范围图中查看" : "在布局层次中查看", palette.textPrimary, this::switchView);
-        addMenuItem(panel, "刷新当前窗口", palette.textPrimary, () -> refreshWindows(true));
-        addMenuItem(panel, "窗口选择", palette.textPrimary, this::showWindows);
+        addMenuItem(panel, session.target == null ? "刷新当前窗口" : "刷新虚拟屏 " + session.target.getSlot(),
+                palette.textPrimary, () -> refreshWindows(true));
+        if (session.target == null) addMenuItem(panel, "窗口选择", palette.textPrimary, this::showWindows);
         addMenuItem(panel, "保存布局到文件", palette.textPrimary, this::saveLayout);
-        addMenuItem(panel, "读取布局文件", palette.textPrimary, this::showFiles);
+        // A saved layout has no live display binding and cannot use this preview's projection.
+        if (session.target == null) addMenuItem(panel, "读取布局文件", palette.textPrimary, this::showFiles);
         if (!hierarchy) addMenuItem(panel, "搜索节点", palette.textPrimary, this::showSearch);
         addMenuItem(panel, "退出布局分析", palette.danger, this::close);
         menuBodyHeight = dp(CONTEXT_MENU_ROW_DP) * panel.getChildCount() + dp(CONTEXT_MENU_PADDING_DP);
@@ -352,7 +354,7 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
         }
         Point touch = anchor instanceof LayoutBoundsView ? ((LayoutBoundsView) anchor).getSelectionTouch() : null;
         menuTapPoint = touch;
-        Rect bounds = new Rect(node.getBoundsInScreen());
+        Rect bounds = session.bounds(node);
         showMenu(touch == null ? bounds.centerX() : touch.x,
                 touch == null ? bounds.centerY() : touch.y, bounds);
     }
@@ -361,7 +363,7 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
         if (point == null) return false;
         int count = 0;
         for (NodeInfo node : session.nodes) {
-            if (node.getBoundsInScreen().contains(point.x, point.y) && ++count == 2) return true;
+            if (session.bounds(node).contains(point.x, point.y) && ++count == 2) return true;
         }
         return false;
     }
@@ -377,7 +379,7 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
         PriorityQueue<NodeInfo> ranked = new PriorityQueue<>(MAX_OVERLAP_CHOICES, order.reversed());
         int total = 0;
         for (NodeInfo node : session.nodes) {
-            if (!node.getBoundsInScreen().contains(point.x, point.y)) continue;
+            if (!session.bounds(node).contains(point.x, point.y)) continue;
             total++;
             if (ranked.size() < MAX_OVERLAP_CHOICES) {
                 ranked.add(node);
@@ -410,7 +412,8 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
             @Override public View getView(int position, View convertView, ViewGroup parent) {
                 TextView row = convertView instanceof TextView ? (TextView) convertView : new TextView(context);
                 NodeInfo candidate = getItem(position);
-                row.setText(nodeSummary(candidate) + (candidate.getVisibleToUser() ? "" : "\n系统标记不可见"));
+                String summary = nodeSummary(candidate);
+                row.setText(candidate.getVisibleToUser() ? summary : context.getString(R.string.host_inspector_invisible, summary));
                 row.setTextSize(14);
                 row.setTextColor(palette.textPrimary);
                 row.setMinHeight(dp(64));
@@ -491,7 +494,7 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
         if (session.properties != null) properties.setSelectedProperties(session.properties);
         Runnable update = () -> {
             session.properties = properties.getSelectedProperties();
-            count.setText("已选 " + properties.getSelectedCount() + " 项\n长按属性可复制");
+            count.setText(context.getString(R.string.host_inspector_properties, properties.getSelectedCount()));
             String code = properties.getSelectorPreview();
             preview.setText(code == null ? "正在读取节点属性…" : code.isEmpty() ? "勾选属性后生成定位代码" : code);
             boolean canCopy = code != null && !code.isEmpty();
@@ -528,12 +531,16 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
                     return;
                 }
                 session.windows.clear(); session.windows.addAll(windows);
+                if (session.target != null) {
+                    selectWindow(windows.get(0));
+                    return;
+                }
                 if (replaceCurrent && applyCurrentWindow(windows)) return;
                 if (replaceCurrent) toast("当前窗口已变化，请重新选择");
                 showWindowPicker();
             });
             try {
-                windowsRequest = InspectorProcessBridge.refreshWindows(callback);
+                windowsRequest = InspectorProcessBridge.refreshWindows(callback, session.target);
             } catch (RuntimeException e) {
                 finishWindowRefresh();
                 toast("暂时无法刷新窗口，可重试");
@@ -629,7 +636,7 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
         if (searchPanel != null) { searchPanel.bringToFront(); return; }
         session.searchOpen = true;
         searchPanel = card(); searchPanel.setOrientation(LinearLayout.VERTICAL);
-        resultCount = title("节点搜索"); resultCount.setMaxLines(2);
+        resultCount = title(context.getString(R.string.host_inspector_search)); resultCount.setMaxLines(2);
         searchHeading = resultCount;
         searchPanel.addView(searchHeading, new LinearLayout.LayoutParams(-1, dp(56)));
         addSearchInput(searchPanel);
@@ -666,14 +673,20 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
         selectedDetail = label("未选中节点 · 拖动标题可移动面板", 12); selectedDetail.setMaxLines(3);
         selectedDetail.setTextColor(palette.textSecondary); selectedDetail.setPadding(dp(4), dp(8), dp(4), dp(8));
         extras.addView(selectedDetail, new LinearLayout.LayoutParams(-1, -2));
-        resultList = new ListView(context); resultList.setDividerHeight(dp(1));
+        resultList = new ListView(context) {
+            @Override public boolean dispatchTouchEvent(MotionEvent event) {
+                // Keep the outer panel from intercepting a list drag, preserving ListView clicks.
+                int action = event.getActionMasked();
+                if (getParent() != null) {
+                    getParent().requestDisallowInterceptTouchEvent(
+                            action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL);
+                }
+                return super.dispatchTouchEvent(event);
+            }
+        };
         resultList.setDivider(new ColorDrawable(palette.divider));
+        resultList.setDividerHeight(dp(1));
         resultList.setContentDescription("搜索结果，长按查看控件信息");
-        resultList.setOnTouchListener((view, event) -> {
-            view.getParent().requestDisallowInterceptTouchEvent(event.getActionMasked() != MotionEvent.ACTION_UP
-                    && event.getActionMasked() != MotionEvent.ACTION_CANCEL);
-            return false;
-        });
         resultList.setOnItemClickListener((p, v, index, id) -> selectMatch(index));
         resultList.setOnItemLongClickListener((p, v, index, id) -> { selectMatch(index); showProperties(); return true; });
         extras.addView(resultList, new LinearLayout.LayoutParams(-1, dp(168)));
@@ -689,16 +702,24 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
         content.requestFocus();
     }
     private void installDrag(View handle, View panel) {
+        int slop = android.view.ViewConfiguration.get(handle.getContext()).getScaledTouchSlop();
+        handle.setOnClickListener(v -> hideKeyboard());
         handle.setOnTouchListener(new View.OnTouchListener() {
+            boolean dragging;
             float downX, downY, startX, startY;
             @Override public boolean onTouch(View view, MotionEvent event) {
                 if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    dragging = false;
                     downX = event.getRawX(); downY = event.getRawY(); startX = panel.getX(); startY = panel.getY(); return true;
                 }
-                if (event.getActionMasked() == MotionEvent.ACTION_MOVE) {
-                    panel.setX(startX + event.getRawX() - downX);
-                    panel.setY(startY + event.getRawY() - downY);
+                float dx = event.getRawX() - downX, dy = event.getRawY() - downY;
+                if (dx * dx + dy * dy > slop * slop) dragging = true;
+                if (event.getActionMasked() == MotionEvent.ACTION_MOVE && dragging) {
+                    panel.setX(startX + dx);
+                    panel.setY(startY + dy);
                     clampSearch(true);
+                } else if (event.getActionMasked() == MotionEvent.ACTION_UP && !dragging) {
+                    view.performClick();
                 }
                 return true;
             }
@@ -715,7 +736,7 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
         final List<NodeInfo> nodes = new ArrayList<>(session.nodes);
         matches.clear(); matchIndex = session.matchIndex = -1; refreshResults();
         if (value.trim().isEmpty()) { setSelectedNode(null); return; }
-        resultCount.setText("节点搜索 · 正在搜索…");
+        resultCount.setText(R.string.host_inspector_search_running);
         searchTask = searchWorker.submit(() -> {
             List<NodeInfo> found = new ArrayList<>();
             for (NodeInfo node : nodes) {
@@ -726,7 +747,7 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
             main.post(() -> {
                 if (closed || searchPanel == null || generation != searchGeneration) return;
                 matches.addAll(found); refreshResults();
-                if (matches.isEmpty()) { setSelectedNode(null); resultCount.setText("节点搜索 · 0/0 个 · 无匹配"); }
+                if (matches.isEmpty()) { setSelectedNode(null); resultCount.setText(R.string.host_inspector_search_none); }
                 else selectMatch(0);
                 searchPanel.post(this::clampSearch);
             });
@@ -736,7 +757,7 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
         if (resultList == null) return;
         resultList.setAdapter(resultAdapter());
         resultList.setVisibility(matches.isEmpty() ? View.GONE : View.VISIBLE);
-        resultCount.setText("节点搜索 · " + (matchIndex + 1) + "/" + matches.size() + " 个");
+        resultCount.setText(context.getString(R.string.host_inspector_search_count, matchIndex + 1, matches.size()));
     }
     private String nodeSummary(NodeInfo node) {
         return "#" + session.indices.get(node) + " " + shortText(node.getClassName())
@@ -817,7 +838,7 @@ public abstract class InspectorFloatyWindow extends FullScreenFloatyWindow {
     }
     private void selectMatch(int index) {
         matchIndex = session.matchIndex = index; setSelectedNode(matches.get(index));
-        resultCount.setText("节点搜索 · " + (index + 1) + "/" + matches.size() + " 个");
+        resultCount.setText(context.getString(R.string.host_inspector_search_count, index + 1, matches.size()));
         ((ArrayAdapter<?>) resultList.getAdapter()).notifyDataSetChanged();
         resultList.smoothScrollToPosition(index);
     }

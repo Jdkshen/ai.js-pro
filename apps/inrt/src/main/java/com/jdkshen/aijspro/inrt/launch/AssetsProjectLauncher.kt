@@ -24,6 +24,7 @@ import com.stardust.autojs.project.AppSignature
 import com.stardust.autojs.project.ProjectConfig
 import com.stardust.autojs.project.ScriptKeyDerivation
 import com.stardust.autojs.project.ScriptProtection
+import com.stardust.autojs.script.EncryptedScriptFileHeader
 import com.stardust.autojs.script.EncryptedScripts
 import com.stardust.autojs.script.JavaScriptFileSource
 import com.stardust.autojs.script.JavaScriptSource
@@ -225,6 +226,7 @@ open class AssetsProjectLauncher(private val mAssetsProjectDir: String, private 
      * 主进程/旧入口（非脚本线程）保持原来的后台线程执行路径。
      */
     private fun executeSource(source: ScriptSource, config: ExecutionConfig): ScriptExecution {
+        config.launchOrigin = com.jdkshen.runtime.contract.RunRequest.Origin.STANDALONE
         val service = AutoJs.instance.scriptEngineService
         val process = InrtScriptThreadHost.getProcessName(mActivity)
         val thread = Thread.currentThread()
@@ -232,6 +234,10 @@ open class AssetsProjectLauncher(private val mAssetsProjectDir: String, private 
         val route = when {
             !InrtScriptThreadHost.isScriptThread() -> "legacy"
             wantsScriptExecuteActivity(source) -> "ScriptExecuteActivity"
+            // 普通 Rhino 用引擎自己的事件循环，定时器和回调排空后正常结束。
+            // 主 Looper 宿主会保活，留给 UI 和需要同线程初始化的 ImGui 工程。
+            !uiMode && source.engineName == JavaScriptSource.ENGINE_RHINO &&
+                    !hasImGuiMarker() && !ScriptHostRouting.textUsesImGui(readScriptText(source).orEmpty()) -> "worker"
             else -> "headless"
         }
         Log.i(TAG, "C-INRT: route=" + route + " process=" + process + " thread=" + thread.name + "/" + thread.id
@@ -343,10 +349,12 @@ open class AssetsProjectLauncher(private val mAssetsProjectDir: String, private 
         val projectConfig = ProjectConfig.fromFile(projectConfigPath)
         if (!BuildConfig.DEBUG && projectConfig != null &&
                 TextUtils.equals(projectConfig.buildInfo.buildId, mProjectConfig.buildInfo.buildId)) {
-            initKey(projectConfig)
+            // Trust the APK configuration even on a warm start, never the writable copy.
+            initKey(mProjectConfig)
+            // A process can be interrupted after copying the assets but before extracting modules.
+            extractScriptPackIfPresent()
             return
         }
-        initKey(mProjectConfig)
         PFiles.deleteRecursively(File(mProjectDir))
         try {
             PFiles.copyAssetDir(mActivity.assets, mAssetsProjectDir, mProjectDir, null)
@@ -355,6 +363,8 @@ open class AssetsProjectLauncher(private val mAssetsProjectDir: String, private 
         } catch (e: IOException) {
             throw UncheckedIOException(e)
         }
+        // The header must come from this installation, not a previous build in files/project.
+        initKey(mProjectConfig)
         android.util.Log.e("CINRT-PROBE", "prepare -> about to extractScriptPackIfPresent()")
         extractScriptPackIfPresent()
         android.util.Log.e("CINRT-PROBE", "prepare -> extractScriptPackIfPresent() returned ok")
@@ -534,6 +544,14 @@ open class AssetsProjectLauncher(private val mAssetsProjectDir: String, private 
         // 而不是解密失败后抛一堆看不懂的 padding 错误。
         val salt = projectConfig.scriptSalt
         val fingerprint = projectConfig.signatureFingerprint
+        if (!ScriptProtection.usesNativeStorage(projectConfig.scriptStorage)) {
+            val header = ByteArray(EncryptedScriptFileHeader.BLOCK_SIZE)
+            val encrypted = mMainScriptFile.inputStream().use {
+                it.read(header) == header.size && EncryptedScriptFileHeader.isValidFile(header)
+            }
+            if (!ProjectPayloadPolicy.requiresKey(projectConfig.encryptLevel, encrypted,
+                    File(mProjectDir, ScriptProtection.SCRIPT_PACK_FILE).exists(), salt, fingerprint)) return
+        }
         val key: String
         val vector: String
         if (!salt.isNullOrEmpty() && !fingerprint.isNullOrEmpty()) {

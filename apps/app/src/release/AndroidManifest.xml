@@ -4,8 +4,8 @@
 
     <!--
       WRITE_SECURE_SETTINGS is useful on developer devices after an explicit
-      ADB/Shizuku/root grant, but ordinary users cannot grant it. Keep it in
-      debug builds and remove it from every distributable release variant.
+      shell grant. This overlay is used for public releases. A local Flutter
+      dev host may opt in with lanSecureSettings for manual testing only.
 
       Shizuku/root can still execute the secure-settings command under their
       own identity; without either capability the app falls back to Android's

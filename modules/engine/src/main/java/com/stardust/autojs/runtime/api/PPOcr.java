@@ -109,7 +109,13 @@ public class PPOcr implements AutoCloseable, OcrSession {
     private final boolean mUseFp16;
     /** rec 裁剪宽度上限（0 = 内置默认 1024）。 */
     private final int mRecMaxWidth;
-    private boolean mReleased;
+    private volatile boolean mReleased;
+    // Guarded by sNativeLock. The cached snapshot is owned by this session.
+    // Keep the native JSON so script changes to Rect or raw() cannot poison a hit.
+    private Bitmap mLastInput;
+    private int mLastMax;
+    private String mLastJson;
+    private int mLastPadding;
 
     public PPOcr(ScriptRuntime runtime) {
         this(runtime, null, 0, DEFAULT_THREADS, DEFAULT_MIN_SCORE, DEFAULT_TARGET_SIZE, DEFAULT_USE_FP16, 0);
@@ -175,32 +181,68 @@ public class PPOcr implements AutoCloseable, OcrSession {
         if (bitmap == null) {
             throw new IllegalArgumentException("image 不能为空");
         }
-        int left = 0;
-        int top = 0;
-        int right = 0;
-        int bottom = 0;
-        if (region != null && region.length >= 2) {
-            left = Math.max(0, Math.min(region[0], bitmap.getWidth() - 1));
-            top = Math.max(0, Math.min(region[1], bitmap.getHeight() - 1));
-            int width = region.length >= 4 ? region[2] : bitmap.getWidth() - left;
-            int height = region.length >= 4 ? region[3] : bitmap.getHeight() - top;
-            width = Math.max(1, Math.min(width, bitmap.getWidth() - left));
-            height = Math.max(1, Math.min(height, bitmap.getHeight() - top));
-            right = left + width;
-            bottom = top + height;
-        }
+        OcrRegion roi = new OcrRegion(bitmap.getWidth(), bitmap.getHeight(), region);
         int maxItems = max <= 0 ? MAX_ITEMS : Math.min(max, MAX_ITEMS);
-
-        String json;
         synchronized (sNativeLock) {
+            if (mReleased) throw new IllegalStateException("OCR 已经 release()，需要重新 $ocr.create()");
             ensureEngineLoaded();
-            json = PPOcrBridge.nativeRecognizeBitmap(bitmap, left, top, right, bottom,
-                    maxItems, mMinScore, mThreads, false);
+            // Only small crops (<= 1 MiB ARGB) incur a snapshot. Full screens go
+            // directly to JNI; never assume stable content from a bitmap identity.
+            boolean small = (long) roi.width * roi.height <= 262144L
+                    && bitmap.getConfig() == Bitmap.Config.ARGB_8888;
+            Bitmap copy = small ? roi.copy(bitmap) : null;
+            try {
+                if (copy != null && mLastInput != null && maxItems == mLastMax && copy.sameAs(mLastInput)) {
+                    return parseResults(decode(mLastJson), detectRotation, roi, mLastPadding);
+                }
+                clearSnapshot();
+                String json = copy != null
+                        ? recognize(copy, 0, 0, roi.width, roi.height, maxItems)
+                        : recognize(bitmap, roi.x, roi.y, roi.x + roi.width, roi.y + roi.height, maxItems);
+                JSONObject data = decode(json);
+                int padding = 0;
+                // 1.0 compares a rotated box's long side against the image height.
+                // Retry only if detection succeeded but no candidate reached recognition.
+                if (roi.legacyMinSide() > 0 && data.optInt("rawCount") > 0
+                        && data.optInt("recThreads", -1) == 0 && data.optInt("filteredCount", -1) == 0
+                        && "PPOCR ncnn 1.0 (ppocrv5/v6)".equals(PPOcrBridge.nativeGetVersion())) {
+                    padding = roi.legacyMinSide();
+                    OcrRegion selection = copy == null ? roi : new OcrRegion(roi.width, roi.height, null);
+                    Bitmap padded = selection.padded(copy == null ? bitmap : copy, padding);
+                    try {
+                        json = recognize(padded, 0, 0, padded.getWidth(), padded.getHeight(), maxItems);
+                        data = decode(json);
+                    } finally {
+                        padded.recycle();
+                    }
+                }
+                OCRResult[] results = parseResults(data, detectRotation, copy != null || padding != 0 ? roi : null, padding);
+                if (copy != null && results.length != 0) {
+                    mLastInput = copy;
+                    mLastMax = maxItems;
+                    mLastJson = json;
+                    mLastPadding = padding;
+                    copy = null;
+                }
+                return results;
+            } finally {
+                if (copy != null) copy.recycle();
+            }
         }
-        return parseResults(json, detectRotation);
     }
 
-    private OCRResult[] parseResults(String json, boolean detectRotation) {
+    private void clearSnapshot() {
+        if (mLastInput != null) mLastInput.recycle();
+        mLastInput = null;
+        mLastJson = null;
+    }
+
+    private String recognize(Bitmap bitmap, int left, int top, int right, int bottom, int maxItems) {
+        return PPOcrBridge.nativeRecognizeBitmap(bitmap, left, top, right, bottom,
+                maxItems, mMinScore, mThreads, false);
+    }
+
+    private static JSONObject decode(String json) {
         if (json == null || json.isEmpty()) {
             throw new IllegalStateException("文字识别失败：原生侧没有返回结果");
         }
@@ -209,32 +251,37 @@ public class PPOcr implements AutoCloseable, OcrSession {
             if (!root.optBoolean("ok", false)) {
                 throw new IllegalStateException("文字识别失败：" + root.optString("error", "未知错误"));
             }
-            JSONArray items = root.optJSONArray("items");
-            List<OCRResult> results = new ArrayList<>();
-            if (items != null) {
-                for (int i = 0; i < items.length(); i++) {
-                    JSONObject item = items.optJSONObject(i);
-                    if (item == null) {
-                        continue;
-                    }
-                    String text = item.optString("text", "");
-                    if (text.isEmpty()) {
-                        continue;
-                    }
-                    float confidence = (float) item.optDouble("confidence", 0);
-                    int x = item.optInt("x", 0);
-                    int y = item.optInt("y", 0);
-                    int w = item.optInt("w", 0);
-                    int h = item.optInt("h", 0);
-                    Rect bounds = new Rect(x, y, x + w, y + h);
-                    results.add(new OCRResult(mRuntime, text, confidence, bounds, detectRotation,
-                            new PPOcrResult(text, confidence, bounds)));
-                }
-            }
-            return results.toArray(new OCRResult[0]);
+            return root;
         } catch (JSONException e) {
             throw new IllegalStateException("文字识别失败：结果解析错误 " + e.getMessage(), e);
         }
+    }
+
+    private OCRResult[] parseResults(JSONObject root, boolean detectRotation, OcrRegion offset, int padding) {
+        JSONArray items = root.optJSONArray("items");
+        List<OCRResult> results = new ArrayList<>();
+        if (items != null) {
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (item == null) {
+                    continue;
+                }
+                String text = item.optString("text", "");
+                if (text.isEmpty()) {
+                    continue;
+                }
+                float confidence = (float) item.optDouble("confidence", 0);
+                int x = item.optInt("x", 0);
+                int y = item.optInt("y", 0);
+                int w = item.optInt("w", 0);
+                int h = item.optInt("h", 0);
+                Rect bounds = new Rect(x, y, x + w, y + h);
+                if (offset != null && !offset.translateAndClip(bounds, padding)) continue;
+                results.add(new OCRResult(mRuntime, text, confidence, bounds, detectRotation,
+                        new PPOcrResult(text, confidence, bounds)));
+            }
+        }
+        return results.toArray(new OCRResult[0]);
     }
 
     /** 需要时准备模型目录（随包 assets 释放，缺权重才下载兜底），并（配置变了就）让原生侧加载。 */
@@ -387,7 +434,7 @@ public class PPOcr implements AutoCloseable, OcrSession {
 
     /** PDF：{@code OCR.release()} —— 释放资源（程序退出时会自动释放）。 */
     @Override
-    public void release() {
+    public synchronized void release() {
         if (mReleased) {
             return;
         }
@@ -397,6 +444,7 @@ public class PPOcr implements AutoCloseable, OcrSession {
             mRuntime.removeCleanable(this);
         }
         synchronized (sNativeLock) {
+            clearSnapshot();
             if (sNativeUsers > 0) {
                 sNativeUsers--;
             }

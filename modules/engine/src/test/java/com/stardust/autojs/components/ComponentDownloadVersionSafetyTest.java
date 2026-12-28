@@ -83,6 +83,69 @@ public class ComponentDownloadVersionSafetyTest {
         ComponentIntegrity.verify(repaired.descriptor.versionDir());
     }
 
+    @Test public void restartBetweenRenamesRecoversExactBackupRatherThanOlderTrash() throws Exception {
+        ComponentInstaller.install(request(archive("1.0.7",8,"earlier"),"1.0.7",8));
+        ComponentDescriptor active=ComponentInstaller.install(
+                request(archive("1.0.7",8,"current"),"1.0.7",8).replaceExisting(true)).descriptor;
+        byte[] expected=Files.readAllBytes(active.dexFile().toPath());
+        File state=new File(active.dataDir(),"user");
+        Files.createDirectories(state.getParentFile().toPath());
+        Files.write(state.toPath(),new byte[]{7});
+        File backup=new File(root(),"ocr/.rollback-1.0.7");
+        Files.move(active.versionDir().toPath(),backup.toPath());
+        assertTrue(ComponentGc.plan(root(),()->"valid maps",null).isEmpty());
+        ComponentGc.run(root(),()->"valid maps",null);
+        assertArrayEquals(expected,Files.readAllBytes(ComponentStore.requireActive(root(),"ocr").dexFile().toPath()));
+        assertArrayEquals(new byte[]{7},Files.readAllBytes(state.toPath()));
+        assertFalse(backup.exists());
+    }
+
+    @Test public void legacyReplacementRecoversButCorruptBackupIsNeitherActivatedNorDeleted() throws Exception {
+        ComponentDescriptor active=ComponentInstaller.install(request(archive("1.0-rc1",8,"good"),"1.0-rc1",8)).descriptor;
+        File backup=new File(root(),"ocr/.trash-1.0-rc1-ffff");
+        Files.move(active.versionDir().toPath(),backup.toPath());
+        ComponentGc.run(root(),()->"valid maps",null);
+        ComponentIntegrity.verify(ComponentStore.requireActive(root(),"ocr").versionDir());
+        Files.write(active.dexFile().toPath(),new byte[]{1});
+        Files.move(active.versionDir().toPath(),backup.toPath());
+        ComponentGc.run(root(),()->"valid maps",null);
+        assertTrue(backup.isDirectory());
+        assertNull(ComponentStore.activeOrNull(root(),"ocr"));
+    }
+
+    @Test public void gcRetainsRollbackWhenNewActiveHasReadyButChangedBytes() throws Exception {
+        ComponentDescriptor old=ComponentInstaller.install(request(archive("1",1,"old"),"1",1)).descriptor;
+        File backup=new File(root(),"ocr/.rollback-1");
+        Files.move(old.versionDir().toPath(),backup.toPath());
+        File candidate=new File(root(),"ocr/1");
+        Files.createDirectories(candidate.toPath());
+        for(String path:new String[]{"component.json","READY","dex/classes.dex",".installed-files.json","assets/scripts/index.js"}) {
+            File to=new File(candidate,path);
+            Files.createDirectories(to.getParentFile().toPath());
+            Files.copy(new File(backup,path).toPath(),to.toPath());
+        }
+        Files.write(old.dexFile().toPath(),new byte[]{1});
+        ComponentGc.run(root(),()->"valid maps",null);
+        assertTrue(backup.isDirectory());
+        ComponentIntegrity.verify(backup);
+        ComponentDescriptor repaired=ComponentInstaller.install(
+                request(archive("1",1,"repaired"),"1",1).replaceExisting(true)).descriptor;
+        ComponentIntegrity.verify(repaired.versionDir());
+        assertTrue(new String(Files.readAllBytes(repaired.dexFile().toPath()),StandardCharsets.UTF_8).contains("repaired"));
+    }
+
+    @Test public void legacyBackupsWithoutUnambiguousOwnershipDoNotReactivateAtRandom() throws Exception {
+        ComponentInstaller.install(request(archive("1",1,"first"),"1",1));
+        ComponentDescriptor active=ComponentInstaller.install(
+                request(archive("1",1,"second"),"1",1).replaceExisting(true)).descriptor;
+        File second=new File(root(),"ocr/.trash-1-bbbb");
+        Files.move(active.versionDir().toPath(),second.toPath());
+        ComponentGc.Result gc=ComponentGc.run(root(),()->"valid maps",null);
+        assertTrue(gc.deleted.isEmpty());
+        assertTrue(second.isDirectory());
+        assertNull(ComponentStore.activeOrNull(root(),"ocr"));
+    }
+
     @Test public void staleCatalogCannotReactivateAnOlderCachedDirectoryOrClaimRemoteVersion() throws Exception {
         File old=archive("1.0.5",6,"old");
         ComponentInstaller.install(request(old,"1.0.5",6));

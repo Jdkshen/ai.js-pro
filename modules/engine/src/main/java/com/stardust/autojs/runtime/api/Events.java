@@ -1,6 +1,7 @@
 package com.stardust.autojs.runtime.api;
 
 import android.accessibilityservice.AccessibilityServiceInfo;
+import com.stardust.autojs.core.accessibility.GestureObservation;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -28,7 +29,6 @@ import com.stardust.notification.NotificationListenerService;
 import com.stardust.autojs.runtime.exception.ScriptException;
 import com.stardust.autojs.core.inputevent.InputEventObserver;
 import com.stardust.autojs.core.inputevent.TouchObserver;
-import com.stardust.util.MapBuilder;
 import com.stardust.view.accessibility.AccessibilityNotificationObserver;
 import com.stardust.view.accessibility.AccessibilityService;
 import com.stardust.view.accessibility.FingerprintGestureDispatcher;
@@ -37,7 +37,6 @@ import com.stardust.view.accessibility.NotificationListener;
 import com.stardust.view.accessibility.OnKeyListener;
 
 import java.util.HashSet;
-import java.util.Map;
 import java.util.Set;
 
 /**
@@ -49,25 +48,6 @@ public class Events extends EventEmitter implements OnKeyListener, TouchObserver
     private static final String PREFIX_KEY_DOWN = "__key_down__#";
     private static final String PREFIX_KEY_UP = "__key_up__#";
     private static final String EVENT_CLIP_CHANGED = "clip_changed";
-    private static final Map<Integer, String> GESTURES = new MapBuilder<Integer, String>()
-            .put(AccessibilityService.GESTURE_SWIPE_UP, "up")
-            .put(AccessibilityService.GESTURE_SWIPE_DOWN, "down")
-            .put(AccessibilityService.GESTURE_SWIPE_LEFT, "left")
-            .put(AccessibilityService.GESTURE_SWIPE_RIGHT, "right")
-            .put(AccessibilityService.GESTURE_SWIPE_LEFT_AND_RIGHT, "left_right")
-            .put(AccessibilityService.GESTURE_SWIPE_RIGHT_AND_LEFT, "right_left")
-            .put(AccessibilityService.GESTURE_SWIPE_UP_AND_DOWN, "up_down")
-            .put(AccessibilityService.GESTURE_SWIPE_DOWN_AND_UP, "down_up")
-            .put(AccessibilityService.GESTURE_SWIPE_LEFT_AND_UP, "left_up")
-            .put(AccessibilityService.GESTURE_SWIPE_LEFT_AND_DOWN, "left_down")
-            .put(AccessibilityService.GESTURE_SWIPE_RIGHT_AND_UP, "right_up")
-            .put(AccessibilityService.GESTURE_SWIPE_RIGHT_AND_DOWN, "right_down")
-            .put(AccessibilityService.GESTURE_SWIPE_UP_AND_LEFT, "up_left")
-            .put(AccessibilityService.GESTURE_SWIPE_UP_AND_RIGHT, "up_right")
-            .put(AccessibilityService.GESTURE_SWIPE_DOWN_AND_LEFT, "down_left")
-            .put(AccessibilityService.GESTURE_SWIPE_DOWN_AND_RIGHT, "down_right")
-            .build();
-
     private AccessibilityBridge mAccessibilityBridge;
     private Context mContext;
     private TouchObserver mTouchObserver;
@@ -76,9 +56,10 @@ public class Events extends EventEmitter implements OnKeyListener, TouchObserver
     private boolean mListeningKey = false;
     private Loopers mLoopers;
     private Handler mHandler;
-    private boolean mListeningNotification = false;
-    private boolean mListeningGesture = false;
-    private boolean mListeningToast = false;
+    private volatile boolean mListeningNotification = false;
+    private volatile GestureObservation gestureObservation;
+    private int gestureWaitId;
+    private volatile boolean mListeningToast = false;
 
     // ---- task-163：:script 隔离进程的远程无障碍事件订阅 ----
     /** 远程事件类型（Pro 语义：events.on('accessibility_event'/'view_clicked'/…） */
@@ -152,6 +133,14 @@ public class Events extends EventEmitter implements OnKeyListener, TouchObserver
         return new EventEmitter(mBridges, mScriptRuntime.timers.getMainTimer());
     }
 
+    private void requestForAccessibilityEvent(String eventName) {
+        // Notifications have a separate permission and delivery channel.
+        if (REMOTE_ACCESSIBILITY_EVENT_TYPES.contains(eventName) && !"notification".equals(eventName)
+                && mScriptRuntime.getScriptDisplay() == null) {
+            mAccessibilityBridge.requestAccessibilityIfNeeded();
+        }
+    }
+
     /**
      * task-163：:script 进程里第一次订阅无障碍事件时，经 RemoteAutomationBridge 向主进程注册回调。
      * 主进程事件 -> JSON -> 这里 emit('accessibility_event' + kind 事件)。
@@ -223,17 +212,14 @@ public class Events extends EventEmitter implements OnKeyListener, TouchObserver
                             if (!wantsAll && !wantsKind) {
                                 return false;
                             }
-                            // toast/notification 有**专用**本地观察者（events.observeToast/observeNotification →
-                            // AccessibilityNotificationObserver）：它已经在发同名事件时这里就不再发 kind（避免一次事件两次回调）；
-                            // 全量 `accessibility_event` 照发，保持与远程通路同形。
-                            // task-69 修正：避重的前提是「观察者**真的会投递**」——观察者对**同包**事件是有意跳过的
-                            // （脚本自己的 `toast()` 就是同包），此时若再跳过 kind 通道，事件就被静默丢掉。
+                            // Toast 观察者跳过同包事件，保留其通用回调。系统通知另由
+                            // NotificationListenerService 分发，本地、远程统一在 emit 时去重。
                             boolean observerWillDeliver =
                                     com.stardust.view.accessibility.AccessibilityNotificationObserver.Companion
                                             .willDeliver(event.getPackageName(),
                                                     mContext == null ? null : mContext.getPackageName());
                             boolean dedicatedObserver = shouldSkipKindForDedicatedObserver(
-                                    mListeningToast || mListeningNotification, observerWillDeliver, kind);
+                                    mListeningToast && "toast".equals(kind), observerWillDeliver, kind);
                             postRemoteAccessibilityEvent(
                                     com.stardust.view.accessibility.AccessibilityEventSnapshot.wrapperOf(event).toJson(),
                                     !dedicatedObserver);
@@ -300,6 +286,9 @@ public class Events extends EventEmitter implements OnKeyListener, TouchObserver
                 return;
             }
             String kind = event.getKind();
+            // A dedicated notification callback expects a Notification, not a
+            // second RemoteAccessibilityEvent. The all-events channel above stays intact.
+            if (mListeningNotification && "notification".equals(kind)) return;
             if (kind != null && !kind.isEmpty() && !"accessibility_event".equals(kind)) {
                 emit(kind, event);
             }
@@ -499,10 +488,11 @@ public class Events extends EventEmitter implements OnKeyListener, TouchObserver
         ScriptRuntime.requiresApi(18);
         if (mListeningNotification)
             return;
-        mListeningNotification = true;
-        ensureHandler();
-        mLoopers.waitWhenIdle(true);
-        if (NotificationListenerService.Companion.getInstance() == null) {
+        NotificationListenerService service = NotificationListenerService.Companion.getInstance();
+        if (service == null || !service.getConnected()) {
+            if (NotificationListenerService.hasAccess(mContext)) {
+                throw new ScriptException(mContext.getString(R.string.exception_notification_service_connecting));
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
                 // application context 启动 Activity 必须带 NEW_TASK，否则抛
                 // AndroidRuntimeException: Calling startActivity() from outside of an Activity context...
@@ -511,7 +501,10 @@ public class Events extends EventEmitter implements OnKeyListener, TouchObserver
             }
             throw new ScriptException(mContext.getString(R.string.exception_notification_service_disabled));
         }
-        NotificationListenerService.Companion.getInstance().addListener(this);
+        ensureHandler();
+        service.addListener(this);
+        mListeningNotification = true;
+        mLoopers.waitWhenIdle(true);
     }
 
     public void observeToast() {
@@ -526,17 +519,33 @@ public class Events extends EventEmitter implements OnKeyListener, TouchObserver
 
     public void observeGesture() {
         ScriptRuntime.requiresApi(Build.VERSION_CODES.O);
-        if (mListeningGesture) {
-            return;
-        }
-        AccessibilityService service = getAccessibilityService();
-        if ((service.getServiceInfo().flags & AccessibilityServiceInfo.FLAG_REQUEST_TOUCH_EXPLORATION_MODE) == 0) {
-            throw new ScriptException(mContext.getString(R.string.text_should_enable_gesture_observing));
-        }
-        service.getGestureEventDispatcher().addListener(this);
+        if (mScriptRuntime.getScriptDisplay() != null)
+            throw new IllegalStateException("虚拟屏脚本不能监听主屏手势");
         ensureHandler();
-        mLoopers.waitWhenIdle(true);
-        mListeningGesture = true;
+        GestureObservation lease = new GestureObservation(getAccessibilityService(), this);
+        synchronized (this) {
+            if (gestureObservation != null && !gestureObservation.isClosed()) return;
+            stopObservingGesture();
+            gestureObservation = lease;
+            gestureWaitId = mLoopers.waitWhenIdle();
+        }
+        try {
+            lease.start();
+        } catch (RuntimeException failure) {
+            synchronized (this) {
+                if (gestureObservation == lease) stopObservingGesture();
+            }
+            throw failure;
+        }
+    }
+
+    private synchronized void stopObservingGesture() {
+        if (gestureObservation == null) return;
+        gestureObservation.close();
+        gestureObservation = null;
+        int waitId = gestureWaitId;
+        if (Looper.myLooper() == mHandler.getLooper()) mLoopers.doNotWaitWhenIdle(waitId);
+        else mHandler.post(() -> mLoopers.doNotWaitWhenIdle(waitId));
     }
 
     public Events onNotification(Object listener) {
@@ -598,6 +607,7 @@ public class Events extends EventEmitter implements OnKeyListener, TouchObserver
 
     @Override
     public EventEmitter on(String eventName, Object listener) {
+        requestForAccessibilityEvent(eventName);
         super.on(eventName, listener);
         updateClipListener(eventName);
         maybeSubscribeRemoteAccessibility(eventName);
@@ -606,6 +616,7 @@ public class Events extends EventEmitter implements OnKeyListener, TouchObserver
 
     @Override
     public EventEmitter once(String eventName, Object listener) {
+        requestForAccessibilityEvent(eventName);
         super.once(eventName, listener);
         updateClipListener(eventName);
         maybeSubscribeRemoteAccessibility(eventName);
@@ -614,6 +625,7 @@ public class Events extends EventEmitter implements OnKeyListener, TouchObserver
 
     @Override
     public EventEmitter prependListener(String eventName, Object listener) {
+        requestForAccessibilityEvent(eventName);
         super.prependListener(eventName, listener);
         updateClipListener(eventName);
         maybeSubscribeRemoteAccessibility(eventName);
@@ -622,6 +634,7 @@ public class Events extends EventEmitter implements OnKeyListener, TouchObserver
 
     @Override
     public EventEmitter prependOnceListener(String eventName, Object listener) {
+        requestForAccessibilityEvent(eventName);
         super.prependOnceListener(eventName, listener);
         updateClipListener(eventName);
         maybeSubscribeRemoteAccessibility(eventName);
@@ -631,6 +644,7 @@ public class Events extends EventEmitter implements OnKeyListener, TouchObserver
     @Override
     public EventEmitter removeListener(String eventName, Object listener) {
         super.removeListener(eventName, listener);
+        if ("gesture".equals(eventName) && listenerCount(eventName) == 0) stopObservingGesture();
         updateClipListener(eventName);
         return this;
     }
@@ -638,6 +652,7 @@ public class Events extends EventEmitter implements OnKeyListener, TouchObserver
     @Override
     public EventEmitter removeAllListeners(String eventName) {
         super.removeAllListeners(eventName);
+        if ("gesture".equals(eventName) && listenerCount(eventName) == 0) stopObservingGesture();
         updateClipListener(eventName);
         return this;
     }
@@ -645,12 +660,14 @@ public class Events extends EventEmitter implements OnKeyListener, TouchObserver
     @Override
     public EventEmitter removeAllListeners() {
         super.removeAllListeners();
+        stopObservingGesture();
         updateClipListener(EVENT_CLIP_CHANGED);
         return this;
     }
 
 
     public void recycle() {
+        stopObservingGesture();
         releaseRemoteAccessibilityEvents();
         stopObservingFingerprintGesture();
         broadcast.unregister();
@@ -667,10 +684,8 @@ public class Events extends EventEmitter implements OnKeyListener, TouchObserver
         }
         if (mListeningNotification) {
             mAccessibilityBridge.getNotificationObserver().removeNotificationListener(this);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2
-                    && NotificationListenerService.Companion.getInstance() != null) {
-                NotificationListenerService.Companion.getInstance().removeListener(this);
-            }
+            NotificationListenerService service = NotificationListenerService.Companion.getInstance();
+            if (service != null) service.removeListener(this);
             mListeningNotification = false;
         }
         if (mListeningToast) {
@@ -683,12 +698,6 @@ public class Events extends EventEmitter implements OnKeyListener, TouchObserver
                 service.getKeyInterrupterObserver().removeKeyInterrupter(mKeyInterceptor);
             }
             mKeyInterceptor = null;
-        }
-        if (mListeningGesture) {
-            AccessibilityService service = mAccessibilityBridge.getService();
-            if (service != null) {
-                service.getGestureEventDispatcher().removeListener(this);
-            }
         }
     }
 
@@ -729,8 +738,11 @@ public class Events extends EventEmitter implements OnKeyListener, TouchObserver
 
     @Override
     public void onGesture(int gestureId) {
+        GestureObservation lease = gestureObservation;
+        if (lease == null) return;
         mHandler.post(() -> {
-            String gesture = GESTURES.get(gestureId);
+            if (gestureObservation != lease || lease.isClosed()) return;
+            String gesture = GestureObservation.gestureName(gestureId);
             if (gesture != null) {
                 emit("gesture", gesture);
             }

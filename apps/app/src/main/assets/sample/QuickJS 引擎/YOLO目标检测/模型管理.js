@@ -164,10 +164,10 @@ function labelsFor(id) {
             delete invalidLabels[id];
             return override;
         }
-        // 失效的标签设置：清掉并记一笔，让「验证」能告诉用户发生了什么
+        // 存储卷可能暂时离线。预览时保留路径，只有用户主动重设标签才改动配置。
         invalidLabels[id] = override;
-        store.remove('labels.' + id);
-        console.log('[模型管理] 标签设置无效，已清掉：' + id + ' → ' + override);
+    } else {
+        delete invalidLabels[id];
     }
     if (id === BUILTIN_ID) return BUILTIN.labels;
     var dir = libraryDir();
@@ -257,6 +257,7 @@ function captureForValidate() {
     } catch (e) {
         authorized = false;
     }
+    if (!authorized) return { reason: 'auth' };
     var deadline = Date.now() + 9000;
     var warned = false;
     var lastError = null;
@@ -275,7 +276,8 @@ function captureForValidate() {
         if (Date.now() >= deadline) break;
         sleep(400);
     }
-    return { reason: authorized ? 'capture' : 'auth', message: errorText(lastError) };
+    images.stopScreenCapture();
+    return { reason: 'capture', message: errorText(lastError) };
 }
 
 function yoloLoadOptions(entry, withoutLabels) {
@@ -295,12 +297,12 @@ function yoloLoadOptions(entry, withoutLabels) {
 }
 
 // 打开检测器。标签坏掉（路径不合法/文件读不了）不应该把模型判成坏的：
-// 六个识别案例就是「不是文件就不传」，这里保持一致，并且把失效的标签设置顺手清掉。
+// 六个识别案例就是「不是文件就不传」，这里保持一致，使用默认路径但保留原设置。
 function openDetector(entry) {
-    if (entry.id) labelsFor(entry.id); // 顺手体检 + 清理失效的标签设置
+    if (entry.id) labelsFor(entry.id);
     var repaired = entry.id ? invalidLabels[entry.id] : '';
     var note = repaired
-        ? '· 标签设置「' + repaired + '」不是文件，已忽略并清除（现在按库里的同名 .txt / labels.txt 找）'
+        ? '· 标签设置「' + repaired + '」暂不可用，本次按库里的同名 .txt / labels.txt 查找'
         : '';
     try {
         return { detector: yolo.load(yoloLoadOptions(entry, false)), note: note };
@@ -359,7 +361,8 @@ function validate(entry, withFrame) {
         // 截图问题上面已经拦掉了，走到这里才是模型/推理本身的问题
         message += '\n✗ 推理失败：' + friendlyInferenceError(error);
     } finally {
-        try { frame.recycle(); } catch (e) { }
+        try { frame.recycle(); } catch (e) { console.warn(errorText(e)); }
+        try { images.stopScreenCapture(); } catch (e) { console.warn(errorText(e)); }
         try { detector.close(); } catch (e) { }
     }
     return message;
@@ -606,6 +609,26 @@ function renameModel() {
 
 // ---- 页面 ----
 
+// 初次只创建实际存在的模型卡片；导入新模型时再新增，减少空库首屏的布局和事件开销。
+function rowLayout(i) {
+    var xml = [];
+    xml.push('<linear id="row' + i + '" orientation="vertical" background="#FFFFFF" padding="12" marginTop="10">');
+    xml.push('<linear orientation="horizontal" gravity="center_vertical">');
+    xml.push('<vertical layout_weight="1">');
+    xml.push('<text id="name' + i + '" text="" textSize="15sp" textStyle="bold" textColor="#111827"/>');
+    xml.push('<text id="meta' + i + '" text="" textSize="11sp" textColor="#6B7280" marginTop="2"/>');
+    xml.push('</vertical>');
+    xml.push('<text id="badge' + i + '" text="★ 当前" textSize="11sp" textColor="#FFFFFF" background="#1565C0" padding="5" visibility="8"/>');
+    xml.push('</linear>');
+    xml.push('<linear orientation="horizontal" marginTop="8">');
+    xml.push('<button id="use' + i + '" text="使用" textSize="12sp" w="0dp" layout_weight="1" background="#E8F0FE" textColor="#1565C0"/>');
+    xml.push('<button id="try' + i + '" text="验证" textSize="12sp" w="0dp" layout_weight="1" background="#E8F0FE" textColor="#1565C0"/>');
+    xml.push('<button id="del' + i + '" text="删除" textSize="12sp" w="0dp" layout_weight="1" background="#FDECEC" textColor="#C62828"/>');
+    xml.push('</linear>');
+    xml.push('</linear>');
+    return xml.join('');
+}
+
 function buildLayout(rows) {
     // 内容会比屏幕长（模型卡片 + 按钮 + 日志），最外层套 scroll，否则下面看得到却滑不动。
     var xml = ['<scroll background="#F4F6F8">', '<vertical padding="14">'];
@@ -639,23 +662,9 @@ function buildLayout(rows) {
     xml.push('<button id="builtinVerify" text="验证" textSize="12sp" w="0dp" layout_weight="1" background="#E8F0FE" textColor="#1565C0"/>');
     xml.push('</linear>');
     xml.push('</linear>');
-    // 模型卡片（固定槽位，render 时按数量显隐；卡片式布局 + 当前模型徽标）
-    for (var i = 0; i < rows; i++) {
-        xml.push('<linear id="row' + i + '" orientation="vertical" background="#FFFFFF" padding="12" marginTop="10">');
-        xml.push('<linear orientation="horizontal" gravity="center_vertical">');
-        xml.push('<vertical layout_weight="1">');
-        xml.push('<text id="name' + i + '" text="" textSize="15sp" textStyle="bold" textColor="#111827"/>');
-        xml.push('<text id="meta' + i + '" text="" textSize="11sp" textColor="#6B7280" marginTop="2"/>');
-        xml.push('</vertical>');
-        xml.push('<text id="badge' + i + '" text="★ 当前" textSize="11sp" textColor="#FFFFFF" background="#1565C0" padding="5" visibility="8"/>');
-        xml.push('</linear>');
-        xml.push('<linear orientation="horizontal" marginTop="8">');
-        xml.push('<button id="use' + i + '" text="使用" textSize="12sp" w="0dp" layout_weight="1" background="#E8F0FE" textColor="#1565C0"/>');
-        xml.push('<button id="try' + i + '" text="验证" textSize="12sp" w="0dp" layout_weight="1" background="#E8F0FE" textColor="#1565C0"/>');
-        xml.push('<button id="del' + i + '" text="删除" textSize="12sp" w="0dp" layout_weight="1" background="#FDECEC" textColor="#C62828"/>');
-        xml.push('</linear>');
-        xml.push('</linear>');
-    }
+    xml.push('<vertical id="modelRows" w="*" h="auto">');
+    for (var i = 0; i < rows; i++) xml.push(rowLayout(i));
+    xml.push('</vertical>');
     xml.push('<text id="more" text="" textSize="11sp" textColor="#B45309" marginTop="6"/>');
     xml.push('<linear orientation="horizontal" marginTop="12">');
     xml.push('<button id="import" text="＋ 导入模型" textSize="13sp" textColor="#FFFFFF" background="#1565C0" w="0dp" layout_weight="1"/>');
@@ -687,8 +696,17 @@ function report(text) {
     } catch (e) { }
 }
 
-function render() {
-    models = scanLibrary();
+function librarySignature(entries) {
+    return JSON.stringify([libraryDir(), String(store.get('current', BUILTIN_ID)),
+        entries.map(function (m) { return [m.id, m.size]; })]);
+}
+
+function render(entries) {
+    models = entries || scanLibrary();
+    while (rowCount < Math.min(models.length, MAX_ROWS)) {
+        ui.inflate(rowLayout(rowCount), 'modelRows', true);
+        bindRow(rowCount++);
+    }
     var current = currentEntry();
     var currentId = current.id === BUILTIN_ID ? BUILTIN_ID : current.id;
     ui.current.setText('当前使用：' + current.name);
@@ -698,7 +716,7 @@ function render() {
     ui.empty.setVisibility(models.length === 0 ? 0 : 8);
     ui.builtinMeta.setText('输入尺寸 ' + shapeTextForId(BUILTIN_ID) + '　标签 ' + labelsTextForId(BUILTIN_ID) + '　' + BUILTIN.source);
     ui.builtinBadge.setVisibility(current.id === BUILTIN_ID ? 0 : 8);
-    for (var i = 0; i < MAX_ROWS; i++) {
+    for (var i = 0; i < rowCount; i++) {
         var has = i < models.length;
         ui['row' + i].setVisibility(has ? 0 : 8);
         if (!has) continue;
@@ -711,10 +729,11 @@ function render() {
     ui.more.setText(models.length > MAX_ROWS
         ? '只显示前 ' + MAX_ROWS + ' 个；其余请先在文件管理器里清理，或在「更换模型库目录」中分开存放。'
         : '★ 当前使用　导入时同名 .txt 会一起带上；竖屏矩形模型（如 160x320.onnx）可自动识别，也可在「输入尺寸」里填「160x320」。');
+    lastSignature = librarySignature(models);
 }
 
 function bindActions() {
-    for (var i = 0; i < MAX_ROWS; i++) {
+    for (var i = 0; i < rowCount; i++) {
         bindRow(i);
     }
     ui.useBuiltin.click(function () { setCurrent(BUILTIN_ID); render(); });
@@ -766,26 +785,24 @@ function bindRow(index) {
 
 // ---- 启动 ----
 
-buildLayout(MAX_ROWS);
+var lastSignature = '';
+models = scanLibrary();
+var rowCount = Math.min(models.length, MAX_ROWS);
+buildLayout(rowCount);
 bindActions();
-render();
+render(models);
 
 // 在文件管理器里改名 / 增删模型后，面板自动跟上（2 秒一次；内容没变就不重绘，不打断操作）
-var lastSignature = '';
 function autoRefresh() {
     try {
-        var signature = scanLibrary().map(function (m) { return m.id + ':' + m.size; }).join('|') +
-            '#' + String(store.get('current', BUILTIN_ID)) + '#' + libraryDir();
-        if (signature === lastSignature) return;
-        lastSignature = signature;
-        render();
+        var entries = scanLibrary();
+        if (librarySignature(entries) !== lastSignature) render(entries);
     } catch (e) {
         // 自动刷新出问题不能影响正常使用
     }
 }
-autoRefresh();
 setInterval(autoRefresh, 2000);
 
 report('其它 YOLO 案例会读取「当前模型」，并在识别结果里注明模型名');
 console.log('[模型管理] 模型库目录=' + libraryDir() + ' 当前=' + currentEntry().name +
-    ' 库内=' + scanLibrary().length + ' 个');
+    ' 库内=' + models.length + ' 个');

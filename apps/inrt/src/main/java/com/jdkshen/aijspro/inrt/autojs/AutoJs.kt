@@ -28,10 +28,6 @@ import java.lang.IllegalStateException
 
 class AutoJs private constructor(application: Application) : com.stardust.autojs.AutoJs(application) {
 
-    init {
-        scriptEngineService.registerGlobalScriptExecutionListener(ScriptExecutionGlobalListener())
-    }
-
     override fun createAppUtils(context: Context): AppUtils {
         return AppUtils(context, context.packageName + ".fileprovider")
     }

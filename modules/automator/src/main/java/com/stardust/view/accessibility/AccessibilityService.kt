@@ -86,8 +86,10 @@ open class AccessibilityService : android.accessibilityservice.AccessibilityServ
 
     override fun onGesture(gestureId: Int): Boolean {
         eventExecutor.execute {
-            gestureEventDispatcher.dispatchEvent {
-                onGesture(gestureId)
+            // The Java SAM passes the listener as an argument. An unqualified
+            // onGesture here re-enters this service and queues the same event forever.
+            gestureEventDispatcher.dispatchEvent { listener ->
+                listener.onGesture(gestureId)
             }
         }
         return false
@@ -104,7 +106,7 @@ open class AccessibilityService : android.accessibilityservice.AccessibilityServ
 
     override fun onDestroy() {
         Log.v(TAG, "onDestroy: $instance")
-        AccessibilityEventForwarder.detach()
+        AccessibilityEventForwarder.detach(this)
         disconnectFingerprintGestures()
         if (instance === this) instance = null
         mEventExecutor?.shutdownNow()
@@ -130,7 +132,7 @@ open class AccessibilityService : android.accessibilityservice.AccessibilityServ
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        AccessibilityEventForwarder.detach()
+        AccessibilityEventForwarder.detach(this)
         disconnectFingerprintGestures()
         if (instance === this) instance = null
         return super.onUnbind(intent)

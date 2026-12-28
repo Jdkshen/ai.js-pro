@@ -23,7 +23,7 @@ import com.jdkshen.aijspro.ui.main.ViewPagerFragment
 import com.jdkshen.aijspro.ui.widget.AvatarView
 import org.joda.time.format.DateTimeFormat
 
-class MarketFragment : ViewPagerFragment(0) {
+class MarketFragment : ViewPagerFragment(ROTATION_GONE) {
 
     private val mTopics = ArrayList<Topic>()
     private lateinit var topicsView: RecyclerView

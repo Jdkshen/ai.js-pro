@@ -228,6 +228,8 @@ public final class ComponentRuntime {
 
     /** Also used by the diagnostic PoC loader, before it can load native code. */
     public static void requireRestartOnlyIfForeignVersionsMapped(File root, String id, File versionDir) {
+        // A caller can hold a descriptor across a rollback while waiting for the runtime lease.
+        ComponentTransaction.checkPublisher(root, id, versionDir.getName());
         String mapsText = ComponentMaps.readProcSelfMaps();
         String idDir = ComponentStore.idDir(root, id).getAbsolutePath();
         StringBuilder evidence = new StringBuilder(mapsText);

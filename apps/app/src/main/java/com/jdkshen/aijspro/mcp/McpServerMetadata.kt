@@ -12,8 +12,21 @@ import com.jdkshen.aijspro.BuildConfig
 internal object McpServerMetadata {
     const val NAME: String = "AI.js Pro MCP"
 
-    fun versionName(): String = BuildConfig.VERSION_NAME.ifBlank { "unknown" }
-    fun versionCode(): Int = BuildConfig.VERSION_CODE
+    // Kotlin may inline an earlier generated BuildConfig during an incremental build.
+    // The installed package is authoritative, including in the script process.
+    @Suppress("DEPRECATION")
+    private val installed by lazy {
+        runCatching {
+            val context = com.stardust.app.GlobalAppContext.get()
+            context.packageManager.getPackageInfo(context.packageName, 0).let {
+                it.versionName.orEmpty() to it.versionCode
+            }
+        }.getOrNull()
+    }
+
+    fun versionName(): String = installed?.first?.takeIf { it.isNotBlank() }
+        ?: BuildConfig.VERSION_NAME.ifBlank { "unknown" }
+    fun versionCode(): Int = installed?.second?.takeIf { it > 0 } ?: BuildConfig.VERSION_CODE
 
     fun toJson(): JsonObject = JsonObject().apply {
         addProperty("name", NAME)

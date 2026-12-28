@@ -4,6 +4,10 @@
 // 前置：无障碍服务
 // 覆盖：events
 
+if ($plugins.getDisplayInfo()) {
+    toastLog("虚拟屏无法单独监听手机通知，请使用界面内事件。");
+    exit();
+}
 console.log('notifications 是函数 = ' + (typeof notifications === 'function')
     + ', quickSettings = ' + (typeof quickSettings === 'function')
     + ', recents = ' + (typeof recents === 'function'));

@@ -132,8 +132,7 @@ public final class NativeLayoutRenderer {
         root.setBackgroundColor(p.color("?android:attr/windowBackground",p.surface));
         root.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
         root.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-        if (android.os.Build.VERSION.SDK_INT>=26)
-            root.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+        root.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         add(root,data.doc.root,Collections.emptyMap(),true,0);
         return new Result(root,views,res.notes);
     }

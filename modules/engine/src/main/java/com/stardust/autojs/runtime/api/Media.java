@@ -18,15 +18,14 @@ import java.io.IOException;
 
 public class Media implements MediaScannerConnection.MediaScannerConnectionClient {
 
-    private MediaScannerConnection mScannerConnection;
+    private final Context mContext;
     private MediaPlayerWrapper mMediaPlayer;
     private ScriptRuntime mRuntime;
     private AudioManager mAudioManager;
 
     public Media(Context context, ScriptRuntime runtime) {
-        mScannerConnection = new MediaScannerConnection(context, this);
+        mContext = context.getApplicationContext();
         mRuntime = runtime;
-        mScannerConnection.connect();
     }
 
     private AudioManager audioManager() {
@@ -55,7 +54,9 @@ public class Media implements MediaScannerConnection.MediaScannerConnectionClien
 
     public void scanFile(String path) {
         String mimeType = MimeTypes.fromFileOr(path, null);
-        mScannerConnection.scanFile(mRuntime.files.path(path), mimeType);
+        // Connect on demand. A script may scan again after recycle().
+        MediaScannerConnection.scanFile(mContext, new String[]{mRuntime.files.path(path)},
+                new String[]{mimeType}, this);
     }
 
     @Override
@@ -71,7 +72,7 @@ public class Media implements MediaScannerConnection.MediaScannerConnectionClien
         playMusic(path, 1.0f);
     }
 
-    public void playMusic(String path, float volume, boolean looping) {
+    public synchronized void playMusic(String path, float volume, boolean looping) {
         path = mRuntime.files.path(path);
         if (mMediaPlayer == null) {
             mMediaPlayer = new MediaPlayerWrapper();
@@ -88,42 +89,42 @@ public class Media implements MediaScannerConnection.MediaScannerConnectionClien
         mMediaPlayer.start();
     }
 
-    public void musicSeekTo(int m) {
+    public synchronized void musicSeekTo(int m) {
         if (mMediaPlayer == null)
             return;
         mMediaPlayer.seekTo(m);
     }
 
-    public boolean isMusicPlaying() {
+    public synchronized boolean isMusicPlaying() {
         return mMediaPlayer != null && mMediaPlayer.isPlaying();
     }
 
-    public void pauseMusic() {
+    public synchronized void pauseMusic() {
         if (mMediaPlayer == null)
             return;
         mMediaPlayer.pause();
     }
 
-    public void resumeMusic() {
+    public synchronized void resumeMusic() {
         if (mMediaPlayer == null)
             return;
         mMediaPlayer.start();
     }
 
-    public int getMusicDuration() {
+    public synchronized int getMusicDuration() {
         if (mMediaPlayer == null) {
             return 0;
         }
         return mMediaPlayer.getDuration();
     }
 
-    public int getMusicCurrentPosition() {
+    public synchronized int getMusicCurrentPosition() {
         if (mMediaPlayer == null)
             return -1;
         return mMediaPlayer.getCurrentPosition();
     }
 
-    public void stopMusic() {
+    public synchronized void stopMusic() {
         if (mMediaPlayer == null)
             return;
         mMediaPlayer.stop();
@@ -135,13 +136,11 @@ public class Media implements MediaScannerConnection.MediaScannerConnectionClien
 
     }
 
-    public void recycle() {
-        if (mScannerConnection != null) {
-            mScannerConnection.disconnect();
-            mScannerConnection = null;
-        }
+    public synchronized void recycle() {
         if (mMediaPlayer != null) {
-            mMediaPlayer.release();
+            MediaPlayerWrapper player = mMediaPlayer;
+            mMediaPlayer = null;
+            player.release();
         }
     }
 

@@ -48,6 +48,15 @@ public final class ViewHostLaunch {
         return current != null && current == original.get() && owns(ticket, current);
     }
 
+    /** Only count removal of this exact execution from the service registry.
+     * A reused numeric id does not refer to the original launch. */
+    public boolean isReleased() {
+        ScriptEngineService service = ScriptEngineService.getInstance();
+        if (service == null) return false;
+        ScriptExecution current = service.getScriptExecution(id);
+        return current == null || current != original.get();
+    }
+
     /** Called on the controller thread after the view has been restored. A true
      * result means a stop request was sent, not that engine teardown has completed. */
     public boolean requestStop() {

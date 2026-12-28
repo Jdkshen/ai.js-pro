@@ -91,4 +91,31 @@ public class LayoutCaptureSelectorTest {
         }));
         assertEquals(Collections.singletonList("focused"), read);
     }
+
+    private static LayoutCaptureSelector.Window<String> onScreen(String root, int display, int layer) {
+        return new LayoutCaptureSelector.Window<>(root, 8, true, display == 0, display == 0, layer, false, display);
+    }
+
+    @Test public void secondaryDisplayNeverUsesActivePhoneOrAnUnverifiedWindow() {
+        java.util.List<LayoutCaptureSelector.Window<String>> rows = Arrays.asList(
+                onScreen("phone", 0, 20), onScreen("other", 8, 9),
+                window("unknown", 8, true, true, true, 10),
+                new LayoutCaptureSelector.Window<>("stale", -1, true, true, true, 10, false, 7));
+        for (int id : new int[] {0, -1, 7}) assertTrue(LayoutCaptureSelector.onDisplay(rows, id).isEmpty());
+        assertEquals("other", LayoutCaptureSelector.onDisplay(rows, 8).get(0).root);
+    }
+
+    @Test public void secondaryDisplayUsesTopReadableLayerEvenWithoutFocus() {
+        java.util.List<LayoutCaptureSelector.Window<String>> rows = LayoutCaptureSelector.onDisplay(Arrays.asList(
+                onScreen("phone", 0, 100),
+                new LayoutCaptureSelector.Window<>("keyboard", 15, false, true, true, 50, false, 7),
+                new LayoutCaptureSelector.Window<>("focused", 3, true, false, true, 2, false, 7),
+                new LayoutCaptureSelector.Window<>("sheet", 4, true, false, false, 7, false, 7),
+                new LayoutCaptureSelector.Window<>("dialog", 5, false, true, false, 9, true, 7),
+                onScreen(null, 7, 15)), 7);
+        assertEquals(3, rows.size());
+        assertEquals("dialog", rows.get(0).root);
+        assertEquals("sheet", rows.get(1).root);
+        assertEquals("focused", rows.get(2).root);
+    }
 }

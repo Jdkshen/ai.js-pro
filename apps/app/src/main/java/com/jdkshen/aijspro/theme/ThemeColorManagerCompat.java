@@ -18,9 +18,8 @@ import com.stardust.theme.ThemeColorManager;
 
 public class ThemeColorManagerCompat {
 
-    private static Context sContext;
     private static SharedPreferences.OnSharedPreferenceChangeListener sPreferenceChangeListener = (sharedPreferences, key) -> {
-        if (sContext.getString(R.string.key_night_mode).equals(key)
+        if (GlobalAppContext.get().getString(R.string.key_night_mode).equals(key)
                 || "follow_system_theme".equals(key)) {
             applyThemeMode();
         }
@@ -36,8 +35,8 @@ public class ThemeColorManagerCompat {
     }
 
     public static void setNightModeEnabled(boolean enabled) {
-        PreferenceManager.getDefaultSharedPreferences(sContext).edit()
-                .putBoolean(sContext.getString(R.string.key_night_mode), enabled).apply();
+        PreferenceManager.getDefaultSharedPreferences(GlobalAppContext.get()).edit()
+                .putBoolean(GlobalAppContext.get().getString(R.string.key_night_mode), enabled).apply();
     }
 
     /** Apply the same persisted choice to native resources and Compose surfaces. */
@@ -54,10 +53,10 @@ public class ThemeColorManagerCompat {
     }
 
     public static void init(Context context, ThemeColor defaultThemeColor) {
-        sContext = context.getApplicationContext();
+        Context app = context.getApplicationContext();
         ThemeColorManager.setDefaultThemeColor(defaultThemeColor);
-        ThemeColorManager.init(sContext);
-        SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(sContext);
+        ThemeColorManager.init(app);
+        SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(app);
         preferences.registerOnSharedPreferenceChangeListener(sPreferenceChangeListener);
         // Apply before the first Activity is created. Applying it from MainActivity.onCreate
         // caused AppCompat and MIUI to schedule several back-to-back relaunches on cold start.

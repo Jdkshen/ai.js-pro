@@ -13,6 +13,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ListView;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import androidx.test.InstrumentationRegistry;
@@ -69,6 +70,251 @@ public class ViewHostTapDeviceTest {
         Root root = task.get();
         InstrumentationRegistry.getInstrumentation().waitForIdleSync();
         return root;
+    }
+
+    private static Button button(Context context, String value, int id) {
+        Button button = new Button(context) {
+            @Override public boolean isShown() { return true; }
+            @Override public boolean getGlobalVisibleRect(Rect out, Point offset) {
+                out.set(0, 0, getWidth(), getHeight());
+                if (offset != null) offset.set(0,0);
+                return true;
+            }
+        };
+        button.setText(value);
+        button.setId(id);
+        return button;
+    }
+
+    @Test public void coveredLabelCannotClickThroughByTextOrIdButQueryRetainsItsBounds() throws Exception {
+        Root page = runOnUi(() -> {
+            Root root = new Root(InstrumentationRegistry.getTargetContext());
+            root.label.setId(android.R.id.button1);
+            root.label.setOnClickListener(v -> root.calls.add("underneath"));
+            Button cover = button(root.getContext(), "遮罩", android.R.id.button2);
+            root.addView(cover);
+            cover.layout(10, 30, 120, 90);
+            cover.setOnClickListener(v -> root.calls.add("overlay"));
+            long end = SystemClock.elapsedRealtime() + 2000;
+            JSONObject label = NodeHostedActions.scan(root, null).nodes.getJSONObject(1);
+            assertTrue(label.getBoolean("vis"));
+            assertEquals(20, label.getJSONObject("visibleBounds").getInt("left"));
+            for (JSONObject p : Arrays.asList(new JSONObject().put("text", "tap"),
+                    new JSONObject().put("id", "button1"))) {
+                JSONObject result = ViewHostTap.post(root, null, p, end, () -> true);
+                assertEquals("NODE_OCCLUDED", result.getString("code"));
+                JSONObject top = result.getJSONObject("topmost");
+                assertEquals("button2", top.getString("id"));
+                assertEquals("遮罩", top.getString("text"));
+                assertEquals(30, top.getJSONObject("bounds").getInt("top"));
+                assertFalse(result.optBoolean("queued"));
+            }
+            cover.setTransformationMethod(android.text.method.PasswordTransformationMethod.getInstance());
+            JSONObject denied = ViewHostTap.post(root, null, new JSONObject().put("text","tap"), end, () -> true);
+            assertFalse(denied.getJSONObject("topmost").has("text"));
+            return root;
+        });
+        assertTrue(page.calls.isEmpty());
+    }
+
+    @Test public void laterOverlayCancelsAnAlreadyQueuedClick() throws Exception {
+        Root page = runOnUi(() -> {
+            Root root = new Root(InstrumentationRegistry.getTargetContext());
+            View overlay = new View(root.getContext());
+            overlay.setLongClickable(true);
+            root.addView(overlay);
+            overlay.layout(10, 30, 120, 90);
+            overlay.setAlpha(0f);
+            assertTrue(ViewHostTap.post(root, null, new JSONObject().put("text","tap"),
+                    SystemClock.elapsedRealtime() + 2000, () -> true).getBoolean("queued"));
+            overlay.setAlpha(1f);
+            return root;
+        });
+        assertTrue(page.calls.isEmpty());
+    }
+
+    @Test public void higherSiblingOutsidePageRespectsTranslationZoomAndClip() throws Exception {
+        Root page = runOnUi(() -> {
+            Root window = new Root(InstrumentationRegistry.getTargetContext());
+            window.removeAllViews();
+            Root root = new Root(window.getContext());
+            window.addView(root);
+            root.layout(40, 20, 340, 260);
+            root.label.layout(20, 40, 100, 80);
+            root.setPivotX(0);
+            root.setPivotY(0);
+            root.setScaleX(.5f);
+            root.setScaleY(.5f);
+            // Visible label center (60,60) maps to (70,50) in the window.
+            View mask = new View(window.getContext());
+            mask.setClickable(true);
+            mask.setId(android.R.id.button3);
+            window.addView(mask, 0);
+            mask.layout(0, 0, 60, 60);
+            mask.setTranslationX(40);
+            mask.setTranslationY(20);
+            mask.setElevation(3f);
+            JSONObject p = new JSONObject().put("text", "tap");
+            long end = SystemClock.elapsedRealtime() + 2000;
+            JSONObject denied = ViewHostTap.post(root, null, p, end, () -> true);
+            assertEquals("NODE_OCCLUDED", denied.getString("code"));
+            JSONObject top = denied.getJSONObject("topmost");
+            assertEquals("button3", top.getString("id"));
+            assertEquals(0, top.getJSONObject("bounds").getInt("left"));
+            assertEquals(120, top.getJSONObject("bounds").getInt("bottom"));
+            mask.setClipBounds(new Rect(0, 0, 20, 60));
+            assertTrue(ViewHostTap.post(root, null, p, end, () -> true).getBoolean("queued"));
+            return root;
+        });
+        assertEquals(Arrays.asList("parent"), page.calls);
+    }
+
+    @Test public void noninteractiveLabelNeverFallsBackToAnotherButtonsTouch() throws Exception {
+        Root page = runOnUi(() -> {
+            Root root = new Root(InstrumentationRegistry.getTargetContext());
+            root.setOnClickListener(null);
+            root.setClickable(false);
+            JSONObject result = ViewHostTap.post(root, null, new JSONObject().put("text", "tap"),
+                    SystemClock.elapsedRealtime() + 2000, () -> true);
+            assertEquals("NODE_NOT_CLICKABLE", result.getString("code"));
+            return root;
+        });
+        assertTrue(page.calls.isEmpty());
+    }
+
+    @Test public void disambiguateByScriptIdNumericIdOrOneBasedOccurrence() throws Exception {
+        Root page = runOnUi(() -> {
+            Root root = new Root(InstrumentationRegistry.getTargetContext());
+            root.label.setText("保存");
+            Button one = button(root.getContext(), "保存", android.R.id.button1);
+            Button two = button(root.getContext(), "保存", com.stardust.autojs.core.ui.inflater.util.Ids.parse("two"));
+            root.addView(one);
+            root.addView(two);
+            one.layout(10,80,220,135);
+            two.layout(10,140,220,200);
+            one.setOnClickListener(v -> root.calls.add("one"));
+            two.setOnClickListener(v -> root.calls.add("two"));
+            long end = SystemClock.elapsedRealtime()+2000;
+            JSONObject text = new JSONObject().put("text","保存");
+            JSONObject ambiguous = ViewHostTap.post(root,null,text,end,()->true);
+            assertEquals("NODE_AMBIGUOUS",ambiguous.getString("code"));
+            assertEquals(2,ambiguous.getInt("candidateCount"));
+            JSONObject second = ambiguous.getJSONArray("candidates").getJSONObject(1);
+            assertEquals("two",second.getString("id"));
+            assertEquals(140,second.getJSONObject("visibleBounds").getInt("top"));
+            for (JSONObject p : Arrays.asList(new JSONObject().put("id","two"),
+                    new JSONObject().put("id",two.getId()),text.put("occurrence",2))) {
+                assertTrue(ViewHostTap.post(root,null,p,end,()->true).getBoolean("queued"));
+            }
+            one.setEnabled(false);
+            assertEquals("NODE_DISABLED",ViewHostTap.post(root,null,
+                    new JSONObject().put("id","button1"),end,()->true).getString("code"));
+            return root;
+        });
+        assertEquals(Arrays.asList("two","two","two"),page.calls);
+    }
+
+    @Test public void dropdownOf315RowsFindsLastVisibleButtonAfterScroll() throws Exception {
+        Root page = runOnUi(() -> {
+            Context context = InstrumentationRegistry.getTargetContext();
+            Root root = new Root(context);
+            root.removeAllViews();
+            ScrollView list = new ScrollView(context) {
+                @Override public boolean isShown() {return true;}
+                @Override public boolean getGlobalVisibleRect(Rect out, Point offset) {
+                    out.set(0,0,getWidth(),getHeight());
+                    if (offset != null) offset.set(0,0);
+                    return true;
+                }
+            };
+            list.setId(android.R.id.list);
+            FrameLayout content = new FrameLayout(context);
+            list.addView(content, new ScrollView.LayoutParams(300,316 * 40));
+            root.addView(list);
+            for (int i=0;i<315;i++) content.addView(new View(context),new FrameLayout.LayoutParams(200,40));
+            Button last = button(context,"最后按钮",android.R.id.button2);
+            content.addView(last,new FrameLayout.LayoutParams(200,40));
+            last.setOnClickListener(v -> root.calls.add("last"));
+            list.measure(View.MeasureSpec.makeMeasureSpec(300,View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(240,View.MeasureSpec.EXACTLY));
+            list.layout(0,0,300,240);
+            content.layout(0,0,300,316*40);
+            for (int i=0;i<316;i++) content.getChildAt(i).layout(0,i*40,200,(i+1)*40);
+            long end = SystemClock.elapsedRealtime()+4000;
+            JSONObject text = new JSONObject().put("text","最后按钮");
+            assertEquals("NODE_NOT_VISIBLE",ViewHostTap.post(root,null,text,end,()->true).getString("code"));
+            JSONObject scroll = new JSONObject().put("id","list").put("dy",30000);
+            assertTrue(NodeHostedActions.perform(root,"scroll",scroll).getBoolean("scrolled"));
+            assertFalse(NodeHostedActions.perform(root,"scroll",scroll).getBoolean("scrolled"));
+            JSONObject query = new JSONObject(NodeHostedActions.performLocal(root,"query","{}"));
+            assertEquals(300,query.getJSONArray("nodes").length());
+            assertEquals(300,query.getInt("nextOffset"));
+            assertTrue(query.getBoolean("truncated"));
+            assertTrue(query.getJSONArray("nodes").toString().contains("最后按钮"));
+            JSONObject all = new JSONObject().put("scope","all").put("limit",300);
+            assertFalse(NodeHostedActions.perform(root,"query",all).getJSONArray("nodes").toString().contains("最后按钮"));
+            JSONObject tail = NodeHostedActions.perform(root,"query",all.put("offset",300));
+            assertTrue(tail.getJSONArray("nodes").toString().contains("最后按钮"));
+            assertTrue(tail.isNull("nextOffset"));
+            assertTrue(ViewHostTap.post(root,null,text,end,()->true).getBoolean("queued"));
+            return root;
+        });
+        assertEquals(Arrays.asList("last"),page.calls);
+    }
+
+    @Test public void scriptInputSuppressesAutofillTypeOnlyDuringWrite() throws Exception {
+        if (android.os.Build.VERSION.SDK_INT < 26) return;
+        runOnUi(() -> {
+            Root root = new Root(InstrumentationRegistry.getTargetContext());
+            EditText field = new com.stardust.autojs.core.ui.widget.JsEditText(root.getContext());
+            int type = field.getAutofillType();
+            assertEquals(View.AUTOFILL_TYPE_TEXT, type);
+            field.addTextChangedListener(new android.text.TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                    root.calls.add(String.valueOf(field.getAutofillType()));
+                    if ("fail".contentEquals(s)) throw new IllegalStateException("watcher");
+                }
+                @Override public void afterTextChanged(android.text.Editable s) {}
+            });
+            NodeHostedActions.writeText(field, "ok", true);
+            assertEquals(type, field.getAutofillType());
+            NodeHostedActions.writeText(field, "normal", false);
+            try {
+                NodeHostedActions.writeText(field, "fail", true);
+                fail("watcher failure must be propagated");
+            } catch (IllegalStateException e) { assertEquals("watcher", e.getMessage()); }
+            assertEquals(type, field.getAutofillType());
+            assertEquals(Arrays.asList("0", "1", "0"), root.calls);
+            return root;
+        });
+    }
+
+    @Test public void autofillIsFieldScopedRestoredAndOptional() throws Exception {
+        if (android.os.Build.VERSION.SDK_INT < 26) return;
+        runOnUi(() -> {
+            Root root = new Root(InstrumentationRegistry.getTargetContext());
+            EditText field = new EditText(root.getContext());
+            field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_YES);
+            field.addTextChangedListener(new android.text.TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                    root.calls.add(String.valueOf(field.getImportantForAutofill()));
+                    if ("fail".contentEquals(s)) throw new IllegalStateException("watcher");
+                }
+                @Override public void afterTextChanged(android.text.Editable s) {}
+            });
+            NodeHostedActions.writeText(field,"ok",true);
+            assertEquals(View.IMPORTANT_FOR_AUTOFILL_YES,field.getImportantForAutofill());
+            NodeHostedActions.writeText(field,"normal",false);
+            try {
+                NodeHostedActions.writeText(field,"fail",true);
+                fail("watcher failure must be propagated");
+            } catch (IllegalStateException e) {assertEquals("watcher",e.getMessage());}
+            assertEquals(View.IMPORTANT_FOR_AUTOFILL_YES,field.getImportantForAutofill());
+            assertEquals(Arrays.asList("2","1","2"),root.calls);
+            return root;
+        });
     }
 
     private static Root listPage(boolean inlineAction) {
@@ -215,11 +461,11 @@ public class ViewHostTapDeviceTest {
                     .getJSONArray("nodes").getJSONObject(1);
             assertFalse(hidden.getBoolean("vis"));
             assertTrue(hidden.has("visibleBounds") && hidden.isNull("visibleBounds"));
-            assertEquals("NODE_NOT_FOUND", ViewHostTap.post(root, null, params, end, () -> true).getString("code"));
+            assertEquals("NODE_NOT_VISIBLE", ViewHostTap.post(root, null, params, end, () -> true).getString("code"));
             parent.scrollTo(0, 0);
             parent.setClipBounds(new Rect(80, 0, 110, 90));
             // Still partially visible, but no longer under the queued point.
-            assertNotNull(NodeHostedActions.scan(root, "tap").label);
+            assertTrue(NodeHostedActions.visibleBounds(root, root.label, new Rect()));
             return root;
         });
         assertTrue(page.calls.isEmpty());

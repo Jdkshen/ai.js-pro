@@ -132,31 +132,12 @@ public class Ocr implements AutoCloseable, OcrSession {
             throw new IllegalArgumentException("image 不能为空");
         }
         Bitmap source = image.getBitmap();
-        int offsetX = 0;
-        int offsetY = 0;
-        Bitmap bitmap = source;
-        if (region != null && region.length >= 2) {
-            int left = region[0];
-            int top = region[1];
-            int width = region.length >= 4 ? region[2] : source.getWidth() - left;
-            int height = region.length >= 4 ? region[3] : source.getHeight() - top;
-            left = Math.max(0, Math.min(left, source.getWidth() - 1));
-            top = Math.max(0, Math.min(top, source.getHeight() - 1));
-            // ML Kit 要求输入图至少 32x32，太小就钳到 32（不报错，避免脚本因传个
-            // 边角小区域就整体失败）
-            width = Math.max(MIN_REGION_SIZE, Math.min(width, source.getWidth() - left));
-            height = Math.max(MIN_REGION_SIZE, Math.min(height, source.getHeight() - top));
-            width = Math.min(width, source.getWidth() - left);
-            height = Math.min(height, source.getHeight() - top);
-            bitmap = Bitmap.createBitmap(source, left, top, width, height);
-            offsetX = left;
-            offsetY = top;
-        }
+        OcrRegion roi = new OcrRegion(source.getWidth(), source.getHeight(), region);
         // A timed-out/interrupted script can release its ImageWrapper immediately.
         // Keep an independent bitmap alive until the actual vendor task completes.
-        if (bitmap == source) bitmap = source.copy(Bitmap.Config.ARGB_8888, false);
-        if (bitmap == null) throw new IllegalStateException("无法为 MLKit 复制识别图片");
-        final Bitmap ownedBitmap = bitmap;
+        // Pad small regions; never include neighboring words or run off a screen edge.
+        final boolean pad = roi.width < MIN_REGION_SIZE || roi.height < MIN_REGION_SIZE;
+        final Bitmap ownedBitmap = pad ? roi.padded(source, MIN_REGION_SIZE) : roi.copy(source);
         com.google.android.gms.tasks.Task<Text> task = null;
         Text text;
         try {
@@ -199,7 +180,12 @@ public class Ocr implements AutoCloseable, OcrSession {
                     bounds = new Rect();
                 }
                 Rect shifted = new Rect(bounds);
-                shifted.offset(offsetX, offsetY);
+                if (pad) {
+                    if (bounds.isEmpty()) shifted.offset(roi.x, roi.y);
+                    else if (!roi.translateAndClip(shifted, MIN_REGION_SIZE)) continue;
+                } else {
+                    shifted.offset(roi.x, roi.y);
+                }
                 results.add(new OCRResult(mRuntime, line.getText(), line.getConfidence(), shifted,
                         detectRotation, line));
             }

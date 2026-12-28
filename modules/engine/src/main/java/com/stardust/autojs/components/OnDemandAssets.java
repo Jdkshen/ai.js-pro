@@ -23,7 +23,7 @@ public final class OnDemandAssets {
         return "apk-template".equals(id) || "yolo-sample".equals(id);
     }
 
-    private static JSONObject pin(Context context, String id) throws IOException {
+    static JSONObject pin(Context context, String id) throws IOException {
         if (!supported(id)) throw new IOException("未知资源组件 " + id);
         try (InputStream stream = context.getAssets().open("on-demand/" + id + ".json")) {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -56,6 +56,23 @@ public final class OnDemandAssets {
         if (active == null || !active.id().equals(spec.optString("id"))
                 || !active.version().equals(spec.optString("version"))
                 || active.metadata().versionCode() != spec.optInt("versionCode")) return null;
+        return resolvePayload(active, spec, verify);
+    }
+
+    // Only the ONNX bytes are consumed. Reuse an older data-only install after a
+    // packaging-only bump without changing the active version or its update status.
+    // Templates, new installs, and the cheap UI check still require the exact pin.
+    static File resolveForUse(ComponentDescriptor active, JSONObject spec) throws IOException {
+        if (active != null && "yolo-sample".equals(active.id()) && active.id().equals(spec.optString("id"))
+                && active.metadata().versionCode() < spec.optInt("versionCode")
+                && !active.version().equals(spec.optString("version"))
+                && "models/yolo26_160.onnx".equals(spec.optString("resource"))) {
+            return resolvePayload(active, spec, true);
+        }
+        return resolve(active, spec, true);
+    }
+
+    private static File resolvePayload(ComponentDescriptor active, JSONObject spec, boolean verify) throws IOException {
         String path = spec.optString("resource");
         String digest = spec.optString("resourceSha256");
         if (!path.equals(active.manifest().resource) || !digest.equals(active.metadata().files().get(path))) return null;
@@ -73,7 +90,7 @@ public final class OnDemandAssets {
         }
         JSONObject spec = pin(host, id);
         ComponentDescriptor active = ComponentRegistry.activeOrNull(host, id);
-        File local = resolve(active, spec, true);
+        File local = resolveForUse(active, spec);
         if (local != null) return local;
         boolean repair = active != null && active.version().equals(spec.optString("version"));
         ComponentDownloader.Result result = download(host, ComponentAutoProvisioner.catalogUrl(host), id, null, repair);
@@ -82,6 +99,12 @@ public final class OnDemandAssets {
         File file = resolve(ComponentRegistry.activeOrNull(host, id), spec, true);
         if (file == null) throw new IOException(spec.optString("name") + " 版本或文件校验失败，请在组件页检查版本");
         return file;
+    }
+
+    // A standalone project's versionCode is the author's version, unrelated to the
+    // engine. Only the exact data-only model pinned in the template is covered.
+    static int pinnedRuntimeVersion(String id, boolean standalone, int hostVersion, int pinMinimum) {
+        return standalone && "yolo-sample".equals(id) && pinMinimum > 0 ? pinMinimum : hostVersion;
     }
 
     /** Prefer a configured mirror only for the exact same bytes. GitHub stays available even
@@ -96,11 +119,14 @@ public final class OnDemandAssets {
             String sha = spec.getString("sha256");
             long size = spec.getLong("sizeBytes");
             int code = spec.getInt("versionCode");
+            int runtimeVersion = pinnedRuntimeVersion(id,
+                    com.stardust.autojs.core.pref.ScriptSettings.getPackagedHost() != null,
+                    ComponentRegistry.hostAppVersionCode(host), spec.getInt("minAppVersion"));
             Map<String, String> sources = new LinkedHashMap<>();
             String official = ComponentDownloader.DEFAULT_CATALOG_URL;
             if (configured != null && !configured.trim().isEmpty() && !official.equals(configured.trim())) {
                 ComponentCatalogSources.Search search = ComponentCatalogSources.query(configured, null, id,
-                        ComponentRegistry.deviceAbi(), spec.getInt("minAppVersion"), ComponentDownloader.Catalog::fetch);
+                        ComponentRegistry.deviceAbi(), runtimeVersion, ComponentDownloader.Catalog::fetch);
                 notes.addAll(search.warnings);
                 for (ComponentCatalogSources.Candidate candidate : search.candidates) {
                     ComponentDownloader.Catalog.Entry entry = candidate.entry;
@@ -115,11 +141,14 @@ public final class OnDemandAssets {
                 sources.putIfAbsent(spec.getJSONArray("mirrors").getString(i), official);
             }
             ComponentDownloader.Result last = null;
+            int remaining = sources.size();
             for (Map.Entry<String, String> source : sources.entrySet()) {
+                ComponentCancellation.check();
                 ComponentDownloader.Request request = ComponentDownloader.Request.of(id, version, source.getKey(), sha, size)
-                        .versionCode(code).allowReplace(repair).connectTimeoutMs(6000).readTimeoutMs(15000).maxAttempts(1);
-                last = ComponentDownloader.download(host, request, progress);
-                if (last.ok || "COMPONENT_CANCELLED".equals(last.error) || ComponentDownloader.CODE_LOCK_BUSY.equals(last.error)) {
+                        .versionCode(code).allowReplace(repair).route(--remaining > 0);
+                last = ComponentDownloader.download(ComponentRegistry.root(host),
+                        request.deviceAbi(ComponentRegistry.deviceAbi()).appVersionCode(runtimeVersion), progress);
+                if (last.ok || !ComponentDownloader.canSwitchRoute(last.error)) {
                     return last.atSource(last.fromCache ? "" : source.getValue(), notes);
                 }
                 notes.add("资源下载失败 " + last.error);

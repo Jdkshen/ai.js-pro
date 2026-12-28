@@ -11,6 +11,23 @@ final class ComponentIntegrity {
     private static final String RECEIPT = ".installed-files.json";
     private ComponentIntegrity() { }
 
+    /** Compare two independently verified inventories without depending on JSON key ordering. */
+    static boolean sameInventory(File left, File right) {
+        try {
+            JSONObject a = new JSONObject(new String(ComponentArchive.readFile(new File(left, RECEIPT), 4194304), "UTF-8"));
+            JSONObject b = new JSONObject(new String(ComponentArchive.readFile(new File(right, RECEIPT), 4194304), "UTF-8"));
+            if (a.length() != b.length()) return false;
+            Iterator<String> names = a.keys();
+            while (names.hasNext()) {
+                String name = names.next();
+                if (!a.getString(name).equals(b.getString(name))) return false;
+            }
+            return true;
+        } catch (Exception invalid) {
+            throw new ComponentException("COMPONENT_GROUP_INTEGRITY", "组件安装凭据无法读取", invalid);
+        }
+    }
+
     static void capture(File directory, Map<String, String> alreadyVerified) {
         Map<String, String> files = new LinkedHashMap<String, String>();
         collect(directory, directory, files, alreadyVerified);

@@ -56,7 +56,10 @@ class PackagingTemplateRouteTest {
         val source = read("flutter-ui/lib/project_page.dart")
         assertTrue(source.contains("if (status == 'failed')"))
         assertTrue(source.contains("current['error']?.toString()"))
-        assertTrue(source.contains("onPressed: statusBusy || submitting ? null : pollStatus"))
+        val refresh = source.substringBefore("label: const Text('刷新编译状态')").substringAfterLast("onPressed:")
+        assertTrue(refresh.contains("submitting ? null"))
+        assertTrue(refresh.contains("if (statusBusy) return;"))
+        assertTrue(refresh.contains("pollStatus();"))
         assertTrue(source.contains("刷新编译状态"))
     }
 

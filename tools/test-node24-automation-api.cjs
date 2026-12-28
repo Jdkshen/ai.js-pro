@@ -97,6 +97,7 @@ function mockHost(raw) {
     }
     if (request.action === 'openSettings') {
       if (state.openSettingsError) { return failure(state.openSettingsError); }
+      if (state.settingsHandler) { return state.settingsHandler(request); }
       return reply(true);
     }
     if (request.action === 'takeScreenshot') {
@@ -167,6 +168,10 @@ function mockHost(raw) {
       return reply(state.stopResult);
     }
     return failure('unsupported projection action: ' + request.action);
+  }
+
+  if (request.kind === 'accessibility' && request.action === 'subscribe') {
+    return state.subscribeError ? failure(state.subscribeError) : reply(true);
   }
 
   // 只实现 ui.isUiThread 需要的 Looper 反射面，证明它确实走 Java 桥。
@@ -341,6 +346,87 @@ test('enableService：status -> openSettings -> Node timer 轮询 -> ready', asy
   assert.equal(requests('automation', 'openSettings').length, 1);
 });
 
+test('enableService 单次申请计入总超时，宿主确认后还需读回 ready', async () => {
+  resetCalls();
+  const now = Date.now;
+  let tick = 500;
+  let checks = 0;
+  Date.now = () => tick;
+  state.statusProvider = () => {
+    tick += 11;
+    checks++;
+    return {enabled: checks > 1, ready: checks > 1};
+  };
+  state.settingsHandler = () => reply('ready');
+  try {
+    assert.equal(await accessibility.enableService({timeout: 500, toast: true}), true);
+    assert.equal(checks, 2);
+    assert.deepEqual(requests('automation', 'openSettings'), [
+      {kind: 'automation', action: 'openSettings', requestIfNeeded: true, timeoutMs: 489}
+    ]);
+    assert.equal(requests('app', 'toast').length, 0);
+  } finally {
+    Date.now = now;
+    state.settingsHandler = null;
+  }
+});
+
+test('enableService 拒绝、取消和无效回执不能转去打开设置或轮询', async () => {
+  sequenceStatus([{enabled: false, ready: false}]);
+  try {
+    for (const error of ['用户拒绝', '脚本已取消', '请求无障碍服务失败']) {
+      resetCalls();
+      state.settingsHandler = () => error === '请求无障碍服务失败' ? reply(false) : failure(error);
+      await assert.rejects(accessibility.enableService({timeout: 250}), new RegExp(error));
+      assert.equal(requests('automation', 'status').length, 1);
+      assert.equal(requests('automation', 'openSettings').length, 1);
+    }
+  } finally {
+    state.settingsHandler = null;
+  }
+});
+
+test('enableService 等待确认用完预算不再多等一个 timeout', async () => {
+  resetCalls();
+  sequenceStatus([{enabled: false, ready: false}, {enabled: true, ready: true}]);
+  const now = Date.now;
+  let tick = 100;
+  Date.now = () => tick;
+  state.settingsHandler = () => { tick += 51; return reply('ready'); };
+  try {
+    await assert.rejects(accessibility.enableService({timeout: 50}), /开启无障碍服务超时.*50ms/);
+    assert.equal(requests('automation', 'status').length, 1);
+  } finally {
+    Date.now = now;
+    state.settingsHandler = null;
+  }
+});
+
+test('状态读取和显式 openSettings 不附带申请，ready 后 enableService 不申请', async () => {
+  resetCalls();
+  sequenceStatus([{enabled: false, ready: false}, {enabled: true, ready: true}]);
+  assert.equal(accessibility.status().ready, false);
+  assert.equal(requests('automation', 'openSettings').length, 0);
+  await accessibility.openSettings();
+  assert.equal(await accessibility.enableService(), true);
+  assert.deepEqual(requests('automation', 'openSettings'), [
+    {kind: 'automation', action: 'openSettings'}
+  ]);
+});
+
+test('事件订阅授权失败后，重试不能假装已订阅', () => {
+  resetCalls();
+  try {
+    state.subscribeError = '用户拒绝';
+    for (let i = 0; i < 2; i++) {
+      assert.throws(() => accessibility.on('accessibility_event', () => {}), /用户拒绝/);
+    }
+    assert.equal(requests('accessibility', 'subscribe').length, 2);
+  } finally {
+    state.subscribeError = null;
+  }
+});
+
 test('enableService：已 enabled 但未 ready 时不开设置，继续轮询', async () => {
   resetCalls();
   sequenceStatus([
@@ -420,6 +506,17 @@ test('accessibility：参数边界在 JS 侧 reject', async () => {
   await assert.rejects(accessibility.performGesture([], 300), TypeError);
   await assert.rejects(accessibility.performGesture([{x: 1, y: 2}], 0), RangeError);
   await assert.rejects(accessibility.performGestures([]), TypeError);
+});
+
+test('performGestures preserves curved point timing and delayed overlapping hold', async () => {
+  assert.equal(await accessibility.performGestures([
+    {points: [[10, 20, 0], [100, 120, 23], [20, 50, 120]], delay: 30, duration: 120},
+    {points: [[210, 240]], delay: 40, duration: 100}
+  ]), true);
+  assert.deepEqual(lastRequest('automation', 'gesture').strokes, [
+    [{x: 10, y: 20, t: 30}, {x: 100, y: 120, t: 53}, {x: 20, y: 50, t: 150}],
+    [{x: 210, y: 240, t: 40}, {x: 210, y: 240, t: 140}]
+  ]);
 });
 
 test('performGesture/performGestures 生成带 t 的 strokes', async () => {

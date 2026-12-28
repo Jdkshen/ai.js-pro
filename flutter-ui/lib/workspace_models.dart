@@ -124,6 +124,8 @@ bool packable(Map file) =>
 bool floatable(Map file) =>
     file['directory'] != true &&
     const {'js', 'mjs'}.contains(fileExtension(file));
+bool hostable(Map file) =>
+    file['pendingSample'] != true && (file['project'] == true || floatable(file));
 bool editable(Map file) =>
     previewableMarkdown(file) ||
     (file['directory'] != true &&

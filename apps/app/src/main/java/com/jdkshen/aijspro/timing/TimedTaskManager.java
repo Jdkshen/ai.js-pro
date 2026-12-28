@@ -42,9 +42,9 @@ public class TimedTaskManager {
 
     @SuppressLint("CheckResult")
     public TimedTaskManager(Context context) {
-        mContext = context;
-        mTimedTaskDatabase = new TimedTaskDatabase(context);
-        mIntentTaskDatabase = new IntentTaskDatabase(context);
+        mContext = context.getApplicationContext();
+        mTimedTaskDatabase = new TimedTaskDatabase(mContext);
+        mIntentTaskDatabase = new IntentTaskDatabase(mContext);
     }
 
     @SuppressLint("CheckResult")
@@ -88,16 +88,26 @@ public class TimedTaskManager {
     }
 
     public void removeTaskSync(TimedTask task) {
-        mTimedTaskDatabase.delete(task).blockingFirst();
+        removeTaskIfPresent(task);
+    }
+
+    public boolean removeTaskIfPresent(TimedTask task) {
+        if (mTimedTaskDatabase.delete(task).blockingFirst() == 0) return false;
         cancelTimedTask(task);
+        return true;
     }
 
     public void removeTaskSync(IntentTask task) {
+        removeTaskIfPresent(task);
+    }
+
+    public boolean removeTaskIfPresent(IntentTask task) {
         String action = task.getAction();
-        mIntentTaskDatabase.delete(task).blockingFirst();
+        if (mIntentTaskDatabase.delete(task).blockingFirst() == 0) return false;
         if (!TextUtils.isEmpty(action)) {
             unregisterIntentTask(action);
         }
+        return true;
     }
 
     @SuppressLint("CheckResult")

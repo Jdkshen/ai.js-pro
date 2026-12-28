@@ -11,6 +11,7 @@ import com.stardust.autojs.R;
 import com.stardust.autojs.ScriptEngineService;
 import com.stardust.autojs.annotation.ScriptVariable;
 import com.stardust.autojs.core.accessibility.AccessibilityBridge;
+import com.stardust.autojs.core.accessibility.AccessibilityRequest;
 import com.stardust.autojs.core.image.ColorMapping;
 import com.stardust.autojs.core.image.Colors;
 import com.stardust.autojs.core.looper.MainThreadCallback;
@@ -23,6 +24,7 @@ import com.stardust.autojs.rhino.continuation.Continuation;
 import com.stardust.autojs.rhino.debug.Dim;
 import com.stardust.autojs.rhino.debug.RhinoUiDebugPause;
 import com.stardust.autojs.runtime.api.AbstractShell;
+import com.stardust.autojs.runtime.api.DisplayShell;
 import com.stardust.autojs.runtime.api.AppUtils;
 import com.stardust.autojs.runtime.api.Console;
 import com.stardust.autojs.runtime.api.Crypto;
@@ -71,11 +73,9 @@ import org.mozilla.javascript.RhinoException;
 import org.mozilla.javascript.ScriptStackElement;
 import org.mozilla.javascript.Scriptable;
 
-import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.PrintWriter;
-import java.io.StringReader;
 import java.io.StringWriter;
 import java.lang.ref.WeakReference;
 import java.util.Map;
@@ -163,7 +163,12 @@ public class ScriptRuntime {
 
 
     @ScriptVariable
-    public final AppUtils app;
+    public AppUtils app;
+    private com.stardust.autojs.execution.ScriptUiDisplay scriptDisplay;
+
+    public com.stardust.autojs.execution.ScriptUiDisplay getScriptDisplay() {
+        return scriptDisplay;
+    }
 
     @ScriptVariable
     public final Console console;
@@ -201,6 +206,7 @@ public class ScriptRuntime {
 
     @ScriptVariable
     public final AccessibilityBridge accessibilityBridge;
+    private final AccessibilityRequest.Session accessibilitySession = new AccessibilityRequest.Session();
 
     @ScriptVariable
     public final Engines engines;
@@ -315,6 +321,31 @@ public class ScriptRuntime {
     public void init() {
         if (loopers != null)
             throw new IllegalStateException("already initialized");
+        JavaScriptEngine engine = engines.myEngine();
+        Object config = engine == null ? null : engine.getTag(com.stardust.autojs.execution.ExecutionConfig.getTag());
+        if (config instanceof com.stardust.autojs.execution.ExecutionConfig) {
+            scriptDisplay = ((com.stardust.autojs.execution.ExecutionConfig) config).getUiDisplay();
+            if (scriptDisplay != null) {
+                android.util.DisplayMetrics metrics = scriptDisplay.metrics(uiHandler.getContext());
+                mScreenMetrics.setTargetSize(metrics.widthPixels, metrics.heightPixels);
+                accessibilityBridge.setScriptDisplayId(scriptDisplay.getId());
+                app = app.forScriptDisplay(scriptDisplay);
+                if (console instanceof com.stardust.autojs.core.console.ConsoleImpl
+                        && !(console instanceof com.stardust.autojs.core.console.GlobalConsole)) {
+                    ((com.stardust.autojs.core.console.ConsoleImpl) console).bindDisplay(scriptDisplay);
+                }
+            }
+        }
+        // Rhino and QuickJS call init before TAG_SOURCE is set. Resolve the label
+        // only on actual use. Node owns a separate session in its process.
+        accessibilityBridge.bindAccessibilityRequest(accessibilitySession, () -> {
+            com.stardust.autojs.script.ScriptSource source = engine == null ? null : engine.getSource();
+            return source == null ? null : source.getName();
+        });
+        if (scriptDisplay == null) {
+            // Legacy unbound UiObject instances must never inherit a virtual target.
+            com.stardust.automator.UiObject.setCoordinateClicker((x, y) -> automator.click(x, y));
+        }
         if (RemoteAutomationBridge.isIsolationProcess()) {
             // :script 进程：自动化 API 走主进程 AIDL 代理（RemoteAutomationBridge + AutomationHostClient）。
             Log.i(TAG, "isolated script process, remote automation active="
@@ -380,7 +411,8 @@ public class ScriptRuntime {
     }
 
     public void toast(final String text) {
-        uiHandler.toast(text);
+        if (scriptDisplay != null) scriptDisplay.toast(uiHandler.getContext(), text);
+        else uiHandler.toast(text);
     }
 
     public void sleep(long millis) {
@@ -420,13 +452,15 @@ public class ScriptRuntime {
 
     private void ensureRootShell() {
         if (mRootShell == null) {
-            mRootShell = mShellSupplier.get();
+            mRootShell = scriptDisplay == null ? mShellSupplier.get()
+                    : new DisplayShell(uiHandler.getContext(), scriptDisplay, files.cwd());
             mRootShell.SetScreenMetrics(mScreenMetrics);
             mShellSupplier = null;
         }
     }
 
     public AbstractShell.Result shell(String cmd, int root) {
+        if (scriptDisplay != null) return DisplayShell.execute(uiHandler.getContext(), scriptDisplay, files.cwd(), cmd);
         return ProcessShell.execCommand(cmd, root != 0);
     }
 
@@ -439,7 +473,8 @@ public class ScriptRuntime {
      */
     public Object selector() {
         if (RemoteAutomationBridge.isActive()) {
-            return new RemoteUiSelector();
+            return scriptDisplay == null ? new RemoteUiSelector(0, accessibilityBridge::requestAccessibilityIfNeeded)
+                    : new RemoteUiSelector(scriptDisplay.getId(), scriptDisplay.getAuthRunId());
         }
         return new UiSelector(accessibilityBridge);
     }
@@ -533,6 +568,7 @@ public class ScriptRuntime {
     public void setExitEventSuppressed(boolean value) { suppressExitEvent = value; }
 
     public void onExit() {
+        accessibilitySession.cancel();
         Log.d(TAG, "on exit suppressExitEvent=" + suppressExitEvent
                 + " thread=" + Thread.currentThread().getName());
         //清除interrupt状态
@@ -540,6 +576,9 @@ public class ScriptRuntime {
         ignoresException(javaResources::detachViews);
         //悬浮窗需要第一时间关闭以免出现恶意脚本全屏悬浮窗屏蔽屏幕并且在exit中写死循环的问题
         ignoresException(floaty::closeAll);
+        if (scriptDisplay != null && console instanceof com.stardust.autojs.core.console.ConsoleImpl
+                && !(console instanceof com.stardust.autojs.core.console.GlobalConsole))
+            ignoresException(console::hide);
         // 对话框也必须尽早关：它们可能盖住后续脚本/选择器，且比悬浮窗更常见。
         // 放在 timers/events 回收之前，对话框自身的 dismiss 事件/用户回调仍能正常发出
         // （Dialogs.close() 只 dismiss 本 runtime 创建的窗口，不会误关其它引擎窗口）。
@@ -825,36 +864,24 @@ public class ScriptRuntime {
 
 
     public static String getStackTrace(Throwable e, boolean printJavaStackTrace) {
-        String message = e.getMessage();
-        StringBuilder scriptTrace = new StringBuilder(message == null ? "" : message + "\n");
+        StringBuilder scriptTrace = new StringBuilder();
         if (e instanceof RhinoException) {
-            RhinoException rhinoException = (RhinoException) e;
-            scriptTrace.append(rhinoException.details()).append("\n");
-            for (ScriptStackElement element : rhinoException.getScriptStack()) {
+            RhinoException rhino = (RhinoException) e;
+            // getMessage() already includes details and the source location.
+            String message = rhino.getMessage();
+            scriptTrace.append(message == null ? rhino.details() : message).append("\n");
+            for (ScriptStackElement element : rhino.getScriptStack()) {
                 element.renderV8Style(scriptTrace);
                 scriptTrace.append("\n");
             }
-            if (printJavaStackTrace) {
-                scriptTrace.append("- - - - - - - - - - -\n");
-            } else {
-                return scriptTrace.toString();
-            }
+            if (!printJavaStackTrace) return scriptTrace.toString();
+            scriptTrace.append("- - - - - - - - - - -\n");
         }
-        try {
-            StringWriter stringWriter = new StringWriter();
-            PrintWriter writer = new PrintWriter(stringWriter);
-            e.printStackTrace(writer);
-            writer.close();
-            BufferedReader bufferedReader = new BufferedReader(new StringReader(stringWriter.toString()));
-            String line;
-            while ((line = bufferedReader.readLine()) != null) {
-                scriptTrace.append("\n").append(line);
-            }
-            return scriptTrace.toString();
-        } catch (IOException e1) {
-            e1.printStackTrace();
-            return message;
-        }
+        // The Java header already contains the complete Node/QuickJS error, including
+        // its JavaScript stack. Prepending getMessage() can fill the whole IPC batch twice.
+        StringWriter javaTrace = new StringWriter();
+        e.printStackTrace(new PrintWriter(javaTrace));
+        return scriptTrace.append(javaTrace).toString();
     }
 
 }

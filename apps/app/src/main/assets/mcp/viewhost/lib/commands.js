@@ -171,6 +171,7 @@ function switchFitMode(m) {
     }
     /* 切回等比：高度交回"跟内容走"，否则窗口会停在拉伸时的固定高上、底下留空。 */
     if (m === "scale") { setH = 0; pinSize(false); }
+    else if (setH > 0) setH = Math.min(setH, hostedHeightLimit(setW));
     fitMode = m;
     invalidateWinSize();          // 模式换了，窗口尺寸必须真发一次（缓存里存的是旧模式的尺寸）
     applySize(0, 0);
@@ -217,14 +218,18 @@ function cmdBar(o, r) {
             if (foldWant !== null && foldWant !== collapsed) fold();
             if (setDp) { barDotPx = dp; styleBar(); }
             applyBar();
+            if (!collapsed && barMode !== "dot" && currentItem()) {
+                fitHosted(currentItem());
+                revealSelectedTab();
+            }
         } catch (e) { logAlways("bar 失败: " + e); }
     });
     r.data = { mode: barMode, dotPx: px(barDotPx), corner: getCornerStyle(), btn: getBtnSize(), handle: getHandleMode(), folded: (foldWant === null ? collapsed : foldWant), async: true };
 }
 
 /* ---------------- resize：改浮窗尺寸 ----------------
- * 单位跟 core.js 的 px() 同一套：**「1080 基准 px」**，按当前分辨率等比换算（scale = device.width/1080）。
- *   scale: 0.5          → 宽 = 屏幕的一半（本机 540），**高跟随内容**（页面 2208 高 → 1104），不留上下白条
+ * 单位跟 core.js 的 px() 同一套：**「1080 基准 px」**，按屏幕短边等比换算。
+ *   scale: 0.5          → 宽 = 屏幕短边的一半，**高跟随内容**，保留工具条、标签和缩放手柄
  *   w: 420              → 同上，只是宽度直接给（1080 基准 px）
  *   w: 540, h: 1160     → 两个都给，给了 h 就"钉住"，高不再跟随内容（内容居中，可能上下留白，那是你要的）
  * 改完重新 fitHosted 一次，内容等比缩进新框；实际值看 state 的 winW/winH/zoom 与 barTitle_。 */
@@ -241,8 +246,10 @@ function cmdResize(o, r) {
     else if (isFinite(w) && w > 0) { W = px(w); H = (isFinite(h) && h > 0) ? px(h) : hugH(W); }
     else if (isFinite(h) && h > 0) { H = px(h); W = Math.round(H * device.width / device.height); }
     /* 宽度受工具栏最小尺寸约束。仅自动高度按钳制后的宽度重算。 */
-    var minW = minWinW();
-    if (W > 0 && W < minW) { W = minW; if (!(isFinite(h) && h > 0)) H = hugH(W); }
+    if (W > 0) {
+        W = Math.min(hostedWidthLimit(), Math.max(minWinW(), W));
+        H = Math.min(hostedHeightLimit(W), (isFinite(h) && h > 0) ? H : hugH(W));
+    }
     if (!W && !H) { r.err = "resize 需要 scale 或 w/h（1080 基准 px，例：{\"op\":\"resize\",\"scale\":0.5}）"; return; }
     postToWin(function () {
         try {
@@ -370,6 +377,13 @@ function cmdSnap(o, r, target) {
     try {
     var cvs = new android.graphics.Canvas(bmp);
     cvs.clipRect(0, 0, w, h);
+    // Bitmap 画布不会自动应用父窗口的 outline。只在整窗截图时补齐外轮廓。
+    if (o && o.whole && typeof chromeRadius === "function") {
+        var frame = new android.graphics.Path(), radius = chromeRadius();
+        frame.addRoundRect(new android.graphics.RectF(0, 0, w, h), radius, radius,
+            android.graphics.Path.Direction.CW);
+        cvs.clipPath(frame);
+    }
     /* ★ 先铺底：否则 full 模式钻到内容视图后卡片外是透明像素。
      * ⚠ 别用 canvas.drawColor(int)：这台的 setColor 一路被拦（IllegalArgumentException: Invalid ID…），
      *   要铺色就 Paint.setARGB + drawRect（跟图里其它地方同一套规避）。 */
@@ -407,7 +421,7 @@ function cmdSnap(o, r, target) {
 // An input event is not a layout revision. No queue drain or JS Runnable after posting:
 // scripts can replace their content or close themselves from inside an onClick listener.
 function vhTapReceipt(data) {
-    if (data.code) vhError(data.code, data.message);
+    if (data.code) vhError(data.code, data.message, data);
     if (data.queued !== true) vhError("TAP_NOT_QUEUED", "ViewHost could not post the tap");
     return { accepted: true, queued: true, applied: false, unknownOutcome: false, result: data };
 }
@@ -418,7 +432,7 @@ function vhAsyncTap(request, p) {
         vhRequireInteraction(it);
         if (p.text !== undefined) {
             if (typeof p.text !== "string" || !p.text) vhError("INVALID_ARGUMENT", "text must be nonempty");
-        } else {
+        } else if (p.id === undefined) {
             vhStrictNumber(p, "x", 0, surface.vw - 1);
             vhStrictNumber(p, "y", 0, surface.vh - 1);
         }
@@ -851,34 +865,20 @@ function updateTitle() {
     try {
         var it = currentItem();
         var name = it ? it.name : "无界面";
-        var r2 = function (v) { return Math.round(v * 100) / 100; };    // 0.435×/0.5× → 0.44/0.5×，省一半宽度
-        var zs = (fitMode === "scale")
-            ? (Math.abs(appliedScale - zoomMax) > 0.001 ? (r2(appliedScale) + "/" + r2(zoomMax) + "×") : (r2(appliedScale) + "×"))
-            : "拉伸";
-        /* 窄窗时按**实际可用宽度**决定名字留几个字、比例还写不写 ——
-         * 原来固定截 8 个字 + 必带比例，窗口缩到 292 时标题被挤成 "▾ Sc"（实测）。
-         * 先估一个每字宽度（字号 px × 1.0，汉字/省略号偏宽，留点余量），再决定怎么截。 */
-        var avail = 0;
-        try { avail = win.bTitle.getWidth(); } catch (eW) { }
-        if (!(avail > 0)) avail = (setW > 0 ? setW : px(648)) - px(320);     // 还没布局：按窗宽估
-        var pxPerChar = 0;
-        try { pxPerChar = Math.max(8, win.bTitle.getTextSize() * 1.0); } catch (eS) { }
-        if (!(pxPerChar > 0)) pxPerChar = 14;
-        var mark = collapsed ? "▸ " : "▾ ";
-        var zsW = zs.length * pxPerChar * 0.62 + pxPerChar * 1.2;            // 比例多是数字/符号，窄一些
-        var useZs = (avail - pxPerChar * 2) > zsW + pxPerChar * 4;           // 至少给名字留 4 个字的位才带比例
-        var budget = avail - (useZs ? zsW : 0) - pxPerChar * 1.5;
-        var maxChars = Math.floor(budget / pxPerChar);
-        if (maxChars < 2) maxChars = 2;
-        if (name.length > maxChars) name = name.substring(0, Math.max(1, maxChars - 1)) + "…";
-        var title = mark + name + (it && useZs ? ("  " + zs) : "");
-        if (String(win.bTitle.getText()) !== title) win.bTitle.setText(title);
+        var button = win.bTitle, label = (collapsed ? "▸ " : "▾ ") + name;
+        var zoom = fitMode === "scale" ? Math.round(appliedScale * 100) + "%" : "拉伸";
+        var full = label + "  " + zoom;
+        var available = button.getWidth() - button.getPaddingLeft() - button.getPaddingRight();
+        var title = it && button.getPaint().measureText(full) <= available ? full : label;
+        if (String(button.getText()) !== title) button.setText(title);
+        var hint = (collapsed ? "展开" : "折叠") + " · " + name + (it ? " · " + zoom : "");
+        if (String(button.getContentDescription()) !== hint) button.setContentDescription(hint);
     } catch (e) { }
 }
 
 function fold() {
     collapsed = !collapsed;
-    try { logAlways("fold → collapsed=" + collapsed + " 调用栈: " + String((new Error()).stack || "").replace(/\n/g, " | ").substring(0, 260)); } catch (eF) { }
+    logVerbose("fold → collapsed=" + collapsed);
     /* ⚠ 碰视图一律回 UI 线程：这个函数被两条路调用 —— 顶栏标题点击（ui.js 里已经是 postToWin(fold)）
        和 bar 指令（脚本线程）。整批 post 一次，两条路都安全（重复 post 只是多排一趟，无副作用）。 */
     postToWin(function () {
@@ -886,20 +886,22 @@ function fold() {
         try { win.panel.setVisibility((collapsed || barMode === "dot" || !panelShouldShow()) ? 8 : 0); } catch (e) { logAlways("折叠面板失败: " + e); }
         positionResizer();            // 折起来只剩顶栏，手柄会压在 ✕ 上 → 收起来
         updateTitle();
+        if (!collapsed && barMode !== "dot") {
+            fitHosted(currentItem());
+            keepPanelOnScreen();
+            revealSelectedTab();
+        }
     });
 }
 
 /* 注意：不能往浮窗对象上挂自定义属性（Floaty$JsRawWindow 是 Java 对象代理，会抛
  * "has no public instance field or method"），拖拽状态用普通变量 */
-var dragX = 0, dragY = 0, winX = 0, winY = 0;
-var movedFar = false;
-var pressAt = 0;
 var fastScanUntil = 0;      // 到什么时候为止用"快扫"（点过界面后的 1.6 秒内 120ms 扫一次，弹窗一出现就抓住）
 var barW0 = null;    // 顶栏 XML 原始 w/h（首次抓），dot↔full 来回切时要还回去
 function fastScan(ms) { fastScanUntil = Date.now() + (ms || 1600); }
 var foldPolicy = "single";     // 定成常量：折叠时来了内容只露它自己
 var dimStyle = true;       // 叠加时给下面那层压暗（就像宿主里的对话框遮罩）；false 则不压
-var skin = "dark";         // 定成常量：暗色半透明
+var skin = typeof VH_CONFIG !== "undefined" && VH_CONFIG.darkChrome === false ? "white" : "dark";
 var stackMode = true;      // 定成常量：叠加显示（后面的盖前面上）
 var barMode = "full";        // full = 整条控制条；dot = 只留一个小方块（点一下就切）
 var barDotPx = 72;           // dot 方块边长（px，约 28dp）；嫌大/小就改这个数（把手见 ui.js 的 styleDrag）

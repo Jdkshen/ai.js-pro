@@ -1,5 +1,13 @@
 module.exports = function(__runtime__, scope){
     function RootAutomator(inputDevice, nonBlockingForReady){
+        if (__runtime__.getScriptDisplay()) throw new Error("VD_SHELL_UNSUPPORTED：虚拟屏不支持直接写入触摸设备");
+        // Preserve the native (devicePath, nonBlocking) constructor. Only an
+        // explicit options object may select the single-pointer ADB backend.
+        if (inputDevice && typeof inputDevice === 'object' && inputDevice.adb === true) {
+            if (inputDevice.inputDevice != null || nonBlockingForReady != null)
+                throw new Error("adb 通道不支持设备路径或 nonBlockingForReady");
+            return new RootAutomator2(inputDevice);
+        }
         inputDevice = inputDevice == undefined ? null : inputDevice;
         this.__ra__ = Object.create(new com.stardust.autojs.core.inputevent.RootAutomator(scope.context, inputDevice, !nonBlockingForReady));
         var methods = ["sendEvent", "touch", "setScreenMetrics", "touchX", "touchY", "sendSync",  "sendMtSync", "tap",
@@ -15,6 +23,7 @@ module.exports = function(__runtime__, scope){
     // PDF §2.2.3（第 40~45 页）：RootAutomator2 —— 可以选 root 或 adb(Shizuku) 通道，
     // 兼容性更好。选项：adb 默认 false；不指定 adb 时 root 默认 true。
     function RootAutomator2(options){
+        if (__runtime__.getScriptDisplay()) throw new Error("VD_SHELL_UNSUPPORTED：虚拟屏不支持直接写入触摸设备");
         options = options || {};
         var useAdb = options.adb === true;
         var useRoot = options.root === undefined ? true : options.root === true;
@@ -24,7 +33,7 @@ module.exports = function(__runtime__, scope){
         if(!useAdb && !useRoot){
             throw new Error('必须指定 adb 或 root 通道之一');
         }
-        this.__ra2__ = new com.stardust.autojs.core.inputevent.RootAutomator2(runtime, scope.context, useAdb);
+        this.__ra2__ = new com.stardust.autojs.core.inputevent.RootAutomator2(__runtime__, scope.context, useAdb);
         // 只绑定“没有 JS 包装”的方法：包装方法写在原型上，不能在这里被遮蔽
         var methods = ["setScreenMetrics", "isAdb"];
         for(var i = 0; i < methods.length; i++){
@@ -67,6 +76,10 @@ module.exports = function(__runtime__, scope){
     }
 
     p2.touchUp = function(){
+        if (arguments.length === 1 && typeof arguments[0] === "number" && this.__ra2__.isAdb()) {
+            this.__ra2__.touchUp(arguments[0]);
+            return;
+        }
         var self = this;
         eachPointer(this, arguments, 'touchUp', function(x, y, id){
             self.__ra2__.touchUp(id);

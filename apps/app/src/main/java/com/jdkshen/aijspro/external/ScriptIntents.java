@@ -13,6 +13,7 @@ import com.stardust.autojs.script.StringScriptSource;
 
 import com.jdkshen.aijspro.Pref;
 import com.jdkshen.aijspro.autojs.AutoJs;
+import com.jdkshen.aijspro.flutterpoc.PocProjectEntry;
 import com.jdkshen.aijspro.model.script.PathChecker;
 
 import java.io.File;
@@ -38,6 +39,10 @@ public class ScriptIntents {
     }
 
     public static ScriptExecution execute(Context context, Intent intent) {
+        return execute(context, intent, com.jdkshen.runtime.contract.RunRequest.Origin.INTENT);
+    }
+
+    public static ScriptExecution execute(Context context, Intent intent, com.jdkshen.runtime.contract.RunRequest.Origin origin) {
         String path = getPath(intent);
         String script = intent.getStringExtra(ScriptIntents.EXTRA_KEY_PRE_EXECUTE_SCRIPT);
         int loopTimes = intent.getIntExtra(EXTRA_KEY_LOOP_TIMES, 1);
@@ -45,6 +50,7 @@ public class ScriptIntents {
         long interval = intent.getLongExtra(EXTRA_KEY_LOOP_INTERVAL, 0);
         ScriptSource source = null;
         ExecutionConfig config = new ExecutionConfig();
+        config.setLaunchOrigin(origin);
         config.setDelay(delay);
         config.setLoopTimes(loopTimes);
         config.setInterval(interval);
@@ -58,7 +64,9 @@ public class ScriptIntents {
             } else {
                 source = fileScriptSource;
             }
-            config.setWorkingDirectory(new File(path).getParent());
+            File file = new File(path);
+            config.setWorkingDirectory(file.getParent());
+            PocProjectEntry.configure(file, source, config);
         } else {
             config.setWorkingDirectory(Pref.getScriptDirPath());
         }

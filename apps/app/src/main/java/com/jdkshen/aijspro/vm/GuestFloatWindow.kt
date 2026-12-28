@@ -45,14 +45,20 @@ object GuestFloatWindow {
     // A VMOS+ transfer can hold its transport for a long time. Never stall the other backend.
     private val internalWorker = Executors.newSingleThreadExecutor { task -> Thread(task, "guest-float-lite") }
     private val vmosWorker = Executors.newSingleThreadExecutor { task -> Thread(task, "guest-float-vmos") }
-    @Volatile private var active: Panel? = null
+    // Attached views already own their panel. Do not pin an obsolete WindowContext.
+    @Volatile private var panelRef: java.lang.ref.WeakReference<Panel>? = null
+    private var active: Panel?
+        get() = panelRef?.get()
+        set(value) { panelRef = value?.let { java.lang.ref.WeakReference(it) } }
 
     @JvmStatic fun isShowing(backend: String) = active?.source?.backend == backend
 
-    @JvmStatic fun show(context: Context, backend: String, expected: AndroidGuestVm.Target? = null): Boolean {
+    @JvmStatic @JvmOverloads
+    fun show(context: Context, backend: String, expected: AndroidGuestVm.Target? = null, connectionId: String? = null): Boolean {
         val app = context.applicationContext
         check(Settings.canDrawOverlays(app)) { "请先允许 AI.js Pro 显示悬浮窗" }
         val source = GuestFloatSource(app, backend)
+        VmosGuestVm.requireConnection(connectionId, (source.token as? VmosGuestVm.Instance)?.connectionId)
         check(expected == null || source.token == expected) { "当前会话已变化，请刷新后再打开小窗" }
         return onMain {
             if (active?.source?.token != source.token) {
@@ -64,8 +70,10 @@ object GuestFloatWindow {
         }
     }
 
-    @JvmStatic fun hide(backend: String, expected: AndroidGuestVm.Target? = null): Boolean = onMain {
+    @JvmStatic @JvmOverloads
+    fun hide(backend: String, expected: AndroidGuestVm.Target? = null, connectionId: String? = null): Boolean = onMain {
         active?.takeIf { it.source.backend == backend }?.let { panel ->
+            VmosGuestVm.requireConnection(connectionId, (panel.source.token as? VmosGuestVm.Instance)?.connectionId)
             check(expected == null || panel.source.token == expected) { "当前小窗已切换至其他会话" }
             panel.close()
         }
@@ -166,10 +174,10 @@ object GuestFloatWindow {
                 updateBounds()
             }
             icon(R.drawable.ic_close_black_48dp, "关闭小窗，保持虚拟机运行", 0xffffbbb7.toInt()) { close() }
-            screen.contentDescription = "$name 画面"
+            screen.contentDescription = context.getString(R.string.host_guest_screen, name)
             screen.scaleType = ImageView.ScaleType.FIT_XY
             screen.setOnTouchListener(touchListener())
-            note.text = "正在获取 $name 画面…"
+            note.text = context.getString(R.string.host_guest_loading, name)
             note.gravity = Gravity.CENTER
             note.textSize = 13f
             note.setTextColor(0xffdcdef5.toInt())

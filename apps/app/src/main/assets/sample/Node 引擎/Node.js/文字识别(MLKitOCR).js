@@ -1,5 +1,5 @@
 "nodejs";
-// 使用应用内置 ML Kit 后端，无需 Auto.js Pro 独占插件。
+// 请先在「组件」安装 OCR，再使用 ML Kit 后端。截图授权需要手动确认。
 const { createOCR } = require('ocr');
 const { requestScreenCapture } = require('media_projection');
 const { delay } = require('lang');
@@ -11,6 +11,8 @@ async function main() {
     let capturer = null;
     try {
         capturer = await requestScreenCapture();
+        // 等系统授权框退场，再读取新帧。
+        await delay(550);
         console.log('截图通道已就绪');
         for (let i = 0; i < 5; i++) {
             let capture = null;
@@ -18,17 +20,17 @@ async function main() {
                 capture = await capturer.nextImage();
                 const start = Date.now();
                 const blocks = await ocr.detect(capture);
-                console.log(blocks);
+                console.log('第 ' + (i + 1) + ' 帧，识别到 ' + blocks.length + ' 块文字');
                 showToast(`第${i + 1}次检测: ${Date.now() - start}ms`);
             } finally {
                 if (capture) capture.recycle();
             }
-            await delay(1000);
+            if (i < 4) await delay(1000);
         }
         console.log('NODE_OCR_SAMPLE_OK backend=mlkit frames=5');
     } finally {
-        ocr.release();
-        if (capturer) capturer.stop();
+        try { ocr.release(); }
+        finally { if (capturer) capturer.stop(); }
     }
 }
 main().catch(console.error);

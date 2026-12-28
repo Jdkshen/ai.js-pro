@@ -185,6 +185,10 @@ object McpEngineDiagnostics {
         lastFailure: JsonObject?,
         nodeRuntimeForm: JsonObject? = null
     ): JsonObject = JsonObject().apply {
+        add("hostRunTotals", JsonObject().apply {
+            addProperty("scope", "current-process")
+            com.jdkshen.runtime.contract.RunMetrics.snapshot().forEach { (name, value) -> addProperty(name, value) }
+        })
         addProperty("schemaVersion", SCHEMA_VERSION)
         addProperty("capturedAt", capturedAt)
         add("process", JsonObject().apply {

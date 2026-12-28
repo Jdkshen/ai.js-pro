@@ -1,3 +1,3 @@
 "rhino";
 var name = rawInput("请输入名字");
-alert("(•́へ•́╬)", "你好~ " + name);
+if (name != null && String(name).trim()) alert("问候", "你好，" + String(name).trim());

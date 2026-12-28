@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="450" height="132" viewBox="0 0 450 132" role="img" aria-label="先取帧，在同一帧内识别，用完释放">
+<title>先取帧，在同一帧内识别，用完释放</title>
+<rect width="100%" height="100%" rx="16" fill="#f3f2fc"/>
+<g font-family="system-ui, sans-serif" font-size="17" fill="#242542">
+<g text-anchor="middle"><g fill="#fff" stroke="#c6bfec">
+<rect x="13" y="18" rx="12" width="112" height="62"/><rect x="169" y="18" rx="12" width="112" height="62"/><rect x="325" y="18" rx="12" width="112" height="62"/></g>
+<path d="M134 49h25l-8-8m8 8-8 8m139-8h25l-8-8m8 8-8 8" stroke="#6751c6" stroke-width="2.5" fill="none"/>
+<text x="69" y="56">取一帧</text><text x="225" y="56">多次识别</text><text x="381" y="56">释放图像</text>
+<text x="225" y="111" fill="#555879">等读图任务都结束后再回收</text></g>
+</g>
+</svg>

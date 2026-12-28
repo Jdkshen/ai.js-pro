@@ -311,13 +311,13 @@ int PPOCREngine::detect(const cv::Mat& rgb, std::vector<Object>& objects)
         {
             scale = (float)target_size / w;
             w = target_size;
-            h = h * scale;
+            h = std::max(1, static_cast<int>(h * scale));
         }
         else
         {
             scale = (float)target_size / h;
             h = target_size;
-            w = w * scale;
+            w = std::max(1, static_cast<int>(w * scale));
         }
     }
 

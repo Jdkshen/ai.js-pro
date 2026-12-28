@@ -8,12 +8,15 @@ const { device } = require('device');
 main();
 
 async function main() {
-    await accessibility.enableService({
-        toast: true
-    });
+    const target = require("plugins").getDisplayInfo();
+    if (target && !accessibility.status().ready) {
+        console.warn('读取虚拟屏节点需要无障碍服务，请先在手机上手动开启。');
+        return;
+    }
+    if (!target) await accessibility.enableService({ toast: true });
 
     await delay(2000);
-    await click(device.screenWidth / 2, device.screenHeight / 4);
+    if (!target) await click(device.screenWidth / 2, device.screenHeight / 4);
     await delay(1000);
     showToast("开始查找");
 
@@ -28,9 +31,9 @@ async function main() {
 
     // 匹配类名以.LinearLayout结尾，clickable为true的控件，至少找到一个为止
     // 可指定超时或最大尝试次数，比如findFirst({timeout: 2000, maxRetries: 10})
-    const clickableObj = await select({
-        className: /\.LinearLayout$/, clickable: true
-    }).findFirst();
+    // 虚拟屏可能只含其它类型的控件，避免无限等待特定布局。
+    const clickableObj = target ? await select({ clickable: true }).firstOrNull()
+        : await select({ className: /\.LinearLayout$/, clickable: true }).findFirst();
     console.log("可点击控件: ", clickableObj);
 
     // 所有text不为空的控件并提取文本，限制最多12个控件。只查找一次。

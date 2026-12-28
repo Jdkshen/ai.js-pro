@@ -1,0 +1,19 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.aijsprobe.vdlegacy" android:versionCode="1" android:versionName="1">
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35"/>
+    <queries><package android:name="com.jdkshen.aijspro"/></queries>
+    <application android:label="Legacy launcher probe" android:allowBackup="false"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+        <meta-data android:name="org.autojs.plugin.sdk.registry" android:value="org.aijsprobe.vdlegacy.Registry"/>
+        <activity android:name=".LaunchActivity" android:process=":worker" android:exported="true"
+            android:launchMode="standard" android:excludeFromRecents="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <!-- Test observations only. This provider never launches an Activity or routes a display. -->
+        <provider android:name=".ReceiptProvider" android:authorities="org.aijsprobe.vdlegacy.receipts"
+            android:process=":worker" android:exported="true"/>
+    </application>
+</manifest>

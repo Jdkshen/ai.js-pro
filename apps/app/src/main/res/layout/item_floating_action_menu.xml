@@ -4,10 +4,10 @@
               xmlns:tools="http://schemas.android.com/tools"
               android:layout_width="match_parent"
               android:layout_height="wrap_content"
-              android:layout_gravity="bottom|right|end"
+              android:layout_gravity="bottom|end"
               android:clipChildren="false"
               android:clipToPadding="false"
-              android:gravity="end|right"
+              android:gravity="end"
               android:orientation="horizontal">
 
     <TextView
@@ -15,7 +15,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="center_vertical"
-        android:layout_marginRight="12dp"
+        android:layout_marginEnd="12dp"
         android:background="@drawable/floating_action_menu_label_bg"
         android:gravity="center_vertical"
         android:paddingBottom="2dp"
@@ -27,6 +27,7 @@
 
     <com.google.android.material.floatingactionbutton.FloatingActionButton
         android:id="@+id/floating_action_button"
+        android:contentDescription="@string/text_create_or_import_script"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:src="@drawable/ic_floating_action_menu_dir"

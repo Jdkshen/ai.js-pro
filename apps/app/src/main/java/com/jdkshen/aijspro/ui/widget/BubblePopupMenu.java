@@ -3,7 +3,6 @@ package com.jdkshen.aijspro.ui.widget;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
-import android.os.Build;
 import androidx.recyclerview.widget.RecyclerView;
 import android.view.Gravity;
 import android.view.View;
@@ -44,9 +43,7 @@ public class BubblePopupMenu extends PopupWindow {
         setFocusable(true);
         // 这个菜单是从布局分析的悬浮窗（FloatyService 的 context）弹的，**没有窗口 token**，
         // 不指定悬浮窗类型会在 showAtLocation 抛 BadTokenException（菜单直接弹不出来）。
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            setWindowLayoutType(FloatyWindowManger.getWindowType());
-        }
+        setWindowLayoutType(FloatyWindowManger.getWindowType());
     }
 
     public void setOnItemClickListener(OnItemClickListener onItemClickListener) {

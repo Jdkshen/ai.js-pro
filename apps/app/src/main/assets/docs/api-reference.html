@@ -23,11 +23,11 @@
   <header>
     <div class="topbar">
       <button id="back" class="icon-button" type="button" aria-label="返回">‹</button>
-      <h1>API 文档</h1><span class="offline">离线可用</span>
+      <h1>API 文档</h1><span class="offline">离线手册</span>
     </div>
     <div class="search-row">
-      <input id="search" type="search" aria-label="搜索方法、参数或示例" placeholder="搜索 API，如 files.read" autocomplete="off" spellcheck="false">
-      <button id="filter-toggle" type="button" aria-controls="filters" aria-expanded="false">专题</button>
+      <input id="search" type="search" aria-label="搜索方法、参数或示例" placeholder="搜索方法、模块或用法" autocomplete="off" spellcheck="false">
+      <button id="filter-toggle" type="button" aria-controls="filters" aria-expanded="false">目录</button>
     </div>
     <nav id="engines" aria-label="选择引擎">
       <button type="button" data-engine="all" aria-pressed="true">全部</button>
@@ -38,19 +38,41 @@
     <div id="filters" hidden>
       <label class="category-label" for="category">选择专题</label>
       <select id="category"><option value="">全部专题</option></select>
-      <p class="hint">传统 API 供 Rhino 查阅，其他引擎请看对应指南。</p>
+      <p class="hint">传统章节适用于 Rhino。速查表区分了全局对象和 require 模块。</p>
       <div class="links"><a href="mcp-guide.html">MCP 指南</a><a href="index.html">传统目录</a></div>
     </div>
   </header>
+  <template id="dialog-shots">
+    <img data-dialog="rhino-rawInput" src="images/k40-rhino-rawInput.jpg" alt="输入数量对话框在 K40 上的显示效果">
+    <img data-dialog="rhino-select" src="images/k40-rhino-select.jpg" alt="选择颜色对话框在 K40 上的显示效果">
+    <img data-dialog="rhino-multiChoice" src="images/k40-rhino-multiChoice.jpg" alt="多选列表对话框在 K40 上的显示效果">
+    <img data-dialog="quickjs-rawInput" src="images/k40-quickjs-rawInput.jpg" alt="输入数量对话框在 K40 上的显示效果">
+    <img data-dialog="quickjs-select" src="images/k40-quickjs-select.jpg" alt="选择颜色对话框在 K40 上的显示效果">
+    <img data-dialog="quickjs-multiChoice" src="images/k40-quickjs-multiChoice.jpg" alt="多选列表对话框在 K40 上的显示效果">
+  </template>
   <main>
-    <div class="result-bar">
+    <section id="library" aria-label="阅读导航" hidden>
+      <div class="shelf-title"><h2>图解示例</h2><button class="quiet" id="examples" type="button">全部案例 ›</button></div>
+      <div class="illustrations" aria-label="图解示例">
+        <button type="button" data-topic="1"><img src="images/guide-counter.svg" alt="点击计数从 0 到 1">点击计数器</button>
+        <button type="button" data-topic="4"><img src="images/guide-region.svg" alt="在指定矩形中查找颜色">区域找色</button>
+        <button type="button" data-topic="5"><img src="images/guide-frames.svg" alt="检查目标与帧来源">虚拟屏取帧</button>
+      </div>
+      <div class="shelf-title"><h2>动手实践</h2></div>
+      <div id="lessons"></div>
+      <div class="shelf-title"><h2>模块速查</h2><span class="hint" id="inventory"></span></div>
+      <div id="modules"></div>
+      <button id="show-all" type="button">浏览全部文档</button>
+    </section>
+    <div class="result-bar" hidden>
+      <button id="home" class="quiet" type="button">‹ 首页</button>
       <p id="status" role="status" aria-live="polite">正在加载…</p>
       <button id="collapse-all" class="quiet" type="button">全部收起</button>
     </div>
     <div id="results"></div>
     <p id="empty" hidden>没有找到相关条目。试试方法名的一部分，或切换引擎与专题。</p>
     <button id="more" type="button" hidden>显示更多</button>
-    <p class="footnote">参考条目不代表全部接口已实现，兼容差异以正文为准。</p>
+    <p class="footnote">速查按入口统计，同名模块和别名可能重复。实际行为请用当前引擎验证。</p>
     <noscript><p>当前查看器未启用文档搜索，可从<a href="index.html">传统 API 目录</a>查阅完整章节。</p></noscript>
   </main>
   <div id="notice" role="status" aria-live="polite" hidden></div>

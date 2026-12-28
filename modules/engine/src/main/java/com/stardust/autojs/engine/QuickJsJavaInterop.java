@@ -421,7 +421,15 @@ final class QuickJsJavaInterop {
                         method.getParameterTypes());
                 if (publicMethod != null) declaration = publicMethod;
             }
-            return declaration.invoke(receiver, args);
+            if ("show".equals(method.getName()) && (args == null || args.length == 0)) {
+                android.app.Dialog dialog = com.stardust.autojs.runtime.api.HostedAlertDialog.tryShow(receiver);
+                if (dialog != null) return method.getReturnType() == void.class ? null : dialog;
+            }
+            android.view.View anchor = receiver instanceof android.widget.PopupWindow
+                    ? com.stardust.autojs.runtime.api.HostedPopup.before((android.widget.PopupWindow)receiver, method.getName(), args) : null;
+            Object result = declaration.invoke(receiver, args);
+            if (anchor != null) com.stardust.autojs.runtime.api.HostedPopup.shown((android.widget.PopupWindow)receiver, anchor);
+            return result;
         } catch (InvocationTargetException error) {
             throw new InvocationFailure(describeTargetError(error));
         } catch (ReflectiveOperationException error) {

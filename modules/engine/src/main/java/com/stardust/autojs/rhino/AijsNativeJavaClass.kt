@@ -14,6 +14,7 @@ import java.lang.reflect.Array as JavaArray
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.util.WeakHashMap
 
 /**
  * WrapFactory 路线：只替换 Java Class 的 JS 包装，不碰 Rhino 的 Packages/ClassCache/作用域树。
@@ -72,14 +73,24 @@ internal class AijsNativeJavaClass(scope: Scriptable, private val targetClass: C
     private var classView: NativeJavaObject? = null
 
     /** targetClass 暴露的静态成员名：用于避免 Class 实例 API 抢走同名静态方法（如 Array.newInstance）。 */
-    private val staticMemberNames: Set<String> by lazy {
-        buildSet {
-            targetClass.methods.forEach { if (Modifier.isStatic(it.modifiers)) add(it.name) }
-            targetClass.fields.forEach { if (Modifier.isStatic(it.modifiers)) add(it.name) }
-        }
-    }
+    private val staticMemberNames: Set<String> by lazy { staticNamesFor(targetClass) }
 
     private companion object {
+        // getClass() creates a fresh wrapper for every call. Share only names, never
+        // Rhino objects or reflection handles that would keep a script's loader alive.
+        private val staticNames = WeakHashMap<Class<*>, Set<String>>()
+
+        private fun staticNamesFor(type: Class<*>): Set<String> {
+            synchronized(staticNames) { staticNames[type]?.let { return it } }
+            // Reflection may call into a user ClassLoader. Do not hold the shared
+            // lock while resolving types, and never publish a failed or partial scan.
+            val names = buildSet {
+                type.methods.forEach { if (Modifier.isStatic(it.modifiers)) add(it.name) }
+                type.fields.forEach { if (Modifier.isStatic(it.modifiers)) add(it.name) }
+            }
+            return synchronized(staticNames) { staticNames.getOrPut(type) { names } }
+        }
+
         /** java.lang.Class 的公开**实例**方法/字段名（getName/getSimpleName/isAssignableFrom/…）。 */
         val CLASS_API_NAMES: Set<String> = buildSet {
             Class::class.java.methods.forEach { if (!Modifier.isStatic(it.modifiers)) add(it.name) }

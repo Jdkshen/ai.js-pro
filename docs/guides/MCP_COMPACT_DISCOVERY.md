@@ -49,6 +49,12 @@ http://127.0.0.1:8765/mcp/core
 
 全局日志 `read_apk_logs` 使用 `afterId`、`limit` 和 `maxChars`，把响应的 `nextAfterId` 用作下次的 `afterId`。轻量地址默认最多 30 条和总计 8,192 个 UTF-16 码元。老地址 `/mcp` 未使用新参数时保留原日志行为。
 
+## 在轻量连接中写代码
+
+dev-1849 起可直接发现 `skills_list`、`skill_read` 和工作区暂存入口。用 `skill_read {"source":"builtin","name":"aijs-code-edit"}` 读取小样例。工程代码先 `workspace_open`，再 `workspace_read`。调用 `workspace_edit_file` 时分别用 `expectedStagedRevision`、`expectedFileRevision` 传回暂存版本、文件版本。审阅 `workspace_diff` 后用 `workspace_request_apply` 确认应用。
+
+例如在第 2 行前插入代码，传 `mode=insert_before_line`、`startLine=2` 和 `writeText`。已有唯一标记时也可用 `insert_after_match` 和 `matchText`。直接写原文件用 `file_edit_text` 的 `edits` 数组，先读 `file_read_text` 的编码和版本。插入行号从 1 开始，读取分页起点从 0 开始。
+
 ## 读取大文本
 
 - 调用 `learn_aijspro_skill` 取 MCP 说明目录。传 `{"section":"截屏"}` 这类参数只读相关章节。

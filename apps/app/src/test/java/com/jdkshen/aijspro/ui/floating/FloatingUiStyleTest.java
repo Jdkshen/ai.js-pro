@@ -46,6 +46,21 @@ public class FloatingUiStyleTest {
         assertEquals(role, (int) Long.parseLong(colors.group(dark ? 1 : 2), 16), nativeColor);
     }
 
+    @Test public void controllerStatusAndIconsRemainReadableOnBothThemes() {
+        for (boolean dark : new boolean[]{false, true}) {
+            int accent = com.stardust.autojs.runtime.api.ScriptControllerBar.controllerAccent(dark);
+            int surface = FloatingUiStyle.workspaceSurface(dark);
+            for (float fraction : new float[]{0f, .14f, dark ? .20f : .15f}) {
+                int fill = 0xff000000;
+                for (int shift = 0; shift <= 16; shift += 8) {
+                    int from = (surface >>> shift) & 255, to = (accent >>> shift) & 255;
+                    fill |= (int) (from * (1f - fraction) + to * fraction) << shift;
+                }
+                assertTrue(CircularMenuPalette.contrast(accent, fill) >= 4.5);
+            }
+        }
+    }
+
     @Test public void normalTextRemainsReadableForLightAndDarkSurfacesWithArbitraryThemeSeeds() {
         Random random = new Random(1624);
         for (int background : new int[]{0xffffffff, 0xff1f2123, 0xff2a2c2e}) {

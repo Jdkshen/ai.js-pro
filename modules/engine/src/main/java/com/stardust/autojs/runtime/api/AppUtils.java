@@ -31,6 +31,22 @@ import java.util.Map;
 public class AppUtils {
 
     private Context mContext;
+    private AppUtils activitySource;
+    private com.stardust.autojs.execution.ScriptUiDisplay scriptDisplay;
+
+    public AppUtils forScriptDisplay(com.stardust.autojs.execution.ScriptUiDisplay target) {
+        // IntentUtil launches file viewers and Settings via its supplied context, too.
+        Context scoped = new android.content.ContextWrapper(mContext) {
+            @Override public void startActivity(Intent intent) { target.launch(getBaseContext(), intent); }
+            @Override public void startActivity(Intent intent, android.os.Bundle options) {
+                target.launch(getBaseContext(), intent);
+            }
+        };
+        AppUtils copy = new AppUtils(scoped, mFileProviderAuthority);
+        copy.scriptDisplay = target;
+        copy.activitySource = this;
+        return copy;
+    }
     private volatile WeakReference<Activity> mCurrentActivity = new WeakReference<>(null);
     /**
      * AI.js Pro 的 top activity：与 currentActivity 不同——它在重叠 Activity 切换时不被
@@ -51,6 +67,7 @@ public class AppUtils {
 
     @ScriptInterface
     public boolean launchPackage(String packageName) {
+        if (scriptDisplay != null) return scriptDisplay.launch(mContext, packageName);
         try {
             PackageManager packageManager = mContext.getPackageManager();
             mContext.startActivity(packageManager.getLaunchIntentForPackage(packageName)
@@ -200,8 +217,15 @@ public class AppUtils {
         return info.toString();
     }
 
+    @SuppressWarnings("deprecation")
+    private Activity onTarget(Activity activity) {
+        return activity != null && activity.getWindowManager().getDefaultDisplay().getDisplayId() == scriptDisplay.getId()
+                ? activity : null;
+    }
+
     @Nullable
     public Activity getCurrentActivity() {
+        if (activitySource != null) return onTarget(activitySource.getCurrentActivity());
         Log.d("App", "getCurrentActivity: " + mCurrentActivity.get());
         return mCurrentActivity.get();
     }
@@ -212,6 +236,7 @@ public class AppUtils {
      */
     @ScriptInterface
     public Activity getTopActivity() {
+        if (activitySource != null) return onTarget(activitySource.getTopActivity());
         return mTopActivity.get();
     }
 

@@ -1,4 +1,8 @@
 "rhino";
+if ($plugins.getDisplayInfo()) {
+    toastLog("虚拟屏无法单独监听系统 Toast，请使用界面内事件。");
+    exit();
+}
 auto();
 events.observeToast();
 events.onToast(function(toast) {

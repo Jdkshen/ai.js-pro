@@ -133,11 +133,18 @@ if (!fs.existsSync(CATALOG)) {
   const cat = JSON.parse(fs.readFileSync(CATALOG, 'utf8').replace(/^\uFEFF/, ''));
   report.catalog = { generatedAt: cat.generatedAt, count: (cat.components || []).length };
   const listed = new Set();
+  const releases = new Set();
   for (const c of cat.components || []) {
     const name = decodeURIComponent(String(c.url || '').split('/').pop());
     listed.add(name);
     const file = path.join(COMP_DIR, name);
     const row = { id: c.id, version: c.version, versionCode: c.versionCode, file: name, ok: true, issues: [] };
+    const key = JSON.stringify([c.id, c.versionCode, c.abi || '']);
+    if (releases.has(key)) {
+      row.ok = false;
+      row.issues.push('同一组件、版本号和 ABI 重复登记');
+    }
+    releases.add(key);
     if (!fs.existsSync(file)) {
       row.ok = false; row.issues.push('目录里的文件不存在');
     } else {

@@ -133,7 +133,26 @@ class McpApiDocsTest {
         assertTrue(page.get("total").asInt > 0)
         val raw = com.google.gson.JsonParser().parse(file.readText().removePrefix("window.AIJS_API_REFERENCE=").trim().removeSuffix(";")).asJsonObject
         assertEquals(raw.getAsJsonArray("records").size(), page.get("indexedRecords").asInt)
-        assertTrue(page.get("indexedRecords").asInt >= 756)
+        assertTrue(page.get("indexedRecords").asInt >= 790)
+        for (key in listOf("colors.red", "colors.RED", "colors.blue", "colors.BLUE")) {
+            val q = if (key.last().isLowerCase()) "$key()" else key
+            val result = docs.search(args("""{"engine":"rhino","query":"$q"}"""))
+            val first = result.getAsJsonArray("items")[0].asJsonObject
+            assertEquals(key, first.get("matchedSection").asString)
+            val hit = docs.read(args("""{"id":"${first.get("id").asString}","section":"$q"}"""))
+            assertEquals(key, hit.get("selectedSection").asString)
+            assertEquals(first.get("testStatus").asString, hit.get("testStatus").asString)
+        }
+        val byAlias = docs.search(args("""{"engine":"quickjs","query":"${'$'}images.findColor"}"""))
+        assertTrue(byAlias.get("total").asInt > 0)
+        val match = byAlias.getAsJsonArray("items").map { it.asJsonObject }
+            .first { it.get("matchedSection")?.asString == "images.findColor" }
+        val method = docs.read(args("""{"id":"${match.get("id").asString}","section":"images.findColor"}"""))
+        assertTrue(method.get("content").asString.contains("参数"))
+        assertTrue(method.get("content").asString.contains("返回值"))
+        assertTrue(method.get("content").asString.contains("images.findColor("))
+        assertTrue(docs.matchDocumented("nodejs", "image", "readImage").sameModule)
+        assertTrue(docs.matchDocumented("quickjs", "images", "findColor").sameModule)
         assertTrue(docs.search(args("""{"engine":"quickjs","query":"6.3 Node"}""")).getAsJsonArray("items").none { it.asJsonObject.get("id").asString == "api-14" })
         raw.getAsJsonArray("records").forEach { element ->
             val entry = element.asJsonObject

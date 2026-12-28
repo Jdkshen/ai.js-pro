@@ -42,6 +42,7 @@ public final class ComponentInstaller {
     /** READY 里的来源标记（与 PoC 的 {@code source=zip} 同形）。 */
     public static final String SOURCE_ZIP = "zip";
     public static final String ARCHIVE_SHA_MARKER = ".archive-sha256";
+    static final String ROLLBACK_PREFIX = ".rollback-";
     private static final int MAX_MANIFEST_BYTES = 64 * 1024;
 
     /** 同进程串行化（FileLock 只解决跨进程）。 */
@@ -228,20 +229,19 @@ public final class ComponentInstaller {
                     "组件只提供 " + declaredAbi + "，本机首选 ABI 是 " + deviceAbi
                             + "；请下载对应 ABI 的组件包（不会静默降级）");
         }
-        // 手动 ZIP 安装（Flutter/MCP）不走目录选条目的 minAppVersion 过滤；宿主版本由
-        // ComponentRegistry.install 传入。0 = 不判（离线/旧调用兼容）；必须在解压/落盘前拒绝，
-        // 这样不会建组件目录、临时目录，也不会动已安装版本。
-        if (request.appVersionCode > 0 && metadata.minAppVersion() > 0
-                && request.appVersionCode < metadata.minAppVersion()) {
-            throw new ComponentException(ComponentDownloader.CODE_MIN_APP_VERSION, id, zip.getAbsolutePath(),
-                    "组件包 minAppVersion=" + metadata.minAppVersion()
-                            + " 高于本机 appVersionCode=" + request.appVersionCode
-                            + "（宿主版本过低）：请升级 App 后重试；未解压，已安装版本未改动");
+        // The catalogue is a filter, not proof of the downloaded manifest. Check before extraction.
+        checkAppVersion(metadata, request.appVersionCode, zip);
+        if (!ComponentMetadata.isSafeName(id) || !ComponentMetadata.isSafeName(version)
+                || id.startsWith(".") || version.startsWith(".") || ComponentStore.ACTIVE_MARKER.equals(version)) {
+            throw new ComponentException("INSTALL_BAD_REQUEST", "组件 id/version 不得使用保留目录名");
         }
+        ComponentTransaction.requireLegacy(root, id);
+        recoverActiveLocked(root, id);
 
         if (request.preserveNewer) {
             ComponentDescriptor active = verifiedNewerActive(root, id, version, metadata.versionCode());
             if (active != null) {
+                checkAppVersion(active.metadata(), request.appVersionCode, active.versionDir());
                 List<String> kept = new ArrayList<String>();
                 kept.add("清单版本 " + version + " 低于当前 " + active.version()
                         + "（versionCode=" + active.metadata().versionCode() + "），已保留当前组件，未激活下载包");
@@ -263,6 +263,7 @@ public final class ComponentInstaller {
                     "创建组件目录失败");
         }
         File target = new File(idDir, version);
+        File rollback = new File(idDir, ROLLBACK_PREFIX + version);
         if (target.exists() && !request.replaceExisting) {
             if (request.preserveSameOrNewer) {
                 // A previous process may have installed this exact version, or the active marker
@@ -304,6 +305,11 @@ public final class ComponentInstaller {
                         "资源组件只能包含清单和声明的资源文件");
             }
             verifyExtracted(tmp, metadata);
+            if (!java.util.Arrays.equals(manifestBytes, ComponentArchive.readFile(
+                    new File(tmp, ComponentManifest.FILE_NAME), MAX_MANIFEST_BYTES))) {
+                throw new ComponentException("INSTALL_EXTRACT_MISMATCH", id, tmp.getAbsolutePath(),
+                        "解压后的组件清单与安装前校验的内容不一致");
+            }
             verified = verifyHashes(tmp, metadata.files());
             ComponentIntegrity.capture(tmp, metadata.files());
             String archiveSha = request.archiveSha256;
@@ -318,59 +324,66 @@ public final class ComponentInstaller {
             String readyAbi = declaredAbi.isEmpty() ? "" : declaredAbi;
             ComponentArchive.writeText(new File(tmp, ComponentStore.READY_MARKER),
                     version + "|" + readyAbi + "|" + files + "|source=" + request.source);
+        } catch (IOException error) {
+            ComponentArchive.deleteRecursively(tmp);
+            throw new ComponentException("INSTALL_EXTRACT_MISMATCH", id, tmp.getAbsolutePath(),
+                    "解压后无法复核组件清单", error);
         } catch (RuntimeException error) {
             // 任何一步失败都不留半成品：临时目录整个删掉（提交前的目录谁也看不见，删了就干净）
             ComponentArchive.deleteRecursively(tmp);
             throw error;
         }
 
-        // 5) 提交：把临时目录改名成 <version>（同目录 rename ⇒ 读方要么看到旧版本、要么看到完整的这一版）
-        boolean replaced = false;
-        File trash = null;
+        // 5) A same-version repair needs two renames. The first name is deterministic so
+        // startup can recover exactly this backup even when older .trash-* entries exist.
         ComponentCancellation.check();
-        if (target.exists()) {
-            trash = new File(idDir, ComponentStore.TRASH_PREFIX + version + "-"
-                    + Long.toHexString(System.nanoTime()));
-            if (!move(target, trash)) {
-                ComponentArchive.deleteRecursively(tmp);
-                throw new ComponentException("INSTALL_COMMIT_FAILED", id, target.getAbsolutePath(),
-                        "替换安装：旧版本目录改名失败，已放弃本次安装并保留旧目录");
-            }
-            replaced = true;
+        boolean replaced = target.exists();
+        // A kill after the second rename can leave both directories. Keep that backup
+        // until GC verifies a usable active release, but don't block repair of a broken one.
+        if (replaced && rollback.exists() && !move(rollback, trashDir(idDir, version))) {
+            ComponentArchive.deleteRecursively(tmp);
+            throw new ComponentException("INSTALL_ROLLBACK_FAILED", id, rollback.getAbsolutePath(),
+                    "上次替换的备份无法暂存，保留原文件");
+        }
+        if (replaced && !move(target, rollback)) {
+            ComponentArchive.deleteRecursively(tmp);
+            throw new ComponentException("INSTALL_COMMIT_FAILED", id, target.getAbsolutePath(),
+                    "替换安装：旧版本目录改名失败，已放弃本次安装并保留旧目录");
         }
         if (!move(tmp, target)) {
-            if (trash != null) {
-                move(trash, target);
+            if (replaced && !move(rollback, target)) {
+                throw new ComponentException("INSTALL_ROLLBACK_FAILED", id, rollback.getAbsolutePath(),
+                        "提交失败：无法恢复旧目录，已保留备份");
             }
             ComponentArchive.deleteRecursively(tmp);
             throw new ComponentException("INSTALL_COMMIT_FAILED", id, target.getAbsolutePath(),
-                    "提交失败：临时目录改名成版本目录 失败（已尝试恢复旧目录）");
-        }
-        if (trash != null) {
-            warnings.add("替换安装的旧目录保留至安全 GC（" + trash.getAbsolutePath() + "），重启后生效");
+                    "提交失败：临时目录改名成版本目录失败");
         }
 
-        // 6) 切 active（先写 active.tmp 再改名；改名失败退化为直接写并如实告警）
-        if (Thread.currentThread().isInterrupted()) {
-            // No active commit yet. Restore a same-version replacement to the previous directory.
-            if (trash != null && move(target, tmp)) {
-                if (!move(trash, target)) {
-                    move(tmp, target);
-                    throw new ComponentException("INSTALL_ROLLBACK_FAILED", id, target.getAbsolutePath(),
-                            "取消安装时无法恢复旧版本目录，请重启并重新安装");
-                }
-                ComponentArchive.deleteRecursively(tmp);
-            }
-            ComponentCancellation.check();
-        }
-        switchActive(root, id, version, warnings);
-
+        // 6) Verify before committing active. When repairing the currently active version
+        // the marker already has the correct value; no metadata allocation is necessary.
         ComponentDescriptor descriptor;
         try {
             descriptor = ComponentDescriptor.read(target);
-        } catch (ComponentException error) {
-            throw new ComponentException("INSTALL_VERIFY_FAILED", id, target.getAbsolutePath(),
-                    "安装后自检失败（READY/清单读不回来）：" + error.getMessage(), error);
+            ComponentCancellation.check();
+            if (!version.equals(ComponentStore.activeVersionOrNull(root, id))) {
+                switchActive(root, id, version, warnings);
+            }
+        } catch (RuntimeException error) {
+            if (replaced && move(target, tmp)) {
+                if (!move(rollback, target)) {
+                    move(tmp, target);
+                    throw new ComponentException("INSTALL_ROLLBACK_FAILED", id, target.getAbsolutePath(),
+                            "无法恢复旧版本目录，已保留备份", error);
+                }
+                ComponentArchive.deleteRecursively(tmp);
+            }
+            throw error;
+        }
+        if (replaced) {
+            File trash = trashDir(idDir, version);
+            File kept = move(rollback, trash) ? trash : rollback;
+            warnings.add("替换安装的旧目录保留至安全 GC（" + kept.getAbsolutePath() + "），重启后生效");
         }
         long elapsed = System.currentTimeMillis() - started;
         Result result = new Result(descriptor, replaced, files, verified, elapsed, warnings);
@@ -382,6 +395,66 @@ public final class ComponentInstaller {
     }
 
     // ------------------------------------------------------------------ 校验
+
+    private static File trashDir(File idDir, String version) {
+        return new File(idDir, ComponentStore.TRASH_PREFIX + version + "-" + Long.toHexString(System.nanoTime()));
+    }
+
+    static boolean verifiedDirectory(File dir, String id, String version) {
+        if (!dir.isDirectory()) return false;
+        try {
+            if (!dir.getCanonicalFile().equals(new File(dir.getParentFile().getCanonicalFile(), dir.getName()))) {
+                return false;
+            }
+            ComponentDescriptor descriptor = ComponentDescriptor.readVersion(dir, version);
+            if (!id.equals(descriptor.id())) return false;
+            ComponentIntegrity.verify(dir);
+            return true;
+        } catch (Exception invalid) {
+            ComponentCancellation.check();
+            ComponentLog.w(TAG, "保留无法确认完整性的组件备份 " + dir + ": " + invalid);
+            return false;
+        }
+    }
+
+    /** Called under the install lock, before GC or a new install. Never activate an
+     * uncommitted .tmp-* tree or guess which of several legacy backups is newest. */
+    static void recoverActiveLocked(File root, String id) {
+        if (!ComponentMetadata.isSafeName(id) || id.startsWith(".")) return;
+        String version = ComponentStore.activeVersionOrNull(root, id);
+        if (version == null || version.startsWith(".")) return;
+        File idDir = ComponentStore.idDir(root, id);
+        File target = new File(idDir, version);
+        if (target.exists()) return;
+        File backup = new File(idDir, ROLLBACK_PREFIX + version);
+        if (!verifiedDirectory(backup, id, version)) {
+            File[] entries = idDir.listFiles();
+            if (entries == null) return;
+            backup = null;
+            for (File candidate : entries) {
+                if (!candidate.getName().startsWith(ComponentStore.TRASH_PREFIX + version + "-")
+                        || !verifiedDirectory(candidate, id, version)) continue;
+                if (backup != null) return;
+                backup = candidate;
+            }
+            if (backup == null) return;
+        }
+        if (!move(backup, target)) {
+            ComponentLog.w(TAG, "无法恢复上次中断的组件安装，保留备份 " + backup);
+        } else {
+            ComponentLog.i(TAG, "已恢复上次中断的组件安装 " + target);
+        }
+    }
+
+    /** A zero host code is for offline verification and bundled dependencies of standalone APKs. */
+    static void checkAppVersion(ComponentMetadata metadata, int appVersionCode, File source) {
+        if (appVersionCode > 0 && appVersionCode < metadata.minAppVersion()) {
+            throw new ComponentException(ComponentDownloader.CODE_MIN_APP_VERSION, metadata.id(), source.getAbsolutePath(),
+                    "组件包 minAppVersion=" + metadata.minAppVersion()
+                            + " 高于本机 appVersionCode=" + appVersionCode
+                            + "（宿主版本过低）：请升级 App 后重试；已安装版本未改动");
+        }
+    }
 
     static ComponentDescriptor activeForRestore(File root, String id) {
         try {
@@ -544,6 +617,7 @@ public final class ComponentInstaller {
             throw new ComponentException("INSTALL_BAD_REQUEST", "Unsafe component id/version");
         }
         File active = ComponentStore.activeFile(root, id);
+        ComponentTransaction.requireLegacy(root, id);
         ComponentAtomicFiles.writeText(active, version);
         ComponentDescriptor descriptor = ComponentStore.requireActive(root, id);
         if (!version.equals(descriptor.version())) {

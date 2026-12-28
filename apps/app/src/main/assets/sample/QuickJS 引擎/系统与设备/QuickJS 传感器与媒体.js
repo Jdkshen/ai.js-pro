@@ -33,14 +33,17 @@ console.log('不支持的传感器返回值 = ' + sensors.register('__no_such_se
 var originalVolume = media.getVolume(media.MUSIC_STREAM_INDEX);
 var maxVolume = media.getMaxVolume(media.MUSIC_STREAM_INDEX);
 console.log('音乐音量 = ' + originalVolume + '/' + maxVolume);
-try {
-    media.setVolume(media.MUSIC_STREAM_INDEX, Math.max(0, originalVolume - 1));
-    sleep(200);
-    console.log('调整后音量 = ' + media.getVolume(media.MUSIC_STREAM_INDEX));
-} finally {
-    media.setVolume(media.MUSIC_STREAM_INDEX, originalVolume);
+if ($plugins.getDisplayInfo()) {
+    console.log('媒体音量由手机共享，虚拟屏只读取音量。');
+} else {
+    try {
+        media.setVolume(media.MUSIC_STREAM_INDEX, Math.max(0, originalVolume - 1));
+        sleep(200);
+        console.log('调整后音量 = ' + media.getVolume(media.MUSIC_STREAM_INDEX));
+    } finally {
+        media.setVolume(media.MUSIC_STREAM_INDEX, originalVolume);
+    }
 }
-
 // 3) 音乐播放控制（没有媒体文件时只验证接口可用）
 console.log('playMusic 是函数 = ' + (typeof media.playMusic === 'function')
     + ', stopMusic = ' + (typeof media.stopMusic === 'function')

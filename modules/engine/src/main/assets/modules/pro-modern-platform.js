@@ -110,7 +110,7 @@
         get bootloader() { return java('android.os.Build').BOOTLOADER; }
         get hardware() { return java('android.os.Build').HARDWARE; }
         get fingerprint() { return java('android.os.Build').FINGERPRINT; }
-        get imei() { return service('phone').getDeviceId(); }
+        get imei() { return g.device && typeof g.device.getIMEI === 'function' ? g.device.getIMEI() || null : null; }
         get androidId() { const Secure = java('android.provider.Settings$Secure'); return Secure.getString(context().getContentResolver(), Secure.ANDROID_ID); }
         getVolume(type) { return service('audio').getStreamVolume(audioStream(type)); }
         setVolume(type, volume, flags) {
@@ -151,14 +151,7 @@
             return [[1,'ac'],[2,'usb'],[4,'wireless']].filter(v => (plugged & v[0]) !== 0).map(v => v[1]);
         }
         get macAddress() {
-            if (g.device && typeof g.device.getMacAddress === 'function') return g.device.getMacAddress();
-            const interfaces = toArray(java('java.net.NetworkInterface').getNetworkInterfaces());
-            for (const network of interfaces) {
-                if (String(network.getName()).toLowerCase() !== 'wlan0') continue;
-                const address = network.getHardwareAddress();
-                if (address != null) return toArray(address).map(n => ('0' + ((Number(n) & 255).toString(16))).slice(-2)).join(':').toUpperCase();
-            }
-            return null;
+            return g.device && typeof g.device.getMacAddress === 'function' ? g.device.getMacAddress() || null : null;
         }
         get brightness() { const System = settings(); return System.getInt(context().getContentResolver(), System.SCREEN_BRIGHTNESS); }
         set brightness(value) { const System = settings(); if (!System.putInt(context().getContentResolver(), System.SCREEN_BRIGHTNESS, value)) throw new Error('Cannot set screen brightness'); }
@@ -416,14 +409,19 @@
         },
     };
     Object.defineProperty(app, 'packageName', { enumerable: true, get() { return context().getPackageName(); } });
-    function pmFlags(options) {
-        let flags = 128;
-        if (!options) return flags;
+    function pmFlags(options, legacy) {
+        if (options == null) return 128;
+        if (Number.isInteger(options) && (options | 0) === options) return options;
+        if (typeof options !== 'object' || Array.isArray(options)) throw new TypeError('应用查询选项必须是对象');
+        let flags = legacy && options.get != null ? 0 : 128;
         ['get','match'].forEach(type => {
-            const values = options[type]; if (values == null) return;
+            let values = options[type]; if (values == null) return;
+            if (legacy && !Array.isArray(values)) values = [values];
             if (!Array.isArray(values)) throw new TypeError(type + ' must be an array');
             values.forEach(flag => {
-                const value = java('android.content.pm.PackageManager')[(type + '_' + flag).toUpperCase()];
+                if (Number.isInteger(flag) && (flag | 0) === flag) { flags |= flag; return; }
+                const prefix = type.toUpperCase() + '_', key = String(flag).toUpperCase();
+                const value = java('android.content.pm.PackageManager')[key.startsWith(prefix) ? key : prefix + key];
                 if (typeof value !== 'number') throw new TypeError('Unknown PackageManager flag: ' + flag);
                 flags |= value;
             });
@@ -686,6 +684,17 @@
             Object.getOwnPropertyNames(originalGlobalApp).forEach(function (key) {
                 try { appCompat[key] = originalGlobalApp[key]; } catch (_) { }
             });
+            // Keep the light {packageName,label} no-argument result. When
+            // flags are requested return ApplicationInfo with the requested fields.
+            appCompat.getInstalledApps = function (options) {
+                if (options == null) return originalGlobalApp.getInstalledApps();
+                const flags = pmFlags(options, true);
+                return toArray(new (java('com.stardust.autojs.runtime.api.AppUtils'))(context()).getInstalledApplicationList(flags));
+            };
+            appCompat.getInstalledPackages = function (options) {
+                const flags = pmFlags(options, true);
+                return toArray(new (java('com.stardust.autojs.runtime.api.AppUtils'))(context()).getInstalledPackageList(flags));
+            };
             appCompat.viewFile = function (file, viewOptions) {
                 // 无第二参保持 QuickJS C++ global 的旧返回值/旧行为；只有 {fresh:...} 走 modern 分支。
                 if (viewOptions === undefined) return originalGlobalApp.viewFile(file);
@@ -703,6 +712,7 @@
                 return app.unregisterAllBroadcastReceivers();
             };
             g.app = Object.freeze(appCompat);
+            if (!g.$app || g.$app === originalGlobalApp) g.$app = g.app;
         }
     } catch (_) { /* leave C++ global app untouched */ }
 })(globalThis);

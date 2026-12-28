@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { basename, join } from 'node:path';
 import { parseArgs } from 'node:util';
+import { fileURLToPath } from 'node:url';
 
 const REPO = 'Jdkshen/ai.js-pro';
 const API = 'https://api.github.com/repos/' + REPO;
@@ -142,7 +143,7 @@ async function prepare(options) {
   });
   writeFileSync(join(out, 'release-notes.md'), body);
   console.log('已生成 GitHub 直连和加速更新清单：' + out);
-  return { files: [...files, ...generated], body };
+  return { files: [...files, ...generated], body, apk, versionCode };
 }
 
 function token() {
@@ -277,7 +278,15 @@ async function main() {
     'prepare-only': { type: 'boolean' },
   } });
   const prepared = await prepare(values);
-  if (!values['prepare-only']) await publish(values, prepared);
+  if (!values['prepare-only']) {
+    // Check each host APK, excluding plugin attachments. Offline preparation stays offline.
+    execFileSync(process.platform === 'win32' ? 'python' : 'python3', [
+      fileURLToPath(new URL('./components/check_release.py', import.meta.url)),
+      '--source', 'github', '--code', String(prepared.versionCode),
+      ...prepared.apk.flatMap(path => ['--apk', path]),
+    ], { stdio: 'inherit' });
+    await publish(values, prepared);
+  }
 }
 
 main().catch(error => { console.error('发布失败：' + error.message); process.exitCode = 1; });

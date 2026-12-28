@@ -7,10 +7,10 @@ void main() {
   test('removeOcr：默认不勾、勾上写 true、取消勾选删键、口径统一到产物', () {
     final source = File('lib/project_page.dart').readAsStringSync();
 
-    // 文案：主口径 = 产物；未压缩作为补充说明（同一屏里两种口径都写清单位）
-    expect(source.contains("'removeOcr': '移除内建 OCR（产物少约 7.8 MB）'"), isTrue);
-    expect(source.contains('产物少约 7.8 MB（未压缩约 17 MB）'), isTrue);
-    expect(source.contains("'disabled': '不包含 Node.js 运行库（产物少约 1.4 MB）'"), isTrue);
+    expect(source, contains("'removeOcr': '移除内建 OCR'"));
+    expect(source, contains("featureChoice('runtimeModules'"));
+    expect(source, contains("'disabled': '不包含 Node.js 运行库'"));
+    expect(source, isNot(contains('产物少约')));
 
     // 取消勾选 = 删键（避免「没勾过的工程被写进 removeOcr=false」）
     expect(source.contains('next.remove(\'removeOcr\');'), isTrue,

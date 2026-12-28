@@ -4,6 +4,15 @@ const { createShell, checkAccess, isRootAvailable,
     exec, setDefaultShellOptions, Tap } = require("shell");
 
 async function main() {
+    const screen = require("plugins").getDisplayInfo();
+    if (screen) {
+        // 虚拟屏执行单条受限命令。向当前脚本目录写入该屏截图，不申请主屏录屏。
+        const path = require("node:path").join(__dirname, "vd-" + Date.now() + ".png");
+        const result = await exec('screencap -p "' + path + '"');
+        if (result.code !== 0) throw new Error(result.error);
+        console.log("虚拟屏 " + screen.displayId + " 截图已保存：" + path);
+        return;
+    }
     console.log(`是否已Root: ${await isRootAvailable()}, 是否有Root权限: ${await checkAccess('root')}, 是否有adb权限: ${await checkAccess('adb')}`);
 
     // 创建shell，无特殊权限

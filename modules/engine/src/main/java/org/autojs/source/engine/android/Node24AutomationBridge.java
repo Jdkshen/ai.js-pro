@@ -1,14 +1,24 @@
 // SPDX-License-Identifier: MIT
 package org.autojs.source.engine.android;
 
+import static android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_ACCESSIBILITY_BUTTON;
+import static android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_ACCESSIBILITY_SHORTCUT;
+
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import android.provider.Settings;
 import android.util.Log;
 
+import com.stardust.autojs.execution.ScriptUiDisplay;
+import com.stardust.autojs.core.accessibility.AccessibilityRequest;
+import com.stardust.autojs.core.accessibility.VirtualDisplayGestures;
 import com.stardust.autojs.runtime.api.remote.RemoteAutomationBridge;
+import com.stardust.autojs.runtime.exception.ScriptException;
+import com.stardust.autojs.runtime.exception.ScriptInterruptedException;
+import com.stardust.autojs.runtime.api.remote.RemoteUiSelector;
 import com.stardust.automator.NodeActionArguments;
 
 import org.json.JSONArray;
@@ -36,7 +46,7 @@ import java.util.regex.PatternSyntaxException;
  * 该全局安装只属于 {@code :script} 进程，在 :node24 安装会污染现有脚本进程的自动化路由。
  *
  * <p>每个 Node 任务一个实例，任务结束由 {@link #close()} 解绑；不缓存主进程授权，不伪造成功。
- * 无后台服务/无障碍未就绪时，除 {@code status}/{@code openSettings} 外一律返回中文错误。
+ * 仅主屏上需要无障碍的操作可发起本次任务的授权请求，状态查询不会触发弹窗。
  */
 public final class Node24AutomationBridge implements AutoCloseable {
 
@@ -85,12 +95,55 @@ public final class Node24AutomationBridge implements AutoCloseable {
 
     private final Context mContext;
     private final Node24Images mImages;
+    private final ScriptUiDisplay mDisplay;
+    private final GestureWaiter mGestureWaiter = new GestureWaiter();
+    private static final long ACCESSIBILITY_TIMEOUT_MS = 60_000L;
+    private final AccessibilityRequest.Session mAccessibilitySession = new AccessibilityRequest.Session();
+
+    // handle() holds the bridge monitor during synchronous JNI calls. Cancellation must
+    // never acquire that monitor, nor interrupt a pooled thread after it left this job.
+    static final class GestureWaiter {
+        private Thread waiting;
+        private boolean stopped;
+
+        synchronized void enter() {
+            if (stopped) throw new IllegalStateException("VD_GESTURE_CANCELLED");
+            if (waiting != null) throw new IllegalStateException("VD_INPUT_BUSY");
+            waiting = Thread.currentThread();
+        }
+
+        synchronized void leave() { waiting = null; }
+
+        synchronized void stop() {
+            stopped = true;
+            if (waiting != null) waiting.interrupt();
+        }
+    }
+
+    void cancelDisplayGestures() { mGestureWaiter.stop(); }
+
+    // A request can be waiting in synchronized handle(). Never take its monitor to cancel.
+    void cancelAccessibilityRequest() {
+        mAccessibilitySession.cancel();
+    }
+
+    private void checkCancellation() {
+        if (mAccessibilitySession.isCancelled() || mClosed) {
+            throw new IllegalStateException("本次 Node 任务的自动化资源已释放");
+        }
+    }
+
     private RemoteAutomationBridge.Backend mBackend;
     private Object mClient;
     private boolean mClosed;
     private boolean mBackendFailureLogged;
 
     public Node24AutomationBridge(Context context, Node24Images images) {
+        this(context, images, null);
+    }
+
+    Node24AutomationBridge(Context context, Node24Images images, ScriptUiDisplay display) {
+        mDisplay = display;
         mContext = context.getApplicationContext();
         mImages = images;
     }
@@ -100,13 +153,27 @@ public final class Node24AutomationBridge implements AutoCloseable {
     // ------------------------------------------------------------------
 
     /** 返回宿主统一 envelope。 */
-    public synchronized JSONObject handle(JSONObject request) {
+    public JSONObject handle(JSONObject request) {
+        String action = request.optString("action", "");
+        long received = "captureIndependent".equals(action) || request.optBoolean("trace")
+                ? android.os.SystemClock.elapsedRealtimeNanos() : 0L;
+        return handleSerialized(request, received);
+    }
+
+    private synchronized JSONObject handleSerialized(JSONObject request, long received) {
         try {
             String action = request.optString("action", "");
             switch (action) {
                 case "status":
                     return status();
                 case "openSettings":
+                    if (mDisplay != null) throw unsupported(action);
+                    checkCancellation();
+                    // Only enableService marks this request. Plain openSettings always opens Settings.
+                    if (Boolean.TRUE.equals(request.opt("requestIfNeeded"))) {
+                        long timeout = requireRange(request.opt("timeoutMs"), 1, Integer.MAX_VALUE, "timeoutMs");
+                        if (requestAccessibility(timeout)) return ok("ready");
+                    }
                     openAccessibilitySettings();
                     return ok(Boolean.TRUE);
                 case "click":
@@ -120,9 +187,9 @@ public final class Node24AutomationBridge implements AutoCloseable {
                 case "gesture":
                     return ok(gesture(request));
                 case "back":
-                    return ok(requireReady().back());
+                    return ok(mDisplay == null ? requireReady().back() : mDisplay.key(mContext, "back"));
                 case "home":
-                    return ok(requireReady().home());
+                    return ok(mDisplay == null ? requireReady().home() : mDisplay.key(mContext, "home"));
                 case "recents":
                     return ok(requireReady().recents());
                 case "notifications":
@@ -134,18 +201,39 @@ public final class Node24AutomationBridge implements AutoCloseable {
                         throw new IllegalArgumentException("actionId 必须是正整数");
                     }
                     int id = ((Number) raw).intValue();
+                    if (mDisplay != null) {
+                        if (id == 1 || id == 2) return ok(mDisplay.key(mContext, id == 1 ? "back" : "home"));
+                        throw unsupported(action);
+                    }
                     int api = android.os.Build.VERSION.SDK_INT;
                     if ((id == 7 && api < 24) || ((id == 8 || id == 9) && api < 28)
                             || (id >= 10 && id <= 15 && api < 31)) {
                         throw new UnsupportedOperationException("当前 Android 版本不支持全局动作 " + id);
                     }
-                    return ok(requireReady().performGlobalAction(id));
+                    if (id == GLOBAL_ACTION_ACCESSIBILITY_BUTTON || id == GLOBAL_ACTION_ACCESSIBILITY_SHORTCUT) {
+                        return ok(performAccessibilityShortcut(id,
+                                key -> Settings.Secure.getString(mContext.getContentResolver(), key)));
+                    }
+                    boolean accepted = requireReady().performGlobalAction(id);
+                    return ok(accepted || (id == 7 &&
+                            com.stardust.autojs.runtime.api.AdbSplitScreen.toggle()));
                 }
+                case "currentPackage":
+                    if (mDisplay == null) throw new IllegalStateException("No virtual display");
+                    return ok(mDisplay.foreground(mContext, false));
                 case "currentActivity":
-                    return ok(requireReady().currentActivity());
+                    if (mDisplay != null) return ok(mDisplay.foreground(mContext, true));
+                    return ok(requireNodeBackend(false).currentActivity());
                 case "takeScreenshot":
+                    if (mDisplay != null && request.optBoolean("trace"))
+                        return ok(captureBound(request, received, false));
                     return ok(takeScreenshot(request.optInt("maxWidth", 0),
                             request.optInt("maxHeight", 0)));
+                case "captureIndependent":
+                    if (request.has("displayId") || request.has("slot") || request.has("runId"))
+                        throw new IllegalArgumentException("VD_INVALID_DISPLAY");
+                    if (mDisplay == null) return ok(Node24Capture.failure("VD_NO_BOUND_DISPLAY", null));
+                    return ok(captureBound(request, received, true));
                 case "matchTextPatternBatch":
                     // 纯计算：不连接 Backend/A11y；异常/未就绪时也可安全用于本地文本判定。
                     return matchTextPatternBatch(request);
@@ -160,7 +248,7 @@ public final class Node24AutomationBridge implements AutoCloseable {
                 default:
                     return error("automation 不支持的操作：" + action
                             + "（支持 status/openSettings/click/longClick/press/swipe/gesture/"
-                            + "back/home/recents/notifications/performGlobalAction/currentActivity/takeScreenshot/matchTextPatternBatch/"
+                            + "back/home/recents/notifications/performGlobalAction/currentActivity/takeScreenshot/captureIndependent/matchTextPatternBatch/"
                             + "findNodes/getNodeInfo/getLatestNodeDump/clickNode/longClickNode/"
                             + "setTextNode/nodeAction）");
             }
@@ -172,6 +260,43 @@ public final class Node24AutomationBridge implements AutoCloseable {
             Log.w(TAG, "automation action failed", failure);
             return error(describe(failure));
         }
+    }
+
+    interface ShortcutSettings {
+        String read(String key);
+    }
+
+    // Android can accept SystemUI's PendingIntent even with no assigned target.
+    // Keep the platform's submission result only for a configured shortcut. Do
+    // not request service access for an unassigned key or log the target names.
+    boolean performAccessibilityShortcut(int id, ShortcutSettings settings) {
+        final String key;
+        if (id == GLOBAL_ACTION_ACCESSIBILITY_BUTTON) key = "accessibility_button_targets";
+        else if (id == GLOBAL_ACTION_ACCESSIBILITY_SHORTCUT) key = "accessibility_shortcut_target_service";
+        else throw new IllegalArgumentException("未知无障碍快捷操作");
+        checkCancellation();
+        String targets = readShortcutTargets(settings, key);
+        if (targets == null) return false;
+        RemoteAutomationBridge.Backend service = requireReady();
+        // User may have changed assignments during the permission prompt.
+        if (!targets.equals(readShortcutTargets(settings, key))) return false;
+        checkCancellation();
+        return service.performGlobalAction(id);
+    }
+
+    private static String readShortcutTargets(ShortcutSettings settings, String key) {
+        try {
+            String targets = settings.read(key);
+            if (targets != null) {
+                for (String target : targets.split(":")) {
+                    String name = target.trim();
+                    if (!name.isEmpty() && !"null".equals(name)) return targets;
+                }
+            }
+        } catch (SecurityException | IllegalArgumentException unavailable) {
+            // A vendor may not expose the standard shortcut setting.
+        }
+        return null;
     }
 
     private JSONObject status() {
@@ -233,13 +358,13 @@ public final class Node24AutomationBridge implements AutoCloseable {
     private boolean click(JSONObject request) {
         int x = requireCoordinate(request, "x");
         int y = requireCoordinate(request, "y");
-        return requireReady().click(x, y);
+        return mDisplay == null ? requireReady().click(x, y) : mDisplay.tap(mContext, x, y);
     }
 
     private boolean longClick(JSONObject request) {
         int x = requireCoordinate(request, "x");
         int y = requireCoordinate(request, "y");
-        return requireReady().longClick(x, y);
+        return mDisplay == null ? requireReady().longClick(x, y) : mDisplay.swipe(mContext, x, y, x, y, 650L);
     }
 
     /** 一次同点按压：用一条 stroke 表达，保留 duration。 */
@@ -250,6 +375,7 @@ public final class Node24AutomationBridge implements AutoCloseable {
         if (duration < 1L || duration > 60_000L) {
             throw new IllegalArgumentException("press.duration 必须在 1..60000 毫秒之间，收到：" + duration);
         }
+        if (mDisplay != null) return mDisplay.swipe(mContext, x, y, x, y, duration);
         try {
             return requireReady().gesture(pressGestureJson(x, y, duration));
         } catch (JSONException error) {
@@ -266,6 +392,7 @@ public final class Node24AutomationBridge implements AutoCloseable {
         if (duration < 1L || duration > 60_000L) {
             throw new IllegalArgumentException("swipe.duration 必须在 1..60000 毫秒之间，收到：" + duration);
         }
+        if (mDisplay != null) return mDisplay.swipe(mContext, x1, y1, x2, y2, duration);
         return requireReady().swipe(x1, y1, x2, y2, duration);
     }
 
@@ -275,7 +402,17 @@ public final class Node24AutomationBridge implements AutoCloseable {
             throw new IllegalArgumentException("gesture 需要 strokes 数组");
         }
         try {
-            return requireReady().gesture(normalizeStrokes(strokes));
+            if (mDisplay != null) {
+                String wire = displayGesture(strokes);
+                mGestureWaiter.enter();
+                try {
+                    return mDisplay.gesture(mContext, wire);
+                } finally {
+                    mGestureWaiter.leave();
+                }
+            }
+            String normalized = normalizeStrokes(strokes);
+            return requireReady().gesture(normalized);
         } catch (JSONException error) {
             throw new IllegalArgumentException("gesture 参数编码失败：" + error.getMessage(), error);
         }
@@ -371,7 +508,9 @@ public final class Node24AutomationBridge implements AutoCloseable {
                 case "findNodes":
                     return findNodes(request);
                 case "getLatestNodeDump":
-                    return nodeArray(requireReady().getLatestNodeDump(), "getLatestNodeDump");
+                    if (mDisplay == null) return nodeArray(requireReady().getLatestNodeDump(), action);
+                    JSONObject query = new JSONObject().put("displayId", mDisplay.getId()).put("_displaySnapshot", true);
+                    return nodeArray(requireNodeBackend().findNodes(query.toString()), action);
                 case "getNodeInfo":
                     return getNodeInfo(request);
                 case "clickNode":
@@ -395,15 +534,15 @@ public final class Node24AutomationBridge implements AutoCloseable {
         // findNodes 返回全部匹配项、本身不按 index 取结果；但统一校验请求字段，
         // 避免非法 index 被静默忽略后与其它动作行为不一致。
         requireNodeIndex(request);
-        return nodeArray(requireReady().findNodes(selectorJson), "findNodes");
+        return nodeArray(requireNodeBackend().findNodes(selectorJson), "findNodes");
     }
 
-    private static JSONObject nodeArray(String raw, String action) throws JSONException {
+    private JSONObject nodeArray(String raw, String action) throws JSONException {
         if (raw == null) {
             throw new JSONException(action + " 响应为 null，主进程节点协议错误");
         }
         try {
-            return ok(new JSONArray(raw));
+            return ok(RemoteUiSelector.checkedNodes(raw, mDisplay == null ? 0 : mDisplay.getId(), -1));
         } catch (JSONException error) {
             throw new JSONException(action + " 响应不是合法的 JSON 数组：" + describe(error));
         }
@@ -412,7 +551,7 @@ public final class Node24AutomationBridge implements AutoCloseable {
     private JSONObject getNodeInfo(JSONObject request) throws JSONException {
         String selectorJson = requireSelectorJson(request);
         int index = requireNodeIndex(request);
-        String raw = requireReady().getNodeInfo(selectorJson, index);
+        String raw = requireNodeBackend().getNodeInfo(selectorJson, index);
         if (raw == null) {
             throw new JSONException("getNodeInfo 响应为 null，主进程节点协议错误");
         }
@@ -421,7 +560,16 @@ public final class Node24AutomationBridge implements AutoCloseable {
             return ok(JSONObject.NULL);
         }
         try {
-            return ok(new JSONObject(raw));
+            JSONObject value = new JSONObject(raw);
+            if (mDisplay != null) {
+                int expected = new JSONObject(selectorJson).optInt("windowId", -1);
+                int actual = value.optInt("windowId", -1);
+                if (value.optInt("displayId", -1) != mDisplay.getId() || actual < 0
+                        || (expected >= 0 && actual != expected)) {
+                    throw new IllegalStateException("虚拟屏节点来源不匹配");
+                }
+            }
+            return ok(value);
         } catch (JSONException error) {
             throw new JSONException("getNodeInfo 响应不是合法的 JSON 对象：" + describe(error));
         }
@@ -430,20 +578,20 @@ public final class Node24AutomationBridge implements AutoCloseable {
     private boolean clickNode(JSONObject request) {
         String selectorJson = requireSelectorJson(request);
         int index = requireNodeIndex(request);
-        return requireReady().clickNode(selectorJson, index);
+        return requireNodeBackend().clickNode(selectorJson, index);
     }
 
     private boolean longClickNode(JSONObject request) {
         String selectorJson = requireSelectorJson(request);
         int index = requireNodeIndex(request);
-        return requireReady().longClickNode(selectorJson, index);
+        return requireNodeBackend().longClickNode(selectorJson, index);
     }
 
     private boolean setTextNode(JSONObject request) {
         String selectorJson = requireSelectorJson(request);
         int index = requireNodeIndex(request);
         String text = requireNodeText(request);
-        return requireReady().setTextNode(selectorJson, index, text);
+        return requireNodeBackend().setTextNode(selectorJson, index, text);
     }
 
     private boolean nodeAction(JSONObject request) {
@@ -452,7 +600,7 @@ public final class Node24AutomationBridge implements AutoCloseable {
         String action = requireNodeActionName(request);
         JSONArray arguments = requireNodeActionArguments(request);
         NodeActionArguments.validate(action, arguments);
-        return requireReady().nodeAction(selectorJson, index, action, arguments.toString());
+        return requireNodeBackend().nodeAction(selectorJson, index, action, arguments.toString());
     }
 
     /** actionName 必须是字符串且属于主机契约白名单，拒绝 optString 的数字/对象宽松转换。 */
@@ -487,7 +635,11 @@ public final class Node24AutomationBridge implements AutoCloseable {
      * {@code optString} 会把数字变字符串）；这里必须先严格拒绝，否则条件会被静默忽略后
      * 仍按剩余条件执行动作，可能误点其它节点。
      */
-    private static String requireSelectorJson(JSONObject request) {
+    private String requireSelectorJson(JSONObject request) {
+        return selectorForDisplay(request, mDisplay == null ? 0 : mDisplay.getId());
+    }
+
+    static String selectorForDisplay(JSONObject request, int displayId) {
         Object raw = request == null ? null : request.opt("selector");
         if (!(raw instanceof JSONObject)) {
             if (raw == null || raw == JSONObject.NULL) {
@@ -496,7 +648,32 @@ public final class Node24AutomationBridge implements AutoCloseable {
             }
             throw new IllegalArgumentException("selector 必须是 JSON 对象，收到：" + valueType(raw));
         }
-        return validateSelector((JSONObject) raw);
+        JSONObject selector = (JSONObject) raw;
+        if (displayId <= 0) return validateSelector(selector);
+        try {
+            JSONObject copy = new JSONObject(selector.toString());
+            boolean hasIdentity = copy.has("displayId") || copy.has("windowId");
+            String action = request.optString("action");
+            boolean mutation = !"getNodeInfo".equals(action) && !"findNodes".equals(action);
+            if (mutation && (!hasIdentity || !copy.has("path") || requireNodeIndex(request) != 0)) {
+                throw new IllegalArgumentException("虚拟屏操作需要已查询的节点身份");
+            }
+            int window = -1;
+            if (hasIdentity) {
+                if (requireIntegral(copy.remove("displayId"), "displayId") != displayId) {
+                    throw new IllegalArgumentException("虚拟屏节点来源不匹配");
+                }
+                long value = requireIntegral(copy.remove("windowId"), "windowId");
+                if (value < 0 || value > Integer.MAX_VALUE) throw new IllegalArgumentException("windowId 无效");
+                window = (int) value;
+            }
+            validateSelector(copy);
+            copy.put("displayId", displayId);
+            if (window >= 0) copy.put("windowId", window);
+            return copy.toString();
+        } catch (JSONException failure) {
+            throw new IllegalArgumentException("虚拟屏节点条件无效", failure);
+        }
     }
 
     private static String validateSelector(JSONObject selector) {
@@ -711,6 +888,29 @@ public final class Node24AutomationBridge implements AutoCloseable {
         return value.getClass().getSimpleName();
     }
 
+    private JSONObject captureBound(JSONObject request, long received, boolean independent) throws Exception {
+        int wait = independent && request.has("waitMs") ? (int) requireRange(request.opt("waitMs"), 1,
+                com.stardust.autojs.execution.ScriptFrameStream.MAX_WAIT_MS, "waitMs")
+                : com.stardust.autojs.execution.ScriptFrameStream.DEFAULT_WAIT_MS;
+        return Node24Capture.capture(mContext, mDisplay, mImages, request, received, wait, independent,
+                () -> mClosed || mAccessibilitySession.isCancelled() || Thread.currentThread().isInterrupted());
+    }
+
+    static Bitmap scaleVirtualScreenshot(Bitmap source, int maxWidth, int maxHeight) {
+        Bitmap image = null;
+        try {
+            int width = source.getWidth(), height = source.getHeight();
+            int w = normalizeScreenshotLimit(maxWidth), h = normalizeScreenshotLimit(maxHeight);
+            double scale = Math.min(w == 0 ? 1d : w / (double) width, h == 0 ? 1d : h / (double) height);
+            image = scale >= 1d ? source : Bitmap.createScaledBitmap(source,
+                    Math.max(1, (int) Math.round(width * scale)),
+                    Math.max(1, (int) Math.round(height * scale)), true);
+            return image;
+        } finally {
+            if (image != source) source.recycle();
+        }
+    }
+
     /**
      * 无障碍截图：PFD 像素管道优先 → Phase A Raw 文件 → PNG 回退；解码成图片句柄后立即清理。
      * 不把临时文件路径暴露给 JS，也不复用上一次截图授权/文件/管道。
@@ -725,6 +925,9 @@ public final class Node24AutomationBridge implements AutoCloseable {
      * 任何一级失败都静默落到下一级，对外错误提示保持 PNG 历史文案。
      */
     private JSONObject takeScreenshot(int maxWidth, int maxHeight) throws Exception {
+        if (mDisplay != null) {
+            return mImages.register(scaleVirtualScreenshot(mDisplay.capture(mContext), maxWidth, maxHeight));
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             throw new IllegalStateException("无障碍截图需要 Android 11（API 30）及以上");
         }
@@ -937,10 +1140,55 @@ public final class Node24AutomationBridge implements AutoCloseable {
         }
     }
 
+    private static UnsupportedOperationException unsupported(String action) {
+        return new UnsupportedOperationException("虚拟屏不支持 " + action + "，未操作主屏");
+    }
+
+    static String displayGesture(JSONArray strokes) throws JSONException {
+        return VirtualDisplayGestures.checkedWire(new JSONArray(normalizeStrokes(strokes)));
+    }
+
     private RemoteAutomationBridge.Backend requireReady() {
+        // The default backend has no display parameter. Even a stale target must not fall through.
+        if (mDisplay != null) throw unsupported("主屏无障碍或全局操作");
+        return requireNodeBackend();
+    }
+
+    /** Global accessibility broadcasts bypass handle(), but require the same live service. */
+    synchronized void requireEventService() {
+        requireReady();
+    }
+
+    private boolean requestAccessibility(long timeoutMs) {
+        if (mDisplay != null) return false;
+        checkCancellation();
+        try {
+            boolean connected = mAccessibilitySession.requestIfNeeded(mContext, "Node.js 脚本", timeoutMs);
+            checkCancellation();
+            return connected;
+        } catch (ScriptInterruptedException interrupted) {
+            throw new IllegalStateException("Node.js 无障碍申请已取消", interrupted);
+        } catch (ScriptException failure) {
+            throw new IllegalStateException(describe(failure), failure);
+        }
+    }
+
+    /** Only use for node requests after attaching the current display to the selector. */
+    private RemoteAutomationBridge.Backend requireNodeBackend() {
+        return requireNodeBackend(true);
+    }
+
+    private RemoteAutomationBridge.Backend requireNodeBackend(boolean mayRequest) {
+        checkCancellation();
+        if (mDisplay != null) mDisplay.checkAvailable(mContext);
         RemoteAutomationBridge.Backend backend = backend();
         boolean enabled = safeEnabled(backend) || readAccessibilityEnabledFromSettings();
+        if (!enabled && mayRequest && requestAccessibility(ACCESSIBILITY_TIMEOUT_MS)) {
+            // A granted setting and a connected Node-side binder are separate conditions.
+            enabled = safeEnabled(backend) || readAccessibilityEnabledFromSettings();
+        }
         if (enabled && safeReady(backend)) {
+            checkCancellation();
             return backend;
         }
         throw new IllegalStateException(accessibilityRequirementMessage(enabled));
@@ -1101,14 +1349,16 @@ public final class Node24AutomationBridge implements AutoCloseable {
 
     /** 任务结束/取消/异常统一解绑；不触碰进程级 RemoteAutomationBridge。 */
     @Override
-    public synchronized void close() {
-        if (mClosed) {
-            return;
+    public void close() {
+        cancelAccessibilityRequest();
+        Object client;
+        synchronized (this) {
+            if (mClosed) return;
+            mClosed = true;
+            client = mClient;
+            mClient = null;
+            mBackend = null;
         }
-        mClosed = true;
-        Object client = mClient;
-        mClient = null;
-        mBackend = null;
         if (client == null) {
             return;
         }

@@ -19,8 +19,8 @@ class _WorkspaceCreateButton extends StatelessWidget {
       message: expanded ? '收起新建菜单' : '新建菜单',
       child: Material(
         color: busy ? palette.panel : palette.accent,
-        shadowColor: palette.accent.withValues(alpha: .45),
-        elevation: 5,
+        shadowColor: palette.accent.withValues(alpha: .28),
+        elevation: 2,
         borderRadius: BorderRadius.circular(17),
         clipBehavior: Clip.antiAlias,
         child: Ink(
@@ -72,7 +72,7 @@ class _WorkspaceCreateMenu extends StatelessWidget {
         shape: GlassStyle.shape(theme.brightness == Brightness.dark),
         elevation: 4,
         clipBehavior: Clip.antiAlias,
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(4),
           child: Column(
             mainAxisSize: MainAxisSize.min,

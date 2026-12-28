@@ -30,10 +30,35 @@ class FileComponentPackagingTest {
         assertEquals(emptySet<String>(), FileComponentPackaging.requestedIds(project("empty", "{\"components\":[]}", "var x = require('ocr');")))
     }
 
+    @Test fun buildPlanIgnoresDormantFilesAndPreservesExplicitConfiguration() {
+        val p = project("entry-plan", """{"plugins":{"org.autojs.plugin.ffmpeg":{}}}""", "require('./lib');")
+        File(p, "lib.js").writeText("plugins.load('xiangqi')")
+        File(p, "unused.js").writeText("require('ocr')")
+        val plan = ScriptBuildDependencies.analyze(p, "main.js")
+        assertEquals(setOf("ffmpeg", "xiangqi"), FileComponentPackaging.select(p, plan).ids)
+        File(p, "project.json").writeText("""{"components":["ocr"]}""")
+        assertEquals(setOf("ocr"), FileComponentPackaging.select(p, plan).ids)
+        File(p, "project.json").writeText("""{"components":[]}""")
+        assertTrue(FileComponentPackaging.select(p, plan).ids.isEmpty())
+    }
+
     @Test fun staticReferencesInferOnlyTheRequiredKnownComponents() {
         assertEquals(setOf("ocr", "xiangqi"), FileComponentPackaging.requestedIds(
             project("inferred", "{}", "var o = require('ocr'); var c = plugins.load('com.jdkshen.xiangqi.plugin');")))
         assertEquals(emptySet<String>(), FileComponentPackaging.requestedIds(project("plain", "{}")))
+    }
+
+    @Test fun ffmpegFullPackageOrShortNameSelectJustTheMediaComponent() {
+        assertEquals(setOf("ffmpeg"), FileComponentPackaging.requestedIds(
+            project("media-full", "{}", "const pkg='org.autojs.plugin.ffmpeg'; plugins.load(pkg);")))
+        assertEquals(setOf("ffmpeg"), FileComponentPackaging.requestedIds(
+            project("media-short", "{}", "\$plugins.load('ffmpeg');")))
+        assertEquals(setOf("ffmpeg"), FileComponentPackaging.requestedIds(
+            project("media-declared", "{\"plugins\":{\"org.autojs.plugin.ffmpeg\":true}}")))
+        assertTrue(FileComponentPackaging.requestedIds(
+            project("media-other", "{}", "plugins.load('org.autojs.plugin.ffmpeg.extra');")).isEmpty())
+        assertTrue(FileComponentPackaging.requestedIds(
+            project("media-external", "{\"components\":[]}", "plugins.load('org.autojs.plugin.ffmpeg');")).isEmpty())
     }
 
     @Test fun singleFilePackagingReadsOnlyThatScriptWithoutAdoptingTheParentProject() {

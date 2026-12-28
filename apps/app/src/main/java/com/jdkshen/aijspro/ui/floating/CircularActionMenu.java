@@ -7,8 +7,8 @@ import android.content.Context;
 import android.content.res.TypedArray;
 import android.graphics.Canvas;
 import android.graphics.Paint;
-import android.os.Build;
 import android.util.AttributeSet;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
@@ -27,6 +27,7 @@ public class CircularActionMenu extends FrameLayout {
     private final double arc;
     private RadialMenuGeometry geometry;
     private ValueAnimator animator;
+    private Runnable onOutsideTouch = () -> { };
     private Runnable onExpanded = () -> { };
     private Runnable onCollapsed = () -> { };
     private float mainVisualRadius;
@@ -48,6 +49,16 @@ public class CircularActionMenu extends FrameLayout {
         connector.setStrokeCap(Paint.Cap.ROUND);
         setClipChildren(false);
         setVisibility(INVISIBLE);
+    }
+
+    void setOnOutsideTouch(Runnable callback) { onOutsideTouch = callback; }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_OUTSIDE) {
+            onOutsideTouch.run();
+            return false;
+        }
+        return super.dispatchTouchEvent(event);
     }
 
     float getRadius() { return radius; }
@@ -91,7 +102,7 @@ public class CircularActionMenu extends FrameLayout {
 
     private void animateTo(float target) {
         cancelAnimation();
-        if (progress == target || (Build.VERSION.SDK_INT >= 26 && !ValueAnimator.areAnimatorsEnabled())) {
+        if (progress == target || !ValueAnimator.areAnimatorsEnabled()) {
             finishTransition(target);
             return;
         }

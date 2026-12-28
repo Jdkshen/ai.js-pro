@@ -80,6 +80,7 @@ class _FilePreviewPageState extends State<FilePreviewPage> {
     if (loading) return;
     setState(() {
       loading = true;
+      if (reset) version = '';
       error = null;
     });
     try {
@@ -92,24 +93,30 @@ class _FilePreviewPageState extends State<FilePreviewPage> {
       }) as Map;
       if (!mounted) return;
       final bytes = base64Decode(page['bytes'] as String);
+      var nextOffset = target;
       if (!mode) {
         try {
           content = decodePreviewWindow(bytes, target);
         } on FormatException {
           mode = true;
-          if (binary == false) message(context, '本页含二进制或非 UTF-8 数据，已切换十六进制');
+          if (binary == false) {
+            // A text window covers 32 hex pages. A failed switch must not
+            // silently return to the first hex page of the window.
+            if (hex && !reset) nextOffset = offset;
+            message(context, '本页含二进制或非 UTF-8 数据，使用十六进制显示');
+          }
         }
       }
       if (mode) {
         final prefix = (binary ?? hex) || target == 0 ? 0 : 1;
         content = _previewHex(
-          bytes.skip(prefix).take(_hexWindow).toList(),
-          target,
+          bytes.skip(prefix + nextOffset - target).take(_hexWindow).toList(),
+          nextOffset,
         );
       }
       size = page['size'] as int;
       version = page['version'] as String;
-      offset = target;
+      offset = nextOffset;
       hex = mode;
     } catch (failure) {
       error = BridgeCall.readable(failure);
@@ -124,6 +131,7 @@ class _FilePreviewPageState extends State<FilePreviewPage> {
     final target = await showDialog<int>(
       context: context,
       builder: (dialog) => AlertDialog(
+        scrollable: true,
         title: const Text('跳到指定页'),
         content: Form(
           key: form,
@@ -158,6 +166,10 @@ class _FilePreviewPageState extends State<FilePreviewPage> {
 
   @override
   Widget build(BuildContext context) {
+    final media = MediaQuery.of(context);
+    final compact = media.size.width - media.padding.horizontal < 300 ||
+        media.textScaler.scale(14) > 18;
+    final name = widget.path.split('/').last;
     final style = TextStyle(
       fontFamily: 'monospace',
       fontSize: hex ? 12 : 14,
@@ -169,13 +181,22 @@ class _FilePreviewPageState extends State<FilePreviewPage> {
     );
     final enabled = !loading && error == null;
     return Scaffold(
+      backgroundColor: GlassBackground.colourFor(
+        Theme.of(context).brightness == Brightness.dark,
+      ),
       appBar: AppBar(
-        title: Text(
-          widget.path.split('/').last,
-          overflow: TextOverflow.ellipsis,
+        title: Tooltip(
+          message: name,
+          child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
         ),
         actions: [
-          if (widget.allowEdit && !hex)
+          if (widget.allowEdit && !hex && compact)
+            IconButton(
+              tooltip: '编辑完整文件',
+              icon: const Icon(Icons.edit_outlined),
+              onPressed: enabled ? () => Navigator.pop(context, true) : null,
+            )
+          else if (widget.allowEdit && !hex)
             TextButton(
               onPressed: enabled ? () => Navigator.pop(context, true) : null,
               child: const Text('编辑完整文件'),
@@ -183,35 +204,52 @@ class _FilePreviewPageState extends State<FilePreviewPage> {
         ],
       ),
       body: SafeArea(
-        child: Column(
+        child: LayoutBuilder(builder: (context, viewport) => Column(
           children: [
+            if (viewport.maxHeight >= 130)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16),
               child: Row(
                 children: [
-                  Expanded(child: Text('只读 · $size 字节')),
-                  TextButton(
-                    onPressed: enabled
-                        ? () => load(
-                            hex ? offset ~/ _textWindow * _textWindow : offset,
-                            binary: !hex,
-                          )
-                        : null,
-                    child: Text(hex ? '切换文本' : '切换十六进制'),
+                  Expanded(
+                    child: Text(
+                      compact ? '只读 · ${formatSize(size)}' : '只读 · $size 字节',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  Flexible(
+                    child: TextButton(
+                      onPressed: enabled
+                          ? () => load(
+                              hex ? offset ~/ _textWindow * _textWindow : offset,
+                              binary: !hex,
+                            )
+                          : null,
+                      child: Text(
+                        hex ? '切换文本' : compact ? '十六进制' : '切换十六进制',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
                   ),
                 ],
               ),
             ),
-            const Divider(height: 1),
+            if (loading && version.isNotEmpty)
+              const SizedBox(height: 1, child: LinearProgressIndicator())
+            else
+              const Divider(height: 1),
             Expanded(
-              child: loading
+              child: loading && version.isEmpty
                   ? const Center(child: CircularProgressIndicator())
                   : error != null
-                  ? Center(
+                  ? SingleChildScrollView(
+                      padding: const EdgeInsets.all(16),
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Text(error!),
+                          Text(error!, textAlign: TextAlign.center),
                           TextButton(
                             onPressed: () =>
                                 load(0, reset: true, binary: false),
@@ -245,7 +283,11 @@ class _FilePreviewPageState extends State<FilePreviewPage> {
                 Flexible(
                   child: TextButton(
                     onPressed: enabled && count > 1 ? jump : null,
-                    child: Text('第 ${offset ~/ step + 1} / $count 页'),
+                    child: Text(
+                      '第 ${offset ~/ step + 1} / $count 页',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                 ),
                 IconButton(
@@ -258,7 +300,7 @@ class _FilePreviewPageState extends State<FilePreviewPage> {
               ],
             ),
           ],
-        ),
+        )),
       ),
     );
   }

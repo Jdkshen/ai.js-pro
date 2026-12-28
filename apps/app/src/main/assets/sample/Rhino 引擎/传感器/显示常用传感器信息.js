@@ -21,8 +21,9 @@ ui.layout(
 //忽略不支持的传感器，即使有传感器不支持也不抛出异常
 sensors.ignoresUnsupportedSensor = true;
 
-sensors.on("unsupported_sensor", function(sensorName, sensorType) {
-    log(util.format("不支持的传感器: %s 类型: %d", sensorName, sensorType));
+sensors.on("unsupported_sensor", function(sensorName) {
+    log("不支持的传感器: " + sensorName);
+    if (ui[sensorName]) ui[sensorName].setText(sensorName + "：设备不支持");
 });
 
 //加速度传感器

@@ -11,6 +11,39 @@ Future<String> _saveScriptRoot(String path, String previous) async {
   return result['path'] as String;
 }
 
+/// Never copy, move or overwrite the user's scripts as part of this switch.
+Future<bool> _confirmScriptWorkspace(BuildContext context, {String? restore}) async {
+  return await showDialog<bool>(
+    context: context,
+    builder: (context) => AlertDialog(
+      scrollable: true,
+      title: Text(restore == null ? '改用应用专属目录？' : '恢复原目录？'),
+      content: Text(restore == null
+          ? '这里可以直接读写脚本，不需要共享存储权限。原文件不会移动，可从「新建 → 导入」选择文件。'
+            '\n\n卸载应用或清除数据会删除专属目录，请提前分享备份。'
+            '\n\n如已开启 MCP，切换后请重启 MCP 服务。'
+          : '将切回 $restore。专属目录里的文件会保留，不会自动合并。'
+            '\n\n如已开启 MCP，切换后请重启 MCP 服务。'),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+        FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('切换目录')),
+      ],
+    ),
+  ) == true;
+}
+
+Future<String> _selectScriptWorkspace(String current, {bool restore = false}) async {
+  final reply = await LocalBridge.call('scriptsRoot', {
+    'workspace': restore ? 'previous' : 'private',
+    'expectedRoot': current,
+  });
+  if (reply is! Map || reply['saved'] != true || reply['path'] is! String ||
+      (reply['path'] as String).isEmpty || reply['privateWorkspace'] != !restore) {
+    throw StateError('目录保存结果未确认，请刷新后重试');
+  }
+  return reply['path'] as String;
+}
+
 /// The picker has its own cursor. Only the caller can commit a workspace change.
 class _DirectoryPicker extends StatefulWidget {
   final String initial, root;

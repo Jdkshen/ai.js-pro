@@ -29,6 +29,38 @@ public final class ScriptDirectory {
         return directory;
     }
 
+    /** Dedicated working directory only. Never follow a link into another private folder. */
+    public static File privateRootPath(File filesDir) throws IOException {
+        return new File(filesDir.getCanonicalFile(), "scripts");
+    }
+
+    public static File privateRoot(File filesDir) throws IOException {
+        File root = privateRootPath(filesDir);
+        if (!root.equals(root.getCanonicalFile()))
+            throw new IOException("应用专属目录不能是链接");
+        return root;
+    }
+
+    /** Use the saved absolute path only. A disconnected volume must not be replaced by an empty folder. */
+    public static File restoreRoot(String saved, File privateRoot, File samples) throws IOException {
+        if (saved == null || !new File(saved).isAbsolute())
+            throw new IOException("没有可恢复的原目录");
+        File root = new File(saved).getCanonicalFile();
+        if (!root.getPath().equals(saved) || within(root, privateRoot) || within(root, samples)
+                || !root.isDirectory() || !root.canRead() || !root.canWrite())
+            throw new IOException("原目录无法读写，请先授权或在「更改目录」中重新选择");
+        return root;
+    }
+
+    /** Only the scripts root can be created by listing. Samples must work without shared storage. */
+    public static void ensureListDirectory(File directory, File scripts) throws IOException {
+        if (directory.equals(scripts) && !directory.exists()
+                && !directory.mkdirs() && !directory.isDirectory())
+            throw new IOException("无法创建脚本目录，请检查存储权限或换用应用专属目录");
+        if (!directory.isDirectory())
+            throw new IOException("目录已经不存在，请返回上一级");
+    }
+
     private static boolean within(File directory, File root) {
         String base = root.getPath();
         return directory.equals(root) || directory.getPath().startsWith(
@@ -85,8 +117,9 @@ public final class ScriptDirectory {
     /** Old preferences used /脚本/ as an external-storage-relative suffix. */
     public static File resolvePreference(String value, File externalRoot, boolean absolute) throws IOException {
         File resolved = resolve(value, externalRoot);
+        if (absolute) return resolved;
         String external = externalRoot.getCanonicalPath();
-        if (absolute || resolved.getPath().equals(external) || resolved.getPath().startsWith(external + File.separator))
+        if (resolved.getPath().equals(external) || resolved.getPath().startsWith(external + File.separator))
             return resolved;
         String legacy = value.trim();
         while (legacy.startsWith("/") || legacy.startsWith("\\")) legacy = legacy.substring(1);

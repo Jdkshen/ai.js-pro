@@ -5,6 +5,10 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.os.Bundle;
+import com.jdkshen.runtime.contract.RunRequest;
+import com.jdkshen.runtime.contract.RunState.Phase;
+import com.jdkshen.aijspro.flutterpoc.scriptproc.HostRun;
+import com.jdkshen.aijspro.flutterpoc.scriptproc.HostMonitor;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -17,6 +21,7 @@ import android.widget.Toast;
 import com.jdkshen.aijspro.flutterpoc.scriptproc.ConsoleBatch;
 import com.jdkshen.aijspro.flutterpoc.scriptproc.HostConsoleSink;
 import com.jdkshen.aijspro.flutterpoc.scriptproc.PocScriptHost;
+import com.jdkshen.aijspro.flutterpoc.scriptproc.ScriptFailureLog;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -41,7 +46,7 @@ import java.util.Map;
  *   <li>客户端 -> 服务：{@code what=1 RUN}，data {@code path}/{@code workDir}/{@code token}
  *       （均为 String）及可选 {@code preferredEngine}（项目首选引擎），
  *       {@link Message#replyTo} 指向本类的客户端 Messenger；
- *       {@code what=2 STOP}，data 只有 {@code token}。</li>
+ *       {@code what=2 STOP}，data 包含 {@code token} 和 {@code runId}。</li>
  *   <li>服务 -> 客户端：{@code what=100 STARTED}（data {@code token}/{@code name}/可选 {@code engine}）、
  *       {@code what=101 FINISHED}（data {@code token}）、
  *       {@code what=102 ERROR}（data {@code token}/{@code message}）；
@@ -119,6 +124,9 @@ public final class PocNativeRunner {
     private static final long IDLE_RELEASE_MS = 1500L;
 
     private static final Object LOCK = new Object();
+    // 串行化发布任务、连接补发与停止。Messenger 是单向 IPC，发送时不持有任务表 LOCK，
+    // 以免阻塞查询和回执。锁顺序固定 OUTBOUND -> LOCK，不能在 LOCK 内反向获取。
+    private static final Object OUTBOUND = new Object();
     /** 运行中（含已提交给服务、等待 STARTED）的任务，key=协议 token。LinkedHashMap 保证列表顺序稳定。 */
     private static final Map<String, Task> TASKS = new LinkedHashMap<>();
     /** 服务尚未连上时先攒着的 RUN/STOP 消息，连上后按顺序补发。 */
@@ -136,7 +144,15 @@ public final class PocNativeRunner {
     private static int connectAttempt;
     /** 当前连接尝试的 ServiceConnection（每次 ensureConnected 新建，回调自带 attempt 世代）。 */
     private static Connection connection;
+    private static List<Task> clearLostRuns() {
+        List<Task> lost = new ArrayList<>(TASKS.values());
+        for (Task task : lost) task.run.disconnected();
+        TASKS.clear();
+        return lost;
+    }
+
     private static int nextToken;
+    private static final String TOKEN_EPOCH = java.util.UUID.randomUUID().toString();
     private static int consecutiveDeaths;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -156,11 +172,19 @@ public final class PocNativeRunner {
     private static final class Task {
         final String token;
         final String path;
-        final long startedAt=System.currentTimeMillis();
+        long startedAt=System.currentTimeMillis();
         String name;
         String engine = "";
+        String state = "starting";
+        final HostRun run;
+        final ScriptFailureLog failures = new ScriptFailureLog();
 
         Task(String token, String name, String path) {
+            this(token, name, path, new RunRequest(path, RunRequest.Origin.FILE, ""));
+        }
+
+        Task(String token, String name, String path, RunRequest request) {
+            run = new HostRun(request, TOKEN_PREFIX + token);
             this.token = token;
             this.name = name;
             this.path = path;
@@ -189,6 +213,16 @@ public final class PocNativeRunner {
      */
     public static String run(Context context, File scriptFile, File workDir,
                              String preferredEngine) throws IOException {
+        return run(context, scriptFile, workDir, preferredEngine, RunRequest.Origin.FILE);
+    }
+
+    public static String run(Context context, File scriptFile, File workDir,
+                             String preferredEngine, RunRequest.Origin origin) throws IOException {
+        return run(context, scriptFile, workDir, preferredEngine, origin, null);
+    }
+
+    public static String run(Context context, File scriptFile, File workDir,
+                             String preferredEngine, RunRequest.Origin origin, String floatingOptions) throws IOException {
         if (scriptFile == null) {
             return null;
         }
@@ -202,28 +236,30 @@ public final class PocNativeRunner {
         final String path = scriptFile.getAbsolutePath();
         final File directory = workDir != null ? workDir : scriptFile.getParentFile();
         final String workDirPath = directory == null ? "" : directory.getAbsolutePath();
+        final String predictedEngine = PocScriptHost.previewEngineLabel(scriptFile, preferredEngine);
         final String token;
         synchronized (LOCK) {
-            token = String.valueOf(++nextToken);
-            // 先入列表再发消息：桥方法立即返回，任务页随后就能看到「隔离进程」这一条。
-            Task task = new Task(token, displayName(scriptFile), path);
-            task.engine = PocScriptHost.previewEngineLabel(scriptFile, preferredEngine);
-            TASKS.put(token, task);
+            token = TOKEN_EPOCH + "-" + (++nextToken);
         }
+        Task task = new Task(token, displayName(scriptFile), path, new RunRequest(path, origin, preferredEngine));
+        task.engine = predictedEngine;
         Message message = Message.obtain(null, WHAT_RUN);
         Bundle data = new Bundle();
         data.putString("path", path);
         data.putString("workDir", workDirPath);
+        if (floatingOptions != null) data.putString("floatingOptions", floatingOptions);
         data.putString("token", token);
+        task.run.writeTo(data);
         if (preferredEngine != null && !preferredEngine.trim().isEmpty()) {
             data.putString(KEY_PREFERRED_ENGINE, preferredEngine);
         }
         message.setData(data);
         message.replyTo = CLIENT;
-        if (!dispatch(message)) {
+        if (!submit(task, message)) {
             // 连不上隔离进程：把刚登记的任务和排队的 RUN 撤回，不能返回一个永不启动的假成功 token。
             // 与 PocScriptHost.run 的失败契约保持一致（PocRuntime.runFile 不 catch，由桥显示错误）。
             synchronized (LOCK) {
+                task.run.disconnected();
                 TASKS.remove(token);
                 PENDING.remove(message);
             }
@@ -238,6 +274,12 @@ public final class PocNativeRunner {
      * @param id 协议 token（任务列表 token 去掉 {@link #TOKEN_PREFIX} 前缀后的部分）
      */
     public static boolean stop(String id) {
+        synchronized (OUTBOUND) {
+            return stopOrdered(id);
+        }
+    }
+
+    private static boolean stopOrdered(String id) {
         if (id == null || id.isEmpty()) {
             return false;
         }
@@ -250,9 +292,21 @@ public final class PocNativeRunner {
         Messenger target;
         int attempt = 0;
         synchronized (LOCK) {
-            if (TASKS.remove(id) == null) return false;
+            Task task = TASKS.get(id);
+            if (task == null) return false;
+            data.putString("runId", task.run.id());
             cancelledPending = PENDING.removeIf(queued ->
                     queued.what == WHAT_RUN && id.equals(queued.getData().getString("token")));
+            // 只有尚未发送的 RUN 才能在本地同步取消。已发送的任务必须等 101/102
+            // 或连接失效，否则任务页会提前报结束，空闲回收也会抢在 native 清理之前。
+            if (cancelledPending) {
+                task.run.cancelPending();
+                TASKS.remove(id);
+            } else {
+                if (service == null && !binding && !bound) return false;
+                task.run.stopping();
+                task.state = "stopping";
+            }
             releaseOnIdle = TASKS.isEmpty() && !binding && bound;
             target = service;
             attempt = connectAttempt;
@@ -262,25 +316,46 @@ public final class PocNativeRunner {
         }
         if (releaseOnIdle) scheduleIdleRelease();
         if (!cancelledPending && target != null) {
-            send(target, message, attempt);
+            return send(target, message, attempt);
         }
         return true;
     }
 
     public static void stopAll() {
+        requestStopAll();
+    }
+
+    /** 是否成功投递停止请求。任务是否结束以 runningTasks 中的令牌为准。 */
+    public static boolean requestStopAll() {
+        synchronized (OUTBOUND) {
+            boolean verified = !MONITOR.reconciling();
+            return stopAllOrdered() && verified;
+        }
+    }
+
+    private static boolean stopAllOrdered() {
         Messenger target;
+        boolean releaseOnIdle;
         int attempt = 0;
         Message stop = Message.obtain(null, WHAT_STOP_ALL);
         synchronized (LOCK) {
-            TASKS.clear();
             java.util.Iterator<Message> iterator = PENDING.iterator();
-            while (iterator.hasNext()) if (iterator.next().what == WHAT_RUN) iterator.remove();
+            while (iterator.hasNext()) {
+                Message queued = iterator.next();
+                if (queued.what != WHAT_RUN) continue;
+                Task pending = TASKS.remove(queued.getData().getString("token"));
+                if (pending != null) pending.run.cancelPending();
+                iterator.remove();
+            }
             target = service;
             attempt = connectAttempt;
-            if (target == null && (binding || bound)) PENDING.add(stop);
+            if (target == null && !binding && !bound) return TASKS.isEmpty();
+            for (Task task : TASKS.values()) { task.run.stopping(); task.state = "stopping"; }
+            if (target == null) PENDING.add(stop);
+            releaseOnIdle = TASKS.isEmpty() && !binding && bound;
         }
-        if (target != null) send(target, stop, attempt);
-        if (!binding && bound) scheduleIdleRelease();
+        if (releaseOnIdle) scheduleIdleRelease();
+        return target == null || send(target, stop, attempt);
     }
 
     /**
@@ -296,12 +371,18 @@ public final class PocNativeRunner {
                 try {
                     result.put(new JSONObject()
                             .put("token", TOKEN_PREFIX + task.token)
+                            .put("runId", task.run.id())
+                            .put("trigger", task.run.origin())
+                            .put("eventStream", "host")
+                            .put("eventSequence", task.run.snapshot().eventSequence)
+                            .put("runState", task.run.snapshot().phase.name())
                             .put("kind", "script")
                             .put("name", task.name)
                             .put("path", task.path)
                             .put("engine", task.engine)
                             .put("startedAt", task.startedAt)
-                            .put("detail", "隔离进程")
+                            .put("state", task.state)
+                            .put("detail", "stopping".equals(task.state) ? "正在停止" : "隔离进程")
                             .put("nextTime", 0));
                 } catch (Throwable error) {
                     // 单条序列化失败不能让整个任务页读不出来。
@@ -317,8 +398,19 @@ public final class PocNativeRunner {
     private static final Handler REPLY_HANDLER = new Handler(Looper.getMainLooper()) {
         @Override
         public void handleMessage(Message msg) {
+            if (msg.what != WHAT_CONSOLE && MONITOR.receive(msg)) return;
             Bundle data = msg.getData();
             String token = data == null ? null : data.getString("token");
+            if (msg.what == WHAT_STARTED || msg.what == WHAT_FINISHED || msg.what == WHAT_ERROR) {
+                synchronized (LOCK) {
+                    Task task = TASKS.get(token);
+                    Phase phase = msg.what == WHAT_STARTED ? Phase.RUNNING :
+                            msg.what == WHAT_FINISHED ? Phase.SUCCEEDED :
+                            data.getBoolean("interrupted") ? Phase.CANCELLED : Phase.FAILED;
+                    if (task == null || !task.run.accept(data, phase)) return;
+                    MONITOR.accepted(token, data, phase.terminal());
+                }
+            }
             switch (msg.what) {
                 case WHAT_STARTED:
                     onStarted(token, data == null ? null : data.getString("name"),
@@ -328,7 +420,7 @@ public final class PocNativeRunner {
                     onFinished(token);
                     break;
                 case WHAT_ERROR:
-                    onError(token, data == null ? null : data.getString("message"));
+                    onError(token, data == null ? null : data.getString("message"), data);
                     break;
                 case WHAT_CONSOLE:
                     onConsole(token,
@@ -346,11 +438,53 @@ public final class PocNativeRunner {
     };
 
     private static final Messenger CLIENT = new Messenger(REPLY_HANDLER);
+    private static final HostMonitor<Task> MONITOR = new HostMonitor<>(LOCK, MAIN, CLIENT, TASKS,
+            task -> task.run, PocNativeRunner::restore,
+            (token, data) -> onError(token, data.getString("message"), data), PocNativeRunner::scheduleIdleRelease);
+
+    private static Task restore(Bundle data) {
+        String path = data.getString("path", "");
+        Task task = new Task(data.getString("token"), data.getString("name", "脚本"), path,
+                HostRun.restored(data));
+        task.startedAt = data.getLong("startedAt", task.startedAt);
+        task.run.submitting();
+        if (data.getBoolean("stopping")) {
+            task.state = "stopping";
+            task.run.stopping();
+        }
+        return task;
+    }
+
+    public static void recover(Context context) {
+        synchronized (OUTBOUND) {
+            attach(context);
+            synchronized (LOCK) {
+                if (service != null || binding || bound) return;
+                MONITOR.recovering();
+            }
+            ensureConnected();
+        }
+    }
+
+    private static long retryAfter;
+
+    public static boolean reconciling() {
+        synchronized (LOCK) {
+            if (!MONITOR.reconciling()) return false;
+            long now = android.os.SystemClock.uptimeMillis();
+            if (service == null && !binding && !bound && now >= retryAfter) {
+                retryAfter = now + CONNECT_TIMEOUT_MS;
+                MAIN.post(PocNativeRunner::ensureConnected);
+            }
+            return true;
+        }
+    }
 
     private static void onStarted(String token, String name, String engine) {
         if (token == null) {
             return;
         }
+        boolean stopping;
         synchronized (LOCK) {
             Task task = TASKS.get(token);
             if (task == null) {
@@ -366,9 +500,12 @@ public final class PocNativeRunner {
             // 与 :script 共用同一名称映射；只在 token 仍存活时回填实际引擎。
             String receivedEngine = PocScriptHost.engineLabel(engine);
             if (!receivedEngine.isEmpty()) task.engine = receivedEngine;
+            stopping = "stopping".equals(task.state);
+            if (!stopping) task.state = "running";
             // 服务能正常回消息，说明这一轮连接是好的：只对命中存活任务时恢复自动重连预算。
             consecutiveDeaths = 0;
         }
+        if (!stopping) com.jdkshen.aijspro.mcp.McpTaskEventSink.emit("script_started", null, "running");
     }
 
     private static void onFinished(String token) {
@@ -388,30 +525,44 @@ public final class PocNativeRunner {
         }
     }
 
-    private static void onError(String token, String message) {
-        boolean idle = false;
-        if (token != null) {
-            synchronized (LOCK) {
-                if (TASKS.remove(token) != null) {
-                    // 只有命中存活任务时才清零：迟到的旧 ERROR 不能重置自动重连预算。
-                    consecutiveDeaths = 0;
-                }
-                idle = TASKS.isEmpty();
-            }
+    // 兼容仅有 token 和 message 的旧回执及离线路由测试。
+    static void onError(String token, String message) {
+        onError(token, message, null);
+    }
+
+    private static void onError(String token, String message, Bundle data) {
+        Task task;
+        boolean idle;
+        synchronized (LOCK) {
+            task = TASKS.remove(token);
+            if (task == null) return;
+            consecutiveDeaths = 0;
+            idle = TASKS.isEmpty();
         }
-        if (idle) {
-            scheduleIdleRelease();
-        }
-        if (message == null || message.isEmpty()) {
-            return;
-        }
-        if (STOP_MESSAGE.equals(message)) {
-            // 用户在任务页点「停止」：不是错误，不弹错误提示（stop() 已经移出列表）。
+        if (idle) scheduleIdleRelease();
+        appendFailure(task, message, data);
+        if ("stopping".equals(task.state) || STOP_MESSAGE.equals(message)
+                || (data != null && data.getBoolean("interrupted"))) {
+            // 用户在任务页点「停止」：收到终态后已移出列表，不弹错误提示。
             Log.i(TAG, "隔离进程任务已停止：" + token);
             return;
         }
+        if (message == null || message.isEmpty()) return;
         Log.w(TAG, "隔离进程任务失败：" + message);
         showToast("脚本运行失败：" + message);
+    }
+
+    private static void appendFailure(Task task, String message, Bundle data) {
+        String detail = task.failures.missing(task.name, "running".equals(task.state),
+                "stopping".equals(task.state), message, data);
+        if (detail != null) appendConsole(TOKEN_PREFIX + task.token, task.name, detail, Log.ERROR);
+    }
+
+    // 连接终止后不会再收到 102。同步提交失败由 PocRuntime 统一记录，其余任务逐个补写。
+    private static void reportLostRuns(List<Task> lost, String submitting, String message) {
+        for (Task task : lost) {
+            if (!task.token.equals(submitting)) appendFailure(task, message, null);
+        }
     }
 
     private static void scheduleIdleRelease() {
@@ -434,13 +585,14 @@ public final class PocNativeRunner {
         Connection conn;
         boolean needUnbind;
         synchronized (LOCK) {
-            if (!TASKS.isEmpty()) {
+            if (!TASKS.isEmpty() || MONITOR.reconciling()) {
                 return;
             }
             if (service == null && !bound && !binding) {
                 return;
             }
             context = appContext;
+            MONITOR.disconnect();
             binder = remoteBinder;
             remoteBinder = null;
             service = null;
@@ -493,26 +645,24 @@ public final class PocNativeRunner {
      */
     private static void onConsole(String token, String line, int level,
                                   String[] texts, int[] levels, long[] times) {
-        String name = "";
-        if (token != null) {
-            synchronized (LOCK) {
-                Task task = TASKS.get(token);
-                if (task != null) {
-                    name = task.name == null ? "" : task.name;
-                }
-            }
+        Task task;
+        synchronized (LOCK) {
+            task = TASKS.get(token);
         }
+        String name = task == null || task.name == null ? "" : task.name;
         String logToken = token == null ? "" : TOKEN_PREFIX + token;
         if (isValidConsoleBatch(texts, levels)) {
             // 新服务端：每段带自己的原等级，按 append 顺序逐段走原 HostConsoleSink 落点。
             for (int i = 0; i < texts.length; i++) {
                 long time = times != null && times.length == texts.length && times[i] > 0
                         ? times[i] : System.currentTimeMillis();
+                if (task != null) task.failures.observe(levels[i], texts[i]);
                 appendConsole(logToken, name, texts[i], levels[i], time);
             }
             return;
         }
         // 旧服务端 / 畸形 metadata：回退整批 text + 最高 level，保持修复前行为。
+        if (task != null && line != null) task.failures.observe(level, line);
         appendConsole(logToken, name, line, level);
     }
 
@@ -583,6 +733,12 @@ public final class PocNativeRunner {
     }
 
     private static void handleConnected(Connection conn, IBinder binder) {
+        synchronized (OUTBOUND) {
+            flushConnected(conn, binder);
+        }
+    }
+
+    private static void flushConnected(Connection conn, IBinder binder) {
         final int attempt = conn.attempt;
         Messenger connected = null;
         List<Message> flush = new ArrayList<>();
@@ -598,6 +754,10 @@ public final class PocNativeRunner {
             remoteBinder = binder;
             if (binder != null) {
                 connected = new Messenger(binder);
+                if (!MONITOR.connect(connected)) {
+                    MAIN.post(() -> onRemoteLost(attempt));
+                    return;
+                }
                 service = connected;
                 try {
                     binder.linkToDeath(conn, 0);
@@ -617,7 +777,7 @@ public final class PocNativeRunner {
         }
         Log.i(TAG, "已连接隔离脚本进程，补发 " + flush.size() + " 条待处理消息");
         for (Message message : flush) {
-            send(connected, message, attempt);
+            if (!send(connected, message, attempt)) return;
         }
         if (idle) {
             // F3：连接建立时已经没有任务（绑定中 stop/stopAll、掉线重连后无人运行）→ 补排空闲释放，
@@ -646,6 +806,10 @@ public final class PocNativeRunner {
      *         调用方（dispatch）据此让 run 抛 IOException；true 表示已连接或正在连接
      */
     private static boolean ensureConnected() {
+        return ensureConnected(null);
+    }
+
+    private static boolean ensureConnected(String submitting) {
         Context context;
         final Connection conn;
         int attempt;
@@ -677,7 +841,7 @@ public final class PocNativeRunner {
             Log.w(TAG, "绑定隔离脚本进程失败", error);
             isBound = false;
         }
-        boolean dropped = false;
+        List<Task> lost = java.util.Collections.emptyList();
         synchronized (LOCK) {
             if (isBound) {
                 bound = true;
@@ -686,20 +850,15 @@ public final class PocNativeRunner {
                 if (connectAttempt == attempt) {
                     connection = null;
                     // 连不上：把刚插入的「隔离进程」任务清掉，别让任务页永远显示在运行。
-                    boolean hadPending = !TASKS.isEmpty();
-                    TASKS.clear();
+                    lost = clearLostRuns();
                     PENDING.clear();
-                    dropped = hadPending;
                 }
             }
         }
         if (!isBound) {
             Log.w(TAG, "无法连接隔离脚本进程（服务未注册或不允许绑定）：" + SERVICE_CLASS);
             showToast("隔离脚本进程不可用");
-            if (dropped) {
-                // 提示已经给过一次，这里不重复弹窗。
-                Log.w(TAG, "隔离脚本进程不可用，已清理未启动的任务");
-            }
+            reportLostRuns(lost, submitting, "隔离脚本进程不可用（NativeScriptService 未注册或不允许绑定）");
             return false;
         }
         scheduleConnectTimeout(conn);
@@ -714,26 +873,18 @@ public final class PocNativeRunner {
             public void run() {
                 Context context = null;
                 boolean needUnbind = false;
-                boolean timedOut;
+                List<Task> lost;
                 synchronized (LOCK) {
-                    timedOut = binding && service == null && connectAttempt == attempt;
-                    if (timedOut) {
-                        binding = false;
-                        connection = null;
-                        boolean hadPending = !TASKS.isEmpty();
-                        TASKS.clear();
-                        PENDING.clear();
-                        needUnbind = bound;
-                        bound = false;
-                        context = appContext;
-                        if (!hadPending) {
-                            Log.w(TAG, "连接隔离脚本进程超时（没有待启动任务）");
-                        }
-                    }
+                    if (!binding || service != null || connectAttempt != attempt) return;
+                    binding = false;
+                    connection = null;
+                    lost = clearLostRuns();
+                    PENDING.clear();
+                    needUnbind = bound;
+                    bound = false;
+                    context = appContext;
                 }
-                if (!timedOut) {
-                    return;
-                }
+                reportLostRuns(lost, null, "隔离脚本进程连接超时");
                 if (needUnbind && context != null) {
                     try {
                         context.unbindService(conn);
@@ -760,6 +911,7 @@ public final class PocNativeRunner {
         Connection conn;
         boolean needUnbind;
         boolean notifyUser;
+        List<Task> lost = java.util.Collections.emptyList();
         int deaths;
         synchronized (LOCK) {
             if (attempt != connectAttempt) {
@@ -771,13 +923,21 @@ public final class PocNativeRunner {
                 // binderDied 与 onServiceDisconnected 可能都回调：先到的处理，后到的直接返回。
                 return;
             }
+            MONITOR.disconnect();
             binder = remoteBinder;
             remoteBinder = null;
             context = appContext;
             // 只有「真的有过连接」或「有正在跑的任务」才值得弹「进程已退出」：
             // 连接建立失败（binder 为空）这种还没跑过脚本的情况不打扰用户。
             notifyUser = service != null || !TASKS.isEmpty();
-            TASKS.clear();
+            MONITOR.recovering();
+            // A rejected transaction can leave a live service and cached results. Rebind and query
+            // those requests, retaining the original callback without ever enqueuing another RUN.
+            boolean canReconcile = service != null && binder != null && binder.isBinderAlive()
+                    && consecutiveDeaths < MAX_AUTO_RECONNECT;
+            if (!canReconcile) {
+                lost = clearLostRuns();
+            }
             PENDING.clear();
             service = null;
             binding = false;
@@ -803,6 +963,7 @@ public final class PocNativeRunner {
                 Log.w(TAG, "解除隔离脚本进程绑定失败", error);
             }
         }
+        reportLostRuns(lost, null, "隔离脚本进程已退出或连接中断");
         Log.w(TAG, "隔离脚本进程已退出（连续第 " + deaths + " 次）");
         if (notifyUser) {
             // 按验收要求：进程崩只提示一次，主界面不受影响。
@@ -816,6 +977,16 @@ public final class PocNativeRunner {
     }
 
     // ---- 消息收发辅助 ----------------------------------------------------
+
+    private static boolean submit(Task task, Message message) {
+        synchronized (OUTBOUND) {
+            synchronized (LOCK) {
+                task.run.submitting();
+                TASKS.put(task.token, task);
+            }
+            return dispatch(message);
+        }
+    }
 
     /**
      * 发送一条消息；连不上时按绑定状态排队或直接懒连接。
@@ -836,20 +1007,31 @@ public final class PocNativeRunner {
                 attempt = connectAttempt;
             }
         }
+        String submitting = message == null ? null : message.getData().getString("token");
         if (target != null) {
-            send(target, message, attempt);
-            return true;
+            return send(target, message, attempt, submitting);
         }
-        return !needConnect || ensureConnected();
+        return !needConnect || ensureConnected(submitting);
     }
 
-    private static void send(Messenger target, Message message, int attempt) {
+    private static boolean send(Messenger target, Message message, int attempt) {
+        return send(target, message, attempt, null);
+    }
+
+    private static boolean send(Messenger target, Message message, int attempt, String submitting) {
         try {
+            MONITOR.outgoing(message);
             target.send(message);
+            return true;
         } catch (RemoteException error) {
             Log.w(TAG, "发送消息到隔离进程失败", error);
+            // run() 将同步抛出 IOException。先移出任务表，避免主线程抢先按断连再报一次。
+            if (submitting != null) {
+                synchronized (LOCK) { TASKS.remove(submitting); }
+            }
             // 只按发送时这一代连接的 attempt 处理；旧连接迟到的发送失败不影响新连接。
             MAIN.post(() -> onRemoteLost(attempt));
+            return false;
         }
     }
 
@@ -864,7 +1046,7 @@ public final class PocNativeRunner {
             @Override
             public void run() {
                 try {
-                    Toast.makeText(context, text, Toast.LENGTH_SHORT).show();
+                    Toast.makeText(context, com.stardust.autojs.ScriptErrorNotice.summary(text), Toast.LENGTH_SHORT).show();
                 } catch (Throwable error) {
                     Log.w(TAG, "Toast 显示失败", error);
                 }

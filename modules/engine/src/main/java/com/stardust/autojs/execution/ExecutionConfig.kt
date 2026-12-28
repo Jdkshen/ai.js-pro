@@ -3,6 +3,7 @@ package com.stardust.autojs.execution
 import android.os.Parcel
 import android.os.Parcelable
 import com.stardust.autojs.project.ScriptConfig
+import com.jdkshen.runtime.contract.RunRequest
 import java.util.*
 
 /**
@@ -19,6 +20,23 @@ data class ExecutionConfig(var workingDirectory: String = "",
 
     private val mArguments = HashMap<String, Any?>()
 
+    // A forwarding hop consumes this once. Reusing a config must not reuse the previous run.
+    // Internal metadata never enters execArgv, the parcel format or user JSON.
+    @Transient private var forwardedRequest: RunRequest? = null
+    @Transient var uiDisplay: ScriptUiDisplay? = null
+    // A staged project can disappear while a floating launcher is still on screen.
+    @Transient var originalProjectDir: String? = null
+    @Transient var stagedProjectDir: String? = null
+    @Transient var launchOrigin: RunRequest.Origin = RunRequest.Origin.ENGINE
+
+    @Synchronized fun forwardRun(request: RunRequest) { forwardedRequest = request }
+
+    @Synchronized fun claimRun(entry: String?, engine: String?): RunRequest {
+        val pending = forwardedRequest
+        forwardedRequest = null
+        return pending ?: RunRequest(entry, launchOrigin, engine)
+    }
+
     val arguments: Map<String, Any?>
         get() = mArguments
 
@@ -32,6 +50,14 @@ data class ExecutionConfig(var workingDirectory: String = "",
 
     fun setArgument(key: String, `object`: Any?) {
         mArguments[key] = `object`
+    }
+
+    /** Copy before routing a nested execution. The caller may reuse its config on another display. */
+    fun forChildDisplay(target: ScriptUiDisplay): ExecutionConfig = copy().also { child ->
+        child.mArguments.putAll(mArguments)
+        child.launchOrigin = launchOrigin
+        // Same display and owning host run, but its own attach identity (SEC-03).
+        child.uiDisplay = target.forChild()
     }
 
     fun getArgument(key: String): Any? {

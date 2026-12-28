@@ -3,7 +3,6 @@ package com.jdkshen.aijspro.external.receiver;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.IntentFilter;
-import android.os.Build;
 import androidx.core.content.ContextCompat;
 import androidx.localbroadcastmanager.content.LocalBroadcastManager;
 import android.util.Log;
@@ -33,15 +32,13 @@ public class DynamicBroadcastReceivers {
 
     public DynamicBroadcastReceivers(Context context) {
         mContext = context;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            ContextCompat.registerReceiver(mContext, mDefaultActionReceiver,
-                    createIntentFilter(StaticBroadcastReceiver.ACTIONS),
-                    ContextCompat.RECEIVER_EXPORTED);
-            IntentFilter filter = createIntentFilter(StaticBroadcastReceiver.PACKAGE_ACTIONS);
-            filter.addDataScheme("package");
-            ContextCompat.registerReceiver(mContext, mPackageActionReceiver, filter,
-                    ContextCompat.RECEIVER_EXPORTED);
-        }
+        ContextCompat.registerReceiver(mContext, mDefaultActionReceiver,
+                createIntentFilter(StaticBroadcastReceiver.ACTIONS),
+                ContextCompat.RECEIVER_EXPORTED);
+        IntentFilter filter = createIntentFilter(StaticBroadcastReceiver.PACKAGE_ACTIONS);
+        filter.addDataScheme("package");
+        ContextCompat.registerReceiver(mContext, mPackageActionReceiver, filter,
+                ContextCompat.RECEIVER_EXPORTED);
     }
 
     public void register(IntentTask task) {
@@ -97,10 +94,8 @@ public class DynamicBroadcastReceivers {
         }
         mReceiverRegistries.clear();
         mActions.clear();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            mContext.unregisterReceiver(mDefaultActionReceiver);
-            mContext.unregisterReceiver(mPackageActionReceiver);
-        }
+        mContext.unregisterReceiver(mDefaultActionReceiver);
+        mContext.unregisterReceiver(mPackageActionReceiver);
     }
 
     static IntentFilter createIntentFilter(Collection<String> actions) {

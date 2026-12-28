@@ -138,13 +138,16 @@ function Test-ZipEntryContains {
     return $found
 }
 
-function Test-FileContainsUtf8 {
+function Test-AotContainsText {
     param([string]$Path, [string[]]$Markers)
     $found = @{}
     foreach ($m in $Markers) { $found[$m] = $false }
     $haystack = ConvertTo-Latin1String ([System.IO.File]::ReadAllBytes($Path))
     foreach ($m in $Markers) {
-        if ($haystack.IndexOf((Get-MarkerNeedle $m), [System.StringComparison]::Ordinal) -ge 0) { $found[$m] = $true }
+        # Dart snapshots may store non-Latin literals as two-byte strings.
+        $wide = ConvertTo-Latin1String ([System.Text.Encoding]::Unicode.GetBytes($m))
+        if ($haystack.IndexOf((Get-MarkerNeedle $m), [System.StringComparison]::Ordinal) -ge 0 -or
+            $haystack.IndexOf($wide, [System.StringComparison]::Ordinal) -ge 0) { $found[$m] = $true }
     }
     return $found
 }
@@ -422,7 +425,7 @@ if (-not $SkipAot) {
                 $cjk = @($literals | Where-Object { $_ -match '[\u4e00-\u9fff]' } | Select-Object -Unique -First 3)
                 if ($cjk.Count -gt 0) {
                     foreach ($lib in $payloadLibs) {
-                        $found = Test-FileContainsUtf8 -Path $lib.FullName -Markers $cjk
+                        $found = Test-AotContainsText -Path $lib.FullName -Markers $cjk
                         $missing = @($cjk | Where-Object { -not $found[$_] })
                         $deepNotes.Add('aot markers (' + (Get-RelativePath $lib.FullName) + '): required=[' + ($cjk -join ' | ') + '] missing=[' + ($missing -join ' | ') + ']')
                         if ($missing.Count -eq $cjk.Count) {

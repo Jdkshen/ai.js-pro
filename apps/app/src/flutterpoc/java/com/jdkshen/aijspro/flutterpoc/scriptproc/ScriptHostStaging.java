@@ -3,11 +3,15 @@ package com.jdkshen.aijspro.flutterpoc.scriptproc;
 import android.content.Context;
 import android.util.Log;
 
+import com.jdkshen.aijspro.Pref;
+import com.jdkshen.aijspro.flutterpoc.PocProjectEntry;
 import com.jdkshen.aijspro.flutterpoc.nativeproc.NativeProjectDetector;
 import com.jdkshen.aijspro.flutterpoc.nativeproc.NativeProjectStaging;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.Locale;
+import java.util.function.Supplier;
 
 /**
  * {@code :script} 进程的暂存策略：<b>项目脚本</b>执行前复制到应用私有目录，<b>普通单文件脚本</b>
@@ -37,11 +41,8 @@ import java.io.IOException;
  *
  * <p>已知限制（等 Phase1-A spec 对齐后可细化）：
  * <ul>
- *   <li>单文件脚本不复制：如果某个单文件脚本运行时需要加载同目录的 .so/.dex，仍可能命中可写
- *       目录限制。这类目录通常会被主进程 {@code NativeProjectDetector} 判成 native 工程并路由
- *       到 {@code :native}（那里会暂存）；后续也可以按「脚本声明依赖清单」再补；</li>
- *   <li>项目判定是启发式（见 {@link #isProjectExecution}）：没有 project.json、入口也不叫 main.js
- *       的工程会被当单文件脚本、不复制；</li>
+ *   <li>无 project.json 的原生工程只识别 main.js 和约定的库目录（见 {@link #isProjectExecution}）。
+ *       需要私有副本的其他原生工程请在 project.json 中声明入口；</li>
  *   <li>暂存副本按清单化合并维护（见 {@link NativeProjectStaging}）：只删「上次拷过、这次源里
  *       已没有」的文件，脚本自己下载/写进运行目录的依赖会跨 RUN 保留；脚本运行中的写操作都
  *       落在私有副本里，不会回写原项目目录。</li>
@@ -120,7 +121,7 @@ public final class ScriptHostStaging {
         }
 
         File projectDir = resolveProjectDir(script, workDir);
-        if (!isProjectExecution(script, workDir, projectDir)) {
+        if (!isProjectExecution(script, projectDir, Pref::getScriptDirPath)) {
             // 普通单文件脚本：不复制（避免把 /sdcard/脚本 这种超大目录整棵搬进私有目录），
             // cwd 保持 AI.js Pro 语义 = 脚本父目录。
             File parent = script.getParentFile();
@@ -207,51 +208,34 @@ public final class ScriptHostStaging {
         return staged;
     }
 
-    /**
-     * 是否需要整棵暂存：只有「项目」才暂存。
-     *
-     * <p>判定顺序（Phase1 真机回归约定）：
-     * <ol>
-     *   <li>入口脚本父目录有 {@code project.json} → 项目；</li>
-     *   <li>调用方 workDir（脚本在其下）是带 {@code project.json} 的项目根 → 项目
-     *       （runProject 场景，入口脚本可能在子目录里）；</li>
-     *   <li>没有 project.json 的 native 工程兜底：入口叫 {@code main.js}，且项目根有
-     *       {@code lib} 子目录、或目录树里存在 .so/.dex → 项目（典型 Pro 工程布局）；</li>
-     *   <li>其余一律按「单文件脚本」处理，不复制（保持 cwd=脚本父目录）。</li>
-     * </ol>
-     */
-    private static boolean isProjectExecution(File scriptFile, File workDir, File projectDir) throws IOException {
-        if (hasProjectJson(scriptFile.getParentFile())) {
-            return true;
+    /** Both paths are canonical. A manifest selects its entry, never all neighbouring files. */
+    static boolean isProjectExecution(File scriptFile, File projectDir, Supplier<String> workspace)
+            throws IOException {
+        if (new File(projectDir, "project.json").isFile()) {
+            return PocProjectEntry.declaresEntry(projectDir, scriptFile);
         }
-        if (workDir != null && !workDir.getPath().trim().isEmpty()) {
-            try {
-                File candidate = workDir.getCanonicalFile();
-                if (candidate.isDirectory() && NativeProjectStaging.isUnder(scriptFile, candidate)
-                        && hasProjectJson(candidate)) {
-                    return true;
-                }
-            } catch (IOException ignored) {
-                // workDir 解析失败：按单文件处理，不影响脚本执行。
+        if (!"main.js".equalsIgnoreCase(scriptFile.getName())
+                || !projectDir.equals(scriptFile.getParentFile())
+                || projectDir.equals(new File(workspace.get()).getCanonicalFile())) return false;
+
+        // Legacy projects may ship a local library without project.json. Do not walk arbitrary
+        // sibling projects looking for .so/.dex: their data must never be staged with main.js.
+        File[] children = projectDir.listFiles();
+        if (children == null) return false;
+        for (File child : children) {
+            String name = child.getName().toLowerCase(Locale.ROOT);
+            if ((name.endsWith(".so") || name.endsWith(".dex")) && child.isFile()) return true;
+            switch (name) {
+                case "lib": case "libs": case "jnilibs": case "dex": case "so":
+                case "armeabi": case "armeabi-v7a": case "arm64-v8a": case "x86": case "x86_64":
+                    if (child.isDirectory() && !new File(child, "project.json").isFile()
+                            && ("lib".equals(name) || NativeProjectDetector.isNativeProject(child))) return true;
+                    break;
+                default:
+                    break;
             }
         }
-        if (isMainJs(scriptFile)) {
-            // 兼容没有 project.json 的 Pro 工程布局：main.js + lib/<abi>/*.so。
-            return hasLibDirectory(projectDir) || NativeProjectDetector.isNativeProject(projectDir);
-        }
         return false;
-    }
-
-    private static boolean hasProjectJson(File dir) {
-        return dir != null && new File(dir, "project.json").isFile();
-    }
-
-    private static boolean hasLibDirectory(File dir) {
-        return dir != null && new File(dir, "lib").isDirectory();
-    }
-
-    private static boolean isMainJs(File scriptFile) {
-        return "main.js".equalsIgnoreCase(scriptFile.getName());
     }
 
     private static String messageOf(Throwable error) {

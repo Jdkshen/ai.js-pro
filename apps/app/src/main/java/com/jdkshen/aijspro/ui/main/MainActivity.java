@@ -47,7 +47,6 @@ import com.jdkshen.aijspro.external.foreground.ForegroundService;
 import com.jdkshen.aijspro.model.explorer.Explorers;
 import com.jdkshen.aijspro.tool.AccessibilityServiceTool;
 import com.jdkshen.aijspro.ui.BaseActivity;
-import com.jdkshen.aijspro.ui.common.NotAskAgainDialog;
 import com.jdkshen.aijspro.ui.doc.DocumentationActivity;
 import com.jdkshen.aijspro.ui.doc.DocsFragment;
 import com.jdkshen.aijspro.ui.floating.FloatyWindowManger;
@@ -125,7 +124,6 @@ public class MainActivity extends BaseActivity implements OnActivityResultDelega
             return;
         }
         checkPermissions();
-        showAccessibilitySettingPromptIfDisabled();
         mVersionGuard = new VersionGuard(this);
         // 声明/公告弹窗已在用户要求下移除（showAnnunciationIfNeeded）
         EventBus.getDefault().register(this);
@@ -306,20 +304,6 @@ public class MainActivity extends BaseActivity implements OnActivityResultDelega
 
     private void checkPermissions() {
         checkPermission(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE);
-    }
-
-    private void showAccessibilitySettingPromptIfDisabled() {
-        if (AccessibilityServiceTool.isAccessibilityServiceEnabled(this)) {
-            return;
-        }
-        new NotAskAgainDialog.Builder(this, "MainActivity.accessibility")
-                .title(R.string.text_need_to_enable_accessibility_service)
-                .content(R.string.explain_accessibility_permission)
-                .positiveText(R.string.text_go_to_setting)
-                .negativeText(R.string.text_cancel)
-                .onPositive((dialog, which) ->
-                        AccessibilityServiceTool.enableAccessibilityService()
-                ).show();
     }
 
     private void setUpToolbar() {

@@ -29,12 +29,13 @@
             android:gravity="center"/>
 
         <ImageView
+            android:contentDescription="@null"
             android:id="@+id/icon"
             android:layout_width="24dp"
             android:layout_height="24dp"
             android:layout_gravity="center_vertical"
-            android:layout_marginLeft="8dp"
-            android:layout_marginRight="16dp"
+            android:layout_marginStart="8dp"
+            android:layout_marginEnd="16dp"
             android:src="@drawable/ic_folder_yellow_100px"
             app:tint="#ffda93"/>
 
@@ -46,7 +47,8 @@
             android:ellipsize="end"
             android:gravity="center_vertical"
             android:maxLines="1"
-            android:paddingRight="16dp"
+            android:paddingStart="0dp"
+            android:paddingEnd="16dp"
             android:textColor="#484C4F"
             android:textSize="14sp"
             tools:text="正在运行的服务"/>

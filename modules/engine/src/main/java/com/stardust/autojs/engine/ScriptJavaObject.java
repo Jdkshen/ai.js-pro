@@ -23,7 +23,8 @@ public final class ScriptJavaObject extends NativeJavaObject {
     public static boolean supports(Object value) {
         return value instanceof android.content.Context || value instanceof android.view.WindowManager
                 || value instanceof android.media.MediaPlayer || value instanceof android.media.session.MediaSession
-                || value instanceof java.io.Closeable;
+                || value instanceof android.widget.PopupWindow || value instanceof java.io.Closeable
+                || com.stardust.autojs.runtime.api.HostedAlertDialog.supports(value);
     }
 
     @Override public Object get(String name, Scriptable start) {
@@ -37,12 +38,24 @@ public final class ScriptJavaObject extends NativeJavaObject {
         BaseFunction wrapper = new BaseFunction() {
             @Override public String getFunctionName() { return name; }
             @Override public Object call(Context cx, Scriptable scope, Scriptable receiver, Object[] args) {
-                Object result = original.call(cx, scope, receiver, args);
+                Object target = receiver instanceof Wrapper ? ((Wrapper) receiver).unwrap() : unwrap();
+                if ("show".equals(name) && args.length == 0) {
+                    try {
+                        android.app.Dialog dialog = com.stardust.autojs.runtime.api.HostedAlertDialog.tryShow(target);
+                        if (dialog != null) return target instanceof android.app.Dialog
+                                ? org.mozilla.javascript.Undefined.instance : Context.javaToJS(dialog, scope);
+                    } catch (RuntimeException error) {
+                        throw Context.throwAsScriptRuntimeEx(error);
+                    }
+                }
                 Object[] javaArgs = args.clone();
                 for (int i = 0; i < javaArgs.length; i++) {
                     if (javaArgs[i] instanceof Wrapper) javaArgs[i] = ((Wrapper) javaArgs[i]).unwrap();
                 }
-                Object target = receiver instanceof Wrapper ? ((Wrapper) receiver).unwrap() : unwrap();
+                android.view.View anchor = target instanceof android.widget.PopupWindow
+                        ? com.stardust.autojs.runtime.api.HostedPopup.before((android.widget.PopupWindow)target, name, javaArgs) : null;
+                Object result = original.call(cx, scope, receiver, args);
+                if (anchor != null) com.stardust.autojs.runtime.api.HostedPopup.shown((android.widget.PopupWindow)target, anchor);
                 resources.called(target, name, javaArgs);
                 return result;
             }
@@ -54,7 +67,8 @@ public final class ScriptJavaObject extends NativeJavaObject {
     }
 
     private static boolean observed(String name) {
-        return "registerReceiver".equals(name) || "unregisterReceiver".equals(name)
+        return "show".equals(name) || "showAsDropDown".equals(name) || "showAtLocation".equals(name)
+                || "registerReceiver".equals(name) || "unregisterReceiver".equals(name)
                 || "addView".equals(name) || "removeView".equals(name)
                 || "removeViewImmediate".equals(name) || "release".equals(name) || "close".equals(name);
     }

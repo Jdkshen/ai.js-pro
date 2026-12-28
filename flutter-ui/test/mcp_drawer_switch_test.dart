@@ -103,6 +103,32 @@ void main() {
     await tester.pump();
   }
 
+  testWidgets('idle polling preserves drawer widgets but reports state changes', (
+    tester,
+  ) async {
+    await mount(tester);
+    final initial = currentSwitch(tester);
+    final reads = stateReads;
+    nextStateReply = Completer<String>()..complete(jsonEncode({
+      'ok': true,
+      'data': {
+        'running': false,
+        'liveRunning': false,
+        'port': 8765,
+        'heartbeatAt': 123,
+      },
+    }));
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    expect(stateReads, greaterThan(reads));
+    expect(currentSwitch(tester), same(initial));
+
+    running = true;
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    expect(currentSwitch(tester).value, isTrue);
+  });
+
   testWidgets('shows the target before confirmation and can then stop', (
     tester,
   ) async {

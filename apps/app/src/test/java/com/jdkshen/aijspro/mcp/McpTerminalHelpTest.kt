@@ -9,6 +9,8 @@ class McpTerminalHelpTest {
         val merged = McpTerminalHelp.merge("# Guide\n")
         assertTrue("shell_rish" in merged)
         assertTrue("backend=shizuku" in merged)
+        assertTrue("backend=adb" in merged)
+        assertTrue("adb shell" in merged)
         assertTrue("jobId" in merged)
         assertTrue("terminal_read" in merged)
         assertTrue("terminal_stop" in merged)

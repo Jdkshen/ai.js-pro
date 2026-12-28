@@ -12,6 +12,7 @@ import android.widget.TextView;
 import com.stardust.autojs.workground.WrapContentLinearLayoutManager;
 
 import com.jdkshen.aijspro.R;
+import com.jdkshen.aijspro.ui.widget.AdapterUpdates;
 import com.jdkshen.aijspro.model.autocomplete.CodeCompletions;
 
 /**
@@ -33,7 +34,7 @@ public class CodeCompletionBar extends RecyclerView {
         @Override
         public void onClick(View v) {
             int position = getChildViewHolder(v).getAdapterPosition();
-            if (position >= 0 && position < mCodeCompletions.size()) {
+            if (mCodeCompletions != null && position >= 0 && position < mCodeCompletions.size()) {
                 if (mOnHintClickListener != null) {
                     mOnHintClickListener.onHintClick(mCodeCompletions, position);
                 }
@@ -46,7 +47,7 @@ public class CodeCompletionBar extends RecyclerView {
         @Override
         public boolean onLongClick(View v) {
             int position = getChildViewHolder(v).getAdapterPosition();
-            if (position < 0 || position >= mCodeCompletions.size())
+            if (mCodeCompletions == null || position < 0 || position >= mCodeCompletions.size())
                 return false;
             if (mOnHintClickListener != null) {
                 mOnHintClickListener.onHintLongClick(mCodeCompletions, position);
@@ -75,12 +76,13 @@ public class CodeCompletionBar extends RecyclerView {
     }
 
     public void setCodeCompletions(CodeCompletions codeCompletions) {
-        if (Looper.getMainLooper() != Looper.myLooper()) {
+        if (Looper.getMainLooper() != Looper.myLooper() || isComputingLayout()) {
             post(() -> setCodeCompletions(codeCompletions));
             return;
         }
+        int previousCount = getAdapter().getItemCount();
         mCodeCompletions = codeCompletions;
-        getAdapter().notifyDataSetChanged();
+        AdapterUpdates.replace(getAdapter(), previousCount);
     }
 
     public CodeCompletions getCodeCompletions() {
@@ -88,8 +90,13 @@ public class CodeCompletionBar extends RecyclerView {
     }
 
     public void setTextColor(int textColor) {
+        if (Looper.getMainLooper() != Looper.myLooper() || isComputingLayout()) {
+            post(() -> setTextColor(textColor));
+            return;
+        }
+        if (mTextColor == textColor) return;
         mTextColor = textColor;
-        getAdapter().notifyDataSetChanged();
+        getAdapter().notifyItemRangeChanged(0, getAdapter().getItemCount());
     }
 
 

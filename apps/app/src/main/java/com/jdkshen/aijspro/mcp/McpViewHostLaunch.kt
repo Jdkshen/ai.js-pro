@@ -22,8 +22,10 @@ internal object McpViewHostLaunch {
         fun budget(): Long = remaining().also {
             if (it < 100) throw ToolkitException("VIEWHOST_TIMEOUT", "等待 ViewHost 超时")
         }
+        var generation = request.body.get("generation")?.asString
         fun envelope(action: String, params: JsonObject) = ToolkitIo.json(
-            "action" to action, "sessionId" to session, "requestId" to ticket, "params" to params)
+            "action" to action, "sessionId" to session, "requestId" to ticket, "params" to params
+        ).apply { generation?.let { addProperty("generation", it) } }
 
         // Check for a live, matching service before dispatching any script. Never start
         // a script for a stale session, a terminal state or an incompatible asset bundle.
@@ -32,6 +34,10 @@ internal object McpViewHostLaunch {
         val current = state.getAsJsonObject("data")
         if (current?.get("active")?.asBoolean != true || current.get("sessionId")?.asString != session)
             throw ToolkitException("VIEWHOST_SESSION_INACTIVE", "请先 start 并使用当前 sessionId", "sessionId")
+        if ((current.has("lifecycle") && current.get("lifecycle").asString != "READY") ||
+            (generation != null && current.get("generation")?.asString != generation))
+            throw ToolkitException("VIEWHOST_SESSION_INACTIVE", "会话正在清理或已重建，请检查 state", "sessionId")
+        generation = current.get("generation")?.asString
         if (current.get("assetVersion")?.asString != version)
             throw ToolkitException("VIEWHOST_VERSION_MISMATCH", "请先关闭旧版托管会话，再重新 start")
         if (budget() < 500) throw ToolkitException("VIEWHOST_TIMEOUT", "启动剩余时间不足，未运行脚本")
@@ -52,6 +58,7 @@ internal object McpViewHostLaunch {
         val target = result?.get("targetId")?.asString
         if (response.get("ok")?.asBoolean == true && data?.get("applied")?.asBoolean == true
             && !McpViewHostProtocol.hasUnknownOutcome(response) && data.get("sessionId")?.asString == session
+            && (generation == null || data.get("generation")?.asString == generation)
             && result?.get("hosted")?.asBoolean == true && !target.isNullOrBlank()) {
             data.addProperty("executionId", id)
             data.add("scriptEngine", run.get("engine"))

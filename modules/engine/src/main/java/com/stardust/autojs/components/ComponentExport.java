@@ -8,6 +8,7 @@ public final class ComponentExport {
 
     public static ComponentDescriptor verifiedActive(File root, String id) {
         ComponentDescriptor descriptor = ComponentStore.requireActive(root, id);
+        ComponentTransaction.checkPublisher(root, id, descriptor.version());
         if (!ComponentPluginAliases.supportsFileContextSdk(id, descriptor.metadata().versionCode())) {
             throw new ComponentException("COMPONENT_UPGRADE_REQUIRED", id, descriptor.versionDir().getPath(),
                     "请先更新文件组件再随包：" + id + "，需要 versionCode >= "

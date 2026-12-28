@@ -12,9 +12,19 @@ import org.mozilla.javascript.WrapFactory;
 import org.mozilla.javascript.WrappedException;
 
 import java.lang.reflect.Method;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.*;
 
@@ -109,6 +119,68 @@ public class AijsNativeJavaClassTest {
     public void staticFieldsAndMethodsStillResolveAfterFallback() {
         assertEquals("2147483647", evaluate("String(Packages.java.lang.Integer.MAX_VALUE)"));
         assertEquals("123", evaluate("String(Packages.java.lang.String.valueOf(123))"));
+    }
+
+    public static final class ClassCollision {
+        public static String getName() { return "static method"; }
+        public static final String getSimpleName = "static field";
+    }
+
+    @Test
+    public void warmCachePreservesStaticPriorityAndClassFallbackInNewScopes() {
+        String source = "var T = Packages." + ClassCollision.class.getName() + ";"
+                + "String([T.getName(), T.getSimpleName, T.isInterface(), 'missingMember' in T])";
+        assertEquals("static method,static field,false,false", evaluate(source));
+        assertEquals("static method,static field,false,false", evaluate(source));
+    }
+
+    // Inspect identity, not elapsed time. Only the immutable metadata may be shared.
+    private Set<?> staticNames(Class<?> type) throws Exception {
+        Context cx = new AijsContextFactory().enterContext();
+        try {
+            AijsNativeJavaClass wrapper = new AijsNativeJavaClass(cx.initStandardObjects(), type);
+            Method getter = AijsNativeJavaClass.class.getDeclaredMethod("getStaticMemberNames");
+            getter.setAccessible(true);
+            return (Set<?>) getter.invoke(wrapper);
+        } finally {
+            Context.exit();
+        }
+    }
+
+    @Test
+    public void sameNameInSeparateClassLoadersGetsIndependentCacheEntries() throws Exception {
+        Class<?> original = ClassCollision.class;
+        URL directory = original.getProtectionDomain().getCodeSource().getLocation();
+        try (URLClassLoader loader = new URLClassLoader(new URL[]{directory}, null)) {
+            Class<?> isolated = loader.loadClass(original.getName());
+            assertNotSame(original, isolated);
+            Set<?> first = staticNames(original);
+            assertTrue(first.contains("getName"));
+            assertTrue(first.contains("getSimpleName"));
+            assertSame(first, staticNames(original));
+            assertNotSame(first, staticNames(isolated));
+        }
+    }
+
+    @Test
+    public void concurrentWrappersPublishOneCompleteSetOfNames() throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        CyclicBarrier start = new CyclicBarrier(4);
+        try {
+            List<Future<Set<?>>> results = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                results.add(pool.submit(() -> {
+                    start.await(5, TimeUnit.SECONDS);
+                    return staticNames(ArrayTarget.class);
+                }));
+            }
+            Set<?> first = results.get(0).get(10, TimeUnit.SECONDS);
+            assertTrue(first.contains("pick"));
+            assertTrue(first.contains("failAfterWrite"));
+            for (Future<Set<?>> result : results) assertSame(first, result.get(10, TimeUnit.SECONDS));
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @Test

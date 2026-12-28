@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="450" height="182" viewBox="0 0 450 182" role="img" aria-label="点击加一次，计数从 0 变为 1">
+<title>点击加一次，计数从 0 变为 1</title>
+<rect width="100%" height="100%" rx="16" fill="#f3f2fc"/>
+<g font-family="system-ui, sans-serif" font-size="17" fill="#242542">
+<g text-anchor="middle">
+<g transform="translate(105,0)">
+<rect x="-89" y="14" width="178" height="154" rx="12" stroke="#d8d4ed" fill="white"/>
+<text y="49" font-weight="650">已点击 0 次</text>
+<rect x="-68" y="65" width="136" height="41" rx="20" fill="#5747ba"/>
+<text y="91" fill="white">加一次</text>
+<text y="139" fill="#50536c">关闭</text></g><g transform="translate(345,0)">
+<rect x="-89" y="14" width="178" height="154" rx="12" stroke="#d8d4ed" fill="white"/>
+<text y="49" font-weight="650">已点击 1 次</text>
+<rect x="-68" y="65" width="136" height="41" rx="20" fill="#e7e4fd"/>
+<text y="91" fill="#453897">加一次</text>
+<text y="139" fill="#50536c">关闭</text></g>
+<path d="M204 88H245M234 78L245 88L234 98" fill="none" stroke="#5847b8" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+</g>
+</svg>

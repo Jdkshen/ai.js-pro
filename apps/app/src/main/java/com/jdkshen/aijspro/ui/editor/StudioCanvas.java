@@ -19,6 +19,7 @@ final class StudioCanvas extends FrameLayout {
 
     private final float density;
     private final Paint dots = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final float[] gridPoints = new float[4096];
     private final View plane;
     private final TextView percent;
     private final Position pos;
@@ -44,6 +45,8 @@ final class StudioCanvas extends FrameLayout {
         this.pos = pos;
         density = getResources().getDisplayMetrics().density;
         dots.setColor(dark ? 0x557f93ac : 0x5678879d);
+        dots.setStrokeCap(Paint.Cap.ROUND);
+        dots.setStrokeWidth(1.7f * density);
         setWillNotDraw(false);
         setClipToOutline(true);
         setClickable(true);
@@ -138,9 +141,20 @@ final class StudioCanvas extends FrameLayout {
         float step = 16 * density * Math.max(.12f,pos.zoom);
         while (step < 11*density) step *= 2;
         while (step > 23*density) step /= 2;
-        for (float x = pos.x % step; x < getWidth(); x += step)
-            for (float y = pos.y % step; y < getHeight(); y += step)
-                canvas.drawCircle(x,y,.85f*density,dots);
+        // Batch the original round dots without allocating during pinch/pan.
+        int count = 0;
+        float firstY = pos.y % step;
+        for (float x = pos.x % step; x < getWidth(); x += step) {
+            for (float y = firstY; y < getHeight(); y += step) {
+                gridPoints[count++] = x;
+                gridPoints[count++] = y;
+                if (count == gridPoints.length) {
+                    canvas.drawPoints(gridPoints, 0, count, dots);
+                    count = 0;
+                }
+            }
+        }
+        if (count > 0) canvas.drawPoints(gridPoints, 0, count, dots);
     }
 
     @Override public boolean dispatchTouchEvent(MotionEvent event) {

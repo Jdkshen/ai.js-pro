@@ -7,7 +7,8 @@
         <van-cell-group title="权限">
           <van-cell title="前台服务" label="用于截图权限、脚本保活">
             <van-switch
-              v-model="foregroundServiceEnabled"
+              :value="foregroundServiceEnabled"
+              :disabled="saving || foregroundServiceEnabled === null"
               @input="onForegroundServiceCheckChanged"
             />
           </van-cell>
@@ -31,7 +32,7 @@
         <van-cell
           value="运行环境"
           title="AI.js Pro"
-          label="Node.js + WebView + Android"
+          label="Rhino + WebView + Android"
         />
         <van-cell
           title="Vue.js"
@@ -49,22 +50,31 @@
     </van-tabs>
   </van-row>
 </template>
- <script>
+<script>
 export default {
   data() {
     return {
-      foregroundServiceEnabled: false,
+      foregroundServiceEnabled: null,
+      saving: false,
       activeTab: 0,
       a_switch: true,
       count: 1,
     };
   },
   methods: {
-    onForegroundServiceCheckChanged: function (checked) {
-      $autojs.invoke("set-foreground", checked);
+    async onForegroundServiceCheckChanged(checked) {
+      this.saving = true;
+      try {
+        await $autojs.invoke("set-foreground", checked);
+        this.foregroundServiceEnabled = await $autojs.invoke("get-foreground");
+      } catch (error) {
+        console.error("前台服务设置失败", String(error));
+      } finally {
+        this.saving = false;
+      }
     },
     showLog: function () {
-      $autojs.invoke("show-log");
+      $autojs.invoke("show-log").catch(error => console.error(String(error)));
     },
     openVantWebsite: function () {
       $autojs.send("open-url", "https://vant-contrib.gitee.io/vant/#/zh-CN/");
@@ -79,7 +89,7 @@ export default {
   created: function () {
     $autojs.invoke("get-foreground").then((value) => {
       this.foregroundServiceEnabled = value;
-    });
+    }).catch(error => console.error("读取前台服务失败", String(error)));
   },
 };
 </script>

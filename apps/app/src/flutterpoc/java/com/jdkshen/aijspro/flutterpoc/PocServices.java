@@ -93,18 +93,50 @@ final class PocServices {
 
     /** 需要等待 Shizuku 授权对话框/无障碍绑定的桥方法。 */
     static boolean isAsync(String method) {
-        return "shizukuEnableAccessibility".equals(method);
+        return "shizukuEnableAccessibility".equals(method) || "disableAccessibility".equals(method);
     }
 
     static void startAsync(Activity activity, String method, JSONObject args,
                            PocIntegration.Callback callback) throws Exception {
         switch (method) {
             case "shizukuEnableAccessibility":
-                enableAccessibilityByShizuku(activity, callback);
+                enableAccessibilityByShizuku(activity, args != null && args.optBoolean("authorizedOnly"), callback);
+                return;
+            case "disableAccessibility":
+                disableAccessibility(activity, callback);
                 return;
             default:
                 callback.reply(null, new UnsupportedOperationException("未知系统服务异步桥方法：" + method));
         }
+    }
+
+    private static void disableAccessibility(Activity activity, PocIntegration.Callback callback) throws JSONException {
+        if (!sEnabling.compareAndSet(false, true)) {
+            callback.reply(new JSONObject().put("phase", "busy").put("busy", true)
+                    .put("hint", "正在切换无障碍服务，请稍后重试"), null);
+            return;
+        }
+        Context app = activity.getApplicationContext();
+        new Thread(() -> {
+            boolean stopped = false;
+            try {
+                stopped = AccessibilityServiceTool.disableAndConfirm(app);
+            } catch (RuntimeException error) {
+                Log.w(TAG, "无障碍服务关闭未确认", error);
+            }
+            String phase = stopped ? "success" : "failed";
+            String hint = stopped ? "无障碍服务已关闭" : "未确认服务已关闭，请点整行检查系统设置";
+            sPhase = "idle";
+            sHint = "";
+            sEnabling.set(false);
+            MAIN.post(() -> {
+                try {
+                    callback.reply(new JSONObject().put("phase", phase).put("busy", false).put("hint", hint), null);
+                } catch (JSONException e) {
+                    callback.reply(null, e);
+                }
+            });
+        }, "poc-accessibility-disable").start();
     }
 
     /** 供 deviceState 的 floatingWindowShowing 使用的真实状态。 */
@@ -148,6 +180,10 @@ final class PocServices {
         return new JSONObject()
                 .put("provider", internal ? "internal-adb" : "external-shizuku")
                 .put("internalSelected", internal)
+                .put("backendStarting", internal && state.optBoolean("starting"))
+                .put("backendStopping", internal && state.optBoolean("stopping"))
+                .put("backendOnDemand", internal && state.optBoolean("backendOnDemand"))
+                .put("idleTimeoutMs", state.optLong("idleTimeoutMs", 0L))
                 .put("externalInstalled", externalInstalled)
                 .put("backendUid", state.opt("backendUid") == null ? JSONObject.NULL : state.opt("backendUid"))
                 .put("lastError", state.isNull("lastError") ? "" : state.optString("lastError", ""))
@@ -179,7 +215,7 @@ final class PocServices {
      * 后台：通过 Shizuku（首次会弹授权）写入系统设置并等待无障碍真正连接，
      * 完成后在主线程回调与 shizukuState 同形状的结果，phase=success/failed。
      */
-    private static void enableAccessibilityByShizuku(Activity activity,
+    private static void enableAccessibilityByShizuku(Activity activity, boolean authorizedOnly,
                                                      PocIntegration.Callback callback) {
         if (!sEnabling.compareAndSet(false, true)) {
             // 已有一次在跑：立即回报当前状态（busy=true），界面继续轮询 phase。
@@ -197,8 +233,11 @@ final class PocServices {
         new Thread(() -> {
             boolean enabled = false;
             try {
-                enabled = AccessibilityServiceTool
-                        .enableAccessibilityServiceByShizukuAndWaitFor(ENABLE_TIMEOUT, true);
+                enabled = authorizedOnly
+                        ? AccessibilityServiceTool.enableAfterConfirmation(activity, 38000L,
+                                () -> !activity.isFinishing() && !activity.isDestroyed())
+                        : AccessibilityServiceTool.enableAccessibilityServiceByShizukuAndWaitFor(ENABLE_TIMEOUT, true)
+                                && AccessibilityServiceTool.isConnected(activity);
             } catch (Throwable error) {
                 Log.w(TAG, "通过 Shizuku 启用无障碍失败", error);
             }
@@ -252,12 +291,11 @@ final class PocServices {
     private static JSONObject repairAccessibility(Activity activity) throws JSONException {
         boolean alreadyEnabled = false;
         try {
-            alreadyEnabled = com.jdkshen.aijspro.automation.AutomationConnectionState.isReady(activity);
+            alreadyEnabled = AccessibilityServiceTool.isConnected(activity);
         } catch (Throwable error) {
             Log.w(TAG, "读取无障碍服务状态失败", error);
         }
         if (alreadyEnabled) {
-            // task-54：无障碍处于开启状态即记录「用户开过」，供下次启动检测/自动恢复。
             Pref.setAccessibilityUserEnabled(true);
             return new JSONObject().put("repaired", false).put("hint", "无障碍服务已启用");
         }
@@ -296,7 +334,7 @@ final class PocServices {
         // 以真实服务状态为准（MIUI 上通道可能报成功但服务没绑上）。
         boolean enabledAfter = false;
         try {
-            enabledAfter = com.jdkshen.aijspro.automation.AutomationConnectionState.isReady(activity);
+            enabledAfter = AccessibilityServiceTool.isConnected(activity);
         } catch (Throwable error) {
             Log.w(TAG, "复查无障碍服务状态失败", error);
         }
@@ -370,9 +408,6 @@ final class PocServices {
     }
 
     private static boolean hasOverlayPermission(Context context) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
-            return true;
-        }
         try {
             return Settings.canDrawOverlays(context);
         } catch (Throwable error) {

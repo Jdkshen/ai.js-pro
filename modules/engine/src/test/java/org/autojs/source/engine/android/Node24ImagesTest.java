@@ -8,6 +8,7 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 import static org.junit.Assert.*;
 import static org.autojs.source.engine.android.JvmTestAssertions.assertThrows;
@@ -130,17 +131,83 @@ public class Node24ImagesTest {
         } catch (Exception impossible) {
             fail(impossible.toString());
         }
-        Node24Images.OffsetColor[] parsed = Node24Images.parseOffsetColors(request);
-        assertEquals(1, parsed.length);
-        assertEquals(1, parsed[0].offsetX);
-        assertEquals(-2, parsed[0].offsetY);
-        assertEquals(0xFF010203, parsed[0].color);
+        assertArrayEquals(new int[]{1, -2, 0xFF010203}, Node24Images.parseOffsetColors(request));
 
         try {
             Node24Images.parseOffsetColors(new JSONObject());
             fail("expected empty offsetColors to fail");
         } catch (IllegalArgumentException expected) {
             assertTrue(expected.getMessage().contains("offsetColors"));
+        }
+    }
+
+    @Test public void offsetPatternPreservesTripletsAliasAndErrorIndex() throws Exception {
+        JSONArray offsets = new JSONArray()
+                .put(new JSONObject().put("offsetX", -7).put("offsetY", 0).put("color", "#123456"))
+                .put(new JSONObject().put("offsetX", 8).put("offsetY", -2).put("color", 0xFFFFFFFFL));
+        JSONObject request = new JSONObject().put("colors", offsets);
+        assertArrayEquals(new int[]{-7, 0, 0xFF123456, 8, -2, -1},
+                Node24Images.parseOffsetColors(request));
+        offsets.getJSONObject(1).put("color", "invalid");
+        try {
+            Node24Images.parseOffsetColors(request);
+            fail("expected invalid offset color to fail");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains("offsetColors[1].color"));
+        }
+    }
+
+    @Test public void alternatingPixelRequestsReuseOneBoundedSlab() {
+        Node24Images images = new Node24Images();
+        int[] block = images.pixelScratch(65536);
+        assertSame(block, images.pixelScratch(1));
+        assertSame(block, images.pixelScratch(65536));
+        assertEquals(65537, images.pixelScratch(65537).length);
+        assertSame(block, images.pixelScratch(256));
+        images.close();
+    }
+
+    @Test public void samplePointBlocksSkipEmptyTilesAndPreserveOrderAcrossWideRow() throws Exception {
+        Node24Images.Region bounds = new Node24Images.Region(10, 23, 300001, 1);
+        int[][] points = {{300010, 23}, {9, 23}, {10, 23}, {10, 23}, {300011, 23},
+                {300009, 23}, {Integer.MIN_VALUE, 23}};
+        assertSampleBlocks(bounds, points, 65536, 2);
+    }
+
+    @Test public void samplePointBlocksHandlePartialLastRowsAndSmallDenseTiles() throws Exception {
+        Node24Images.Region bounds = new Node24Images.Region(5, 9, 5, 9);
+        int[][] points = {{9, 17}, {9, 10}, {5, 9}, {5, 8}, {8, 16}, {7, 18}, {5, 9}, {6, 16}};
+        assertSampleBlocks(bounds, points, 11, 3);
+        assertSampleBlocks(bounds, points, 64, 1);
+    }
+
+    private static void assertSampleBlocks(Node24Images.Region bounds, int[][] coords,
+                                           int capacity, int expectedReads) throws Exception {
+        JSONArray points = new JSONArray();
+        ByteBuffer expected = ByteBuffer.allocate(coords.length * 4).order(ByteOrder.LITTLE_ENDIAN);
+        for (int[] point : coords) {
+            int x = point[0], y = point[1];
+            points.put(new JSONArray().put(x).put(y));
+            boolean inBounds = x >= bounds.x && x < bounds.x + bounds.width
+                    && y >= bounds.y && y < bounds.y + bounds.height;
+            expected.putInt(inBounds ? 0xAB000000 + 31 * x + y : 0);
+        }
+        for (boolean file : new boolean[]{true, false}) {
+            int[] reads = {0};
+            byte[] actual = Node24Images.samplePointBlocks(points, file, bounds, new int[capacity],
+                    (dest, x, y, w, h) -> {
+                        reads[0]++;
+                        assertTrue(w * h <= capacity && w > 0 && h > 0);
+                        assertTrue(x >= bounds.x && x + w <= bounds.x + bounds.width);
+                        assertTrue(y >= bounds.y && y + h <= bounds.y + bounds.height);
+                        for (int j = 0; j < h; j++) {
+                            for (int i = 0; i < w; i++) {
+                                dest[j * w + i] = 0xAB000000 + 31 * (x + i) + (y + j);
+                            }
+                        }
+                    });
+            assertArrayEquals(expected.array(), actual);
+            assertEquals(expectedReads, reads[0]);
         }
     }
 

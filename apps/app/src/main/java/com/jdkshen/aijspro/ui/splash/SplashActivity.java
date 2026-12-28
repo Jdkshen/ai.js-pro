@@ -53,7 +53,7 @@ public class SplashActivity extends BaseActivity {
                 AnimationUtils.loadAnimation(this, R.anim.splash_logo_in));
         animate(title, 40);
         animate(tagline, 80);
-        version.setText("v" + currentVersionName());
+        version.setText(getString(R.string.host_version, currentVersionName()));
         version.startAnimation(AnimationUtils.loadAnimation(this, R.anim.splash_fade_in));
     }
 

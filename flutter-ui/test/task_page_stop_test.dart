@@ -33,7 +33,7 @@ class _Host {
                 'token': token,
                 'name': 'studio-preview.js',
                 'kind': 'script',
-                'engine': 'QuickJS',
+                'engine': token == 'script:2' ? 'Node.js' : 'QuickJS',
                 'detail': '正在停止',
               },
           ],
@@ -81,6 +81,115 @@ Future<void> _fastPoll(WidgetTester tester) async {
 }
 
 void main() {
+  testWidgets('搜索空结果可清除，停止操作仅针对匹配的运行任务', (tester) async {
+    final host = await _show(tester);
+    final dynamic state = tester.state(find.byType(TaskPage));
+    state.toggleSearch();
+    await tester.pump();
+    await tester.enterText(find.byType(TextField), 'no-such-script');
+    await tester.pump();
+    expect(find.text('没有匹配的任务'), findsOneWidget);
+    expect(find.byKey(const ValueKey('task-empty-all')), findsNothing);
+    expect(find.byType(FloatingActionButton), findsNothing);
+    await tester.tap(find.byTooltip('清除搜索'));
+    await tester.pump();
+    expect(_stop(1), findsOneWidget);
+    await tester.enterText(find.byType(TextField), 'node.js');
+    await tester.pump();
+    expect(_stop(1), findsNothing);
+    expect(_stop(2), findsOneWidget);
+    host.tokens = ['script:1'];
+    await tester.tap(find.byType(FloatingActionButton));
+    await _fastPoll(tester);
+    expect(host.stops.single, {
+      'method': 'stopTasks', 'args': {'tokens': ['script:2']},
+    });
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('The stop button stays hidden before the first task snapshot and when idle',
+      (tester) async {
+    final first = Completer<List<String>>();
+    final host = _Host()..heldPoll = first;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockDecodedMessageHandler<String>(LocalBridge.channel, host.handle);
+    addTearDown(() => messenger.setMockDecodedMessageHandler<String>(
+        LocalBridge.channel, null));
+    await tester.pumpWidget(
+      MaterialApp(home: TaskPage(active: true, openDevice: () {})),
+    );
+    await tester.pump();
+    expect(find.byType(FloatingActionButton), findsNothing);
+    first.complete([]);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('task-empty-all')), findsOneWidget);
+    expect(find.byType(FloatingActionButton), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Unchanged background polls keep existing task rows mounted',
+      (tester) async {
+    final host = await _show(tester);
+    await tester.pumpAndSettle();
+    final button = tester.widget(_stop(1));
+    final blocked = Completer<List<String>>();
+    host.heldPoll = blocked;
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    expect(host.polls, 2);
+    expect(tester.widget(_stop(1)), same(button));
+    blocked.complete(host.tokens);
+    await tester.pump();
+    await tester.pump();
+    expect(tester.widget(_stop(1)), same(button));
+    host.tokens = ['script:2'];
+    await _fastPoll(tester);
+    expect(_stop(1), findsNothing);
+    expect(_stop(2), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Idle task page refreshes on host events without constant polling',
+      (tester) async {
+    LocalBridge.listenForNativePackaging();
+    final host = await _show(tester);
+    host.tokens = [];
+    await tester.tap(find.byTooltip('刷新任务'));
+    await tester.pump();
+    final polls = host.polls;
+    await tester.pump(const Duration(seconds: 6));
+    expect(host.polls, polls);
+    host.tokens = ['script:3'];
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      LocalBridge.channel.name,
+      LocalBridge.channel.codec.encodeMessage('{"event":"taskChanged"}'),
+      null,
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(host.polls, polls + 1);
+    expect(_stop(3), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Busy replies preserve the retry hint without replaying a command',
+      (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var calls = 0;
+    messenger.setMockDecodedMessageHandler<String>(LocalBridge.channel, (_) async {
+      calls++;
+      return '{"ok":false,"message":"桥接繁忙","errorCode":"BRIDGE_BUSY",'
+          '"retryable":true,"retryAfterMs":500}';
+    });
+    addTearDown(() => messenger.setMockDecodedMessageHandler<String>(
+        LocalBridge.channel, null));
+    await expectLater(LocalBridge.call('mcpSet'), throwsA(isA<BridgeBusyError>()
+        .having((e) => e.message, 'message', '桥接繁忙')
+        .having((e) => e.retryAfterMs, 'retryAfterMs', 500)));
+    expect(calls, 1);
+  });
+
   testWidgets(
     'Slow stop tracks just that instance and drops its notice after a later poll',
     (tester) async {

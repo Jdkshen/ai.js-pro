@@ -47,7 +47,7 @@ public class CommunityFragment extends ViewPagerFragment implements BackPressedH
     WebView mWebView;
 
     public CommunityFragment() {
-        super(0);
+        super(0, R.string.text_issue_report);
         setArguments(new Bundle());
     }
 

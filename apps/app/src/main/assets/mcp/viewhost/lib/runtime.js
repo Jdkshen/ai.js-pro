@@ -3,6 +3,24 @@
  *   → 验证并关窗 → 定向停止 → 回执后退出。先关 UI 再停止脚本，避免进入已中断的 Rhino 上下文。 */
 var closed = false, _tornDown = false;
 var vhClosingLaunches = null, vhStopRequests = 0, vhClosedAfterRestore = false;
+var vhRequestedLaunches = [];
+// Ownership is independent of the overlay. ViewHostLaunch keeps only a weak
+// reference to the original execution and rechecks its private ticket at stop.
+var vhOwnedLaunches = Object.create(null);
+function vhLaunchReleased(launch) {
+    try { return !!launch.isReleased(); }
+    catch (unknown) { return false; } // Keep the handle for a checked stop/retry.
+}
+function vhPruneLaunches() {
+    for (var id in vhOwnedLaunches)
+        if (vhLaunchReleased(vhOwnedLaunches[id])) delete vhOwnedLaunches[id];
+}
+function vhConfirmedStops() {
+    var count = 0;
+    for (var i=0;i<vhRequestedLaunches.length;i++)
+        if (vhLaunchReleased(vhRequestedLaunches[i])) count++;
+    return count;
+}
 
 /* 抽干 UI 队列：往同一个 handler 再排一个「标记」，它跑到了就说明之前的还原指令都跑完了。
  * 少了这步，win.close() 一关，队里没跑的活儿就永远不跑了（宿主停在占位牌上）。 */
@@ -14,8 +32,13 @@ function drainUiQueue(ms_) {
     if (_winClosed) return false;                       // 窗口已关：没有队列可抽
     try { win.bar.post(function () { to_ = true; }); } catch (e) { logAlways("抽干队列失败: " + e); return false; }
     var limit_ = ms_ || 1200;
-    for (var t = 0; t < limit_ && !to_; t += 10) sleep(10);
-    if (!to_) logAlways("⚠ 还原指令 " + limit_ + "ms 没等到位（界面正在被强停？）");
+    var until = Date.now() + limit_;
+    while (!to_) {
+        var left = until - Date.now();
+        if (left <= 0) break;
+        sleep(Math.min(10, left));
+    }
+    if (!to_) logAlways("⚠ 等待界面队列超时 " + limit_ + "ms");
     return to_;
 }
 
@@ -54,15 +77,14 @@ function restoreBackedOffHosts(force_) {
 /* 还原一切并等它真落地（幂等：只跑一次） */
 function teardownAndWait(ms_) {
     if (_tornDown) return true;
-    // Node restore drops its tab. Capture both lists BEFORE restoring either,
-    // and keep the snapshot across partial failures so close can be retried.
+    // Restore may already have dropped an entire tab. Snapshot session-owned
+    // handles, never infer ownership from the visible tabs or script names.
     if (vhClosingLaunches === null) {
-        vhClosingLaunches = [];
-        reg.concat(vhNodeItems).forEach(function (item) {
-            if ((item.hosted || item.restoreRecord || item.restorePending) && item.ownedLaunch &&
-                    vhClosingLaunches.indexOf(item.ownedLaunch) < 0)
-                vhClosingLaunches.push(item.ownedLaunch);
-        });
+        vhClosingLaunches = vhRetryStops.slice();
+        for (var id in vhOwnedLaunches) {
+            var launch = vhOwnedLaunches[id];
+            if (vhClosingLaunches.indexOf(launch) < 0) vhClosingLaunches.push(launch);
+        }
     }
     // Calling back into the UI thread after forceStop can enter a stopped
     // Rhino context and interrupt the controller before it posts the reply.
@@ -70,7 +92,15 @@ function teardownAndWait(ms_) {
     vhLastUiError = null;
     for (var i = vhClosingLaunches.length - 1; i >= 0; --i) {
         try {
-            if (vhClosingLaunches[i].requestStop()) vhStopRequests++;
+            var pending = vhClosingLaunches[i];
+            if (!vhLaunchReleased(pending)) {
+                if (pending.requestStop()) {
+                    vhStopRequests++;
+                    vhRequestedLaunches.push(pending);
+                } else if (!pending.isReleased()) {
+                    throw Error("停止请求未送达");
+                }
+            }
             vhClosingLaunches.splice(i, 1);
         } catch (stopError) {
             vhLastUiError = "托管脚本停止失败: " + stopError;
@@ -83,7 +113,7 @@ function teardownAndWait(ms_) {
 function vhRestoreAndCloseWindow(ms_) {
     if (typeof vhNodeRestoreAll==="function" && vhNodeItems.length) {
         try { vhNodeRestoreAll(Date.now()+ms_); }
-        catch (err) { logAlways("Node 还原失败: "+err); return false; }
+        catch (err) { vhLastUiError="Node 还原失败: "+err; logAlways(vhLastUiError); return false; }
     }
     vhLastUiError = null;
     _exiting = true;                                     // 放行 postToWin（否则全被 shuttingDown 挡掉）
@@ -110,6 +140,201 @@ function vhRestoreAndCloseWindow(ms_) {
     } finally { _exiting = false; }
 }
 
+// A click captures the actual tab object, never its index, label or a later currentItem().
+// Only the controller may restore a Surface, drain the UI queue or stop an execution.
+var vhTabRequest = null, vhLastTabCloseAt = 0;
+var vhRetryStops = [], vhEmptyTab = {};
+// Retain only the ticket-checked stop handle, never an Activity or a disposed Node tab.
+var vhRetryByTarget = Object.create(null), vhFinalTarget = null;
+function vhQueueTabClose(item) {
+    if (closed || vhTabRequest || Date.now() - vhLastTabCloseAt < 350) return;
+    if (vhClosing || shuttingDown) {
+        if (vhClosing) { exitFlag = true; signalWake(); }
+        return;
+    }
+    if (!item) {
+        // Never enqueue a future global shutdown on an empty toolbar.
+        if (!findHosted()) { vhTabRequest = vhEmptyTab; signalWake(); }
+        return;
+    }
+    if (!item.hosted || item.dead || reg.indexOf(item) < 0) return;
+    vhTabRequest = item;
+    signalWake();
+}
+function vhOtherTabOpen(item, owner) {
+    // Closing the last visible tab must not also close a restored execution.
+    // Keep this controller available for an explicit closeTarget/close.
+    vhPruneLaunches();
+    for (var id in vhOwnedLaunches) {
+        var launch = vhOwnedLaunches[id];
+        if (launch !== owner.ownedLaunch && vhRetryStops.indexOf(launch) < 0) return true;
+    }
+    return reg.some(function (other) {
+        return other !== item && !other.dead && (other.hosted || other.hosting || other.restoreRecord);
+    }) || vhNodeItems.some(function (node) {
+        return node !== owner && (node.hosted || node.restorePending || node.tab);
+    });
+}
+function vhTargetReceipt(id, launch, requested) {
+    var confirmed = false;
+    if (launch && requested) {
+        try { confirmed = !!launch.isReleased(); } catch (unknown) {}
+    }
+    return { targetId:id, targetClosed:true, closed:false, restored:true, ownedBySession:!!launch,
+        stopRequestedCount:requested ? 1 : 0, stopConfirmedCount:confirmed ? 1 : 0,
+        pendingStopCount:0, accepted:true, applied:true, unknownOutcome:false };
+}
+function vhRememberStop(id, launch) {
+    if (!launch) return;
+    if (vhRetryStops.indexOf(launch) < 0) vhRetryStops.push(launch);
+    vhRetryByTarget[id] = launch;
+}
+function vhStopRestoredTarget(id, launch) {
+    // A view attached with host(targetId) may belong to a pre-existing script.
+    if (!launch) return vhTargetReceipt(id, null, false);
+    var requested;
+    try {
+        requested = launch.requestStop();
+        if (!requested && !launch.isReleased()) throw Error("停止请求未送达");
+    } catch (failure) {
+        vhRememberStop(id, launch);
+        vhError("STOP_FAILED", "页面已还原，未确认停止。请用原 targetId 重试：" + failure);
+    }
+    var at = vhRetryStops.indexOf(launch);
+    if (at >= 0) vhRetryStops.splice(at, 1);
+    delete vhRetryByTarget[id];
+    if (vhOwnedLaunches[id] === launch) delete vhOwnedLaunches[id];
+    return vhTargetReceipt(id, launch, requested);
+}
+function vhFinishLastTarget(deadline) {
+    var receipt = vhClose(Math.max(1, Math.min(2000, deadline - Date.now())));
+    receipt.targetId = vhFinalTarget.id;
+    receipt.ownedBySession = vhFinalTarget.owned;
+    receipt.targetClosed = receipt.closed;
+    return receipt;
+}
+function vhCloseResolvedTab(item, node, id, deadline, remote) {
+    var owner = node || item, launch = owner.ownedLaunch;
+    // On the last page the window must close before interrupting Rhino. A targeted
+    // request must never retry another tab's failed stop as a side effect.
+    if (!vhOtherTabOpen(item, owner) && (!remote || !vhRetryStops.length)) {
+        if (!remote) return shutdown();
+        vhFinalTarget = {id:id, owned:!!launch};
+        vhClosingLaunches = launch ? [launch] : [];
+        return vhFinishLastTarget(deadline);
+    }
+    vhLastUiError = null;
+    if (node) {
+        try {
+            vhNodeInvoke(node, "restore", {}, deadline); // verifies before disposing the tab
+            // Disposing a shared surface posts layout of the next tab. Wait
+            // before retiring the request, otherwise its UI work is discarded.
+            if (remote && item && (!vhDrain(deadline) || vhLastUiError))
+                vhError("RESTORE_FAILED", vhLastUiError || "未确认标签布局，请用原 targetId 重试");
+        } catch (error) {
+            if (!node.hosted) {
+                // A state read can acknowledge the remote restore before the
+                // next closeTarget. Keep the unsent stop independently, but
+                // only after both remote restore and local surface disposal.
+                if (node.restored && !node.tab) vhRememberStop(id, launch);
+                node.restorePending = true;
+                node.restoreError = String(error);
+            }
+            throw error;
+        }
+    } else {
+        doUnhost(item);
+        if (!vhDrain(deadline) || vhLastUiError ||
+                !vhUi(function () { return vhVerifyRestored(false, [item]); }))
+            vhError("RESTORE_FAILED", vhLastUiError || "未确认页面还原");
+    }
+    dirty = true;
+    return vhStopRestoredTarget(id, launch);
+}
+function vhCloseTab(item) {
+    if (!item || item.dead || !item.hosted || reg.indexOf(item) < 0) return;
+    var node = null;
+    if (item.nodeTab) {
+        var matches = vhNodeItems.filter(function (candidate) { return candidate.tab === item; });
+        if (matches.length !== 1) throw Error("Node 标签已失效");
+        node = matches[0];
+    }
+    return vhCloseResolvedTab(item, node, node ? node.id : vhOwnTargetId(item), Date.now()+2400, false);
+}
+// Invoked on the same serial controller as the manual close queue. A hidden tab
+// is valid; a selected tab, its index or its name is never an implicit fallback.
+function vhCloseTarget(p, deadline) {
+    var id = p.targetId, item = null, node = null, result;
+    if (typeof id !== "string" || !id) vhError("TARGET_REQUIRED", "closeTarget 需要 targetId");
+    if (vhClosing) {
+        if (!vhFinalTarget || vhFinalTarget.id !== id) vhError("SERVICE_CLOSING", "只能重试正在关闭的目标");
+        vhAcceptedRevision++;
+        result = vhFinishLastTarget(deadline);
+    } else {
+        var nodes = vhNodeItems.filter(function (candidate) { return candidate.id === id; });
+        if (nodes.length > 1) vhError("TARGET_AMBIGUOUS", "Node 标签不唯一");
+        if (nodes.length) {
+            node = nodes[0];
+            if (!vhNodeApi().alive(node.ticket)) vhError("TARGET_GONE", "Node 脚本已停止");
+            if (!vhSharedNode()) {
+                // The legacy overlay has no local tab and may have been restored directly.
+                vhNodeInvoke(node, "state", {}, deadline);
+            }
+            item = node.tab || null;
+            if (item && (item.dead || item.vhTargetId !== id || reg.indexOf(item) < 0 ||
+                    vhNodeItems.some(function (other) { return other !== node && other.tab === item; })))
+                vhError("TARGET_GONE", "Node 标签已失效");
+        } else if (!vhRetryByTarget[id] || reg.some(function (raw) { return raw.vhTargetId === id && raw.hosted; })) {
+            item = vhUi(function () { return vhTarget(p, false); });
+            if (item.nodeTab) vhError("TARGET_GONE", "Node 标签已失效");
+        }
+        var owner = node || item;
+        if (owner && vhOwnedLaunches[id] && owner.ownedLaunch !== vhOwnedLaunches[id])
+            vhError("TARGET_GONE", "目标已更换，请刷新标签");
+        if (owner && vhRetryByTarget[id] && owner.ownedLaunch !== vhRetryByTarget[id])
+            vhError("TARGET_GONE", "目标已更换，请刷新标签");
+        if (vhRetryByTarget[id] && (!owner || !owner.hosted)) {
+            vhAcceptedRevision++;
+            result = vhStopRestoredTarget(id, vhRetryByTarget[id]);
+            if (node && node.restored && !node.tab) {
+                node.restorePending = false;
+                node.restoreError = null;
+            }
+        } else if (!owner.hosted && !owner.restoreRecord && !owner.restorePending) {
+            var launch = vhOwnedLaunches[id];
+            if (!launch || owner.hosting || (node && node.tab))
+                vhError("TARGET_NOT_HOSTED", "目标不在托管中");
+            if (vhLaunchReleased(launch)) vhError("TARGET_GONE", "目标脚本已停止");
+            vhAcceptedRevision++;
+            result = vhStopRestoredTarget(id, launch);
+        } else {
+            if (node && vhSharedNode() && !item && !node.restorePending)
+                vhError("TARGET_GONE", "Node 标签已失效");
+            vhAcceptedRevision++;
+            result = vhCloseResolvedTab(item, node, id, deadline, true);
+        }
+    }
+    if (result.applied) vhAppliedRevision = vhAcceptedRevision;
+    return result;
+}
+function vhProcessTabClose() {
+    var item = vhTabRequest;
+    if (!item) return;
+    try {
+        if (item === vhEmptyTab) {
+            if (!findHosted() && !reg.some(function(page) {return page.hosting;}) &&
+                !vhNodeItems.some(function(node) {return node.hosted;})) shutdown();
+        } else vhCloseTab(item);
+    }
+    catch (error) {
+        logAlways("单页关闭未完成 " + item.name + ": " + error);
+        toastHint(item.hosted ? "关闭未完成，请重试" : "未确认停止，请检查运行中任务");
+    } finally {
+        vhLastTabCloseAt = Date.now();
+        vhTabRequest = null;
+    }
+}
+
 function shutdown() {
     if (closed) return;
     /* ⚠ shuttingDown 一开始就置位：收尾那趟有 _exiting 兜着照常排队，
@@ -117,8 +342,7 @@ function shutdown() {
        再 post 就是 `win.bar` 为 null，刷一屏 "post fail: ... getContentView() ..." 的噪音。 */
     shuttingDown = true;
     logAlways("退出：还原宿主并停止本次托管启动的脚本");
-    if (!teardownAndWait(1500)) { vhClosing=true;logAlways("关闭未完成，保留本服务供重试");return; }
-    closed=true;
+    if (!vhClose(1500).closed) { vhPublishReady();logAlways("关闭未完成，保留本服务供重试"); }
 }
 events.on("exit", function () {
     if (_tornDown) { vhForget(); return; }
@@ -225,29 +449,46 @@ function pollRequests() {
         var o; try { o=JSON.parse(raw); } catch(eParse) {continue;}
         if (!o.seq || k !== REQ_PREFIX + o.seq) continue;
         if (!vhCurrent()) return;
-        var reply={requestId:o.requestId||o.seq,expiresAt:Date.now()+30000};
+        var reply={requestId:o.requestId,sessionId:VH_CONFIG.sessionId,generation:VH_CONFIG.generation,
+            seq:o.seq,expiresAt:Date.now()+30000};
         var before=vhAcceptedRevision;
-        vhInFlight=o;
-        java.lang.System.setProperty(VH_CONFIG.namespace+"running",JSON.stringify({requestId:reply.requestId,deadline:o.deadline}));
+        if(typeof o.requestId!=="string" || !o.requestId || typeof o.deadline!=="number" || !isFinite(o.deadline)) continue;
+        vhInFlight=o;vhInFlightId=o.requestId;
+        var running=JSON.stringify({requestId:o.requestId,generation:o.generation,seq:o.seq,deadline:o.deadline,action:o.action});
+        java.lang.System.setProperty(VH_CONFIG.namespace+"running",running);
         try {
-            var answer=vhCommand(o), info=vhInfo();
+            if (!o.generation || o.generation!==VH_CONFIG.generation) vhError("GENERATION_MISMATCH","Stale ViewHost session generation");
+            var answer=vhCommand(o);
+            if (answer.unknownOutcome && vhAcceptedRevision>before && vhAppliedRevision<vhAcceptedRevision)
+                vhUnknownRevision=vhAcceptedRevision;
+            var info=vhInfo();
             for(var field in info) if(Object.prototype.hasOwnProperty.call(info,field)) {
                 if(answer[field]===undefined)answer[field]=info[field];
             }
             reply.ok=true;reply.data=answer;
         } catch(eCommand) {
-            // A rejected mutation is settled, never applied. It must not poison later state reads.
-            if(vhAcceptedRevision>before && vhAppliedRevision<vhAcceptedRevision && !eCommand.unknownOutcome)
-                vhFailedRevision=vhAcceptedRevision;
+            var unknown=!!eCommand.unknownOutcome || eCommand.viewhostCode==="UI_TIMEOUT" ||
+                eCommand.viewhostCode==="REQUEST_TIMEOUT";
+            if (vhAcceptedRevision>before && vhAppliedRevision<vhAcceptedRevision) {
+                if (unknown) vhUnknownRevision=vhAcceptedRevision;
+                else vhFailedRevision=vhAcceptedRevision;
+            }
             reply.ok=false;reply.error={code:eCommand.viewhostCode||"VIEW_HOST_ERROR",message:String(eCommand.message||eCommand)};
-            if (eCommand.unknownOutcome) reply.unknownOutcome=true;
+            if (eCommand.vhTopmost) reply.error.topmost=eCommand.vhTopmost;
+            if (eCommand.vhCandidates) {
+                reply.error.candidates=eCommand.vhCandidates;
+                reply.error.candidateCount=eCommand.vhCandidateCount;
+            }
+            if (unknown) reply.unknownOutcome=true;
             reply.sessionId=VH_CONFIG.sessionId;
         } finally {
-            vhInFlight=null;
-            java.lang.System.clearProperty(VH_CONFIG.namespace+"running");
+            vhInFlight=null;vhInFlightId=null;
+            // Keep the in-flight marker until the refreshed revision and heartbeat
+            // are both visible to concurrent readers after a slow UI operation.
+            try { if (!closed && vhCurrent()) vhPublishReady(); }
+            finally { java.lang.System.getProperties().remove(VH_CONFIG.namespace+"running",running); }
         }
         if (!vhCurrent()) return;
-        if (!closed) vhPublishReady();
         if (Date.now() < o.deadline) java.lang.System.setProperty(RES_PREFIX + o.seq,JSON.stringify(reply));
         if (closed) return;
     }
@@ -272,8 +513,9 @@ while (true) {
                     var terminalKey=VH_CONFIG.namespace+"terminal";
                     var prior=String(java.lang.System.getProperty(terminalKey)||"null");
                     var receipt=JSON.parse(prior);
-                    if(receipt && receipt.reset && _tornDown) {
+                    if(receipt && receipt.reset && (!receipt.generation || receipt.generation===VH_CONFIG.generation) && _tornDown) {
                         receipt.closed=true;receipt.restored=true;receipt.unknownOutcome=false;
+                        receipt.lifecycle="CLOSED";
                         java.lang.System.getProperties().replace(terminalKey,prior,JSON.stringify(receipt));
                     }
                 } catch(ignore) {}
@@ -284,8 +526,13 @@ while (true) {
         java.lang.System.setProperty(VH_CONFIG.namespace + "heartbeat", String(Date.now()));
         pollRequests();
         if (closed) break;
-        if (vhClosedAfterRestore) { sleepUntilWoken(90); continue; }
+        if (vhClosing || vhClosedAfterRestore) { sleepUntilWoken(90); continue; }
         if (vhNodeItems.length) vhNodeReconcile();
+        if (vhTabRequest) {
+            vhProcessTabClose();
+            if (closed) break;
+            if (vhClosing) continue;
+        }
         if (vhRestoreRequested) {
             vhRestoreRequested=false;
             try {

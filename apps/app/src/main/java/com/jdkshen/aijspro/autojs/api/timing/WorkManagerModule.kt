@@ -144,16 +144,14 @@ class WorkManagerModule {
 
     fun removeTimedTask(id: Number): Boolean {
         val task = TimedTaskManager.getInstance().getTimedTask(id.toLong()) ?: return false
-        TimedTaskManager.getInstance().removeTaskSync(task)
-        return true
+        return TimedTaskManager.getInstance().removeTaskIfPresent(task)
     }
 
     fun getIntentTask(id: Number): IntentTask? = TimedTaskManager.getInstance().getIntentTask(id.toLong())
 
     fun removeIntentTask(id: Number): Boolean {
         val task = TimedTaskManager.getInstance().getIntentTask(id.toLong()) ?: return false
-        TimedTaskManager.getInstance().removeTaskSync(task)
-        return true
+        return TimedTaskManager.getInstance().removeTaskIfPresent(task)
     }
 
     /** 按 `{path}` 过滤定时任务。 */

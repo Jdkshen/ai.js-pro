@@ -250,14 +250,15 @@ class _PermissionGuideDialogState extends State<_PermissionGuideDialog>
                   const SizedBox(height: 8),
                   Text(
                       '这些权限分别用于读写脚本目录、显示悬浮控制条、执行自动点击与控件读取。'
-                      '本引导只自动提示一次，之后可在「设置 → 设备连接」里随时调整。',
+                      '本引导只自动提示一次，以后可从侧栏的「服务」和「权限管理」调整。',
                       style: TextStyle(
                           fontSize: 12, color: theme.colorScheme.onSurfaceVariant)),
                   _row(
                       kind: 'storage',
                       icon: Icons.folder_outlined,
                       title: '存储权限',
-                      hint: storageReady ? '已开启 · 可读写脚本目录' : '未开启 · 无法保存或读取脚本',
+                      hint: storageReady ? '已授权 · 共享目录仍受系统限制'
+                          : '点击申请文件访问，也可在设置中使用应用专属目录',
                       ready: storageReady),
                   _row(
                       kind: 'overlay',

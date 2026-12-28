@@ -39,7 +39,8 @@ function requireShizuku() {
     }
 }
 
-requireShizuku();
+// 虚拟屏命令由已创建的目标屏执行，无需再请求手机系统授权。
+if (!$plugins.getDisplayInfo()) requireShizuku();
 
 const screenWidth = Math.max(1, Math.trunc(device.width));
 const screenHeight = Math.max(1, Math.trunc(device.height));

@@ -174,6 +174,7 @@ class _GuestPhoneState extends State<_GuestPhoneTab>
       : n;
   String _summary(dynamic value) {
     if (value is! Map) return '待确认';
+    final font = value['font']?.toString().trim();
     final tone = switch (value['night']) {
       'yes' => '深色',
       'no' => '浅色',
@@ -187,7 +188,7 @@ class _GuestPhoneState extends State<_GuestPhoneTab>
     return [
       tone,
       clock,
-      value['font'] == 'null' ? '默认字号' : '字号 ${value['font']}×',
+      font == null || font.isEmpty || font == 'null' ? '默认字号' : '字号 $font×',
     ].join(' · ');
   }
 

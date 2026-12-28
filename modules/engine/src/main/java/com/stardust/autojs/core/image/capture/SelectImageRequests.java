@@ -19,6 +19,7 @@ public final class SelectImageRequests {
     }
 
     public static final String ACTION_SELECT_IMAGE = "com.jdkshen.aijspro.action.SELECT_IMAGE";
+    public static final String ACTION_SELECT_IMAGE_SCRIPT = ACTION_SELECT_IMAGE + "_SCRIPT";
     public static final String EXTRA_REQUEST_ID = "com.jdkshen.aijspro.extra.SELECT_IMAGE_REQUEST_ID";
 
     private static final AtomicInteger NEXT_ID = new AtomicInteger(1);
@@ -36,6 +37,12 @@ public final class SelectImageRequests {
     /** 由 app 侧活动调用：取出并移除请求；拿到 null 时活动应立即结束。 */
     public static Handler resolve(int id) {
         return HANDLERS.remove(id);
+    }
+
+    /** Only time out requests the picker has not claimed. A user may browse for as long as needed. */
+    public static void cancelPending(int id) {
+        Handler handler = resolve(id);
+        if (handler != null) handler.onPicked(null, null);
     }
 
     /** 活动启动失败等异常情况下清理登记。 */

@@ -5,6 +5,7 @@
               android:orientation="vertical">
 
     <ImageView
+        android:contentDescription="@string/text_floating_ball_menu"
         android:id="@+id/icon"
         android:layout_width="48dp"
         android:layout_height="48dp"

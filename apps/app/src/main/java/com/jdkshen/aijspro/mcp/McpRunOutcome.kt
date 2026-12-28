@@ -2,16 +2,16 @@ package com.jdkshen.aijspro.mcp
 
 import com.stardust.autojs.runtime.exception.ScriptInterruptedException
 
-/**
- * 运行结果归类：主动停止 / 超时会用**中断**来终止脚本（QuickJS 在中断点必然抛异常），
- * 这属于正常控制流，不能当成脚本错误上报（·用户反馈：STOPPED 记录带着异常，误导排查）。
- */
+/** 脚本能任意构造异常消息。当前引擎和跨进程回执都传递真实中断类型。 */
 internal object McpRunOutcome {
-
-    /** 是否是“中止类”异常（QuickJS 的 interrupted / Rhino 的 ScriptInterruptedException）。 */
-    fun isInterrupt(error: Throwable): Boolean {
+    fun isInterrupt(error: Throwable, legacyQuickJs: Boolean = false): Boolean {
         if (ScriptInterruptedException.causedByInterrupted(error)) return true
-        val message = error.localizedMessage ?: error.message
-        return message != null && message.contains("interrupted", ignoreCase = true)
+        // 旧 QuickJS 连接器仅在调用端明确指定旧协议时匹配完整原生哨兵。
+        if (!legacyQuickJs || error.cause != null) return false
+        return when (error.javaClass) {
+            RuntimeException::class.java -> error.message == "Script execution interrupted"
+            IllegalStateException::class.java -> error.message == "JS execution Interrupted by user"
+            else -> false
+        }
     }
 }

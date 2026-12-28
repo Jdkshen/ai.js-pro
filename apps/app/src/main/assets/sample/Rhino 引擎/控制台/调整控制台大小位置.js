@@ -1,9 +1,11 @@
 "rhino";
 console.show();
 console.log("调整大小...");
-console.setSize(1000, 1000);
+var target = $plugins.getDisplayInfo();
+var height = target ? Math.min(1000, Math.floor(target.height * 0.6)) : 1000;
+console.setSize(target ? Math.min(1000, target.width) : 1000, height);
 sleep(2000);
 console.log("调整位置...");
-console.setPosition(0, 500);
+console.setPosition(0, target ? Math.min(500, target.height - height) : 500);
 sleep(2000);
 console.hide();

@@ -317,3 +317,10 @@
 # JavaScript reflection and the fixed JNI entry point must retain their names.
 -keep class com.stardust.autojs.core.image.NativeColorSearch { *; }
 -keep class com.stardust.autojs.core.image.ImageColorScan { public static *; }
+-keep class com.jdkshen.aijspro.vd.VdVirtualDisplayService {
+    public <init>();
+    public static android.os.IBinder forInternalAdb(int);
+    public static android.os.IBinder forInternalAdb(int, com.stardust.autojs.runtime.api.shizuku.ShellIdleGate);
+    public void destroy();
+}
+

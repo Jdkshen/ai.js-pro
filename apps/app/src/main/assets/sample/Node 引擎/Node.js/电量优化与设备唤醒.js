@@ -12,6 +12,12 @@ const { showToast } = require('toast');
 const { lockScreen, accessibility } = require('accessibility');
 
 async function main() {
+   if (require('plugins').getDisplayInfo()) {
+      console.log('是否忽略电池优化:', isIgnoringBatteryOptimizations());
+      console.log('手机屏幕是否亮着:', isScreenOn());
+      console.log('锁屏、唤醒和电池优化设置由手机共享，虚拟屏只读。');
+      return;
+   }
    // 请求忽略电池优化
    if (!isIgnoringBatteryOptimizations()) {
       console.log('requestIgnoreBatteryOptimizations');

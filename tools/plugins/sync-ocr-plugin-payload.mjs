@@ -120,7 +120,7 @@ if (fs.existsSync(ppocrPath)) {
     source: ppocrSource,
     sourceKind: ppocrFromPayload ? "plugin-payload" : "repo",
     regenerate: ppocrFromPayload
-      ? "插件自带 payload（git 跟踪；第 2 步从宿主搬家而来，字节不变）"
+      ? "NDK r27c 从 modules/engine/src/main/cpp 编译 ppocr（Release, arm64-v8a, android-21, c++_static, OpenCV 5）后同步到插件 payload"
       : "仓库内文件（无需重新生成）"
   });
 } else { failed += 1; console.error("[ocr-payload] 来源缺失：modules/engine/src/main/jniLibs/" + ABI + "/libppocr.so"); }

@@ -6,7 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   test('打包提示块：存在、可折叠、空不显示、缺失要说出来', () {
     final source = File('lib/project_page.dart').readAsStringSync();
-    expect(source.contains("ValueKey('project-build-warnings-'"), isTrue);
+    expect(source.contains("PageStorageKey('project-build-warnings-'"), isTrue);
     expect(source.contains("'打包提示（'"), isTrue);
     final copy = File('lib/degraded.dart').readAsStringSync();
     expect(copy.contains("packagingWarningsUnavailable = '打包提示：不可用（'"), isTrue,
@@ -18,7 +18,7 @@ void main() {
     expect(source.contains("(current['warnings'] as List).isEmpty"), isTrue);
     expect(source.contains('const SizedBox.shrink()'), isTrue, reason: '没有提示就不显示');
 
-    final start = source.indexOf("ValueKey('project-build-warnings-'");
+    final start = source.indexOf("PageStorageKey('project-build-warnings-'");
     final end = source.indexOf('UiCopy.packagingWarningsUnavailable', start);
     expect(start > 0 && end > start, isTrue);
     final block = source.substring(start, end);

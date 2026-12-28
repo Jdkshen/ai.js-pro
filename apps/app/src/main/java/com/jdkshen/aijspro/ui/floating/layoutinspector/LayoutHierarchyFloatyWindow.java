@@ -313,7 +313,7 @@ public class LayoutHierarchyFloatyWindow extends InspectorFloatyWindow {
                 ? "向下拖动展开布局层次" : "向上拖动展开布局层次";
         if (TextUtils.equals(compactGrip.getContentDescription(), description)) return;
         compactGrip.setContentDescription(description);
-        if (Build.VERSION.SDK_INT >= 26) compactGrip.setTooltipText(description);
+        compactGrip.setTooltipText(description);
     }
 
     private void bindPull(View handle, boolean expand) {
@@ -423,7 +423,7 @@ public class LayoutHierarchyFloatyWindow extends InspectorFloatyWindow {
 
     private void updateOutline() {
         if (outline == null) return;
-        Rect selectedBounds = session.selected == null ? null : new Rect(session.selected.getBoundsInScreen());
+        Rect selectedBounds = session.selected == null ? null : session.bounds(session.selected);
         if (selectedBounds != null && !selectedBounds.intersect(usableScreenBounds())) selectedBounds = null;
         outline.setBounds(selectedBounds);
     }

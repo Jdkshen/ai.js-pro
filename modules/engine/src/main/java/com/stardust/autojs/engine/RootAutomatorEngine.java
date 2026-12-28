@@ -65,13 +65,16 @@ public class RootAutomatorEngine extends ScriptEngine.AbstractScriptEngine<AutoF
             mProcess = Runtime.getRuntime().exec("su");
             executeCommands(mProcess, commands);
             mPid = readPid(mProcess);
-            mProcess.waitFor();
+            int status = mProcess.waitFor();
+            if (status != 0 || mPid == null) {
+                throw new ScriptException("无法启动 .auto 原始触摸回放，需要 Root（su 退出码 " + status + "）");
+            }
         } catch (IOException e) {
-            throw new ScriptException(e);
+            throw new ScriptException(".auto 原始触摸回放需要可用的 su，普通 ADB 不支持裸输入事件", e);
         } catch (InterruptedException e) {
             throw new ScriptInterruptedException();
         } finally {
-            mProcess.destroy();
+            if (mProcess != null) mProcess.destroy();
             mProcess = null;
         }
     }
@@ -137,6 +140,23 @@ public class RootAutomatorEngine extends ScriptEngine.AbstractScriptEngine<AutoF
 
     @Override
     public Object execute(AutoFileSource source) {
+        java.util.List<AdbAutoRecording.Tap> taps = source.getAdbTaps();
+        if (taps != null) {
+            try (com.stardust.autojs.core.inputevent.RootAutomator2 input =
+                         new com.stardust.autojs.core.inputevent.RootAutomator2(mContext, true)) {
+                for (AdbAutoRecording.Tap tap : taps) {
+                    if (tap.delayMs > 0) Thread.sleep(tap.delayMs);
+                    source.checkAdbScreen(mContext);
+                    if (Thread.currentThread().isInterrupted()) throw new ScriptInterruptedException();
+                    input.tap(tap.x, tap.y);
+                }
+                return taps.size();
+            } catch (InterruptedException e) {
+                throw new ScriptInterruptedException();
+            } catch (IOException e) {
+                throw new ScriptException("ADB .auto 点击失败", e);
+            }
+        }
         execute(source.getFile().getAbsolutePath());
         return null;
     }

@@ -10,12 +10,12 @@ import android.widget.Toast;
 
 import com.jdkshen.aijspro.Pref;
 import com.jdkshen.aijspro.autojs.AutoJs;
-import com.jdkshen.aijspro.external.HostScripts;
 import com.jdkshen.aijspro.external.ScriptIntents;
 import com.jdkshen.aijspro.external.foreground.ForegroundService;
 import com.jdkshen.aijspro.flutterpoc.nativeproc.NativeProjectDetector;
 import com.jdkshen.aijspro.flutterpoc.nativeproc.PocNativeRunner;
 import com.jdkshen.aijspro.flutterpoc.scriptproc.PocScriptHost;
+import com.jdkshen.aijspro.flutterpoc.scriptproc.ScriptFailureLog;
 import com.jdkshen.aijspro.timing.IntentTask;
 import com.jdkshen.aijspro.timing.TimedTask;
 import com.jdkshen.aijspro.timing.TimedTaskManager;
@@ -145,7 +145,9 @@ final class PocRuntime {
         // Phase1 第一批兜底：:script 报「暂存失败」时回退主进程旧路径执行（由 PocScriptHost 回调）。
         PocScriptHost.setLegacyRunner(PocRuntime::runLegacyInMainProcess);
         // task-167：主进程登记 :node24 的 uiScript 任务（广播推送），任务页/停止全部要能看到并停掉。
-        PocNode24Jobs.installIfNeeded(com.stardust.app.GlobalAppContext.get());
+        Context context = com.stardust.app.GlobalAppContext.get();
+        PocNode24Jobs.installIfNeeded(context);
+        recoverHosts(context);
     }
 
     /** AUTO 脚本是否也路由到 :script（默认 false 保持 Phase1 第一批行为；P1 验收后打开）。 */
@@ -158,22 +160,53 @@ final class PocRuntime {
         sAutoInScriptEnabled = enabled;
     }
 
+    /** The main process can be restarted while a started service still owns live scripts. */
+    private static void recoverHosts(Context context) {
+        if (context == null || !com.jdkshen.aijspro.external.HostProcess.isMain(context)) return;
+        boolean script = false, nativeHost = false;
+        try {
+            android.app.ActivityManager manager = (android.app.ActivityManager)
+                    context.getSystemService(Context.ACTIVITY_SERVICE);
+            List<android.app.ActivityManager.RunningAppProcessInfo> processes =
+                    manager == null ? null : manager.getRunningAppProcesses();
+            if (processes == null) {
+                script = nativeHost = true;
+            } else {
+                for (android.app.ActivityManager.RunningAppProcessInfo process : processes) {
+                    if (process == null || process.uid != android.os.Process.myUid()) continue;
+                    script |= (context.getPackageName() + ":script").equals(process.processName);
+                    nativeHost |= (context.getPackageName() + ":native").equals(process.processName);
+                }
+            }
+        } catch (RuntimeException unavailable) {
+            // A missing process list is not proof that no host survived.
+            script = nativeHost = true;
+        }
+        if (script) PocScriptHost.recover(context);
+        if (nativeHost) PocNativeRunner.recover(context);
+    }
+
     private PocRuntime() {
     }
 
     static Object execute(Activity activity, String method, JSONObject args) throws Exception {
         switch (method) {
             case "run":
-                File candidate = new File(args.getString("path")).getCanonicalFile();
+                String requestedPath = args.getString("path");
+                File candidate = ScriptFailureLog.submit(requestedPath,
+                        () -> new File(requestedPath).getCanonicalFile());
                 if (candidate.isFile() && com.jdkshen.aijspro.ui.editor.NativeLayoutFiles.accepts(candidate)) {
                     activity.startActivity(com.jdkshen.aijspro.ui.editor.ProCodeEditorActivity.intent(activity,candidate)
                             .putExtra(com.jdkshen.aijspro.ui.editor.ProCodeEditorActivity.EXTRA_DESIGN_LAYOUT,true));
                     return Boolean.TRUE;
                 }
-                runScript(activity, args.getString("path"));
+                runScript(activity, requestedPath);
                 return Boolean.TRUE;
             case "runProject":
                 runProject(activity, args.getString("path"));
+                return Boolean.TRUE;
+            case "hostedRun":
+                com.jdkshen.aijspro.mcp.ManualViewHost.launch(activity, new File(args.getString("path")));
                 return Boolean.TRUE;
             case "floatRun":
                 return PocFloatingBar.show(activity, args.getString("path"));
@@ -184,8 +217,7 @@ final class PocRuntime {
             case "cancelTask":
                 return stopTasks(new JSONArray().put(args.getString("token")));
             case "stopAllScripts":
-                stopAllScripts(activity);
-                return Boolean.TRUE;
+                return requestStopAllScripts(activity);
             case "logs":
                 return logs(activity, args);
             case "timedTask":
@@ -213,6 +245,25 @@ final class PocRuntime {
      * @param path    脚本路径（可为相对路径，内部转 canonical）
      */
     static String runScript(Context context, String path) throws IOException {
+        return runScript(context, path, com.jdkshen.runtime.contract.RunRequest.Origin.FILE);
+    }
+
+    static String runScript(Context context, String path, com.jdkshen.runtime.contract.RunRequest.Origin origin) throws IOException {
+        return ScriptFailureLog.submit(path, () -> startScript(context, path, origin));
+    }
+
+    private static String startScript(Context context, String path,
+                                     com.jdkshen.runtime.contract.RunRequest.Origin origin) throws IOException {
+        return startScript(context, path, origin, null);
+    }
+
+    static String runFromController(Context context, String path, String options) throws IOException {
+        return ScriptFailureLog.submit(path, () -> startScript(context, path,
+                com.jdkshen.runtime.contract.RunRequest.Origin.FLOATING, options));
+    }
+
+    private static String startScript(Context context, String path,
+                                     com.jdkshen.runtime.contract.RunRequest.Origin origin, String options) throws IOException {
         File file = new File(path).getCanonicalFile();
         if (!file.isFile()) {
             throw new IOException("脚本文件不存在：" + file.getName());
@@ -224,16 +275,15 @@ final class PocRuntime {
         String extension = com.jdkshen.aijspro.model.script.WorkspaceScriptSource.extension(file);
         if ("auto".equals(extension) || "xml".equals(extension)) {
             acquireForegroundLease(context);
-            return PocScriptHost.run(context, file, parent);
+            return PocScriptHost.run(context, file, parent, null, origin);
         }
         // 只有「被某个 project.json 的 main 声明为入口」才按项目路由（含嵌套入口 src/main.js）；
         // 项目内未声明的松散兄弟脚本仍按散装脚本，不做 native 递归检测、不套同目录 project.json。
-        File projectRoot = PocProjectEntry.findProjectRoot(file);
-        boolean projectEntry = projectRoot != null;
+        PocProjectEntry entry = PocProjectEntry.find(file);
         // 项目入口按原项目根 + 配置 main 规范化相对 key 解析首选引擎；工作目录也用项目根
         // （嵌套入口的相对 import / 资源路径与「运行项目」一致）。
-        String preferredEngine = projectEntry ? PocPackaging.preferredEngineForScript(file) : null;
-        return runFile(context, file, projectEntry ? projectRoot : parent, projectEntry, preferredEngine);
+        return runFile(context, file, entry == null ? parent : entry.root, entry != null,
+                entry == null ? null : entry.preferredEngine, origin, options);
     }
 
     /**
@@ -269,20 +319,32 @@ final class PocRuntime {
 
     private static String runFile(Context context, File file, File workDir, boolean projectMode,
                                   String preferredEngine) throws IOException {
+        return runFile(context, file, workDir, projectMode, preferredEngine,
+                com.jdkshen.runtime.contract.RunRequest.Origin.PROJECT);
+    }
+
+    private static String runFile(Context context, File file, File workDir, boolean projectMode,
+                                  String preferredEngine, com.jdkshen.runtime.contract.RunRequest.Origin origin) throws IOException {
+        return runFile(context, file, workDir, projectMode, preferredEngine, origin, null);
+    }
+
+    private static String runFile(Context context, File file, File workDir, boolean projectMode,
+                                  String preferredEngine, com.jdkshen.runtime.contract.RunRequest.Origin origin,
+                                  String options) throws IOException {
         // task-165：Flutter/悬浮条/宿主链路触发的运行统一拉前台通知（带停止脚本入口）。
         // 路由失败/脚本秒退时由 scheduleForegroundLeaseCheck 在 3s 内收掉。
         acquireForegroundLease(context);
         // UI source, execution registry and Activity must be created together in :script.
         // A binding/staging failure is reported instead of loading a native UI into the host.
         if (isUiModeScript(file)) {
-            return PocScriptHost.run(context, file, workDir, preferredEngine);
+            return PocScriptHost.run(context, file, workDir, preferredEngine, origin, options);
         }
         // native 项目继续保留原有隔离边界，不因入口中的截图调用加载进主进程。
         if (projectMode && NativeProjectDetector.isNativeProject(workDir)) {
-            return PocNativeRunner.run(context, file, workDir, preferredEngine);
+            return PocNativeRunner.run(context, file, workDir, preferredEngine, origin, options);
         }
         // Accessibility and MediaProjection now belong to the isolated execution process.
-        return PocScriptHost.run(context, file, workDir, preferredEngine);
+        return PocScriptHost.run(context, file, workDir, preferredEngine, origin, options);
     }
 
     /** 非致命提示：Toast 失败不能影响脚本执行主流程。 */
@@ -355,13 +417,21 @@ final class PocRuntime {
         com.stardust.autojs.execution.ExecutionConfig config =
                 com.stardust.autojs.execution.ExecutionConfig.getDefault();
         config.setWorkingDirectory(workDir == null ? "" : workDir);
+        PocProjectEntry.configure(file, source, config);
         autojs.getScriptEngineService().execute(source, config);
     }
 
     private static void runProject(Activity activity, String path) throws IOException {
+        ScriptFailureLog.submit(path, () -> {
+            startProject(activity, path);
+            return null;
+        });
+    }
+
+    private static void startProject(Activity activity, String path) throws IOException {
         File project = new File(path).getCanonicalFile();
         if (project.isFile()) {
-            runScript(activity, project.getPath());
+            startScript(activity, project.getPath(), com.jdkshen.runtime.contract.RunRequest.Origin.FILE);
             return;
         }
         if (!project.isDirectory()) {
@@ -480,6 +550,9 @@ final class PocRuntime {
     }
 
     private static Object tasks() throws Exception {
+        if (PocScriptHost.reconciling() || PocNativeRunner.reconciling()) {
+            throw new IllegalStateException("正在核对宿主任务，暂时无法确认运行状态");
+        }
         JSONArray running = runningTasksForNotification();
         JSONArray scheduled = new JSONArray();
         try {
@@ -520,16 +593,18 @@ final class PocRuntime {
         if (tokens == null || tokens.length() == 0) {
             return Boolean.TRUE;
         }
+        // 即使一个宿主投递失败，仍尝试停止其余令牌，并将失败传回任务页。
+        boolean accepted = true;
         for (int i = 0; i < tokens.length(); i++) {
             String token = tokens.optString(i, "");
             if (token.startsWith(PocScriptHost.TOKEN_PREFIX)) {
                 // "script:<id>"：Phase1 的 :script 宿主进程任务。
-                PocScriptHost.stop(token.substring(PocScriptHost.TOKEN_PREFIX.length()));
+                accepted &= PocScriptHost.stop(token.substring(PocScriptHost.TOKEN_PREFIX.length()));
                 continue;
             }
             if (token.startsWith(PocNativeRunner.TOKEN_PREFIX)) {
                 // "native:<id>"：Phase0 :native 兜底任务的旧 token，继续兼容。
-                PocNativeRunner.stop(token.substring(PocNativeRunner.TOKEN_PREFIX.length()));
+                accepted &= PocNativeRunner.stop(token.substring(PocNativeRunner.TOKEN_PREFIX.length()));
                 continue;
             }
             if (token.startsWith(PocNode24Jobs.TOKEN_PREFIX)) {
@@ -539,7 +614,7 @@ final class PocRuntime {
             }
             stopToken(token);
         }
-        return Boolean.TRUE;
+        return accepted;
     }
 
     private static void stopToken(String token) throws Exception {
@@ -617,8 +692,7 @@ final class PocRuntime {
             Log.w(TAG, "停止脚本进程任务失败", error);
         }
         for (String id : nativeIdsOf(path)) {
-            PocNativeRunner.stop(id);
-            stopped = true;
+            stopped |= PocNativeRunner.stop(id);
         }
         return stopped;
     }
@@ -629,10 +703,17 @@ final class PocRuntime {
      * <p>宿主进程（:script/:native）+ 主进程旧引擎 + 前台通知一起收掉；调用方不需要先取任务列表，
      * 因此任务页列表过期/为空时也能停干净。
      */
-    static void stopAllScripts(Context context) {
+    static boolean stopAllScripts(Context context) {
+        return requestStopAllScripts(context);
+    }
+
+    private static boolean requestStopAllScripts(Context context) {
+        boolean accepted;
         try {
-            HostScripts.stopAllHostScripts();
+            // 已在 Flutter 宿主内，不再经反射转回 void 入口丢失投递结果。
+            accepted = requestStopAllHostScripts();
         } catch (Throwable error) {
+            accepted = false;
             Log.w(TAG, "停止宿主进程脚本失败", error);
         }
         try {
@@ -641,6 +722,7 @@ final class PocRuntime {
                 autojs.getScriptEngineService().stopAll();
             }
         } catch (Throwable error) {
+            accepted = false;
             Log.w(TAG, "停止主进程脚本失败", error);
         }
         try {
@@ -655,30 +737,40 @@ final class PocRuntime {
         } catch (Throwable error) {
             Log.w(TAG, "关闭主进程脚本悬浮窗失败", error);
         }
-        releaseForegroundLeases(context);
+        if (runningScriptCount() == 0) releaseForegroundLeases(context);
+        return accepted;
     }
 
     /** 停止所有宿主进程脚本（悬浮条 ⏹ 用；主进程引擎的 stopAll 由悬浮条自己兜底）。 */
     static void stopAllHostScripts() {
+        requestStopAllHostScripts();
+    }
+
+    private static boolean requestStopAllHostScripts() {
+        boolean accepted = true;
         try {
-            PocScriptHost.stopAll();
+            accepted &= PocScriptHost.requestStopAll();
         } catch (Throwable error) {
+            accepted = false;
             Log.w(TAG, "停止全部脚本进程任务失败", error);
         }
         try {
-            PocNativeRunner.stopAll();
+            accepted &= PocNativeRunner.requestStopAll();
         } catch (Throwable error) {
+            accepted = false;
             Log.w(TAG, "停止全部 native 任务失败", error);
         }
         try {
             // task-174：所有 stopAll 入口（通知栏/任务页/悬浮菜单/调试停止）统一触达 :node24。
             PocNode24Jobs.cancelAll();
         } catch (Throwable error) {
+            accepted = false;
             Log.w(TAG, "取消 Node24 任务失败", error);
         }
         if (runningScriptCount() == 0) {
             releaseForegroundLeases(com.stardust.app.GlobalAppContext.get());
         }
+        return accepted;
     }
 
     /** 从 Phase0 :native 客户端登记的任务里取协议 token；path 为 null 时返回全部。 */

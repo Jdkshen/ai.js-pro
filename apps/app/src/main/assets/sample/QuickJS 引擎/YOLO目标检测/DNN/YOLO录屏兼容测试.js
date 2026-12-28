@@ -4,9 +4,6 @@
 // 注意：截取整个屏幕；系统限频，不能用这里的 FPS 评价 YOLO 推理速度。
 // 推荐先启动系统录屏，再运行本示例；也可在识别过程中启动系统录屏。
 
-if (!requestScreenCapture({ mode: 'accessibility' })) {
-    throw new Error('无法启用录屏兼容截图');
-}
 const detector = yolo.load({
     backend: 'dnn',
     model: 'asset://sample/QuickJS 引擎/YOLO目标检测/DNN/models/yolo26_160.onnx',
@@ -14,10 +11,16 @@ const detector = yolo.load({
     inputSize: 160,
     threads: 4
 });
-const started = Date.now();
+let started;
 let frames = 0;
 let hits = 0;
+var captureStarted = false;
 try {
+    if (!requestScreenCapture({ mode: 'accessibility' })) {
+        throw new Error('无法启用录屏兼容截图');
+    }
+    captureStarted = true;
+    started = Date.now();
     while (frames < 60) {
         const frame = captureScreen({ mode: 'fast', size: 720, timeout: 2000 });
         try {
@@ -35,5 +38,9 @@ try {
     }
     console.log('[录屏兼容] 60帧完成，请确认系统录屏仍在继续且画面正确');
 } finally {
-    detector.close();
+    try {
+        detector.close();
+    } finally {
+        if (captureStarted) images.stopScreenCapture();
+    }
 }

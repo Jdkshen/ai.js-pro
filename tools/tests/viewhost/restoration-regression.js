@@ -19,6 +19,63 @@ function setup(){
  return {h,c,item,parent,originalLayout,restores:()=>nativeRestores};
 }
 const tests=[];function test(n,f){tests.push([n,f]);}
+test('polling rejects stale requests before UI dispatch and preserves one retryable controller',()=>{
+ const {c,item}=setup(),ns=c.VH_CONFIG.namespace,key='aijs.viewhost.v1.active';
+ c.context={getPackageName:()=>'app'};c.VH_CONFIG.generation='test-generation';
+ const props=new Map([[key,JSON.stringify(c.VH_CONFIG)]]),writes=[];
+ c.java.lang.System={getProperty:k=>props.get(k),setProperty:(k,v)=>props.set(k,v),
+  clearProperty:k=>props.delete(k),getProperties:()=>({
+   stringPropertyNames:()=>({toArray:()=>[...props.keys()]}),
+   replace:(k,old,value)=>{if(props.get(k)!==old)return false;props.set(k,value);
+    if(k===key)writes.push(JSON.parse(value).lifecycle);return true;},
+   remove:(k,old)=>props.get(k)===old&&props.delete(k)
+  })};
+ const js=fs.readFileSync(path.join(process.env.VIEWHOST_LIB_DIR,'runtime.js'),'utf8');
+ vm.runInContext(js.slice(js.indexOf('function pollRequests('),js.indexOf('var lastSync = 0;')),c);
+ c.REQ_PREFIX=ns+'req.';c.RES_PREFIX=ns+'res.';c.vhStopRequests=0;c.vhClosingLaunches=[];
+ c.vhClosedAfterRestore=false;c.vhConfirmedStops=()=>0;c._tornDown=false;c.closed=false;
+ let attempts=0;
+ c.teardownAndWait=()=>{attempts++;if(attempts===1)return false;
+  item.hosted=false;item.restoreRecord=null;c._tornDown=true;c._winClosed=true;c.vhClosedAfterRestore=true;return true;};
+ function command(action,seq,generation='test-generation'){
+  props.set(c.REQ_PREFIX+seq,JSON.stringify({action,seq,sessionId:'owned',generation,requestId:'caller',deadline:Date.now()+1500}));
+  c.pollRequests();assert(!props.has(ns+'running'));assert.equal(c.vhInFlight,null);
+  const reply=JSON.parse(props.get(c.RES_PREFIX+seq));
+  assert.equal(reply.requestId,'caller');assert.equal(reply.seq,seq);assert.equal(reply.generation,'test-generation');
+  return reply;
+ }
+ c.vhPublishReady();assert.equal(writes[0],'READY');
+ assert.equal(command('close','stale','old').error.code,'GENERATION_MISMATCH');
+ assert.equal(attempts,0);
+ const first=command('close','one').data;
+ assert.equal(first.cleanupRetryable,true);assert.equal(first.lifecycle,'CLEANUP_FAILED');
+ assert.equal(command('state','read').data.lifecycle,'CLEANUP_FAILED');
+ assert.equal(command('host','invalid').error.code,'SERVICE_CLOSING');
+ const last=command('close','two').data;
+ assert.equal(last.lifecycle,'CLOSED');assert.equal(last.cleanupRetryable,false);
+ assert.equal(attempts,2);assert.equal(writes.filter(v=>v==='CLOSING').length,2);
+ c.vhForget();assert.equal(props.has(key),false);
+ assert.equal(JSON.parse(props.get(ns+'terminal')).closed,true);
+});
+test('window collapse and target restoration are independent of the session lifecycle',()=>{
+ const {c,item}=setup(); c.context={getPackageName:()=>'app'}; c.vhLifecycle='READY';
+ c.collapsed=true;item.hosted=true;
+ assert.equal(c.vhInfo().windowState,'COLLAPSED');assert.equal(c.vhAttachment(item),'HOSTED');
+ item.hosted=false;assert.equal(c.vhAttachment(item),'RESTORE_PENDING');
+ item.restoreRecord=null;item.restoreOutcome='restored';
+ assert.equal(c.vhAttachment(item),'RESTORED');assert.equal(c.vhInfo().lifecycle,'READY');
+ c.collapsed=false;assert.equal(c.vhInfo().windowState,'EXPANDED');
+ c._winClosed=true;assert.equal(c.vhInfo().windowState,'CLOSED');
+});
+test('queued UI work requires the original session, generation and request identity',()=>{
+ const {c}=setup();c.vhCurrent=()=>true;c.VH_CONFIG.generation='first';c.vhInFlightId='id';
+ const request={sessionId:'owned',generation:'first',requestId:'id',deadline:Date.now()+4000};
+ c.vhInFlight=request;assert.strictEqual(c.vhRequestLive(request),true);
+ for(const field of ['sessionId','generation','requestId']){
+  const replaced={...request,[field]:'other'};c.vhInFlight=replaced;assert.strictEqual(c.vhRequestLive(replaced),false);
+ }
+ c.vhInFlight={...request};assert.strictEqual(c.vhRequestLive(request),false);
+});
 test('a UI rendezvous refuses expired, cancelled and late work from a superseded command',()=>{
  const {c}=setup(), real=c.Packages.com.jdkshen.aijspro.viewhost.ViewHostUi;
  let ran=0, late;
@@ -140,10 +197,15 @@ test('unconfirmed forced exit retains active identity and failure evidence',()=>
  const x=setup(),values=new Map(), key='aijs.viewhost.v1.active';
  values.set(key,JSON.stringify({sessionId:'owned',ownerId:'owner',active:true,status:'ready'}));values.set('viewhost.req.user','untouched');
  x.c._tornDown=false;x.c.vhLastUiError='parent rejected';
+ x.c.vhStopRequests=2;x.c.vhConfirmedStops=()=>1;x.c.vhClosingLaunches=[{}];
  x.c.java.lang.System={getProperty:k=>values.get(k)||null,setProperty:(k,v)=>values.set(k,v),clearProperty:k=>values.delete(k),
   getProperties:()=>({replace:(k,old,value)=>{if(values.get(k)!==old)return false;values.set(k,value);return true;},remove:()=>{throw new Error('must retain identity');}})};
  x.c.vhForget();assert.equal(JSON.parse(values.get(key)).status,'cleanup_failed');
- assert.equal(JSON.parse(values.get('aijs.viewhost.v1.owned.terminal')).restored,false);assert.equal(values.get('viewhost.req.user'),'untouched');
+ const failure=JSON.parse(values.get('aijs.viewhost.v1.owned.terminal'));
+ assert.strictEqual(failure.restored,false);assert.strictEqual(failure.unknownOutcome,true);assert.strictEqual(failure.cleanupRetryable,false);
+ assert.equal(failure.error,'parent rejected');assert.equal(failure.stopRequestedCount,2);
+ assert.equal(failure.stopConfirmedCount,1);assert.equal(failure.pendingStopCount,1);
+ assert.equal(values.get('viewhost.req.user'),'untouched');
 });
 test('failed exit-button restore keeps processing requests; successful exit still stops',()=>{
  const runtime=fs.readFileSync(path.join(process.env.VIEWHOST_LIB_DIR,'runtime.js'),'utf8');
@@ -400,7 +462,7 @@ test('queue rejection, no-op submission and timeout cannot produce positive rest
  const receipt=x.restore();
  assert.strictEqual(receipt.applied,false);assert.strictEqual(receipt.unknownOutcome,true);
  assert(!receipt.result.restored);assert(x.item.restoreRecord);
- assert.equal(x.c.vhFailedRevision,x.c.vhAcceptedRevision);
+ assert.equal(x.c.vhUnknownRevision,x.c.vhAcceptedRevision);assert.equal(x.c.vhFailedRevision,0);
 });
 test('Node restore failures and timeouts retain tab until state confirms removal',()=>{
  for (const mode of ['error','unknown','invalid']) {
@@ -436,5 +498,56 @@ test('standalone windows require a unique live script token before discovery',()
  c.reg.pop();item.a.getWindow=()=>{throw Error('denied');};
  assert.strictEqual(c.vhPopupOwner(popup,{token:appToken}),null);
 });
+function mounting(action = 'host', ticket = 'cold', budget = 12000) {
+ const {c}=setup(), waits=[];
+ let clock=100;
+ c.Date={now:()=>clock};c.vhCurrent=()=>true;c.vhAcceptedRevision=2;c.vhAppliedRevision=1;
+ c._fitQueued=c._fitFollowupQueued=c._pendQueued=c._dragActive=c._zoomActive=false;
+ c.vhInFlight={action,params:{launchTicket:ticket},deadline:clock+budget};
+ c.drainUiQueue=ms=>{waits.push(ms);clock+=Math.min(2050,ms);return ms>=2050;};
+ return {c,waits,finish:()=>c.vhMutationDone({hosted:true},c.vhInFlight.deadline)};
+}
+test('ticketed first layout can complete both queue markers after a two-second list draw',()=>{
+ const {c,finish,waits}=mounting();
+ assert.equal(finish().applied,true);assert.equal(c.vhAppliedRevision,2);
+ assert.deepStrictEqual(waits,[4500,4500]);
+});
+test('a first layout exceeding the remaining budget is not marked applied or left applying',()=>{
+ const {c,finish,waits}=mounting('host','cold',2250);
+ const result=finish();assert.deepStrictEqual(waits,[2250,200]);
+ assert(result.unknownOutcome&&!result.applied);
+ assert.equal(c.vhAppliedRevision,1);assert.equal(c.vhUnknownRevision,2);assert.equal(c.vhFailedRevision,0);
+});
+test('revoked or expired first layout never acknowledges a late marker',()=>{
+ for(const lost of [true,false]){
+  const {c,finish}=mounting('host','cold',2050);
+  if(lost){c.vhCurrent=()=>false;c.vhInFlight.deadline+=5000;}
+  assert(!finish().applied);assert.equal(c.vhAppliedRevision,1);
+ }
+});
+test('ordinary host, close and resize keep short queue deadlines',()=>{
+ for(const op of ['host','close','resize']){
+  const {finish,waits}=mounting(op,op==='host'?'':'ignored');
+  assert(!finish().applied);assert.deepStrictEqual(waits,[1500]);
+ }
+});
 let failures=0;for(const[n,f]of tests){try{f();console.log('PASS '+n);}catch(e){failures++;console.error('FAIL '+n+'\n'+e.stack);}}
 console.log((tests.length-failures)+'/'+tests.length+' passed');process.exitCode=failures?1:0;
+
+test('input marker confirms dispatch despite persistent fit or drag flags',()=>{
+ for(const action of ['scroll','setText']) {
+  const {c,finish}=mounting(action,null,2500);
+  let clock=100,markers=0;c.Date={now:()=>clock};c.sleep=ms=>clock+=ms;
+  c._fitFollowupQueued=c._dragActive=true;c.drainUiQueue=()=>{markers++;return true;};
+  assert.equal(finish().applied,true);assert.equal(markers,1);assert.equal(clock,450);
+  assert.equal(c.vhLastDrain.phase,'layoutPending');assert.equal(c.vhLastDrain.pending.join(), '_fitFollowupQueued,_dragActive');
+  assert.equal(c.vhUnknownRevision,0);
+ }
+});
+test('missing scroll marker remains unknown even with pending layout',()=>{
+ const {c,finish}=mounting('scroll',null,300);
+ c._pendQueued=true;c.drainUiQueue=()=>false;
+ assert.equal(finish().unknownOutcome,true);assert.equal(c.vhFailedRevision,0);
+ assert.equal(c.vhUnknownRevision,2);assert.equal(c.vhLastDrain.phase,'marker');
+ assert.equal(c.vhLastDrain.pending.join(), '_pendQueued');
+});

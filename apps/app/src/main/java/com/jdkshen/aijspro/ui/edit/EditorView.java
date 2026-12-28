@@ -42,6 +42,8 @@ import com.stardust.util.ViewUtils;
 
 import com.jdkshen.aijspro.Pref;
 import com.jdkshen.aijspro.R;
+import com.jdkshen.aijspro.mcp.ManualViewHost;
+import com.jdkshen.runtime.contract.RunRequest;
 import com.jdkshen.aijspro.autojs.AutoJs;
 import com.jdkshen.aijspro.model.autocomplete.AutoCompletion;
 import com.jdkshen.aijspro.model.autocomplete.CodeCompletion;
@@ -50,6 +52,7 @@ import com.jdkshen.aijspro.model.autocomplete.Symbols;
 import com.jdkshen.aijspro.model.indices.Module;
 import com.jdkshen.aijspro.model.indices.Property;
 import com.jdkshen.aijspro.model.script.Scripts;
+import com.jdkshen.aijspro.model.script.WorkspaceScriptSource;
 import com.jdkshen.aijspro.tool.Observers;
 import com.jdkshen.aijspro.ui.doc.ManualDialog;
 import com.jdkshen.aijspro.ui.edit.completion.CodeCompletionBar;
@@ -112,6 +115,7 @@ public class EditorView extends FrameLayout implements CodeCompletionBar.OnHintC
     private String mName;
     private Uri mUri;
     private boolean mReadOnly = false;
+    private boolean mHostedSavePending;
     private int mScriptExecutionId;
     private AutoCompletion mAutoCompletion;
     private Theme mEditorTheme;
@@ -138,6 +142,8 @@ public class EditorView extends FrameLayout implements CodeCompletionBar.OnHintC
         }
     };
     private boolean mRunFinishedReceiverRegistered;
+    private final io.reactivex.disposables.CompositeDisposable mThemeRequests =
+            new io.reactivex.disposables.CompositeDisposable();
 
     private SparseBooleanArray mMenuItemStatus = new SparseBooleanArray();
     private String mRestoredText;
@@ -294,9 +300,9 @@ public class EditorView extends FrameLayout implements CodeCompletionBar.OnHintC
         setMenuItemStatus(R.id.save, false);
         mDocsWebView.getWebView().getSettings().setDisplayZoomControls(true);
         mDocsWebView.getWebView().loadUrl(Pref.getDocumentationUrl() + "index.html");
-        Themes.getCurrent(getContext())
+        mThemeRequests.add(Themes.getCurrent(getContext())
                 .observeOn(AndroidSchedulers.mainThread())
-                .subscribe(this::setTheme);
+                .subscribe(this::setTheme, Observers.toastMessage()));
         initNormalToolbar();
     }
 
@@ -377,38 +383,28 @@ public class EditorView extends FrameLayout implements CodeCompletionBar.OnHintC
 
     @Override
     public void onToolbarMenuItemClick(int id) {
-        switch (id) {
-            case R.id.log:
-                Intent logIntent = new Intent(getContext(), LogActivity.class);
-                if (!(getContext() instanceof Activity)) {
-                    logIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                }
-                getContext().startActivity(logIntent);
-                break;
-            case R.id.run:
-                runAndSaveFileIfNeeded();
-                break;
-            case R.id.save:
-                saveFile();
-                break;
-            case R.id.undo:
-                undo();
-                break;
-            case R.id.redo:
-                redo();
-                break;
-            case R.id.replace:
-                replace();
-                break;
-            case R.id.find_next:
-                findNext();
-                break;
-            case R.id.find_prev:
-                findPrev();
-                break;
-            case R.id.cancel_search:
-                cancelSearch();
-                break;
+        if (id == R.id.log) {
+            Intent logIntent = new Intent(getContext(), LogActivity.class);
+            if (!(getContext() instanceof Activity)) {
+                logIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            }
+            getContext().startActivity(logIntent);
+        } else if (id == R.id.run) {
+            runAndSaveFileIfNeeded();
+        } else if (id == R.id.save) {
+            saveFile();
+        } else if (id == R.id.undo) {
+            undo();
+        } else if (id == R.id.redo) {
+            redo();
+        } else if (id == R.id.replace) {
+            replace();
+        } else if (id == R.id.find_next) {
+            findNext();
+        } else if (id == R.id.find_prev) {
+            findPrev();
+        } else if (id == R.id.cancel_search) {
+            cancelSearch();
         }
     }
 
@@ -416,6 +412,44 @@ public class EditorView extends FrameLayout implements CodeCompletionBar.OnHintC
     public void runAndSaveFileIfNeeded() {
         save().observeOn(AndroidSchedulers.mainThread())
                 .subscribe(s -> run(true), Observers.toastMessage());
+    }
+
+    @SuppressLint("CheckResult")
+    void runHosted() {
+        FragmentActivity activity = getActivity();
+        Uri uri = mUri;
+        if (mHostedSavePending || !activity.getIntent().getBooleanExtra(EXTRA_RUN_ENABLED, true)) return;
+        if (uri == null || !"file".equals(uri.getScheme()) || TextUtils.isEmpty(uri.getPath())) {
+            Snackbar.make(this, "请先保存为本地脚本，再托管运行", Snackbar.LENGTH_LONG).show();
+            return;
+        }
+        File file = new File(uri.getPath());
+        String type = WorkspaceScriptSource.extension(file);
+        if (!"js".equals(type) && !"mjs".equals(type)) {
+            Snackbar.make(this, "请打开 .js 或 .mjs 界面脚本后再托管运行", Snackbar.LENGTH_LONG).show();
+            return;
+        }
+        if (!mEditor.isTextChanged()) {
+            ManualViewHost.launch(activity, file, RunRequest.Origin.EDITOR);
+            return;
+        }
+        if (mReadOnly || !activity.getIntent().getBooleanExtra(EXTRA_SAVE_ENABLED, true)) {
+            Snackbar.make(this, "当前文件不可写，请另存后再托管运行", Snackbar.LENGTH_LONG).show();
+            return;
+        }
+        mHostedSavePending = true;
+        Observable.defer(this::save)
+                .observeOn(AndroidSchedulers.mainThread())
+                .doFinally(() -> mHostedSavePending = false)
+                .subscribe(saved -> {
+                    if (!isAttachedToWindow() || activity.isFinishing() || activity.isDestroyed()
+                            || !uri.equals(mUri)) return;
+                    if (!saved.equals(mEditor.getText())) {
+                        Snackbar.make(this, "保存期间脚本已变更，请再次托管运行", Snackbar.LENGTH_LONG).show();
+                        return;
+                    }
+                    ManualViewHost.launch(activity, file, RunRequest.Origin.EDITOR);
+                }, Observers.toastMessage());
     }
 
     public ScriptExecution run(boolean showMessage) {
@@ -449,8 +483,10 @@ public class EditorView extends FrameLayout implements CodeCompletionBar.OnHintC
                 .doOnNext(s -> PFiles.write(getContext().getContentResolver().openOutputStream(mUri), s))
                 .observeOn(AndroidSchedulers.mainThread())
                 .doOnNext(s -> {
-                    mEditor.markTextAsSaved();
-                    setMenuItemStatus(R.id.save, false);
+                    if (s.equals(mEditor.getText())) {
+                        mEditor.markTextAsSaved();
+                        setMenuItemStatus(R.id.save, false);
+                    }
                 });
     }
 
@@ -532,13 +568,16 @@ public class EditorView extends FrameLayout implements CodeCompletionBar.OnHintC
 
     public void selectEditorTheme() {
         mEditor.setProgress(true);
-        Themes.getAllThemes(getContext())
+        mThemeRequests.add(Themes.getAllThemes(getContext())
                 .subscribeOn(Schedulers.io())
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(themes -> {
                     mEditor.setProgress(false);
                     selectEditorTheme(themes);
-                });
+                }, error -> {
+                    mEditor.setProgress(false);
+                    Observers.toastMessage().accept(error);
+                }));
     }
 
     public void selectTextSize() {
@@ -720,6 +759,7 @@ public class EditorView extends FrameLayout implements CodeCompletionBar.OnHintC
     }
 
     public void destroy() {
+        mThemeRequests.dispose();
         mEditor.destroy();
         mAutoCompletion.shutdown();
     }

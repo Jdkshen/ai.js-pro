@@ -36,10 +36,19 @@ try {
 
   const docPath = join(tree, DOC_REL);
   const original = readFileSync(docPath, 'utf8');
-  writeFileSync(docPath, original.replace(BT + 'bootstrap' + BT, BT + 'bootstrapMutationProbe' + BT));
+  writeFileSync(docPath, original.replace('| ' + BT + 'bootstrap' + BT + ' |', '| ' + BT + 'bootstrapMutationProbe' + BT + ' |'));
   const methodMut = check(tree);
   test('method-name mutation fails the checker', () => assert.notEqual(methodMut.status, 0, 'expected non-zero exit'));
   test('method-name mutation reports a missing method', () => assert.match(methodMut.out, /bootstrapMutationProbe|bootstrap/));
+
+  writeFileSync(docPath, original.replace('| 任务与运行 | ' + BT + 'tasks' + BT,
+      '| 任务与运行 | ' + BT + 'tasksV2Wrong' + BT));
+  const capabilityMut = check(tree);
+  test('v2 capability table detects drift', () => {
+    assert.notEqual(capabilityMut.status, 0);
+    assert.match(capabilityMut.out, /v2 文档缺方法: tasks/);
+    assert.match(capabilityMut.out, /v2 未声明的方法: tasksV2Wrong/);
+  });
 
   // restore doc, then change only an args cell: current checker does NOT validate args.
   writeFileSync(docPath, original.replace('| ' + BT + 'bootstrap' + BT + ' | — |', '| ' + BT + 'bootstrap' + BT + ' | fakeArgNotInJava |'));

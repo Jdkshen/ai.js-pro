@@ -165,6 +165,7 @@ const classMap = {
     'com.stardust.autojs.core.content.ScriptBroadcastReceivers': broadcastReceivers
 };
 const sandbox = {
+    app: {viewFile(){}, getInstalledApps(){return [{packageName:'legacy',label:'Legacy'}];}},
     console, setTimeout, clearTimeout, context: androidContext, events: {bus:sharedBus},
     shell(command,root){calls.push(['shell',command,root]);return {code:state.shellCode,error:'root command failed'};},
     engines: {myEngine: () => ({id:7})}, device: {getMacAddress: () => 'AA:BB:CC:DD:EE:FF'},
@@ -173,12 +174,25 @@ const sandbox = {
 };
 vm.runInNewContext(fs.readFileSync(corePath,'utf8'),sandbox,{filename:corePath});
 const retained = sandbox.__aiModernModules.events;
+class AppUtils {
+    getInstalledApplicationList(flags) { return packageManager.getInstalledApplications(flags); }
+    getInstalledPackageList(flags) { return packageManager.getInstalledPackages(flags); }
+}
+classMap['com.stardust.autojs.runtime.api.AppUtils'] = AppUtils;
 vm.runInNewContext(fs.readFileSync(platformPath,'utf8'),sandbox,{filename:platformPath});
 const modules = sandbox.__aiModernModules;
 const {device,Device,OS,BrightnessMode} = modules.device, app = modules.app, engines = modules.engines;
 (async () => {
     check('lazy module registration does not access Java or Context',()=>assert.equal(javaCalls.length,0));
     check('keeps core event module',()=>assert.equal(modules.events,retained));
+    check('legacy app keeps labels and applies explicit flags',()=>{
+        assert.equal(sandbox.app.getInstalledApps()[0].label, 'Legacy');
+        sandbox.app.getInstalledApps({get:'GET_ACTIVITIES', match:[0x100000]});
+        assert.deepEqual(calls.at(-1),['apps',1|0x100000]);
+        sandbox.app.getInstalledPackages(0);
+        assert.deepEqual(calls.at(-1),['packages',0]);
+        assert.throws(()=>sandbox.app.getInstalledApps({match:'unsupported'}), /Unknown PackageManager flag/);
+    });
     check('stable Device singleton and enum contract',()=>{assert.equal(device,Device.instance);assert.equal(BrightnessMode.manual,0);assert.equal(BrightnessMode.automatic,1);});
     check('Product is the five-field object',()=>assert.deepEqual(plain(device.product),{name:'product',device:'device',board:'board',brand:'brand',model:'model'}));
     check('OS constants and names match Pro table',()=>{assert.equal(OS.ANDROID_N_MR1.code,25);assert.equal(OS.ANDROID_S.name,'12');assert.equal(OS.sdkName,'11');});

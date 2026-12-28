@@ -76,6 +76,25 @@ module.exports = function (runtime, scope) {
         return function() { return builtInOcrInstance(packageName); };
     }
 
+    plugins.getDisplayInfo = function () {
+        return JSON.parse(String(runtime.plugins.displayInfoJson()));
+    };
+
+    plugins.launch = function (packageName) {
+        if (typeof packageName !== 'string' || !packageName.trim()) {
+            throw new TypeError('plugins.launch(packageName)：必须是非空字符串');
+        }
+        return runtime.plugins.launch(packageName);
+    };
+    plugins.open = plugins.launch;
+
+    plugins.isInstalled = function (packageName) {
+        if (packageName == null || !String(packageName).trim()) {
+            throw new TypeError('plugins.isInstalled(packageName)：必须是非空字符串');
+        }
+        return runtime.plugins.isInstalled(String(packageName));
+    };
+
     plugins.load = function(packageName){
         var plugin;
         try {
@@ -123,10 +142,12 @@ module.exports = function (runtime, scope) {
     /**
      * 插件对象：官方文档里给入口脚本的就是这一层（unwrap/getVersion/getAssetsScriptDir/
      * getMainScriptPath），所以按文档写的插件在本仓库也能直接跑。
-     * 这里传过的是宿主 Plugin 包装对象；原生/胶水实例仍然只从 unwrap() 拿。
+     * 同时兼容按旧约定直接在入口参数上调用 SDK 方法的插件。
      */
     function wrapPlugin(plugin){
-        return {
+        var instance = plugin.unwrap();
+        var api = {
+            getScriptDisplayInfo: plugins.getDisplayInfo,
             mainScriptPath: plugin.mainScriptPath,
             getMainScriptPath: function(){ return plugin.mainScriptPath; },
             getAssetsScriptDir: function(){ return plugin.getAssetsScriptDir(); },
@@ -135,13 +156,24 @@ module.exports = function (runtime, scope) {
                     if (typeof plugin.getVersion === 'function') return plugin.getVersion();
                 } catch (ignore) { /* 宿主包装对象没有版本号 */ }
                 try {
-                    var instance = plugin.unwrap();
                     if (instance && typeof instance.getVersion === 'function') return instance.getVersion();
                 } catch (ignore2) { /* 插件自己的 SDK 也没报版本号 */ }
                 return '';
             },
-            unwrap: function(){ return plugin.unwrap(); }
+            unwrap: function(){ return instance; }
         };
+        // 旧入口直接调用 SDK 方法，新入口仍可通过 unwrap() 取得原实例。
+        // 旧打包模板没有方法列表，仍可使用原有的 handle 和 unwrap() 接口。
+        if (typeof plugin.getPluginMethodNames !== 'function') return api;
+        var names = plugin.getPluginMethodNames();
+        function forward(name) {
+            if (name in api || name === 'then') return;
+            api[name] = function () {
+                return instance[name].apply(instance, arguments);
+            };
+        }
+        for (var i = 0; i < names.length; ++i) forward(String(names[i]));
+        return api;
     }
 
     function BuiltInMLKitOCR() {

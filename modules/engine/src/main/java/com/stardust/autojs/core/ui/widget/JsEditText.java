@@ -13,6 +13,27 @@ import android.widget.EditText;
 
 @SuppressLint("AppCompatCustomView")
 public class JsEditText extends EditText {
+    private boolean hostedWrite;
+
+    // Android TextView can notify AutofillManager even for IMPORTANT_FOR_AUTOFILL_NO.
+    // Limit the override to this synchronous write, including reentrant TextWatchers.
+    @Override
+    @RequiresApi(api = Build.VERSION_CODES.O)
+    public int getAutofillType() {
+        return hostedWrite ? AUTOFILL_TYPE_NONE : super.getAutofillType();
+    }
+
+    public void setHostedText(CharSequence value) {
+        boolean previous = hostedWrite;
+        hostedWrite = true;
+        try {
+            setText(value);
+            setSelection(length());
+        } finally {
+            hostedWrite = previous;
+        }
+    }
+
     public JsEditText(Context context) {
         super(context);
     }

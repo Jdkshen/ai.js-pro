@@ -1,14 +1,53 @@
 package com.stardust.autojs.components;
 
 import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.File;
 import java.util.Map;
 
-/** Shared Rhino/QuickJS/Node loader for the three built-in component names; never uses PM. */
+/** Shared Rhino/QuickJS/Node loader. Only the legacy FFmpeg package can also select an external APK. */
 public final class ComponentPluginBridge {
     private ComponentPluginBridge() { }
+
+    /** Short names are explicit requests for file components. The original FFmpeg APK remains
+     * usable under its package name when there is no active file component. */
+    public static boolean preferFileComponent(Context host, String name) {
+        if (!ComponentPluginAliases.FFMPEG_PACKAGE.equals(name)) {
+            return ComponentPluginAliases.idForPackage(name) != null;
+        }
+        return ComponentRegistry.activeOrNull(host, "ffmpeg") != null || !hasApkRegistry(host, name);
+    }
+
+    private static boolean hasApkRegistry(Context host, String name) {
+        if (name == null || name.trim().isEmpty()) return false;
+        try {
+            ApplicationInfo app = host.getPackageManager().getApplicationInfo(name, PackageManager.GET_META_DATA);
+            String registry = app.metaData == null ? null : app.metaData.getString("org.autojs.plugin.sdk.registry");
+            return app.enabled && registry != null && !registry.trim().isEmpty();
+        } catch (PackageManager.NameNotFoundException | SecurityException missing) {
+            return false;
+        }
+    }
+
+    /** Discovery must not start downloads, load SDK classes or execute plugin code. */
+    public static boolean isInstalled(Context host, String name) {
+        String id = ComponentPluginAliases.idForPackage(name);
+        if (id == null) return hasApkRegistry(host, name);
+        try {
+            ComponentDescriptor descriptor = ComponentRegistry.activeOrNull(host, id);
+            if (descriptor == null) {
+                return ComponentPluginAliases.FFMPEG_PACKAGE.equals(name) && hasApkRegistry(host, name);
+            }
+            if (!ComponentPluginAliases.supportsFileContextSdk(id, descriptor.metadata().versionCode())) return false;
+            scriptEntry(descriptor);
+            return true;
+        } catch (ComponentException failure) {
+            return false;
+        }
+    }
 
     public static final class Loaded {
         public final ComponentDescriptor descriptor;
@@ -31,17 +70,7 @@ public final class ComponentPluginBridge {
         if (id == null) throw new IllegalArgumentException("不是内置文件组件：" + name);
         ComponentDescriptor descriptor = requireInstalled(host, id);
         File scripts = descriptor.assetsScriptDir();
-        File main = new File(scripts, "index.js");
-        try {
-            String version = descriptor.versionDir().getCanonicalPath() + File.separator;
-            if (!main.getCanonicalPath().startsWith(version) || !main.isFile()) {
-                throw new ComponentException("COMPONENT_SCRIPT_MISSING", id, main.getAbsolutePath(),
-                        "组件没有有效的 assets/scripts/index.js，请重新安装组件包");
-            }
-        } catch (java.io.IOException error) {
-            throw new ComponentException("COMPONENT_SCRIPT_MISSING", id, main.getAbsolutePath(),
-                    "组件入口路径不可读：" + error, error);
-        }
+        File main = scriptEntry(descriptor);
         // OCR native methods belong to host classes. Do not create a second native classloader.
         if ("ocr".equals(id)) {
             Object factory = new OcrFactory(host, descriptor, runtime);
@@ -50,6 +79,21 @@ public final class ComponentPluginBridge {
         Object instance = ComponentRuntime.createDefault(host, descriptor, runtime, scope);
         return new Loaded(descriptor, instance,
                 new ComponentContext(host, descriptor, ComponentRuntime.classLoader(host, descriptor)), scripts, main);
+    }
+
+    private static File scriptEntry(ComponentDescriptor descriptor) {
+        File main = new File(descriptor.assetsScriptDir(), "index.js");
+        try {
+            String version = descriptor.versionDir().getCanonicalPath() + File.separator;
+            if (!main.getCanonicalPath().startsWith(version) || !main.isFile() || main.length() == 0) {
+                throw new ComponentException("COMPONENT_SCRIPT_MISSING", descriptor.id(), main.getAbsolutePath(),
+                        "组件没有有效的 assets/scripts/index.js，请重新安装组件包");
+            }
+            return main;
+        } catch (java.io.IOException error) {
+            throw new ComponentException("COMPONENT_SCRIPT_MISSING", descriptor.id(), main.getAbsolutePath(),
+                    "组件入口路径不可读：" + error, error);
+        }
     }
 
     public static ComponentDescriptor requireInstalled(Context host, String id) {

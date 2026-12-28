@@ -16,6 +16,7 @@ internal object McpToolCatalog {
         "get_execution",
         "wait_execution",
         "read_apk_logs",
+        "run_test",
         "run_script",
         "list_engine_api",
         "probe_engine_api",
@@ -101,7 +102,11 @@ internal object McpToolCatalog {
         "shell_capabilities",
         "shell_classify_failure",
         "node_script_command",
-        "crash_buffer_semantics"
+        "crash_buffer_semantics",
+        "file_transfer_guide",
+        "file_upload",
+        "file_download",
+        "file_resume"
     ) + McpToolkitCatalog.names +
         // `.4` P0-1：schema 自描述入口。**必须排在 McpToolkitCatalog.names 之后**，
         // 否则与 listTools() 的添加顺序不一致 → 启动自检 check() 失败 → MCP 停止监听（dev-1402 踩过）。

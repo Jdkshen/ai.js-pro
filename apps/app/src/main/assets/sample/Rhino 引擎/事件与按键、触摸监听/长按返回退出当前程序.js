@@ -1,5 +1,9 @@
 "auto";
 "rhino";
+if ($plugins.getDisplayInfo()) {
+    toastLog("虚拟屏无法单独监听物理返回键，请使用界面内事件。");
+    exit();
+}
 var 长按间隔 = 1500;
 
 var curPackage = null;

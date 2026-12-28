@@ -1,10 +1,6 @@
 package com.jdkshen.aijspro.ui.log;
 
-import android.content.ClipData;
-import android.content.ClipboardManager;
-import android.content.Context;
-import android.graphics.Color;
-import android.graphics.Typeface;
+import com.jdkshen.aijspro.R;
 import android.os.Bundle;
 import android.text.Spannable;
 import android.text.SpannableStringBuilder;
@@ -21,6 +17,7 @@ import android.widget.Toast;
 
 import androidx.annotation.Nullable;
 
+import com.jdkshen.aijspro.log.LogClipboard;
 import com.jdkshen.aijspro.log.UnifiedConsoleLogBridge;
 import com.jdkshen.aijspro.log.UnifiedLogNavigation;
 import com.jdkshen.aijspro.theme.AppThemePalette;
@@ -34,7 +31,6 @@ import java.util.List;
  */
 public class LogActivity extends BaseActivity {
 
-    private static final String TAG = "LogActivity";
     private static final int MAX_LINES = 2000;
     private static final String[] LEVEL_NAMES = {"Verbose", "Debug", "Info", "Warn", "Error", "Assert"};
     private static final int[] LEVEL_VALUES = {
@@ -96,13 +92,14 @@ public class LogActivity extends BaseActivity {
         header.setPadding(dp(12), 0, dp(8), 0);
         header.setBackgroundColor(mPalette.surfaceSecondary);
         mTitleView = new TextView(this);
-        mTitleView.setText("日志（统一流）");
+        mTitleView.setText("日志");
+        mTitleView.setGravity(Gravity.CENTER_VERTICAL);
         mTitleView.setTextSize(16f);
         mTitleView.setTextColor(mPalette.textPrimary);
         header.addView(mTitleView, new LinearLayout.LayoutParams(0, dp(48), 1f));
 
         mLevelView = new TextView(this);
-        mLevelView.setText(LEVEL_NAMES[0] + " ▾");
+        mLevelView.setText(getString(R.string.host_log_level, LEVEL_NAMES[0]));
         mLevelView.setTextSize(14f);
         mLevelView.setTextColor(mPalette.accent);
         mLevelView.setGravity(Gravity.CENTER);
@@ -117,14 +114,13 @@ public class LogActivity extends BaseActivity {
             if (mLogText != null) mLogText.setText("");
         });
         header.addView(clear);
-        TextView copy = headerAction("复制", v -> copyAll());
-        header.addView(copy);
+        header.addView(headerAction("复制全部", v -> LogClipboard.copyAll(this)));
+        header.addView(headerAction("复制所示", v -> LogClipboard.copyText(this, mBuffer.toString())));
         root.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
 
         mLogText = new TextView(this);
-        mLogText.setTextSize(12f);
-        mLogText.setTypeface(Typeface.MONOSPACE);
+        mLogText.setTextSize(15f);
         mLogText.setTextColor(mPalette.textPrimary);
         mLogText.setTextIsSelectable(true);
         mLogText.setPadding(dp(10), dp(6), dp(10), dp(6));
@@ -146,7 +142,8 @@ public class LogActivity extends BaseActivity {
         action.setTextSize(14f);
         action.setTextColor(mPalette.textSecondary);
         action.setGravity(Gravity.CENTER);
-        action.setPadding(dp(10), 0, dp(10), 0);
+        action.setMinimumHeight(dp(48));
+        action.setPadding(dp(6), 0, dp(6), 0);
         action.setOnClickListener(listener);
         return action;
     }
@@ -161,7 +158,7 @@ public class LogActivity extends BaseActivity {
             for (int i = 0; i < LEVEL_NAMES.length; i++) {
                 if (LEVEL_NAMES[i].equals(title)) {
                     mLevel = LEVEL_VALUES[i];
-                    mLevelView.setText(LEVEL_NAMES[i] + " ▾");
+                    mLevelView.setText(getString(R.string.host_log_level, LEVEL_NAMES[i]));
                     renderSnapshot();
                     break;
                 }
@@ -232,19 +229,6 @@ public class LogActivity extends BaseActivity {
 
     private int levelColor(int level) {
         return com.stardust.autojs.core.console.ConsoleLogStyle.color(level, mPalette.isDark);
-    }
-
-    /** 复制当前显示的全部行（与 Flutter 日志页的复制行为一致）。 */
-    private void copyAll() {
-        if (mBuffer == null) return;
-        try {
-            ClipboardManager manager = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            if (manager == null) return;
-            manager.setPrimaryClip(ClipData.newPlainText("log", mBuffer.toString()));
-            Toast.makeText(this, "已复制日志", Toast.LENGTH_SHORT).show();
-        } catch (Throwable error) {
-            Log.w(TAG, "copy log failed", error);
-        }
     }
 
     @Override

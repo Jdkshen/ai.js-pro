@@ -173,7 +173,7 @@ internal object McpAppTools {
             addProperty("firstInstallTime", info.firstInstallTime)
             addProperty("lastUpdateTime", info.lastUpdateTime)
             addProperty("targetSdk", appInfo.targetSdkVersion)
-            addProperty("minSdk", if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) appInfo.minSdkVersion else 0)
+            addProperty("minSdk", appInfo.minSdkVersion)
             addProperty("isSystem", isSystemApp(appInfo))
             addProperty("enabled", appInfo.enabled)
             addProperty("launchable", launchIntentOf(pm, packageName) != null)
@@ -283,8 +283,7 @@ internal object McpAppTools {
         if (archive == null || archive.packageName.isNullOrEmpty()) {
             throw IllegalArgumentException("不是有效的 APK 文件：${apk.absolutePath}")
         }
-        val unknownSourcesAllowed =
-            Build.VERSION.SDK_INT < Build.VERSION_CODES.O || pm.canRequestPackageInstalls()
+        val unknownSourcesAllowed = pm.canRequestPackageInstalls()
         val record = ApkInstallTracker.submit(context, apk, archive.packageName,
             versionCodeOf(archive), archive.versionName, digest)
         val submitted = record.getString("status") != ApkInstallPolicy.FAILED

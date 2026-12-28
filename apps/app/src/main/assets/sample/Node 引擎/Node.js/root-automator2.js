@@ -7,6 +7,26 @@ const { device } = require('device');
 const { screenWidth, screenHeight } = device;
 
 async function main() {
+    const target = require('plugins').getDisplayInfo();
+    if (target) {
+        // 只调用按屏派发的手势接口，避免直接向手机触摸设备写事件。
+        const { click, press, swipe, performGestures, StrokeDescription } = require('accessibility');
+        const x = n => Math.floor(target.width * n / 1080);
+        const y = n => Math.floor(target.height * n / 1920);
+        console.log('虚拟屏使用定向手势，不使用 RootAutomator2');
+        await click(x(200), y(200));
+        await delay(1000);
+        await press(x(540), y(960), 500);
+        await delay(1000);
+        await swipe(x(500), y(200), x(500), y(1000), 300);
+        await delay(1000);
+        const center = { x: x(540), y: y(960) };
+        await performGestures([
+            new StrokeDescription([{ x: x(180), y: y(320) }, center], 350),
+            new StrokeDescription([{ x: x(900), y: y(1600) }, center], 350)
+        ]);
+        return;
+    }
     // 使用root权限执行。也可以指定为{adb: true}使用adb权限，需要shizuku授权
     const ra = await createRootAutomator2({ root: true });
 

@@ -151,6 +151,11 @@ internal object McpToolResultShapes {
         val textBytes = contentTextBytes(result)
         if (toolName != null && toolName in SUMMARY_MIRROR_TOOLS) {
             val summary = summarize(structured)
+            // A selected API contract is a small, paginated payload. A second truncation at
+            // 512 characters can cut an example in half while hasMore is false.
+            if (toolName == "read_api_doc" && structured.has("testStatus")) {
+                structured.get("content")?.let { summary.add("content", it) }
+            }
             val measured = measureWithData(structured, summary) + textBytes
             if (measured > limitBytes) {
                 structured.add("dataOmitted", omittedJson(measured, textBytes, limitBytes, "摘要"))

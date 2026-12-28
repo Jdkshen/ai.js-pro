@@ -7,7 +7,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -77,6 +76,7 @@ class McpService : Service() {
                         McpSettings.localCompatibility(this),
                         allowUnauthenticatedLan = McpSettings.allowLanWithoutToken(this),
                         coreHandler = { dispatch(it, McpDiscoveryProfile.CORE) },
+                        transfers = router.transfers,
                         handler = { dispatch(it, McpDiscoveryProfile.FULL) },
                         pageProvider = {
                             statusPage(router, candidate, true, McpSettings.token(this))
@@ -231,15 +231,13 @@ class McpService : Service() {
     }
 
     private fun notification(text: String): Notification {
-        if (Build.VERSION.SDK_INT >= 26) {
-            // task-105：对齐 Pro：渠道 autojs_mcp / 名称「本地 MCP」/ IMPORTANCE_LOW。
-            val channel = NotificationChannel(CHANNEL, "本地 MCP", NotificationManager.IMPORTANCE_LOW).apply {
-                description = "AI.js Pro 本地脚本开发连接"
-                setShowBadge(false)
-            }
-            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        // task-105：对齐 Pro：渠道 autojs_mcp / 名称「本地 MCP」/ IMPORTANCE_LOW。
+        val channel = NotificationChannel(CHANNEL, "本地 MCP", NotificationManager.IMPORTANCE_LOW).apply {
+            description = "AI.js Pro 本地脚本开发连接"
+            setShowBadge(false)
         }
-        val immutable = if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         // task-177：Miuix MCP 页已从构建排除；通知点击改为打开 Flutter 玻璃界面，
         // 用户从设置/抽屉进入 Flutter 的 MCP 页面（DeviceSettingsPage）。
         val glassEntry = Intent()
@@ -247,9 +245,9 @@ class McpService : Service() {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
                     or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val content = PendingIntent.getActivity(this, 11, glassEntry,
-            PendingIntent.FLAG_UPDATE_CURRENT or immutable)
+            flags)
         val stop = PendingIntent.getService(this, 12, Intent(this, McpService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or immutable)
+            flags)
         return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_ai_js_pro_notification)
             .setContentTitle("AI.js Pro · 本地 MCP")
@@ -295,8 +293,7 @@ class McpService : Service() {
         fun start(context: Context) {
             lastError = null
             val intent = Intent(context.applicationContext, McpService::class.java)
-            if (Build.VERSION.SDK_INT >= 26) context.applicationContext.startForegroundService(intent)
-            else context.applicationContext.startService(intent)
+            context.applicationContext.startForegroundService(intent)
         }
         fun stop(context: Context) {
             activeRouter?.beginShutdown()

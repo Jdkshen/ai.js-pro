@@ -1,7 +1,7 @@
 "quickjs";
 // QuickJS 新模块快速上手
 // 用途：一页跑通 require / runtime / ui / floaty / images 的常见写法
-// 前置：无（ui 与 floaty 需要悬浮窗权限）
+// 前置：请允许悬浮窗，并保留同目录的「QuickJS 模块示例.js」。
 // 覆盖：images / floaty / ui / require
 
 var mod = require('./QuickJS 模块示例.js');          // 同目录模块（缓存）
@@ -27,7 +27,8 @@ var win = floaty.window({
     text: '悬浮信息',
     textSize: 16,
     backgroundColor: '#AA000000',
-    x: 40, y: 600, width: 240, height: 60,
+    x: Math.min(40, Math.floor(device.width / 10)), y: Math.min(600, Math.floor(device.height / 2)),
+    width: Math.min(240, Math.floor(device.width * 0.8)), height: 60,
     touchable: true
 });
 win.setText('可拖动悬浮窗');

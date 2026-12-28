@@ -311,14 +311,16 @@ public final class ToolkitComponentSources {
                 continue;
             }
             URL logicalManifest = new URL(candidate.getString("manifestUrl"));
-            for (String attachment : attachmentUrls(logicalManifest, manifest)) {
+            List<String> attachments = ToolchainStore.attachmentUrls(logicalManifest, manifest);
+            int remaining = attachments.size();
+            for (String attachment : attachments) {
               active();
               try {
                 if (progress != null) progress.println("[toolkit] " + candidate.getJSONObject("downloadSource").getString("label") + " " + candidate.getString("manifestUrl") + " → " + attachment);
                 // Mirrors choose a transport only. Every identity/verification field
                 // and the optimistic active-version guard stay exactly the same.
                 JSONObject pinned = new JSONObject(manifest.toString()).put("url", attachment);
-                JSONObject result = store.install(logicalManifest, pinned, abi, sdk, progress, installed);
+                JSONObject result = store.install(logicalManifest, pinned, abi, sdk, progress, installed, --remaining > 0);
                 JSONObject receipt = new JSONObject().put("version", result.getString("version")).put("sha256", result.getString("sha256"))
                         .put("downloadSource", candidate.getJSONObject("downloadSource")).put("manifestUrl", candidate.getString("manifestUrl"))
                         .put("attachmentUrl",attachment);
@@ -330,7 +332,7 @@ public final class ToolkitComponentSources {
                         .put("manifestUrl", candidate.getString("manifestUrl")).put("attachmentUrl",attachment).put("sourceFailures", failures);
               } catch (Exception error) {
                 active(); last = error;
-                if (error instanceof ToolchainStore.ActiveVersionChangedException) throw error;
+                if (!(error instanceof ToolchainStore.ArchiveDownloadException)) throw error;
                 failures.put(new JSONObject().put("manifestUrl", candidate.getString("manifestUrl")).put("attachmentUrl",attachment).put("error", String.valueOf(error.getMessage())));
                 if (progress != null) progress.println("[toolkit] 此附件失败，保留原组件并尝试清单内镜像或其他源：" + error.getMessage());
               }
@@ -350,7 +352,17 @@ public final class ToolkitComponentSources {
             boolean officialDefault = "github".equals(origin.optString("id"));
             URL transport = requestUrl(url,System.currentTimeMillis(),officialDefault);
             result.put("metadataRequestUrl",transport.toString());
-            JSONObject manifest = new JSONObject(new String(fetch(transport,scope,requestAccept(url,officialDefault)), StandardCharsets.UTF_8).replaceFirst("^\\uFEFF", ""));
+            byte[] bytes;
+            boolean api = officialDefault && officialRaw(url);
+            try {
+                bytes = fetch(transport,scope,requestAccept(url,officialDefault),api);
+            } catch (IOException first) {
+                active();
+                if (!api) throw first;
+                result.put("metadataRequestUrl",url.toString());
+                bytes = fetch(url,scope,"application/json",false);
+            }
+            JSONObject manifest = new JSONObject(new String(bytes, StandardCharsets.UTF_8).replaceFirst("^\\uFEFF", ""));
             if (manifest.getInt("schemaVersion") != 1 || !id.equals(manifest.getString("id"))) throw new IOException("清单类型或组件ID不匹配");
             if (!abi.equals(manifest.getString("abi"))) throw new IOException("设备ABI与清单不匹配");
             if (sdk < manifest.getInt("minSdk")) throw new IOException("系统版本低于组件要求");
@@ -358,17 +370,17 @@ public final class ToolkitComponentSources {
             if (!manifest.getString("sha256").matches("[0-9a-f]{64}")) throw new IOException("清单SHA-256无效");
             if (manifest.getLong("size") < 1 || manifest.getLong("size") > 512L*1024*1024) throw new IOException("组件大小超限");
             requireHttp(new URL(url, manifest.getString("url")));
-            attachmentUrls(url,manifest); // reject unbounded/invalid mirrors before advertising a candidate
+            ToolchainStore.attachmentUrls(url,manifest); // reject unbounded/invalid mirrors before advertising a candidate
             result.put("manifest", manifest).put("queryMillis", TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-start));
         } catch (Exception error) { result.put("error", error.getClass().getSimpleName() + ": " + error.getMessage()); }
         return result;
     }
 
-    private static byte[] fetch(URL initial,QueryScope scope,String accept) throws Exception {
+    private static byte[] fetch(URL initial,QueryScope scope,String accept,boolean hasFallback) throws Exception {
         URL url = initial;
         for (int redirect=0;redirect<=5;redirect++) {
             active(); HttpURLConnection connection = (HttpURLConnection) requireHttp(url).openConnection();
-            connection.setConnectTimeout(2500); connection.setReadTimeout(3500);
+            connection.setConnectTimeout(hasFallback ? 1500 : 2500); connection.setReadTimeout(hasFallback ? 1800 : 3500);
             connection.setInstanceFollowRedirects(false); connection.setUseCaches(false);
             connection.setRequestProperty("Accept-Encoding", "identity");
             connection.setRequestProperty("Accept",accept);
@@ -409,21 +421,6 @@ public final class ToolkitComponentSources {
     private static boolean officialRaw(URL url) {
         return "https".equalsIgnoreCase(url.getProtocol()) && "raw.githubusercontent.com".equalsIgnoreCase(url.getHost())
                 && url.getPath().startsWith("/Jdkshen/ai.js-pro/component-release/");
-    }
-    private static List<String> attachmentUrls(URL logical,JSONObject manifest) throws Exception {
-        LinkedHashSet<String> urls=new LinkedHashSet<>();
-        urls.add(requireHttp(new URL(logical,manifest.getString("url"))).toString());
-        Object raw=manifest.opt("mirrors");
-        if(raw!=null && raw!=JSONObject.NULL) {
-            if(!(raw instanceof JSONArray) || ((JSONArray)raw).length()>2)throw new IOException("manifest.mirrors 必须为最多2个网址的数组");
-            JSONArray mirrors=(JSONArray)raw;
-            for(int i=0;i<mirrors.length();i++) {
-                Object value=mirrors.get(i);
-                if(!(value instanceof String) || ((String)value).trim().isEmpty())throw new IOException("manifest.mirrors 仅允许网址字符串，不接受独立校验值");
-                urls.add(requireHttp(new URL(logical,((String)value).trim())).toString());
-            }
-        }
-        return new ArrayList<>(urls);
     }
     /** Cancellation disconnects blocking HTTP reads rather than waiting for socket timeouts. */
     private static final class QueryScope {

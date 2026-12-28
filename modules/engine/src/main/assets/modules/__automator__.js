@@ -9,7 +9,7 @@ module.exports = function(runtime, global){
         } catch (e) { return false; }
     }
     function __remoteSelector__() {
-        return new com.stardust.autojs.runtime.api.remote.RemoteUiSelector();
+        return runtime.selector();
     }
 
     function performAction(action, args){
@@ -44,12 +44,19 @@ module.exports = function(runtime, global){
      automator.gesture = runtime.automator.gesture.bind(runtime.automator, 0);
      automator.gestureAsync = runtime.automator.gestureAsync.bind(runtime.automator, 0);
      automator.swipe = runtime.automator.swipe.bind(runtime.automator);
-     automator.gestures  = function(){
+     automator.gestures = function(){
+        if (runtime.getScriptDisplay()) {
+            return runtime.automator.displayGestures(JSON.stringify(Array.prototype.slice.call(arguments)), false);
+        }
         return runtime.automator.gestures(toStrokes(arguments));
      }
 
      automator.gesturesAsync = function(){
-         runtime.automator.gesturesAsync(toStrokes(arguments));
+        if (runtime.getScriptDisplay()) {
+            runtime.automator.displayGestures(JSON.stringify(Array.prototype.slice.call(arguments)), true);
+            return;
+        }
+        runtime.automator.gesturesAsync(toStrokes(arguments));
      }
 
      function toStrokes(args){
@@ -260,7 +267,7 @@ module.exports = function(runtime, global){
         if(root == null){
             return null;
         }
-        return com.stardust.automator.UiObject.Companion.createRoot(root);
+        return runtime.accessibilityBridge.bindNode(com.stardust.automator.UiObject.Companion.createRoot(root));
     });
 
     auto.__defineGetter__("rootInActiveWindow", function() {
@@ -269,7 +276,7 @@ module.exports = function(runtime, global){
         if(root == null){
             return null;
         }
-        return com.stardust.automator.UiObject.Companion.createRoot(root);
+        return runtime.accessibilityBridge.bindNode(com.stardust.automator.UiObject.Companion.createRoot(root));
     });
 
     auto.__defineGetter__("windowRoots", function() {
@@ -280,7 +287,7 @@ module.exports = function(runtime, global){
             return roots;
         }
         return util.java.toJsArray(runtime.accessibilityBridge.windowRoots(), false)
-            .map(root => com.stardust.automator.UiObject.Companion.createRoot(root));
+            .map(root => runtime.accessibilityBridge.bindNode(com.stardust.automator.UiObject.Companion.createRoot(root)));
     });
 
 
@@ -294,7 +301,7 @@ module.exports = function(runtime, global){
     auto.getWindowRoot = function(window) {
         if (window == null) return null;
         var root = window.root;
-        return root == null ? null : com.stardust.automator.UiObject.Companion.createRoot(root);
+        return root == null ? null : runtime.accessibilityBridge.bindNode(com.stardust.automator.UiObject.Companion.createRoot(root));
     };
     auto.registerEvents = function(names) {
         if (!Array.isArray(names) || !names.length) throw new TypeError('需要无障碍事件名数组');

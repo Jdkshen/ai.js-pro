@@ -9,7 +9,7 @@ var PH_KEY = 0x7f0f0f02;       // 占位牌标记
 /* 通道键前缀。必须在文件顶部声明：启动日志也用它。 */
 var REQ_PREFIX = VH_CONFIG.namespace + "req.", RES_PREFIX = VH_CONFIG.namespace + "res.";
 
-var scale = device.width / 1080;
+var scale = Math.min(device.width, device.height || device.width) / 1080;
 function px(n) { return Math.round(n * scale); }
 function C(v) { return v | 0; }
 /* ---------------- 日志 ----------------
@@ -116,7 +116,7 @@ var win = floaty.rawWindow(
         <vertical bg="#ff0b0f14">
             <horizontal id="bar" gravity="center_vertical" paddingLeft="6" paddingRight="6" paddingTop="6" paddingBottom="6">
                 <text id="bDrag" text="≡" textSize="12sp" textColor="#ff8fa6b8" gravity="center" />
-                <text id="bTitle" text="▾ 托管" textSize="9sp" textColor="#ffdbe8f4" layout_weight="1" singleLine="true" padding="6 0 4 0" />
+                <text id="bTitle" w="0" gravity="center_vertical" text="▾ 托管" textSize="9sp" textColor="#ffdbe8f4" layout_weight="1" singleLine="true" padding="6 0 4 0" />
                 <text id="bZoomOut" text="−" textSize="13sp" textColor="#ff9fb3c8" gravity="center" />
                 <text id="bZoomIn" text="+" textSize="13sp" textColor="#ff9fb3c8" gravity="center" />
                 <text id="bFit" text="⤢" textSize="11sp" textColor="#ff7fb0d6" gravity="center" />

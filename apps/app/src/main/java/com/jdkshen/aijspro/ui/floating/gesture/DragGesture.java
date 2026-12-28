@@ -21,7 +21,7 @@ public class DragGesture extends GestureDetector.SimpleOnGestureListener {
     private int mInitialY;
     private float mInitialTouchX;
     private float mInitialTouchY;
-    private View.OnClickListener mOnClickListener;
+    private boolean mTap;
     private boolean mAutoKeepToEdge;
     private float mPressedAlpha = 1.0f;
     private float mUnpressedAlpha = 0.4f;
@@ -39,7 +39,9 @@ public class DragGesture extends GestureDetector.SimpleOnGestureListener {
         mView.setOnTouchListener(new View.OnTouchListener() {
             @Override
             public boolean onTouch(View v, MotionEvent event) {
+                mTap = false;
                 gestureDetector.onTouchEvent(event);
+                if (mTap && v.isEnabled()) v.performClick();
                 int action = event.getActionMasked();
                 if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                     if (mDragging && mEnabled && !onTheEdge() && mAutoKeepToEdge) {
@@ -137,12 +139,11 @@ public class DragGesture extends GestureDetector.SimpleOnGestureListener {
 
     @Override
     public boolean onSingleTapUp(MotionEvent e) {
-        if (mOnClickListener != null)
-            mOnClickListener.onClick(mView);
+        mTap = true;
         return true;
     }
 
     public void setOnDraggedViewClickListener(View.OnClickListener onClickListener) {
-        mOnClickListener = onClickListener;
+        mView.setOnClickListener(onClickListener);
     }
 }

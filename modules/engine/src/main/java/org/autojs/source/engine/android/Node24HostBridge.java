@@ -3,6 +3,7 @@ package org.autojs.source.engine.android;
 
 import com.stardust.autojs.engine.JavaReflectiveInvocation;
 import android.content.Context;
+import com.stardust.autojs.execution.ScriptUiDisplay;
 import android.content.Intent;
 import android.view.View;
 import android.graphics.Bitmap;
@@ -128,6 +129,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
     private final String mOverlayOwner = "node24-" + java.util.UUID.randomUUID().toString();
     /** task-218：主进程引擎 id（脚本任务 owner），用于 OverlayRegistry 精确清理。 */
     private final int mOwnerEngineId;
+    private final ScriptUiDisplay mUiDisplay;
     /** 最近一次 closeUiOverlay 的 direct View 清理数量（Node24Service 日志用）。 */
     private volatile int mLastDirectOverlayCount;
     /** 当前脚本项目目录（prelude 注入给 __ajsProjectDir，B 的 ui 模块用）。 */
@@ -154,6 +156,9 @@ public final class Node24HostBridge implements Node24Engine.Host {
     private volatile ClassLoader mRuntimeClassLoader;
     private final Object mJavaClassLock = new Object();
     private final Map<String, Class<?>> mGeneratedClasses = new ConcurrentHashMap<>();
+    // A VM-created proxy (e.g. $Proxy3) need not be loadable by name. Keep only
+    // this job's explicit interface implementations, not a class-loader fallback.
+    private final Set<Class<?>> mInterfaceProxyTypes = ConcurrentHashMap.newKeySet();
     private final Map<Integer, NodeJsCallback> mJavaCallbacks = new ConcurrentHashMap<>();
     private final ThreadLocal<Boolean> mConstructingFromJs = new ThreadLocal<>();
     private final java.util.concurrent.ExecutorService mJavaExecutor =
@@ -183,6 +188,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
             java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
     /** 冻结协议的能力域；每个任务独立持有，close 时统一释放。 */
     private final Node24Images mImages;
+    private final Node24FrameStreams mFrameStreams;
     private final Node24AutomationBridge mAutomation;
     private final Node24CaptureConsentActivity.Session mProjection;
     /** 跨引擎能力：:node24 → 主进程真实 ScriptEngineService（懒绑定，close 时解绑）。 */
@@ -234,7 +240,8 @@ public final class Node24HostBridge implements Node24Engine.Host {
             "org.autojs.autojspro.plugin.ocr",
             "com.jdkshen.apkbuilder.plugin",
             "com.jdkshen.xiangqi.plugin",
-            "com.jdkshen.xiangqi.quickjs"
+            "com.jdkshen.xiangqi.quickjs",
+            com.stardust.autojs.components.ComponentPluginAliases.FFMPEG_PACKAGE
     };
     /** MediaPlayer 必须在带 Looper 的线程上创建/使用，否则 release 时会触发 native 崩溃。 */
     private android.os.HandlerThread mMediaThread;
@@ -274,15 +281,30 @@ public final class Node24HostBridge implements Node24Engine.Host {
     }
 
     public Node24HostBridge(Context context, String projectDir, int ownerEngineId) {
+        this(context, projectDir, ownerEngineId, null);
+    }
+
+    Node24HostBridge(Context context, String projectDir, int ownerEngineId, ScriptUiDisplay uiDisplay) {
+        mUiDisplay = uiDisplay;
         mContext = context.getApplicationContext();
         mProjectDir = projectDir;
-        mAndroidContext = new com.stardust.autojs.core.ui.inflater.ScriptResourceContext(mContext, projectDir, mOverlayOwner);
+        Context resources = mContext;
+        if (mUiDisplay != null) {
+            android.hardware.display.DisplayManager manager =
+                    (android.hardware.display.DisplayManager) mContext.getSystemService(Context.DISPLAY_SERVICE);
+            android.view.Display display = manager == null ? null : manager.getDisplay(mUiDisplay.getId());
+            if (display == null || !display.isValid()) throw new IllegalStateException("虚拟屏已关闭或不可用");
+            resources = mContext.createDisplayContext(display);
+        }
+        mAndroidContext = new com.stardust.autojs.core.ui.inflater.ScriptResourceContext(resources, projectDir, mOverlayOwner);
         mOwnerEngineId = ownerEngineId;
         mImages = new Node24Images(mContext);
-        mAutomation = new Node24AutomationBridge(mContext, mImages);
+        mFrameStreams = new Node24FrameStreams(mContext, mUiDisplay, mImages,
+                result -> enqueueEvent("__ajs_java_result", result));
+        mAutomation = new Node24AutomationBridge(mContext, mImages, mUiDisplay);
         mProjection = new Node24CaptureConsentActivity.Session();
         mEngineBridge = new NodeEngineBridgeClient(mContext, ownerEngineId);
-        mPluginLoader = new Node24PluginLoader(mContext);
+        mPluginLoader = new Node24PluginLoader(mContext, mUiDisplay);
     }
 
     @Override
@@ -354,6 +376,15 @@ public final class Node24HostBridge implements Node24Engine.Host {
                 case "plugins":
                     return ok(handlePlugins(request));
                 case "shell": {
+                    if ("display".equals(request.optString("action"))) {
+                        if (mUiDisplay == null) return error("VD_MISSING_DISPLAY");
+                        com.stardust.autojs.runtime.api.AbstractShell.Result result =
+                                com.stardust.autojs.runtime.api.DisplayShell.execute(mContext, mUiDisplay,
+                                        mProjectDir, request.getString("command"));
+                        return ok(new JSONObject().put("code", result.code).put("result", result.result)
+                                .put("error", result.error));
+                    }
+                    if (mUiDisplay != null) return error("VD_SHELL_UNSUPPORTED");
                     int pid = request.getInt("pid");
                     if ("register".equals(request.getString("action"))) {
                         try {
@@ -383,7 +414,10 @@ public final class Node24HostBridge implements Node24Engine.Host {
                     return mAutomation.handle(request);
                 case "image":
                     return mImages.handle(request);
+                case "frameStream":
+                    return ok(mFrameStreams.handle(request));
                 case "projection":
+                    if (mUiDisplay != null) return virtualCapture(request);
                     return Node24CaptureConsentActivity.handle(mContext, mProjection, mImages, request);
                 case "ocr":
                     return handleOcr(request);
@@ -464,6 +498,32 @@ public final class Node24HostBridge implements Node24Engine.Host {
         return handleJava(request);
     }
 
+    /** A virtual target owns its own frame source. Never request a main-display projection. */
+    private JSONObject virtualCapture(JSONObject request) throws Exception {
+        switch (request.optString("action")) {
+            case "request":
+                mUiDisplay.checkAvailable(mContext);
+                JSONObject opts = request.optJSONObject("options");
+                if (opts != null && ((opts.optInt("width") > 0 && opts.optInt("width") != mUiDisplay.width(mContext))
+                        || (opts.optInt("height") > 0 && opts.optInt("height") != mUiDisplay.height(mContext)))) {
+                    return error("虚拟屏按原始尺寸截图，请去掉 width/height 或在截图后缩放");
+                }
+                return ok(true);
+            case "capture":
+                return ok(mImages.register(mUiDisplay.capture(mContext)));
+            case "stop":
+                // Only the JS capturer stops. The display belongs to the user.
+                return ok(true);
+            default:
+                return error("虚拟屏截图不支持该操作");
+        }
+    }
+
+    private void requireMainDisplay(String action) {
+        if (mUiDisplay != null) throw new UnsupportedOperationException(
+                "虚拟屏不支持 " + action + "，未操作主屏");
+    }
+
     private JSONObject handleSettings(JSONObject request) throws Exception {
         if (!"settings".equals(request.optString("domain", "settings"))) {
             return error("settings 请求的 domain 必须是 settings");
@@ -541,6 +601,12 @@ public final class Node24HostBridge implements Node24Engine.Host {
                 Object proxy = Node24JavaArguments.coerce(iface, callback);
                 if (!iface.isInstance(proxy)) {
                     throw new IllegalArgumentException("Java 回调需要接口实现：" + iface.getName());
+                }
+                if (java.lang.reflect.Proxy.isProxyClass(proxy.getClass())) {
+                    synchronized (mJavaClassLock) {
+                        if (mClosed.get()) throw new IllegalStateException("脚本已结束");
+                        mInterfaceProxyTypes.add(proxy.getClass());
+                    }
                 }
                 return ok(toWire(proxy));
             }
@@ -1209,25 +1275,21 @@ public final class Node24HostBridge implements Node24Engine.Host {
         try {
             request.put("owner", mOverlayOwner);
             request.put("engineId", mOwnerEngineId);
+            String op = request.optString("op");
+            bindUiDisplay(request, mUiDisplay);
             if (!mGeneratedClasses.isEmpty() || request.optBoolean("realJava")) request.put("javaClassOwner", mOverlayOwner);
             // binding.raw()：把本地 overlay 的真实 View 注册成 Java 对象句柄返回给 JS（$obj wire）。
-            if (request != null && "floatingWindow".equals(request.optString("op", ""))
-                    && "rawView".equals(request.optString("action", ""))) {
+            if ("floatingWindow".equals(op) && "rawView".equals(request.optString("action"))) {
                 View rawView = Node24LocalOverlay.findRawView(
-                        request.optString("overlayId", ""), request.optInt("viewId", 0));
+                        request.optString("overlayId", ""), request.optInt("viewId", 0), mOverlayOwner);
                 if (rawView == null) {
                     return new JSONObject().put("ok", false).put("error", "找不到浮窗 View").toString();
                 }
                 return new JSONObject().put("ok", true).put("value", toWire(rawView)).toString();
             }
-            // task-201：:node24 进程内 overlay；大 XML 不再跨进程 show，失败自动回退主进程。
-            JSONObject localOverlay = Node24LocalOverlay.handle(mAndroidContext, mProjectDir, request);
-            if (localOverlay != null) {
-                return localOverlay.toString();
-            }
-            // task-183：floatingWindow 请求带上 owner，主进程 NodeUiBridgeService 按 owner 关闭/清理。
-            if (request != null && "floatingWindow".equals(request.optString("op", ""))) {
-                request.put("owner", mOverlayOwner);
+            if ("floatingWindow".equals(op)) {
+                JSONObject localOverlay = Node24LocalOverlay.handle(mAndroidContext, mProjectDir, request, mUiDisplay);
+                if (localOverlay != null) return localOverlay.toString();
             }
             Class<?> host = Class.forName("com.stardust.autojs.engine.node24.NodeUiHost",
                     false, mContext.getClassLoader());
@@ -1264,6 +1326,16 @@ public final class Node24HostBridge implements Node24Engine.Host {
         } catch (Throwable error) {
             Log.w(TAG, "NodeUiHost.handle failed", error);
             return error("Node UI 宿主调用失败：" + describeCause(error)).toString();
+        }
+    }
+
+    /** Only the job may choose a display, including requests assembled by dialog builders. */
+    static void bindUiDisplay(JSONObject request, ScriptUiDisplay target) throws JSONException {
+        String op = request.optString("op");
+        if (!"show".equals(op) && !"dialog".equals(op)) return;
+        ScriptUiDisplay.write(request, target);
+        if (target != null && "show".equals(op) && !request.optBoolean("realJava")) {
+            throw new IllegalArgumentException("虚拟屏仅支持 Node 原生 UI，请使用 ui.Activity 并安装 rhino 兼容层");
         }
     }
 
@@ -1449,6 +1521,10 @@ public final class Node24HostBridge implements Node24Engine.Host {
 
     private Object newInstance(JSONObject request) throws Exception {
         Class<?> type = findClass(request.optString("cls", ""));
+        if (mUiDisplay != null && (type == com.stardust.autojs.core.inputevent.RootAutomator2.class
+                || type == com.stardust.autojs.core.inputevent.RootAutomator.class)) {
+            throw new IllegalStateException("VD_SHELL_UNSUPPORTED：虚拟屏不支持直接写入触摸设备");
+        }
         // View construction must happen on the UI thread even when no Node UI
         // session is showing (offscreen views, dialogs, later attach).
         if (Looper.myLooper() != Looper.getMainLooper() && isUiType(type)) {
@@ -1562,7 +1638,9 @@ public final class Node24HostBridge implements Node24Engine.Host {
                 return new Object[] {2, value};
             }
             if (value instanceof String || value instanceof Character) return new Object[] {3, value.toString()};
-            if (value instanceof Class) return new Object[] {5, ((Class<?>) value).getName()};
+            if (value instanceof Class && !mInterfaceProxyTypes.contains(value)) {
+                return new Object[] {5, ((Class<?>) value).getName()};
+            }
             int handle = objectId(value);
             if (value.getClass().isArray()) return new Object[] {6, handle, value.getClass().getName(), Array.getLength(value), mJavaMembers.typeId(value.getClass())};
             return new Object[] {value instanceof View ? 7 : 4, handle, value.getClass().getName(), 0, mJavaMembers.typeId(value.getClass())};
@@ -1576,9 +1654,12 @@ public final class Node24HostBridge implements Node24Engine.Host {
         return android.view.View.class.isAssignableFrom(type)
                 || android.app.Activity.class.isAssignableFrom(type)
                 || android.app.Dialog.class.isAssignableFrom(type)
+                || android.widget.PopupWindow.class.isAssignableFrom(type)
                 || android.view.LayoutInflater.class.isAssignableFrom(type)
                 || android.view.Window.class.isAssignableFrom(type)
                 || android.view.Menu.class.isAssignableFrom(type)
+                || android.app.AlertDialog.Builder.class.isAssignableFrom(type)
+                || androidx.appcompat.app.AlertDialog.Builder.class.isAssignableFrom(type)
                 || android.view.MenuItem.class.isAssignableFrom(type)
                 || android.view.MenuInflater.class.isAssignableFrom(type)
                 || type.getName().startsWith("androidx.appcompat.app.ActionBar")
@@ -1589,6 +1670,12 @@ public final class Node24HostBridge implements Node24Engine.Host {
     }
 
     private static boolean needsUiThread(Object target, Method method, Object[] args) {
+        // These two ConsoleView methods exchange synchronized snapshots only. Keep
+        // JSON encoding and predicate results off main. Explicit UI scopes still win.
+        if (method.getDeclaringClass() == com.stardust.autojs.core.console.ConsoleView.class
+                && ("pollLogFilter".equals(method.getName()) || "applyLogFilter".equals(method.getName()))) {
+            return false;
+        }
         if (isUiType(target == null ? method.getDeclaringClass() : target.getClass())) return true;
         // Static helpers such as WindowCompat and Snackbar operate on their View/Window arguments.
         if (java.lang.reflect.Modifier.isStatic(method.getModifiers())) {
@@ -1643,6 +1730,28 @@ public final class Node24HostBridge implements Node24Engine.Host {
         final Object[] callArgs = args == null ? new Object[0] : args;
         final Method callMethod = method;
         final Object callTarget = target;
+        // The Node v1 app facade calls Java AppUtils directly, bypassing appAction().
+        if (mUiDisplay != null) {
+            if (target instanceof com.stardust.autojs.runtime.api.AppUtils) {
+                switch (method.getName()) {
+                    case "launchPackage":
+                        return mUiDisplay.launch(mContext, (String) callArgs[0]);
+                    case "launchApp":
+                        String pkg = ((com.stardust.autojs.runtime.api.AppUtils) target)
+                                .getPackageName((String) callArgs[0]);
+                        return pkg != null && mUiDisplay.launch(mContext, pkg);
+                    case "uninstall":
+                    case "openAppSetting":
+                        requireMainDisplay(method.getName());
+                }
+            }
+            if (target == mAndroidContext && "startActivity".equals(method.getName())) {
+                requireMainDisplay("任意 Intent，请用 app.launchPackage(包名)");
+            }
+            if (method.getDeclaringClass() == IntentUtil.class && method.getName().startsWith("viewFile")) {
+                requireMainDisplay("app.viewFile");
+            }
+        }
         if (method.getDeclaringClass() == java.lang.reflect.Array.class
                 && ("set".equals(method.getName()) || "get".equals(method.getName()))) {
             if ("set".equals(method.getName()) && callArgs.length == 3) {
@@ -1681,8 +1790,15 @@ public final class Node24HostBridge implements Node24Engine.Host {
         }
         try {
             method.setAccessible(true);
+            if ("show".equals(method.getName()) && (args == null || args.length == 0)) {
+                android.app.Dialog dialog = com.stardust.autojs.runtime.api.HostedAlertDialog.tryShow(target);
+                if (dialog != null) return method.getReturnType() == void.class ? null : dialog;
+            }
+            android.view.View anchor = target instanceof android.widget.PopupWindow
+                    ? com.stardust.autojs.runtime.api.HostedPopup.before((android.widget.PopupWindow)target, method.getName(), args) : null;
             Object result = method.invoke(target, Node24JavaArguments.coerce(
                     method.getParameterTypes(), method.isVarArgs(), args));
+            if (anchor != null) com.stardust.autojs.runtime.api.HostedPopup.shown((android.widget.PopupWindow)target, anchor);
             observeOwnedResourceCall(target, method.getName(), args);
             return result;
         } catch (InvocationTargetException error) {
@@ -1723,7 +1839,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
         Field field = findField(type, name, isStatic);
         if (field != null) {
             field.setAccessible(true);
-            Object value = isStatic ? field.get(null) : field.get(objectOf(request));
+            Object value = fieldValue(field, isStatic, request);
             return ok(new JSONObject().put("kind", "field").put("value", toWire(value)));
         }
         if (isStatic) {
@@ -1752,6 +1868,15 @@ public final class Node24HostBridge implements Node24Engine.Host {
             throw new NoSuchFieldException("找不到字段 " + type.getName() + "." + name);
         }
         field.setAccessible(true);
+        return fieldValue(field, isStatic, request);
+    }
+
+    private Object fieldValue(Field field, boolean isStatic, JSONObject request) throws Exception {
+        // common-api and common-device both read global Device fields. Keep the override per job.
+        if (mUiDisplay != null && field.getDeclaringClass() == com.stardust.autojs.runtime.api.Device.class) {
+            if ("width".equals(field.getName())) return mUiDisplay.width(mContext);
+            if ("height".equals(field.getName())) return mUiDisplay.height(mContext);
+        }
         return isStatic ? field.get(null) : field.get(objectOf(request));
     }
 
@@ -1994,7 +2119,9 @@ public final class Node24HostBridge implements Node24Engine.Host {
             return new JSONObject().put("$obj", objectId(value))
                     .put("$class", value.getClass().getName()).put("$length", Array.getLength(value));
         }
-        if (value instanceof Class) {
+        // As in invokeJava, pass a job-local proxy's Class as a real object
+        // handle. Resolving its synthetic name via classRef loses its loader.
+        if (value instanceof Class && !mInterfaceProxyTypes.contains(value)) {
             return new JSONObject().put("$class", ((Class<?>) value).getName());
         }
         int id = objectId(value);
@@ -2234,7 +2361,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
     /** 退出时清理 overlay：优先走 NodeUiHost 的 close op，其次 close/closeAll 静态方法。 */
     public boolean closeUiOverlay() {
         // task-201：先清 :node24 本地 overlay，再清主进程回退 overlay。
-        try { Node24LocalOverlay.closeAll(); } catch (Throwable error) {
+        try { Node24LocalOverlay.closeOwner(mOverlayOwner); } catch (Throwable error) {
             cleanupFailure("local overlays", error);
         }
         // task-164：floating_window 的 overlay 由主进程 NodeUiBridgeService 管理（不在 NodeUiHost.sOverlayView），
@@ -2356,8 +2483,17 @@ public final class Node24HostBridge implements Node24Engine.Host {
         }
     }
 
+    // Node24Service's first stop signal runs before native cancellation and UI shutdown.
+    void cancelDisplayGestures() {
+        mFrameStreams.close();
+        mAutomation.cancelAccessibilityRequest();
+        mAutomation.cancelDisplayGestures();
+    }
+
     /** Detach native UI consumers before publishing cancellation to their callbacks. */
     public void beginCallbackShutdown() {
+        mFrameStreams.close();
+        mAutomation.cancelAccessibilityRequest();
         if (mCallbacksClosing) return;
         try {
             mOwnedJavaResources.detachViews();
@@ -2410,6 +2546,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
         }
         for (Integer pid : mShellGroups) killShellGroup(pid);
         mShellGroups.clear();
+        cleanupStep("frame streams", mFrameStreams::close);
         cleanupStep("Java executor", () -> mJavaExecutor.shutdownNow());
         cleanupStep("plugins", mPluginLoader::unloadAll);
         synchronized (mJavaClassLock) {
@@ -2419,6 +2556,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
                 catch (ReflectiveOperationException failure) { Log.w(TAG, "clear generated dispatcher", failure); }
             }
             mGeneratedClasses.clear();
+            mInterfaceProxyTypes.clear();
         }
         mJavaCallbacks.clear();
         try {
@@ -2579,6 +2717,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
         Object[] values = arguments(args);
         switch (action) {
             case "openUrl": {
+                requireMainDisplay("app.openUrl");
                 String url = values.length > 0 && values[0] != null ? String.valueOf(values[0]) : "";
                 if (url.isEmpty()) {
                     throw new IllegalArgumentException("app.openUrl 需要 url");
@@ -2592,6 +2731,11 @@ public final class Node24HostBridge implements Node24Engine.Host {
                 String target = values.length > 0 && values[0] != null ? String.valueOf(values[0]) : "";
                 if (target.isEmpty()) {
                     throw new IllegalArgumentException("app.startActivity 需要组件名或包名");
+                }
+                if (mUiDisplay != null) {
+                    if (target.contains("/")) return mUiDisplay.launchComponent(mContext, target);
+                    if (!mUiDisplay.launch(mContext, target)) throw new IllegalStateException("未在虚拟屏启动指定应用");
+                    return true;
                 }
                 startActivity(target);
                 return true;
@@ -2611,6 +2755,15 @@ public final class Node24HostBridge implements Node24Engine.Host {
                 } catch (Throwable error) {
                     return 0;
                 }
+            }
+            case "hasClipboard": return clipboard().hasPrimaryClip();
+            case "clearClipboard": {
+                if (android.os.Build.VERSION.SDK_INT >= 28) {
+                    clipboard().clearPrimaryClip();
+                } else {
+                    clipboard().setPrimaryClip(android.content.ClipData.newPlainText("AI.js Pro", ""));
+                }
+                return true;
             }
             case "getClipboard": {
                 android.content.ClipData clip = clipboard().getPrimaryClip();
@@ -2636,6 +2789,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
                 Intent batteryRequest = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                         android.net.Uri.fromParts("package", pkg, null));
                 batteryRequest.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                requireMainDisplay("app.requestIgnoreBatteryOptimizations");
                 mContext.startActivity(batteryRequest);
                 // Launching Settings is not consent. Only report the actual grant state.
                 return power.isIgnoringBatteryOptimizations(pkg);
@@ -2671,6 +2825,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
                 }
             }
             case "viewFile": {
+                requireMainDisplay("app.viewFile");
                 String path = values.length > 0 && values[0] != null ? String.valueOf(values[0]) : "";
                 if (path.isEmpty()) {
                     throw new IllegalArgumentException("app.viewFile 需要文件路径");
@@ -2689,6 +2844,10 @@ public final class Node24HostBridge implements Node24Engine.Host {
             }
             case "toast": {
                 final String text = values.length > 0 && values[0] != null ? String.valueOf(values[0]) : "";
+                if (mUiDisplay != null) {
+                    mUiDisplay.toast(mContext, text);
+                    return true;
+                }
                 final Context context = mContext;
                 new android.os.Handler(Looper.getMainLooper()).post(() ->
                         Toast.makeText(context, text, Toast.LENGTH_SHORT).show());
@@ -2697,7 +2856,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
             default:
                 throw new IllegalArgumentException("Node24 app 模块暂不支持：" + action
                         + "（支持 openUrl/startActivity/getPackageName/toast/versionName/versionCode/"
-                        + "getClipboard/setClipboard/sendBroadcast/isInstalled/getAppName/viewFile）");
+                        + "getClipboard/hasClipboard/setClipboard/clearClipboard/sendBroadcast/isInstalled/getAppName/viewFile）");
         }
     }
 
@@ -2711,6 +2870,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
         JSONObject bridgeRequest = new JSONObject()
                 .put("action", request.optString("action", ""))
                 .put("args", args == null ? new JSONObject() : args);
+        ScriptUiDisplay.write(bridgeRequest, mUiDisplay);
         JSONObject response = mEngineBridge.call(bridgeRequest);
         if (!response.optBoolean("ok", false)) {
             throw new IllegalStateException(response.optString("error", "主进程引擎桥调用失败"));
@@ -2784,15 +2944,25 @@ public final class Node24HostBridge implements Node24Engine.Host {
             case "device": {
                 // task-179：power_manager 宿主动作。
                 if ("wakeUp".equals(action)) {
+                    requireMainDisplay("power_manager.wakeUp");
                     return deviceWakeUp();
                 }
                 if ("isScreenOn".equals(action)) {
+                    if (mUiDisplay != null) {
+                        mUiDisplay.checkAvailable(mContext);
+                        android.hardware.display.DisplayManager displays = (android.hardware.display.DisplayManager)
+                                mContext.getSystemService(Context.DISPLAY_SERVICE);
+                        android.view.Display screen = displays == null ? null : displays.getDisplay(mUiDisplay.getId());
+                        return screen != null && screen.isValid() && screen.getState() == android.view.Display.STATE_ON;
+                    }
                     android.os.PowerManager power = (android.os.PowerManager)
                             mContext.getSystemService(Context.POWER_SERVICE);
                     return power != null && power.isInteractive();
                 }
                 JSONObject value = new JSONObject();
-                android.util.DisplayMetrics metrics = mContext.getResources().getDisplayMetrics();
+                android.util.DisplayMetrics metrics = mUiDisplay == null
+                        ? mContext.getResources().getDisplayMetrics() : mUiDisplay.metrics(mContext);
+                if (mUiDisplay != null) value.put("displayId", mUiDisplay.getId());
                 value.put("width", metrics.widthPixels).put("height", metrics.heightPixels)
                         .put("density", metrics.density).put("densityDpi", metrics.densityDpi)
                         .put("sdkInt", android.os.Build.VERSION.SDK_INT)
@@ -3646,10 +3816,13 @@ public final class Node24HostBridge implements Node24Engine.Host {
         String action = request.optString("action", "");
         android.content.pm.PackageManager pm = mContext.getPackageManager();
         switch (action) {
+            case "displayInfo":
+                return com.stardust.autojs.core.plugin.PluginDisplayContext.info(mContext, mUiDisplay);
             case "list":
                 return listPlugins(pm);
             case "isInstalled":
-                return pluginInfo(pm, request.optString("packageName", ""), false) != null;
+                return com.stardust.autojs.components.ComponentPluginBridge.isInstalled(
+                        mContext, request.getString("packageName"));
             case "info": {
                 JSONObject info = pluginInfo(pm, request.optString("packageName", ""), true);
                 return info;
@@ -3691,7 +3864,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
         if (packageName == null || packageName.isEmpty()) {
             throw new IllegalArgumentException("plugins 需要 packageName");
         }
-        if (com.stardust.autojs.components.ComponentPluginAliases.idForPackage(packageName) != null) {
+        if (com.stardust.autojs.components.ComponentPluginBridge.preferFileComponent(mContext, packageName)) {
             return com.stardust.autojs.components.ComponentPluginBridge.infoOrNull(mContext, packageName, requireInstalled);
         }
         android.content.pm.PackageInfo packageInfo;
@@ -3741,9 +3914,12 @@ public final class Node24HostBridge implements Node24Engine.Host {
 
     private boolean launchPlugin(android.content.pm.PackageManager pm, String packageName)
             throws Exception {
-        if (com.stardust.autojs.components.ComponentPluginAliases.idForPackage(packageName) != null) {
+        if (com.stardust.autojs.components.ComponentPluginBridge.preferFileComponent(mContext, packageName)) {
             throw new IllegalStateException("文件组件没有独立应用界面：" + packageName
                     + "；请通过脚本 API 调用，在“组件”页管理组件包");
+        }
+        if (mUiDisplay != null) {
+            return com.stardust.autojs.core.plugin.PluginDisplayContext.launch(mContext, mUiDisplay, packageName);
         }
         pluginInfo(pm, packageName, true);
         android.content.Intent intent = pm.getLaunchIntentForPackage(packageName);
@@ -3762,8 +3938,10 @@ public final class Node24HostBridge implements Node24Engine.Host {
 
     private Object handleAccessibility(JSONObject request) throws Exception {
         String action = request.optString("action", "");
+        if (!"unsubscribe".equals(action)) requireMainDisplay("全局无障碍事件 " + action);
         switch (action) {
             case "subscribe":
+                mAutomation.requireEventService();
                 ensureAccessibilityEventReceiver();
                 mContext.sendBroadcast(new Intent(ACTION_NODE_ACCESSIBILITY_SUBSCRIBE)
                         .setPackage(mContext.getPackageName()));
@@ -3775,6 +3953,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
                 return true;
             case "enableKeyEvents": {
                 boolean enabled = request.optBoolean("enabled", true);
+                if (enabled) mAutomation.requireEventService();
                 mContext.sendBroadcast(new Intent(ACTION_NODE_ACCESSIBILITY_KEY_EVENTS)
                         .setPackage(mContext.getPackageName()).putExtra("enabled", enabled));
                 Log.i(TAG, "accessibility key events requested enabled=" + enabled);
@@ -3785,6 +3964,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
                     throw new IllegalStateException("accessibility.lockScreen 需要 Android 9 (API 28) 及以上；当前 API "
                             + android.os.Build.VERSION.SDK_INT);
                 }
+                mAutomation.requireEventService();
                 mContext.sendBroadcast(new Intent(ACTION_NODE_ACCESSIBILITY_LOCK_SCREEN)
                         .setPackage(mContext.getPackageName()));
                 Log.i(TAG, "accessibility lock screen requested");
@@ -3848,6 +4028,7 @@ public final class Node24HostBridge implements Node24Engine.Host {
                     try {
                         Intent settings = new Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
                                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        requireMainDisplay("通知权限设置");
                         mContext.startActivity(settings);
                     } catch (Throwable error) {
                         Log.w(TAG, "open notification listener settings failed", error);

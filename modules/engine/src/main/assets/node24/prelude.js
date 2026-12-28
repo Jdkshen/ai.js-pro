@@ -101,6 +101,8 @@
   var javaPending = Object.create(null);
   var javaNextRequest = 1;
   var javaPendingTimer = null;
+  var pendingFrames = 0;
+  var javaPendingInterval = 0;
   var javaCallbacks = Object.create(null);
   var javaCallbackIds = new WeakMap();
   var nextJavaCallback = 1;
@@ -321,7 +323,8 @@
         if (isView && typeof globalThis.__ajsJavaViewMember === 'function'
             && ['on', 'once', 'addListener', 'prependListener', 'prependOnceListener', 'off', 'removeListener',
               'removeAllListeners', 'eventNames', 'listenerCount', 'listeners', 'setMaxListeners', 'getMaxListeners',
-              'emit', 'attr', 'extras', 'findView', 'clearViewBindingCache', 'setItemTemplate', 'setDataSource', 'getAdapter'].includes(prop)) {
+              'emit', 'attr', 'extras', 'findView', 'clearViewBindingCache', 'setItemTemplate', 'setDataSource', 'getAdapter',
+              'setLogFilter', 'getLogFilter'].includes(prop)) {
           var extra = globalThis.__ajsJavaViewMember(proxy, prop);
           if (extra !== undefined) return extra;
         }
@@ -582,14 +585,10 @@
     if (!event || !event.type) { return; }
     if (event.type === '__ajs_java_result') {
       var result = event.payload;
-      var pending = javaPending[result.id];
+      var pending = removePending(result.id);
       if (pending) {
-        delete javaPending[result.id];
         if (result.error) { pending.reject(hostError(result.error)); }
         else { pending.resolve(wrapJavaResult(okValue(result.value))); }
-        if (Object.keys(javaPending).length === 0 && javaPendingTimer) {
-          clearInterval(javaPendingTimer); javaPendingTimer = null;
-        }
       }
       return;
     }
@@ -635,22 +634,45 @@
     if (pollTimer.unref) { pollTimer.unref(); }
   }
 
-  function javaAsyncCall(request, args, mode) {
-    var id = javaNextRequest++;
+  // The existing reliable completion queue is shared by Java and frame reads.
+  // Only shorten its 25ms timer while a frame is outstanding. No timer captures pixels.
+  function refreshPendingTimer() {
+    var interval = pendingFrames > 0 ? 4 : (Object.keys(javaPending).length ? POLL_INTERVAL : 0);
+    if (interval === javaPendingInterval) return;
+    if (javaPendingTimer) clearInterval(javaPendingTimer);
+    javaPendingInterval = interval;
+    javaPendingTimer = interval ? setInterval(pollOnce, interval) : null;
+  }
+
+  function removePending(id) {
+    var pending = javaPending[id];
+    if (pending) {
+      delete javaPending[id];
+      if (pending.frame) pendingFrames--;
+      refreshPendingTimer();
+    }
+    return pending;
+  }
+
+  function hostAsyncCall(payload) {
+    var id = payload.id = javaNextRequest++;
     return new Promise(function (resolve, reject) {
-      javaPending[id] = { resolve: resolve, reject: reject };
-      if (!javaPendingTimer) { javaPendingTimer = setInterval(pollOnce, POLL_INTERVAL); }
+      var frame = payload.kind === 'frameStream';
+      javaPending[id] = { resolve: resolve, reject: reject, frame: frame };
+      if (frame) pendingFrames++;
+      refreshPendingTimer();
       try {
-        hostValue({ kind: 'java', op: 'asyncCall', id: id, mode: mode,
-          call: Object.assign({}, request, { args: args }) });
+        hostValue(payload);
       } catch (error) {
-        delete javaPending[id];
-        if (Object.keys(javaPending).length === 0 && javaPendingTimer) {
-          clearInterval(javaPendingTimer); javaPendingTimer = null;
-        }
+        removePending(id);
         reject(error);
       }
     });
+  }
+
+  function javaAsyncCall(request, args, mode) {
+    return hostAsyncCall({ kind: 'java', op: 'asyncCall', mode: mode,
+      call: Object.assign({}, request, { args: args }) });
   }
 
   function on(type, handler) {
@@ -1808,7 +1830,7 @@
   // 只能看到自己的参数、Node 内置模块（require）和本文件注入的 sleep/console。
   // 返回值与异常经 SharedArrayBuffer 回传：join() 之后可用 thread.result / thread.error。
   // join(timeout) 是 Atomics.wait 真阻塞；interrupt() = Worker.terminate()。
-  // threads.exec / threads.atomic / $threads.pool 未实现，调用会明确抛错（见实现报告）。
+  // Worker arguments use JSON values, except top-level atomic handles shared by reference.
   var threadsModule = (function () {
     var workerThreads = null;
     try { workerThreads = require('worker_threads'); } catch (error) { workerThreads = null; }
@@ -1820,10 +1842,58 @@
     var STATE_INTERRUPTED = 2;
     var liveThreads = [];
 
+    var counterBuffers = new WeakMap();
+
+    // Self-contained so the worker reconstructs the same API over the original bytes.
+    function wrapCounter(buffer) {
+      var view = new BigInt64Array(buffer);
+      function integer(value) {
+        if (!Number.isSafeInteger(value)) throw new RangeError('threads.atomic 只接受安全整数');
+        return BigInt(value);
+      }
+      function add(delta, previous) {
+        var step = integer(delta);
+        for (;;) {
+          var old = Atomics.load(view, 0);
+          var next = old + step;
+          if (!Number.isSafeInteger(Number(next))) throw new RangeError('threads.atomic 超出安全整数范围');
+          if (Atomics.compareExchange(view, 0, old, next) === old) return Number(previous ? old : next);
+        }
+      }
+      return Object.freeze({
+        get: function () { return Number(Atomics.load(view, 0)); },
+        set: function (value) { Atomics.store(view, 0, integer(value)); },
+        getAndSet: function (value) { return Number(Atomics.exchange(view, 0, integer(value))); },
+        compareAndSet: function (expected, value) {
+          var old = integer(expected);
+          return Atomics.compareExchange(view, 0, old, integer(value)) === old;
+        },
+        getAndAdd: function (delta) { return add(delta, true); },
+        addAndGet: function (delta) { return add(delta, false); },
+        getAndIncrement: function () { return add(1, true); },
+        incrementAndGet: function () { return add(1, false); },
+        getAndDecrement: function () { return add(-1, true); },
+        decrementAndGet: function () { return add(-1, false); }
+      });
+    }
+
+    function atomic(initial) {
+      if (!SharedBuffer || typeof BigInt64Array !== 'function') throw hostError('当前 Node 运行时缺少共享整数支持');
+      var buffer = new SharedBuffer(8);
+      var counter = wrapCounter(buffer);
+      counter.set(initial === undefined ? 0 : initial);
+      counterBuffers.set(counter, buffer);
+      return counter;
+    }
+
     function serializableArgs(rawArgs) {
       var result = [];
       for (var i = 0; i < rawArgs.length; i++) {
         var value = rawArgs[i];
+        if (counterBuffers.has(value)) {
+          result.push(counterBuffers.get(value));
+          continue;
+        }
         if (typeof value === 'function' || typeof value === 'symbol') {
           throw new TypeError('threads.start 参数必须是可 JSON 序列化的值（第 ' + (i + 1) + ' 个参数是 '
             + typeof value + '）');
@@ -1884,8 +1954,15 @@
         '});',
         'let run;',
         'try {',
-        '  const fn = (0, eval)("(" + workerData.fnSource + ")");',
-        '  run = Promise.resolve().then(function () { return fn.apply(null, workerData.args || []); });',
+        wrapCounter.toString(),
+        '  const args = workerData.args.map(v => v instanceof SharedArrayBuffer ? wrapCounter(v) : v);',
+        '  if (workerData.script) {',
+        '    globalThis.__args = args[0];',
+        '    run = Promise.resolve().then(function () { return (0, eval)(workerData.fnSource); });',
+        '  } else {',
+        '    const fn = (0, eval)("(" + workerData.fnSource + ")");',
+        '    run = Promise.resolve().then(function () { return fn.apply(null, args); });',
+        '  }',
         '} catch (error) {',
         '  writeResult({ ok: false, error: String(error && error.stack || error) });',
         '  return;',
@@ -2000,19 +2077,24 @@
       if (typeof fn !== 'function') { throw new TypeError('threads.start(fn)：fn 必须是函数'); }
       if (!workerThreads) { throw hostError('当前 Node 运行时缺少 worker_threads，无法创建真实线程'); }
       if (!SharedBuffer) { throw hostError('当前 Node 运行时缺少 SharedArrayBuffer，无法接收线程返回值'); }
-      var args = serializableArgs(Array.prototype.slice.call(arguments, 1));
+      return launchWorker(fn.toString(), Array.prototype.slice.call(arguments, 1), false);
+    }
+
+    function launchWorker(source, rawArgs, script, name) {
+      var args = serializableArgs(rawArgs);
       var sab = new SharedBuffer(RESULT_HEADER + RESULT_CAPACITY);
       var worker = null;
       try {
-        worker = new workerThreads.Worker(workerSource(fn.toString()), {
+        worker = new workerThreads.Worker(workerSource(source), {
           eval: true,
-          workerData: { sab: sab, fnSource: fn.toString(), args: args },
+          workerData: { sab: sab, fnSource: source, args: args, script: script },
           execArgv: []
         });
       } catch (error) {
         throw hostError('创建 Node 线程失败：' + String(error && error.message || error));
       }
       var thread = makeThread(worker, sab);
+      if (name) thread.name = name;
       liveThreads.push(thread);
       return thread;
     }
@@ -2044,12 +2126,12 @@
         }
         return count;
       },
-      exec: function () {
-        throw new Error('Node 引擎的 threads.exec 暂未实现；请用 threads.start(fn)（worker_threads 简化版）');
+      exec: function (name, source, args) {
+        if (typeof source !== 'string') throw new TypeError('threads.exec 需要脚本字符串');
+        if (!workerThreads || !SharedBuffer) throw hostError('当前 Node 运行时缺少 Worker 或共享内存');
+        return launchWorker(source, [args], true, String(name || 'Node-Thread'));
       },
-      atomic: function () {
-        throw new Error('Node 引擎的 threads.atomic 暂未实现；函数体运行在独立 Worker 里，请用 SharedArrayBuffer/Atomics');
-      }
+      atomic: atomic
     };
   })();
   // <<< task-154 threads end
@@ -2134,8 +2216,8 @@
       get displayMetrics() { return info; },
       get fingerprint() { return javaBuild('FINGERPRINT', ''); },
       get hardware() { return javaBuild('HARDWARE', ''); },
-      get imei() { throw new Error('device.imei 需要 READ_PHONE_STATE（当前版本未实现）'); },
-      get macAddress() { return '02:00:00:00:00:00'; },
+      get imei() { return typeof this.getIMEI === 'function' ? this.getIMEI() : null; },
+      get macAddress() { return typeof this.getMacAddress === 'function' ? this.getMacAddress() : null; },
       get memoryInfo() { return safe(function () {
         var am = contextService('activity');
         var mi = new ($autojs.java.findClass('android.app.ActivityManager$MemoryInfo'))();
@@ -2179,8 +2261,8 @@
   var clipManagerModule = {
     setClip: function (text) { appModule.setClipboard(String(text)); },
     getClip: function () { return appModule.getClipboard(); },
-    clearClip: function () { appModule.setClipboard(''); },
-    hasClip: function () { return appModule.getClipboard() !== ''; },
+    clearClip: function () { appCall('clearClipboard', []); },
+    hasClip: function () { return appCall('hasClipboard', []); },
     clipboardManager: (function () {
       var events = new nativeEventsModule.EventEmitter(), detach, hold;
       events.on('newListener', function (name) {
@@ -2544,7 +2626,7 @@
   var powerManagerModule = {
     isIgnoringBatteryOptimizations: function (pkg) { return appCall('isIgnoringBatteryOptimizations', [String(pkg || '')]); },
     requestIgnoreBatteryOptimizations: function (force, pkg) { return appCall('requestIgnoreBatteryOptimizations', [String(pkg || ''), !!force]); },
-    isScreenOn: function () { return !!autojs.androidContext.getSystemService('power').isInteractive(); },
+    isScreenOn: function () { return !!domain('device', 'isScreenOn'); },
     newWakeLock: function (level, tag) { return autojs.androidContext.getSystemService('power').newWakeLock(Number(level), String(tag)); },
     // task-179：宿主 PowerManager.wakeUp（失败时回退短时 ACQUIRE_CAUSES_WAKEUP wake lock）；
     // 权限/系统受限时由宿主抛中文错误，不静默吞掉。
@@ -3096,7 +3178,10 @@
   // image
   // ------------------------------------------------------------------
   var imageHandles = Object.create(null);
+  // A continuous stream can recycle hundreds of thousands of monotonic ids.
+  // Keep the existing stale-descriptor guard with one entry per 32 handles.
   var recycledImageIds = Object.create(null);
+  function recycledImage(id) { return !!(recycledImageIds[id >>> 5] & (1 << (id & 31))); }
   // findImage 的默认值与 Pro 9.3 的 images.findImage 对齐（与找色的 0..255 阈值不是同一量纲）。
   var DEFAULT_IMAGE_SIMILARITY = 0.9;
   var DEFAULT_IMAGE_WEAK_SIMILARITY = 0.6;
@@ -3119,7 +3204,7 @@
   function Image(descriptor) {
     if (!(this instanceof Image)) { return new Image(descriptor); }
     var info = imageDescriptor(descriptor);
-    if (recycledImageIds[info.id]) {
+    if (recycledImage(info.id)) {
       throw hostError('图片句柄已回收：id=' + info.id);
     }
     if (imageHandles[info.id]) { return imageHandles[info.id]; }
@@ -3179,6 +3264,9 @@
   };
   Image.prototype.exportPixelsSync = function (options) {
     return imageExportPixelsSync(this, options);
+  };
+  Image.prototype.readPixelsInto = function (target, options) {
+    return imageReadPixelsInto(this, target, options);
   };
   // 图像处理（与宿主 images.* 语义一致）：都返回新的 Image 句柄，原图不受影响。
   Image.prototype.grayscale = function () { return imageGrayscaleSync(this); };
@@ -3241,13 +3329,25 @@
   };
   Image.prototype.recycle = function () {
     if (this._recycled) { return true; }
-    var value = imageHostCall('recycle', { id: this._id });
-    if (value !== true) {
-      throw hostError('回收图片失败：宿主返回 ' + String(value) + '（id=' + this._id + '）');
+    var trace = captureTrace && captureTrace.frames.get(this);
+    var start = trace && process.hrtime.bigint();
+    try {
+      var value = imageHostCall('recycle', { id: this._id });
+      if (value !== true) {
+        throw hostError('回收图片失败：宿主返回 ' + String(value) + '（id=' + this._id + '）');
+      }
+    } catch (error) {
+      if (trace) trace.event('recycle', start, error);
+      throw error;
     }
     this._recycled = true;
-    recycledImageIds[this._id] = true;
+    recycledImageIds[this._id >>> 5] |= 1 << (this._id & 31);
     if (imageHandles[this._id] === this) { delete imageHandles[this._id]; }
+    if (trace) {
+      captureTrace.frames.delete(this);
+      captureTrace.outstanding--;
+      trace.event('recycle', start);
+    }
     return true;
   };
   Image.prototype.close = function () { return this.recycle(); };
@@ -3527,6 +3627,21 @@
    * path 显式 -> 必须是 getFilesDir()/getCacheDir() 下的绝对路径（Java 侧 canonical 校验）。
    */
   function imageExportPixelsSync(image, options) {
+    if (!captureTrace) return exportPixelFile(image, options);
+    var trace = captureTrace.exportAttempt(image, 'file');
+    try {
+      var descriptor = exportPixelFile(image, options, trace);
+      trace.event('export', trace.start);
+      captureTrace.files.set(descriptor, trace);
+      return descriptor;
+    } catch (error) {
+      trace.event('export', trace.start, error);
+      trace.event('total', trace.grabStart, error);
+      throw error;
+    }
+  }
+
+  function exportPixelFile(image, options, trace) {
     var frame = wrapImage(image);
     options = normalizeImageOptions(options);
     var points = options.points;
@@ -3577,7 +3692,9 @@
       }
       request.path = rawPath;
     }
+    if (trace) trace.attach(request);
     var value = hostValue(request);
+    if (trace && value) trace.receive(value.trace, null, value.bytes);
     if (!value || typeof value !== 'object' || typeof value.path !== 'string' || value.path === '') {
       throw hostError('pixelsToFile 返回格式非法：' + JSON.stringify(value).slice(0, 120));
     }
@@ -4634,7 +4751,346 @@
       threshold: threshold
     });
   }
+  // No screen selector is accepted here. Host validates the execution's binding before
+  // and after a dedicated copy. A successful copy says nothing about a UI transition.
+  var captureSequence = 0;
+  function captureId() {
+    return 'n' + process.pid + '-' + process.hrtime.bigint().toString(36) + '-' + (++captureSequence);
+  }
+
+  function captureOptions(options, keys, label) {
+    if (options == null) return {};
+    if (typeof options !== 'object' || Array.isArray(options) ||
+        Object.keys(options).some(function (key) { return keys.indexOf(key) === -1; })) {
+      throw apiTypeError(label + ' 只接受选项对象 {' + keys.join(', ') + '}');
+    }
+    return options;
+  }
+
+  function captureIndependent(options) {
+    var trace = captureTrace && captureTrace.begin('independentRaw', options && options.intent);
+    try {
+      options = captureOptions(options, ['waitMs', 'intent'], 'captureIndependent');
+      var request = {kind: 'automation', action: 'captureIndependent',
+        requestId: trace ? trace.id : captureId(), trace: !!trace};
+      if (options.waitMs !== undefined) request.waitMs = requireInt(options.waitMs, 'waitMs', 1, 5000);
+      if (trace) trace.attach(request);
+      var result = hostValue(request);
+      var meta = result && result.meta;
+      var raw = result && result.image;
+      if (trace && result) trace.receive(result.trace, meta);
+      // A stale/malformed reply must never alias or recycle another caller's live Image.
+      var owned = raw && Number.isSafeInteger(raw.id) && raw.id >= 0 &&
+        !imageHandles[raw.id] && !recycledImage(raw.id);
+      if (!result || result.status !== 'frame' || !owned ||
+          !meta || meta.requestId !== request.requestId || meta.cached !== false ||
+          meta.independent !== true || meta.transport !== 'raw' ||
+          !Number.isSafeInteger(meta.displayId) || meta.displayId <= 0 ||
+          typeof meta.epoch !== 'string' || !meta.epoch.length ||
+          (meta.source !== 'PIXEL_COPY_FLOATING' && meta.source !== 'PIXEL_COPY_PIP') ||
+          meta.timebase !== 'uptimeMillis' || !Number.isSafeInteger(meta.observedAt) ||
+          meta.observedAt < 0 || meta.width !== raw.width || meta.height !== raw.height ||
+          !Number.isSafeInteger(raw.width) || !Number.isSafeInteger(raw.height) ||
+          raw.width <= 0 || raw.height <= 0) {
+        if (owned) imageHostCall('recycle', {id: raw.id});
+        if (!result || raw || typeof result.status !== 'string' || result.status === 'frame') {
+          result = {status: 'reset', reason: 'VD_UNPROVEN_FRAME'};
+        }
+        if (trace) trace.event('grab', trace.start, result.reason || result.status);
+        return result;
+      }
+      try { result.image = new Image(raw); }
+      catch (error) {
+        imageHostCall('recycle', {id: raw.id});
+        throw error;
+      }
+      if (trace) trace.captured(result.image);
+      return result;
+    } catch (error) {
+      if (trace) trace.event('grab', trace.start, error);
+      throw error;
+    }
+  }
+
+  // The same-process host owns the FD. Read exactly this lease with pread and release
+  // in finally. No path, pointer, FD or lease escapes into the public descriptor.
+  function imageReadPixelsInto(image, target, options) {
+    var trace = captureTrace && captureTrace.exportAttempt(image, 'sharedMemory');
+    var phase = 'export', start = trace && trace.start, error = null;
+    try {
+      if (!Buffer.isBuffer(target)) throw apiTypeError('readPixelsInto 需要 Node Buffer');
+      options = captureOptions(options, ['region'], 'readPixelsInto');
+      var frame = wrapImage(image);
+      var region = normalizeImageRegion(options.region, frame) || [0, 0, frame.width, frame.height];
+      var w = region[2], h = region[3], bytes = w * h * 4;
+      if (!Number.isSafeInteger(bytes) || bytes > MAX_IMAGE_PIXEL_FILE_BYTES || bytes > target.length) {
+        throw apiRangeError('readPixelsInto 区域过大或 Buffer 容量不足');
+      }
+      var request = {kind: 'image', action: 'acquirePixels', id: frame.id,
+        region: region, capacity: Math.min(target.length, MAX_IMAGE_PIXEL_FILE_BYTES)};
+      if (trace) trace.attach(request);
+      var lease = hostValue(request);
+      if (!lease || typeof lease.leaseId !== 'string' || !lease.leaseId) throw hostError('PIXEL_INVALID_LEASE');
+      try {
+        if (trace) trace.receive(lease.trace, null, lease.bytes);
+        if (!Number.isSafeInteger(lease.fd) || lease.fd < 0 ||
+            lease.bytes !== bytes || lease.width !== w || lease.height !== h ||
+            lease.format !== 'argb' || lease.formatDetail !== 'BGRA8' ||
+            lease.endian !== 'little' || lease.rowMajor !== true ||
+            lease.rowStride !== w * 4 || lease.pixelStride !== 4) {
+          throw hostError('PIXEL_INVALID_LAYOUT');
+        }
+        if (trace) trace.event(phase, start);
+        phase = 'read';
+        if (trace) start = process.hrtime.bigint();
+        var fs = require('node:fs');
+        if (fs.fstatSync(lease.fd).size !== bytes) throw hostError('PIXEL_SIZE_MISMATCH');
+        for (var offset = 0; offset < bytes;) {
+          var count = fs.readSync(lease.fd, target, offset, bytes - offset, offset);
+          if (!(count > 0 && count <= bytes - offset)) throw hostError('PIXEL_SHORT_READ');
+          offset += count;
+        }
+        return {width: w, height: h, bytes: bytes, format: 'argb', formatDetail: 'BGRA8',
+          endian: 'little', rowMajor: true, rowStride: w * 4, pixelStride: 4, transport: 'sharedMemory'};
+      } catch (readError) {
+        error = readError;
+        throw readError;
+      } finally {
+        if (trace) trace.event(phase, start, error);
+        phase = 'release';
+        if (trace) start = process.hrtime.bigint();
+        if (imageHostCall('releasePixels', {leaseId: lease.leaseId}) !== true) {
+          throw hostError('PIXEL_RELEASE_FAILED');
+        }
+        if (trace) trace.event(phase, start);
+        phase = null;
+      }
+    } catch (failure) {
+      error = failure;
+      if (trace && phase) trace.event(phase, start, error);
+      throw failure;
+    } finally {
+      if (trace) trace.event('total', trace.grabStart, error);
+    }
+  }
+
+  // Diagnostic sessions never retain the image, output path, user data or arbitrary
+  // exception messages. Only relative host durations may cross clock domains.
+  var captureTrace = null;
+  function traceCode(e) {
+    var match = String(e && e.message || e).match(/\b(?:VD|PIXEL)_[A-Z0-9_]{1,80}\b/);
+    return match ? match[0] : (e instanceof TypeError || e instanceof RangeError ? 'INVALID_ARGUMENT' : 'ERROR');
+  }
+
+  function summarizeCaptures(samples) {
+    var groups = new Map();
+    samples.forEach(function (s) {
+      var key = JSON.stringify([s.phase, s.path, s.source, s.thermalStatus]);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(s);
+    });
+    return Array.from(groups.values(), function (list) {
+      list.sort(function (a, b) { return a.ms - b.ms; });
+      var first = list[0], n = list.length;
+      return {
+        phase: first.phase, path: first.path, source: first.source, thermalStatus: first.thermalStatus,
+        count: n, failed: list.filter(function (s) { return s.error; }).length,
+        meanMs: list.reduce(function (sum, s) { return sum + s.ms; }, 0) / n,
+        p50Ms: (list[(n - 1) >> 1].ms + list[n >> 1].ms) / 2,
+        p95Ms: list[Math.ceil(n * 0.95) - 1].ms, maxMs: list[n - 1].ms,
+        over150: list.filter(function (s) { return s.ms > 150; }).length,
+        over300: list.filter(function (s) { return s.ms > 300; }).length,
+        slowest: list.slice(-10).reverse().map(function (s) {
+          return {requestId: s.requestId, attempt: s.attempt, ms: s.ms, error: s.error};
+        })
+      };
+    });
+  }
+
+  function startCaptureTrace(options) {
+    if (captureTrace) throw hostError('VD_TRACE_ACTIVE');
+    options = captureOptions(options, ['capacity'], 'startCaptureTrace');
+    var capacity = options.capacity === undefined ? 512 : requireInt(options.capacity, 'capacity', 1, 4096);
+    var ring = new Array(capacity), events = 0, peak = 0, counts = {}, captureCount = 0, exportAttempts = 0;
+    var reexports = 0, fallback;
+    var session = {
+      frames: new WeakMap(), files: new WeakMap(), outstanding: 0,
+      begin: function (path, intent) {
+        captureCount++;
+        return operation(path, null, intent);
+      },
+      exportAttempt: function (image, path) {
+        exportAttempts++;
+        return operation(path, session.frames.get(image));
+      }
+    };
+
+    function operation(path, parent, intent) {
+      var start = process.hrtime.bigint();
+      var fields = parent ? Object.assign({}, parent.fields) : {
+        requestId: captureId(), source: 'unknown', thermalStatus: null, attempt: 0,
+        intent: ['check','cycle','hand','full'].includes(intent) ? intent : 'other'
+      };
+      fields.path = parent ? parent.fields.path + '/' + path : path;
+      if (fallback) {
+        fields.fallback = fallback;
+        fallback = null;
+      }
+      if (parent) {
+        fields.attempt = ++parent.attempts;
+        if (fields.attempt > 1) reexports++;
+        delete fields.host;
+        delete fields.lateRequestId;
+      }
+      else if (path === 'file' || path === 'sharedMemory') fields.attempt = 1;
+      return {
+        start: start, grabStart: parent ? parent.start : start, fields: fields,
+        id: fields.requestId, attempts: 0,
+        attach: function (request) {
+          request.trace = true;
+          request.requestId = fields.requestId;
+          request.intent = fields.intent;
+          request.attempt = fields.attempt;
+          if (request.region) fields.region = request.region;
+        },
+        receive: function (host, meta, bytes) {
+          if (Number.isSafeInteger(bytes)) fields.bytes = bytes;
+          // Copy scalar diagnostics only. Never retain arbitrary host strings, paths or buffers.
+          if (host) {
+            var timings = {};
+            Object.keys(host).slice(0, 64).forEach(function (key) {
+              var v = host[key];
+              if (/^[a-zA-Z][a-zA-Z0-9]{0,48}$/.test(key) &&
+                  (Number.isSafeInteger(v) || typeof v === 'boolean')) timings[key] = v;
+            });
+            fields.host = timings;
+          }
+          var data = Object.assign({}, host, meta);
+          ['source', 'epoch', 'backend', 'fallback', 'transport', 'lateRequestId'].forEach(function (key) {
+            if (typeof data[key] === 'string' && /^[A-Za-z0-9:._-]{1,96}$/.test(data[key])) fields[key] = data[key];
+          });
+          ['thermalStatus', 'displayId', 'epoch'].forEach(function (key) {
+            var value = host && host[key] != null ? host[key] : data[key];
+            if (Number.isSafeInteger(value)) fields[key] = value;
+          });
+          if (typeof data.cached === 'boolean') fields.cached = data.cached;
+        },
+        captured: function (img) {
+          session.frames.set(img, this);
+          peak = Math.max(peak, ++session.outstanding);
+          this.event('grab', start);
+        },
+        event: function (phase, since, error) {
+          var ms = Number(process.hrtime.bigint() - since) / 1e6;
+          var count = counts[phase] || (counts[phase] = {count: 0, failed: 0});
+          count.count++;
+          if (error) count.failed++;
+          ring[events++ % capacity] = Object.assign({}, fields, {
+            phase: phase, ms: ms, error: error ? traceCode(error) : null
+          });
+        }
+      };
+    }
+
+    captureTrace = session;
+    return {
+      // Optional annotation for an explicit caller decision. Never invokes a fallback.
+      markFallback: function (reason) {
+        if (session !== captureTrace) throw hostError('VD_TRACE_CLOSED');
+        if (typeof reason !== 'string' || !/^(?:VD|PIXEL)_[A-Z0-9_]{1,80}$/.test(reason)) {
+          throw apiTypeError('markFallback 只接受 VD_ 或 PIXEL_ 错误码');
+        }
+        fallback = reason;
+      },
+      measureRead: function (descriptor, read) {
+        var trace = session.files.get(descriptor);
+        if (!trace || session !== captureTrace || typeof read !== 'function') throw hostError('VD_TRACE_INVALID_READ');
+        var start = process.hrtime.bigint(), failure;
+        try {
+          var result = read();
+          if (result && typeof result.then === 'function') throw apiTypeError('measureRead 仅支持同步读取');
+          return result;
+        } catch (error) {
+          failure = error;
+          throw error;
+        } finally {
+          trace.event('read', start, failure);
+          trace.event('total', trace.grabStart, failure);
+        }
+      },
+      stop: function (opts) {
+        if (session !== captureTrace) throw hostError('VD_TRACE_CLOSED');
+        captureTrace = null;
+        var retained = Math.min(events, capacity), samples = [];
+        for (var i = events - retained; i < events; i++) samples.push(ring[i % capacity]);
+        ring.length = 0;
+        session.frames = new WeakMap();
+        session.files = new WeakMap();
+        var result = {counts: counts, retained: retained, dropped: events - retained,
+          captureCount: captureCount, exportAttempts: exportAttempts, reexports: reexports, peakHandles: peak,
+          outstandingHandles: session.outstanding, groups: summarizeCaptures(samples)};
+        if (opts && opts.includeSamples === true) result.samples = samples;
+        return result;
+      }
+    };
+  }
+
+  // Unlike synchronous captureScreen, reads are cancellable, task-owned and VD-only.
+  async function openFrameStream(options) {
+    if (options == null) options = {};
+    if (typeof options !== 'object' || Array.isArray(options)) throw new TypeError('openFrameStream 需要选项对象');
+    var displayId = options.displayId === undefined ? 0 : options.displayId;
+    if (!Number.isInteger(displayId) || displayId < 0 || displayId > 2147483647) {
+      throw new RangeError('VD_INVALID_DISPLAY');
+    }
+    var streamId = hostValue({kind: 'frameStream', action: 'open', displayId: displayId});
+    var closed = false;
+    var active = null;
+    function closedResult() { return {status: 'unavailable', reason: 'VD_FRAME_CLOSED'}; }
+    function close() {
+      if (closed) return false;
+      closed = true;
+      var pending = active && removePending(active.id);
+      if (pending) pending.resolve(closedResult());
+      return hostValue({kind: 'frameStream', action: 'close', streamId: streamId});
+    }
+    return {
+      close: close,
+      stats: function () {
+        return closed ? closedResult() : hostValue({kind: 'frameStream', action: 'stats', streamId: streamId});
+      },
+      read: async function (opts) {
+        if (closed) return closedResult();
+        if (active) return {status: 'error', reason: 'VD_FRAME_BUSY'};
+        if (opts == null) opts = {};
+        if (typeof opts !== 'object' || Array.isArray(opts)) throw new TypeError('read 需要选项对象');
+        var payload = {kind: 'frameStream', action: 'read', streamId: streamId, options: opts};
+        active = payload;
+        try {
+          var result = await hostAsyncCall(payload);
+          if (closed) return closedResult();
+          if (result.status === 'frame') {
+            var descriptor = hostValue({kind: 'frameStream', action: 'take', streamId: streamId, id: payload.id});
+            if (descriptor == null) return {status: 'reset', reason: 'VD_DISPLAY_CHANGED'};
+            try { result.image = new Image(descriptor); }
+            catch (error) {
+              imageHostCall('recycle', {id: descriptor.id});
+              throw error;
+            }
+          }
+          return result;
+        } finally {
+          active = null;
+        }
+      }
+    };
+  }
+
   var imageModule = {
+    openFrameStream: openFrameStream,
+    captureIndependent: promiseCall(captureIndependent),
+    startCaptureTrace: startCaptureTrace,
+    readPixelsInto: imageReadPixelsInto,
     loadImage: imageLoad,
     encodeImage: promiseCall(imageEncode),
     encodeImageSync: imageEncode,
@@ -4714,7 +5170,7 @@
     detectsMultiColors: imageDetectsMultiColors,
     recycle: function (image) {
       if (image instanceof Image) { return image.recycle(); }
-      if (image && typeof image === 'object' && isIntegerValue(image.id) && recycledImageIds[image.id]) {
+      if (image && typeof image === 'object' && isIntegerValue(image.id) && recycledImage(image.id)) {
         return true;
       }
       return wrapImage(image).recycle();
@@ -4974,20 +5430,42 @@
    */
   function accessibilityTakeScreenshot(options) {
     var opts = options && typeof options === 'object' ? options : {};
-    return wrapImage(hostValue({
+    var request = {
       kind: 'automation',
       action: 'takeScreenshot',
       maxWidth: screenshotLimit(opts.maxWidth),
       maxHeight: screenshotLimit(opts.maxHeight)
-    }));
+    };
+    if (!captureTrace) return wrapImage(hostValue(request));
+    var trace = captureTrace.begin('legacy', opts.intent);
+    try {
+      trace.attach(request);
+      var descriptor = hostValue(request);
+      if (descriptor) trace.receive(descriptor.trace);
+      if (descriptor && descriptor.reason && descriptor.id == null) throw hostError(descriptor.reason);
+      var image = wrapImage(descriptor);
+      trace.captured(image);
+      return image;
+    } catch (error) {
+      trace.event('grab', trace.start, error);
+      throw error;
+    }
   }
 
-  function waitForAccessibilityReady(timeout, interval) {
+  function accessibilityTimeout(timeout) {
+    return apiError('开启无障碍服务超时（' + timeout + 'ms）：请在系统设置中开启本应用的无障碍服务后重试');
+  }
+
+  function waitForAccessibilityReady(deadline, timeout, interval) {
     return new Promise(function (resolve, reject) {
-      var deadline = Date.now() + timeout;
       var timer = null;
       function check() {
         var status;
+        if (Date.now() >= deadline) {
+          finish();
+          reject(accessibilityTimeout(timeout));
+          return;
+        }
         try {
           status = accessibilityStatus();
         } catch (error) {
@@ -4995,15 +5473,15 @@
           reject(error);
           return;
         }
-        if (status.ready) {
-          finish();
-          resolve(true);
-          return;
-        }
         var remain = deadline - Date.now();
         if (remain <= 0) {
           finish();
-          reject(apiError('开启无障碍服务超时（' + timeout + 'ms）：请在系统设置中开启本应用的无障碍服务后重试'));
+          reject(accessibilityTimeout(timeout));
+          return;
+        }
+        if (status.ready) {
+          finish();
+          resolve(true);
           return;
         }
         timer = setTimeout(check, Math.min(interval, remain));
@@ -5022,17 +5500,26 @@
         throw apiTypeError('enableService(options) 的 options 必须是对象');
       }
       var timeout = settings.timeout == null
-        ? DEFAULT_ACCESSIBILITY_TIMEOUT : requireInt(settings.timeout, 'timeout', 1);
+        ? DEFAULT_ACCESSIBILITY_TIMEOUT : requireInt(settings.timeout, 'timeout', 1, 2147483647);
       var interval = settings.interval == null ? 250 : requireInt(settings.interval, 'interval', 1);
+      var deadline = Date.now() + timeout;
       var status = accessibilityStatus();
+      var remaining = deadline - Date.now();
+      if (remaining <= 0) { throw accessibilityTimeout(timeout); }
       if (status.ready) { return true; }
       if (!status.enabled) {
-        accessibilityOpenSettings();
-        if (settings.toast) {
+        // Legacy templates ignore extra fields and return true after opening Settings.
+        // A denial/timeout is an error, never a reason to open another prompt.
+        var result = hostValue({ kind: 'automation', action: 'openSettings',
+          requestIfNeeded: true, timeoutMs: remaining });
+        if (result !== true && result !== 'ready') {
+          throw hostError('请求无障碍服务失败：宿主返回 ' + String(result));
+        }
+        if (settings.toast && result === true && Date.now() < deadline) {
           try { appModule.toast('请开启无障碍服务，开启后返回脚本'); } catch (ignored) { /* toast 只是辅助提示 */ }
         }
       }
-      return waitForAccessibilityReady(timeout, interval);
+      return waitForAccessibilityReady(deadline, timeout, interval);
     });
   }
 
@@ -5103,14 +5590,15 @@
   }
 
   function ensureAccessibilityEvents() {
-    if (accessibilityEventInstalled) { return; }
-    accessibilityEventInstalled = true;
-    on('__ajs_accessibility_event', function (payload) {
-      if (!payload || typeof payload !== 'object') { return; }
-      var kind = String(payload.kind || 'accessibility_event');
-      dispatchAccessibilityEvent(kind, payload);
-      if (kind !== 'accessibility_event') { dispatchAccessibilityEvent('accessibility_event', payload); }
-    });
+    if (!accessibilityEventInstalled) {
+      on('__ajs_accessibility_event', function (payload) {
+        if (!payload || typeof payload !== 'object') { return; }
+        var kind = String(payload.kind || 'accessibility_event');
+        dispatchAccessibilityEvent(kind, payload);
+        if (kind !== 'accessibility_event') { dispatchAccessibilityEvent('accessibility_event', payload); }
+      });
+      accessibilityEventInstalled = true;
+    }
     if (!accessibilityEventSubscribed) {
       accessibilityEventSubscribed = true;
       try { hostValue({ kind: 'accessibility', action: 'subscribe' }); }
@@ -6659,6 +7147,16 @@
       }
     };
   })();
+  var displayShell = globalThis.__ajsDisplayShell === true;
+  function displayCommand(command, options) {
+    return Promise.resolve().then(function () {
+      if (typeof command !== 'string') throw new TypeError('command必须为字符串');
+      if (options && (options.shell || options.cwd || options.env || options.display != null || options.displayId != null)) {
+        throw apiError('VD_SHELL_UNSUPPORTED：虚拟屏使用脚本工作目录和目标屏');
+      }
+      return hostValue({kind:'shell',action:'display',command:command});
+    });
+  }
   var shellOptions = {};
   var shellToolsClass = null;
   var shellTools = null;
@@ -6755,6 +7253,7 @@
     shell: function (command, options) {
       if (typeof command !== 'string') return Promise.reject(new TypeError('command必须为字符串'));
       if (options !== undefined && (options === null || typeof options !== 'object' || Array.isArray(options))) return Promise.reject(new TypeError('options必须为对象'));
+      if (displayShell) return displayCommand(command, options);
       return javaAsyncCall({op:'static',cls:shizukuClass,method:'executeJson'},[command,JSON.stringify(options || {})],'worker')
         .then(function(value){return JSON.parse(String(value));});
     }
@@ -6769,6 +7268,7 @@
         return result;
       });
     }
+    if (displayShell) return displayCommand(command, options);
     prepareShellTools(options.cwd);
     return new Promise(function(resolve,reject) {
       var child, timer, result = '', error = '';
@@ -6822,6 +7322,7 @@
   var shellModule = {
     exec: function(command, options) {return runShell(command,options || {});},
     createShell: function(options) {
+      if (displayShell) throw apiError('VD_SHELL_UNSUPPORTED：虚拟屏不支持交互 Shell，请用 shell.exec(command)');
       var closed=false, queue=Promise.resolve();
       var emitter=new (require('node:events').EventEmitter)();
       emitter.exec=function(command,perCommand) {
@@ -7318,6 +7819,9 @@
   autojs.notification = notificationModule;
   autojs.work_manager = workManagerReal;
   autojs.shell = shellModule;
+  if (displayShell) {
+    globalThis.shell = globalThis.$shell = Object.assign(shellModule.exec, shellModule);
+  }
   autojs.shizuku = shizukuModule;
   autojs.sensors = sensorsModule;
   autojs.yolo = yoloModule;
@@ -7515,17 +8019,57 @@
   // Observe fatal script errors without handling them or changing Node's exit
   // policy. Native stderr can bypass the per-execution output pipe on Android.
   (function installUnhandledErrorReporting() {
+    var reported = false;
+    function report(error, origin) {
+      try {
+        // A rethrow may also reach the monitor. Native TryCatch intercepts a synchronous
+        // entry failure even if the script installed handlers for later async errors.
+        if (reported) { return; }
+        if (origin !== 'main' && (process.listenerCount('uncaughtException') > 0 ||
+            (process.hasUncaughtExceptionCaptureCallback && process.hasUncaughtExceptionCaptureCallback()))) { return; }
+        var detail;
+        try { detail = String(error && error.stack || error); }
+        catch (ignored) { detail = String(error); }
+        // V8 prints the entire offending line before SyntaxError. A bundled script's
+        // source excerpt alone can exceed the bridge limit and hide the actual error.
+        if (detail.length > 16384) {
+          var messageAt = detail.indexOf('\nSyntaxError:');
+          if (messageAt > 0) { detail = detail.slice(0, detail.indexOf('\n')) + detail.slice(messageAt); }
+        }
+        hostValue({ kind: 'lifecycle', action: 'scriptError', args: {
+          detail: detail.slice(0, 16384), origin: String(origin || '')
+        } });
+        reported = true;
+      } catch (ignored) { }
+    }
+
+    // The native VM catches synchronous exceptions before Node's monitor can see them.
+    // Compile the original CommonJS body with the same require and import loader as the bridge.
+    Object.defineProperty(globalThis, '__ajsRunMain', {
+      configurable: true,
+      value: function runMain(source, localRequire, filename, dirname) {
+        delete globalThis.__ajsRunMain;
+        try {
+          var vm = localRequire('node:vm');
+          var main = { id: '.', filename: filename, loaded: false, exports: {}, children: [], paths: [] };
+          globalThis.module = main;
+          globalThis.exports = main.exports;
+          var run = vm.compileFunction(source, ['module', 'exports', 'require', '__filename', '__dirname'], {
+            filename: filename, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
+          });
+          run.call(main.exports, main, main.exports, localRequire, filename, dirname);
+          main.loaded = true;
+          globalThis.__ajsMainModule = main;
+        } catch (error) {
+          report(error, 'main');
+          throw error;
+        }
+      }
+    });
     try {
       if (typeof process === 'undefined' || process.__ajsErrorMonitorPatched) { return; }
       process.__ajsErrorMonitorPatched = true;
-      process.on('uncaughtExceptionMonitor', function (error, origin) {
-        try {
-          var detail = String(error && error.stack || error);
-          hostValue({ kind: 'lifecycle', action: 'scriptError', args: {
-            detail: detail.slice(0, 16384), origin: String(origin || '')
-          } });
-        } catch (ignored) { }
-      });
+      process.on('uncaughtExceptionMonitor', report);
     } catch (ignored) { }
   })();
 

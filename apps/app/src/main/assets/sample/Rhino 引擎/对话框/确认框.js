@@ -1,10 +1,4 @@
 "rhino";
-var handsome = confirm("你帅吗？");
-if (handsome) {
-    toast("真不要脸！");
-    toast("真不要脸！");
-    toast("真不要脸！");
-    alert("真不要脸！");
-} else {
-    toast("嗯");
-}
+// 确认框返回布尔值。取消或按返回键时也会继续执行。
+var confirmed = confirm("要显示示例提示吗？");
+toast(confirmed ? "已确认" : "已取消");

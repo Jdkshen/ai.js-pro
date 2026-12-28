@@ -26,7 +26,8 @@ import java.io.UncheckedIOException;
  * <p>⚠️ 没有 root / 没有运行中的 Shizuku 时，本类<b>构造</b>不会失败，
  * 但真正注入事件时会抛出带中文说明的异常（不静默返回成功）。
  */
-public class RootAutomator2 implements AutoCloseable {
+// Closeable also lets ScriptJavaResources reclaim a Node.js-owned instance.
+public class RootAutomator2 implements java.io.Closeable {
 
     private static final int SHELL_TIMEOUT_MILLIS = 5000;
     /** 文档：长按时长 = ViewConfiguration.getLongPressTimeout() + 100 毫秒。 */
@@ -48,6 +49,7 @@ public class RootAutomator2 implements AutoCloseable {
     private int mDesignHeight;
     private RootAutomator mRootAutomator;
     private boolean mClosed;
+    private final TouchController adbPointer;
 
     public RootAutomator2(Context context, boolean useAdb) {
         this(null, context, useAdb);
@@ -58,9 +60,21 @@ public class RootAutomator2 implements AutoCloseable {
      *                （root 通道会挂着 su 壳进程，adb 通道会挂着未抬起的“手指”）
      */
     public RootAutomator2(ScriptRuntime runtime, Context context, boolean useAdb) {
+        if (runtime != null && runtime.getScriptDisplay() != null) {
+            throw new IllegalStateException("VD_SHELL_UNSUPPORTED：虚拟屏不支持直接写入触摸设备");
+        }
         mRuntime = runtime;
         mContext = context;
         mUseAdb = useAdb;
+        adbPointer = !useAdb ? null : new TouchController(new TouchController.Backend() {
+            public void down(int id, int x, int y) throws IOException { motion("DOWN", x, y); }
+            public void move(int id, int x, int y) throws IOException { motion("MOVE", x, y); }
+            public void up(int id, int x, int y) throws IOException { motion("UP", x, y); }
+            public void close() {}
+            private void motion(String action, int x, int y) throws IOException {
+                execAdb("input motionevent " + action + " " + x + " " + y);
+            }
+        }, 1);
         sLiveCount.incrementAndGet();
         if (runtime != null) {
             runtime.addCleanable(this);
@@ -82,8 +96,9 @@ public class RootAutomator2 implements AutoCloseable {
 
     // ------------------------------------------------------------------ 同步操作
 
-    public void tap(int x, int y) throws IOException {
+    public synchronized void tap(int x, int y) throws IOException {
         if (mUseAdb) {
+            ensureIdle();
             execAdb("input tap " + scaleX(x) + " " + scaleY(y));
             return;
         }
@@ -102,8 +117,9 @@ public class RootAutomator2 implements AutoCloseable {
         press(x, y, duration, defaultId());
     }
 
-    public void press(int x, int y, int duration, int id) throws IOException {
+    public synchronized void press(int x, int y, int duration, int id) throws IOException {
         if (mUseAdb) {
+            ensureIdle();
             // input swipe 起点=终点 等价于长按/按住不动
             execAdb("input swipe " + scaleX(x) + " " + scaleY(y) + " " + scaleX(x) + " " + scaleY(y)
                     + " " + Math.max(1, duration));
@@ -116,8 +132,9 @@ public class RootAutomator2 implements AutoCloseable {
         swipe(x1, y1, x2, y2, duration, defaultId());
     }
 
-    public void swipe(int x1, int y1, int x2, int y2, int duration, int id) throws IOException {
+    public synchronized void swipe(int x1, int y1, int x2, int y2, int duration, int id) throws IOException {
         if (mUseAdb) {
+            ensureIdle();
             execAdb("input swipe " + scaleX(x1) + " " + scaleY(y1) + " " + scaleX(x2) + " " + scaleY(y2)
                     + " " + Math.max(1, duration));
             return;
@@ -135,9 +152,9 @@ public class RootAutomator2 implements AutoCloseable {
         touchDown(x, y, defaultId());
     }
 
-    public void touchDown(int x, int y, int id) throws IOException {
+    public synchronized void touchDown(int x, int y, int id) throws IOException {
         if (mUseAdb) {
-            execAdb("input motionevent DOWN " + scaleX(x) + " " + scaleY(y));
+            adbPointer.down(id, scaleX(x), scaleY(y));
             return;
         }
         root().touchDown(x, y, id);
@@ -147,9 +164,9 @@ public class RootAutomator2 implements AutoCloseable {
         touchMove(x, y, defaultId());
     }
 
-    public void touchMove(int x, int y, int id) throws IOException {
+    public synchronized void touchMove(int x, int y, int id) throws IOException {
         if (mUseAdb) {
-            execAdb("input motionevent MOVE " + scaleX(x) + " " + scaleY(y));
+            adbPointer.move(id, scaleX(x), scaleY(y));
             return;
         }
         root().touchMove(x, y, id);
@@ -159,9 +176,9 @@ public class RootAutomator2 implements AutoCloseable {
         touchUp(defaultId());
     }
 
-    public void touchUp(int id) throws IOException {
+    public synchronized void touchUp(int id) throws IOException {
         if (mUseAdb) {
-            execAdb("input motionevent UP " + scaleX(0) + " " + scaleY(0));
+            adbPointer.up(id);
             return;
         }
         root().touchUp(id);
@@ -169,11 +186,9 @@ public class RootAutomator2 implements AutoCloseable {
 
     /** Continuous touch must lift at its last position, including the Shizuku backend. */
     public void touchUpAt(int x, int y, int id) throws IOException {
-        if (mUseAdb) {
-            execAdb("input motionevent UP " + scaleX(x) + " " + scaleY(y));
-        } else {
-            root().touchUp(id);
-        }
+        // TouchSession passes the last position. The controller already retains
+        // that point in display pixels even if the metrics changed mid-gesture.
+        touchUp(id);
     }
 
     // ------------------------------------------------- 多点触控：数组形式在 JS 层展开
@@ -186,17 +201,17 @@ public class RootAutomator2 implements AutoCloseable {
         mRootAutomator.sendSync();
     }
 
-    public void exit() throws IOException {
+    public synchronized void exit() throws IOException {
         if (mClosed) {
             return;
         }
-        mClosed = true;
-        sLiveCount.decrementAndGet();
-        if (mRuntime != null) {
-            mRuntime.removeCleanable(this);
-        }
-        if (!mUseAdb && mRootAutomator != null) {
-            mRootAutomator.exit();
+        try {
+            if (mUseAdb) adbPointer.close();
+            else if (mRootAutomator != null) mRootAutomator.exit();
+        } finally {
+            mClosed = true;
+            sLiveCount.decrementAndGet();
+            if (mRuntime != null) mRuntime.removeCleanable(this);
         }
     }
 
@@ -244,22 +259,22 @@ public class RootAutomator2 implements AutoCloseable {
         if (!usable) {
             throw new IllegalStateException(
                     "root 通道不可用（设备没有 root 或没有授予 su）；"
-                            + "要免 root 用 input 注入请改用 new RootAutomator2({adb: true})（需要 Shizuku）");
+                            + "要免 root 用 input 注入请改用 new RootAutomator2({adb: true})（需授权外部 Shizuku 或配对内置 ADB）");
         }
+    }
+
+    private void ensureIdle() {
+        if (adbPointer.pointerCount() != 0) throw new IllegalStateException("adb 单指触摸尚未抬起");
     }
 
     private void execAdb(String command) throws IOException {
         if (mClosed) {
             throw new IllegalStateException("RootAutomator2 已经 exit()");
         }
-        if (!ShizukuShell.isAvailable()) {
-            throw new IllegalStateException("adb 通道需要运行中的 Shizuku（或用 adb 授权）："
-                    + "当前 Shizuku 未运行，请先启动 Shizuku 并授予 AI.js Pro 权限");
-        }
-        if (!ShizukuShell.hasPermission()) {
-            throw new IllegalStateException("adb 通道需要 Shizuku 权限：请在弹出的授权框里允许 AI.js Pro");
-        }
-        ShizukuShell.Result result = ShizukuShell.execute(command, SHELL_TIMEOUT_MILLIS, 0);
+        // execute() pins the selected provider, checks authorization and may wake
+        // the paired internal service. A passive availability check rejects idle
+        // services. Keep the gesture deadline to avoid sending stale input later.
+        ShizukuShell.Result result = ShizukuShell.execute(command, SHELL_TIMEOUT_MILLIS, 1024);
         if (result.code != 0) {
             String message = result.error == null ? "" : result.error.trim();
             throw new IllegalStateException("adb 通道执行失败（" + command + "）："

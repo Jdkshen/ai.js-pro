@@ -89,11 +89,6 @@ if (!drawingShown) {
     toast('未获得悬浮窗权限，无法绘制检测框，请在系统设置里允许悬浮窗');
 }
 
-if (!requestScreenCapture('portrait')) {
-    detector.close();
-    throw new Error('用户取消了屏幕捕获授权');
-}
-
 // ---- 统计工具 ----
 function percentile(sorted, ratio) {
     var index = Math.min(sorted.length - 1, Math.ceil(sorted.length * ratio) - 1);
@@ -114,7 +109,7 @@ function summarizeYolo(name, values) {
 }
 
 // ---- 参数 ----
-var REGION = [100, 100, 700, 700];
+var REGION;
 var TOTAL_FRAMES = 1000;
 
 // ---- 结果收集 ----
@@ -123,15 +118,27 @@ var regionTotalMs = [];
 var errors = 0;
 
 var frameIndex = 0;
+var captureStarted = false;
 try {
+    if (!requestScreenCapture('portrait')) {
+        throw new Error('用户取消了屏幕捕获授权');
+    }
+    captureStarted = true;
     // 预热 3 帧
     console.log('[YOLO] 预热 3 帧...');
     for (var w = 0; w < 3; w++) {
         var wf = captureScreen(CAPTURE_OPTIONS);
         try {
+            if (w === 0) {
+                // 区域按截图逻辑尺寸裁剪，兼容 720px 宽的虚拟屏、窄屏及横屏。
+                var left = Math.min(100, Math.floor(wf.width / 4));
+                var top = Math.min(100, Math.floor(wf.height / 4));
+                REGION = [left, top, Math.min(700, wf.width - left), Math.min(700, wf.height - top)];
+            }
             detector.detect(wf, { confidence: 0.25, nms: 0.45 });
-        } catch (e) { /* ignore */ }
-        wf.recycle();
+        } finally {
+            wf.recycle();
+        }
     }
 
     console.log('[YOLO] 区域检测 x' + TOTAL_FRAMES + ' region=' + REGION.join(','));
@@ -236,6 +243,10 @@ try {
         throw error;
     }
 } finally {
-    if (drawingShown) drawing.hide();
-    detector.close();
+    try {
+        if (drawingShown) drawing.hide();
+        detector.close();
+    } finally {
+        if (captureStarted) images.stopScreenCapture();
+    }
 }

@@ -56,7 +56,11 @@ try {
         matches: matches.matches.length
     });
 } finally {
-    if (fast) fast.recycle();
-    if (template) template.recycle();
-    if (full) full.recycle();
+    try {
+        if (fast) fast.recycle();
+        if (template) template.recycle();
+        if (full) full.recycle();
+    } finally {
+        images.stopScreenCapture();
+    }
 }

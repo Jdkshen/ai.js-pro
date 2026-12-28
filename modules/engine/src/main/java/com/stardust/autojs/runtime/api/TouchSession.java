@@ -13,6 +13,9 @@ public final class TouchSession implements AutoCloseable {
     private final boolean adb;
 
     public TouchSession(ScriptRuntime runtime, boolean adb) {
+        if (runtime.getScriptDisplay() != null) {
+            throw new UnsupportedOperationException("虚拟屏不支持 $touch 直连输入设备，请改用 gesture / gestures");
+        }
         this.runtime = runtime;
         this.adb = adb;
         // Only this session owns the backend: cleanup must lift pointers BEFORE closing it.

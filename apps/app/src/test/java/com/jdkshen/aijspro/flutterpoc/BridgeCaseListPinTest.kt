@@ -54,10 +54,13 @@ class BridgeCaseListPinTest {
         // Local manual pairing UI; MCP has a separate privilege_control route that refuses codes.
         "privilegeControl", "wirelessDebugSettings",
         "privilegePairingControl", "privilegeNotificationSettings",
+        // User-initiated Android settings navigation belongs to the foreground Flutter drawer.
+        "drawerPermissions", "drawerPermissionOpen",
         "accessibilitySettings", "aceOpenFile", "appearance", "bootstrap", "browserPreferences",
         "cancelTask", "clearLiveLogs", "computerPluginState", "createFile", "createFolder",
         "createProject", "delete", "deletePaths", "deviceState", "drawerPreferences",
         "engineSettings", "exitApp", "fileClipboard", "floatRun", "floatingWindow",
+        "hostedRun", // 本机文件交互，MCP 仍按工作区校验 viewhost_control.launch
         "importRecords", "keepScreenOn", "list", "liveLogs", "localCatalog",
         "logAppearance", "logs", "openEditor", "openLog", "openTerminal",
         "openUrl", "openWith", "overlaySettings", "pastePaths", "rename",
@@ -73,7 +76,11 @@ class BridgeCaseListPinTest {
         "projectBuildList", "projectBuildUpdate", "projectBuildCancelInstall",
         // File-form components have explicit file_component_* MCP schemas/backend operations.
         // Flutter keeps these UI-shaped bridge routes; do not expose a second reflection-only API.
-        "componentsFileList", "componentsFileInstall", "componentsFileDeactivate", "componentsAutoStatus"
+        "componentsFileList", "componentsFileInstall", "componentsFileDeactivate", "componentsAutoStatus",
+        // The manual display picker stays local. MCP already exposes vd_control.
+        "virtualDisplayControl",
+        // The app's test card belongs to one foreground Activity. No remote mode changes or frames.
+        "ownDisplayControl"
     )
 
     @Test fun asymmetrySetsDoNotGrow() {

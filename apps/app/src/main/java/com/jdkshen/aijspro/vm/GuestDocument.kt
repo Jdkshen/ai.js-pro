@@ -26,10 +26,9 @@ class GuestDocument(context: Context, args: JSONObject) {
     private val lite = if (backend == "internal") {
         require(!args.has("directory")) { "轻量客体只支持共享目录内的单个文件" }
         if (action == "pull") LiteGuestFiles.leaf(name)
-        LiteGuestFiles(app, AndroidGuestVm.Target(args.opt("instanceId") as? String ?: "",
-            args.opt("sessionId") as? String ?: ""))
+        GuestBackend.internalGuest(app, args).files()
     } else null
-    private val transfer = if (backend == "vmos") GuestTransfer(app, backend) else null
+    private val transfer = if (backend == "vmos") GuestBackend.vmos(app, args).files() else null
 
     fun intent(): Intent {
         val creating = action == "pull"

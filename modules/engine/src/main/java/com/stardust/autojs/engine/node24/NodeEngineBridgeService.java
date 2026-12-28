@@ -12,8 +12,11 @@ import com.stardust.autojs.engine.JavaScriptEngine;
 import com.stardust.autojs.engine.Node24JavaScriptEngine;
 import com.stardust.autojs.engine.ScriptEngine;
 import com.stardust.autojs.execution.ExecutionConfig;
+import com.stardust.autojs.execution.ScriptUiDisplay;
 import com.stardust.autojs.execution.ScriptExecution;
 import com.stardust.autojs.execution.SimpleScriptExecutionListener;
+import com.stardust.autojs.runtime.ScriptRuntime;
+import com.stardust.autojs.runtime.api.FloatingController;
 import com.stardust.autojs.script.JavaScriptFileSource;
 import com.stardust.autojs.script.ScriptSource;
 import com.stardust.autojs.script.StringScriptSource;
@@ -52,7 +55,7 @@ public class NodeEngineBridgeService extends Service {
 
     private static final String TAG = "NodeEngineBridge";
     private static final Map<String, ExecutionRecord> EXECUTIONS = new ConcurrentHashMap<>();
-    private static final AtomicInteger EXECUTION_SEQ = new AtomicInteger(1);
+    private static final AtomicInteger CONTROLLER_SEQ = new AtomicInteger(1);
 
     private final Binder mBinder = new Binder() {
         @Override
@@ -126,9 +129,29 @@ public class NodeEngineBridgeService extends Service {
             case NodeEngineBridgeProtocol.OP_MY:
                 return ok(myEngine(ownerId));
             case NodeEngineBridgeProtocol.OP_LIST:
-                return ok(listEngines(service));
+                return ok(listEngines(service, ScriptUiDisplay.read(request)));
+            case NodeEngineBridgeProtocol.OP_FLOATING_CONTROLLER:
             case NodeEngineBridgeProtocol.OP_EXEC:
-                return ok(exec(service, args, myEngine(ownerId).getInt("id")));
+                Node24JavaScriptEngine owner = Node24JavaScriptEngine.getRunningEngine(ownerId);
+                if (owner == null || owner.isDestroyed()) {
+                    throw new IllegalStateException("当前没有正在运行的 Node 引擎");
+                }
+                Object parentConfig = owner.getTag(ExecutionConfig.getTag());
+                ScriptUiDisplay parent = parentConfig instanceof ExecutionConfig
+                        ? ((ExecutionConfig) parentConfig).getUiDisplay() : null;
+                ScriptUiDisplay expected = ScriptUiDisplay.read(request);
+                if (parent != null || expected != null) {
+                    if (ownerId < 0 || parent == null || expected == null
+                            || parent.getId() != expected.getId() || !parent.action(this).equals(expected.action(this))) {
+                        throw new IllegalStateException("Node 父脚本虚拟屏目标已失效，拒绝启动子脚本");
+                    }
+                    parent.checkAvailable(this);
+                }
+                if (NodeEngineBridgeProtocol.OP_FLOATING_CONTROLLER.equals(action)) {
+                    if (ownerId < 0) throw new IllegalStateException("悬浮控制器缺少所属 Node 引擎");
+                    return ok(floatingController(owner.getRuntime(), args, parent));
+                }
+                return ok(exec(service, args, owner.getId(), parent));
             case NodeEngineBridgeProtocol.OP_EXECUTION:
                 return ok(executionState(args.optString("token", "")));
             case NodeEngineBridgeProtocol.OP_EMIT:
@@ -136,6 +159,17 @@ public class NodeEngineBridgeService extends Service {
             case NodeEngineBridgeProtocol.OP_STOP:
                 return ok(stop(args));
             case NodeEngineBridgeProtocol.OP_STOP_ALL:
+                ScriptUiDisplay source = ScriptUiDisplay.read(request);
+                if (source != null) {
+                    Node24JavaScriptEngine caller = Node24JavaScriptEngine.getRunningEngine(ownerId);
+                    Object tag = caller == null ? null : caller.getTag(ExecutionConfig.getTag());
+                    ScriptUiDisplay display = tag instanceof ExecutionConfig ? ((ExecutionConfig) tag).getUiDisplay() : null;
+                    if (ownerId < 0 || display == null || display.getId() != source.getId()
+                            || !display.action(this).equals(source.action(this))) {
+                        throw new IllegalStateException("Node 脚本虚拟屏目标已失效");
+                    }
+                    return ok(service.stopOnDisplay(display.getId(), java.util.Collections.emptySet()));
+                }
                 return ok(ScriptEngineService.stopAllAcrossProcesses());
             default:
                 throw new IllegalArgumentException("不支持 engines." + action);
@@ -205,13 +239,18 @@ public class NodeEngineBridgeService extends Service {
         return describe(engine);
     }
 
-    private JSONArray listEngines(ScriptEngineService service) throws Exception {
+    private JSONArray listEngines(ScriptEngineService service, ScriptUiDisplay screen) throws Exception {
         JSONArray result = new JSONArray();
         List<ScriptEngine> engines;
         synchronized (service.getEngines()) {
             engines = new ArrayList<>(service.getEngines());
         }
         for (ScriptEngine engine : engines) {
+            if (screen != null) {
+                Object tag = engine.getTag(ExecutionConfig.getTag());
+                ScriptUiDisplay target = tag instanceof ExecutionConfig ? ((ExecutionConfig) tag).getUiDisplay() : null;
+                if (target == null || target.getId() != screen.getId()) continue;
+            }
             result.put(describe(engine));
         }
         return result;
@@ -245,7 +284,8 @@ public class NodeEngineBridgeService extends Service {
      * - delay/interval/loopTimes/path/workingDirectory/arguments 全部写入真实
      *   {@link ExecutionConfig}，由 ScriptEngineService 的现有执行循环生效。
      */
-    private JSONObject exec(ScriptEngineService service, JSONObject args, int ownerId) throws Exception {
+    private JSONObject exec(ScriptEngineService service, JSONObject args, int ownerId,
+                            ScriptUiDisplay parent) throws Exception {
         String token = args.optString("token", "");
         if (token.isEmpty()) {
             throw new IllegalArgumentException("子执行缺少 token");
@@ -268,29 +308,8 @@ public class NodeEngineBridgeService extends Service {
             }
         }
 
-        String workingDirectory = args.optString("workingDirectory", "");
-        String[] configPath = readConfigPath(args);
-        if (workingDirectory.isEmpty() && configPath.length > 0) {
-            workingDirectory = configPath[0];
-        }
-        if (!sourceMode && workingDirectory.isEmpty() && file.getParent() != null) {
-            workingDirectory = file.getParent();
-        }
-        ExecutionConfig config = new ExecutionConfig();
-        config.setWorkingDirectory(workingDirectory);
-        if (configPath.length > 0) {
-            config.setPath(configPath);
-        } else if (!workingDirectory.isEmpty()) {
-            // 与旧 execScriptFile 行为一致：未显式给 path 时以 workingDirectory 作为模块搜索路径。
-            config.setPath(new String[]{workingDirectory});
-        } else {
-            config.setPath(new String[0]);
-        }
-        config.setDelay(args.optLong("delay", 0));
-        config.setInterval(args.optLong("interval", 0));
-        config.setLoopTimes(args.optInt("loopTimes", 1));
+        ExecutionConfig config = executionConfig(args, parent, file);
         JSONObject arguments = args.optJSONObject("arguments");
-        applyArguments(config, arguments);
 
         ScriptSource source = sourceMode
                 ? new StringScriptSource(name.isEmpty() ? "Tmp" : name, script)
@@ -345,6 +364,79 @@ public class NodeEngineBridgeService extends Service {
         }
         record.execution = execution;
         return new JSONObject().put("token", token).put("executionId", execution.getId());
+    }
+
+    private static ExecutionConfig executionConfig(JSONObject args, ScriptUiDisplay parent,
+                                                   File defaultFile) throws Exception {
+        String cwd = args.optString("workingDirectory", "");
+        String[] paths = readConfigPath(args);
+        if (cwd.isEmpty() && paths.length > 0) cwd = paths[0];
+        if (cwd.isEmpty() && defaultFile != null && defaultFile.getParent() != null) {
+            cwd = defaultFile.getParent();
+        }
+        ExecutionConfig config = new ExecutionConfig();
+        // SEC-03: share the authorized display, never the parent's UI attach identity.
+        if (parent != null) config.setUiDisplay(parent.forChild());
+        config.setWorkingDirectory(cwd);
+        config.setPath(paths.length == 0 && !cwd.isEmpty() ? new String[]{cwd} : paths);
+        config.setDelay(args.optLong("delay", 0));
+        config.setInterval(args.optLong("interval", 0));
+        config.setLoopTimes(args.optInt("loopTimes", 1));
+        applyArguments(config, args.optJSONObject("arguments"));
+        return config;
+    }
+
+    // A controller belongs to the app, not to the launching Node job. Only its RPC
+    // handle is local to this runtime, so another process slot cannot reuse it.
+    private static final class ControllerHandle implements AutoCloseable {
+        final int id = CONTROLLER_SEQ.getAndIncrement();
+        final ScriptRuntime runtime;
+        final FloatingController controller;
+
+        ControllerHandle(ScriptRuntime runtime, FloatingController controller) {
+            this.runtime = runtime;
+            this.controller = controller;
+            runtime.putProperty(key(id), this);
+            runtime.addCleanable(this);
+        }
+
+        static String key(int id) { return "node.floatingController." + id; }
+
+        @Override public void close() {
+            runtime.removeProperty(key(id));
+            runtime.removeCleanable(this);
+        }
+    }
+
+    private static Object floatingController(ScriptRuntime runtime, JSONObject args,
+                                             ScriptUiDisplay parent) throws Exception {
+        String method = args.getString("method");
+        if ("open".equals(method)) {
+            String path = args.getString("path");
+            if (!new File(path).isAbsolute()) {
+                throw new IllegalArgumentException("悬浮控制器必须使用绝对路径：" + path);
+            }
+            FloatingController controller = runtime.engines.startFloatingController(
+                    path, executionConfig(args, parent, null), args.optBoolean("runImmediately"));
+            return new ControllerHandle(runtime, controller).id;
+        }
+        Object entry = runtime.getProperty(ControllerHandle.key(args.getInt("handle")));
+        if (!(entry instanceof ControllerHandle)) throw new IllegalStateException("悬浮控制器已失效");
+        ControllerHandle handle = (ControllerHandle) entry;
+        FloatingController controller = handle.controller;
+        switch (method) {
+            case "start": return controller.start();
+            case "stop": return controller.stop();
+            case "isRunning": return controller.isRunning();
+            case "getPath": return controller.getPath();
+            case "toggleLog": return controller.toggleLog();
+            case "isLogVisible": return controller.isLogVisible();
+            case "close":
+                controller.close();
+                handle.close();
+                return true;
+            default: throw new IllegalArgumentException("不支持的悬浮控制器操作：" + method);
+        }
     }
 
     /**

@@ -5,7 +5,6 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Bundle;
 
 import androidx.annotation.NonNull;
@@ -24,7 +23,6 @@ import com.stardust.autojs.execution.ScriptExecution;
 import com.stardust.pio.PFiles;
 
 import com.jdkshen.aijspro.R;
-import com.jdkshen.aijspro.storage.file.TmpScriptFiles;
 import com.jdkshen.aijspro.tool.Observers;
 import com.jdkshen.aijspro.ui.BaseActivity;
 import com.jdkshen.aijspro.theme.dialog.ThemeColorMaterialDialogBuilder;
@@ -96,12 +94,14 @@ public class EditActivity extends BaseActivity implements OnActivityResultDelega
         setUpViews();
     }
 
-    @SuppressLint("CheckResult")
+    private final io.reactivex.disposables.CompositeDisposable mReads =
+            new io.reactivex.disposables.CompositeDisposable();
+
     void setUpViews() {
-        mEditorView.handleIntent(getIntent())
+        mReads.add(mEditorView.handleIntent(getIntent())
                 .observeOn(AndroidSchedulers.mainThread())
                 .subscribe(Observers.emptyConsumer(),
-                        ex -> onLoadFileError(ex.getMessage()));
+                        ex -> onLoadFileError(ex.getMessage())));
         mEditorMenu = new EditorMenu(mEditorView);
         setUpToolbar();
     }
@@ -134,6 +134,12 @@ public class EditActivity extends BaseActivity implements OnActivityResultDelega
 
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
+        if (getIntent().getBooleanExtra(EditorView.EXTRA_RUN_ENABLED, true)) {
+            menu.add("托管运行").setOnMenuItemClickListener(item -> {
+                mEditorView.runHosted();
+                return true;
+            });
+        }
         getMenuInflater().inflate(R.menu.menu_editor, menu);
         return true;
     }
@@ -204,11 +210,7 @@ public class EditActivity extends BaseActivity implements OnActivityResultDelega
     }
 
     private void finishAndRemoveFromRecents() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            finishAndRemoveTask();
-        } else {
-            super.finish();
-        }
+        finishAndRemoveTask();
         if (mNewTask) {
             startActivity(new Intent(this, MainActivity.class));
         }
@@ -231,6 +233,7 @@ public class EditActivity extends BaseActivity implements OnActivityResultDelega
 
     @Override
     protected void onDestroy() {
+        mReads.dispose();
         mEditorView.destroy();
         super.onDestroy();
     }
@@ -265,12 +268,28 @@ public class EditActivity extends BaseActivity implements OnActivityResultDelega
         }
     }
 
+    // Snapshots outlive the activity. Use one writer/reader queue so a recreated
+    // editor cannot observe the empty file before the previous instance finishes.
+    private static final java.util.concurrent.ExecutorService SNAPSHOTS =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> new Thread(r, "editor-snapshots"));
+    private static final io.reactivex.Scheduler SNAPSHOT_READER = Schedulers.from(SNAPSHOTS);
+
     private File saveToTmpFile(String text) {
         try {
-            File tmp = TmpScriptFiles.create(this);
-            Observable.just(text)
-                    .observeOn(Schedulers.io())
-                    .subscribe(t -> PFiles.write(tmp, t));
+            File folder = com.jdkshen.aijspro.storage.file.TmpScriptFiles.getTmpDir(this);
+            if (!folder.isDirectory() && !folder.mkdirs() && !folder.isDirectory()) {
+                throw new IOException("无法创建编辑器快照目录");
+            }
+            File tmp = File.createTempFile("edit-", ".js", folder);
+            SNAPSHOTS.execute(() -> {
+                try (java.io.Writer out = new java.io.OutputStreamWriter(
+                        new java.io.FileOutputStream(tmp), java.nio.charset.StandardCharsets.UTF_8)) {
+                    out.write(text);
+                } catch (IOException error) {
+                    tmp.delete();
+                    Log.w(LOG_TAG, "无法写入编辑器快照", error);
+                }
+            });
             return tmp;
         } catch (IOException e) {
             e.printStackTrace();
@@ -288,11 +307,11 @@ public class EditActivity extends BaseActivity implements OnActivityResultDelega
         }
         String path = savedInstanceState.getString("path");
         if (path != null) {
-            Observable.just(path)
-                    .observeOn(Schedulers.io())
+            mReads.add(Observable.just(path)
+                    .observeOn(SNAPSHOT_READER)
                     .map(PFiles::read)
                     .observeOn(AndroidSchedulers.mainThread())
-                    .subscribe(t -> mEditorView.getEditor().setText(t), Throwable::printStackTrace);
+                    .subscribe(mEditorView::setRestoredText, Observers.toastMessage()));
         }
     }
 

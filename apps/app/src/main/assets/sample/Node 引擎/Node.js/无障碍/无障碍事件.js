@@ -8,6 +8,10 @@ const { launch } = require('app');
 main();
 
 async function main() {
+    if (require('plugins').getDisplayInfo()) {
+        console.log('虚拟屏无法独立监听全局无障碍事件，请使用界面内的事件回调。');
+        return;
+    }
     await accessibility.enableService({
         toast: true
     });

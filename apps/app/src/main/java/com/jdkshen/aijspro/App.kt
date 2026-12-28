@@ -95,24 +95,19 @@ class App : MultiDexApplication() {
             android.util.Log.i("App", ":vd 进程：跳过主进程初始化")
             return
         }
+        com.stardust.autojs.core.accessibility.AccessibilityRequest.install(
+            com.jdkshen.aijspro.tool.AccessibilityConsentHost()
+        )
         com.stardust.autojs.core.pref.ScriptSettings.install(
             com.jdkshen.aijspro.autojs.api.SettingsModule(), packaged = false
         )
         com.stardust.autojs.components.ComponentAutoProvisioner.setCatalogUrlResolver { host ->
             com.jdkshen.aijspro.network.UpdateSourceSettings.fileCatalogUrl(host)
         }
-        // 预热虚拟屏服务：Shizuku 首次冷启动要 >45 秒（fork shell 进程 + 加载 113MB APK 的 dex），
-        // 提前在 App 启动后拉起，用户点 pip/vdstart 时只剩 12ms 级。失败无害。
-        // §4.17.3：只在主进程预热（:script / :tools 里 Shizuku binder 投递不到，绑不上 UserService）
+        // Install lazy routing without starting a privileged process on app/boot/status.
         if (processName == packageName) {
-            runCatching { com.jdkshen.aijspro.vd.VdHost.prewarm() }
-            // §4.20.3：首次 attach 原来靠「3 次 × 3s 硬重试」，用户会看到 6~9 秒黑屏。
-            // 正确做法是监听 Shizuku binder 到达就立刻预热（binder 来得比固定轮询早）。
+            com.jdkshen.aijspro.privilege.InternalAdbController.installDemandHandler()
             runCatching {
-                rikka.shizuku.Shizuku.addBinderReceivedListener {
-                    android.util.Log.i("App", "Shizuku binder received -> prewarm vd")
-                    runCatching { com.jdkshen.aijspro.vd.VdHost.prewarm() }
-                }
                 rikka.shizuku.Shizuku.addBinderDeadListener {
                     android.util.Log.w("App", "Shizuku binder dead -> vd service cache dropped")
                     runCatching { com.jdkshen.aijspro.vd.VdHost.onBinderDead() }
@@ -210,9 +205,7 @@ class App : MultiDexApplication() {
         }
         // task-111：冷启动先清理孤儿 floaty（含 :script 残留），再恢复悬浮菜单；顺序保证清理不误杀 circular menu。
         cleanupOrphanFloatiesBeforeRestore()
-        // task-54：记住并恢复「悬浮窗显示意图 / 无障碍曾开启」状态。
-        // 悬浮窗：权限还在就自动显示；权限被覆盖安装清掉时，Shizuku 已授权则 appops 自动恢复。
-        // 无障碍：Shizuku 已授权时后台自动恢复，否则给非阻塞提示（不伪造绕过系统权限）。
+        // 恢复悬浮菜单，不恢复用户关闭的无障碍。
         com.jdkshen.aijspro.tool.StartupPermissionRestore.restoreOnStartup(this)
         TimedTaskScheduler.init(this)
         initDynamicBroadcastReceivers()

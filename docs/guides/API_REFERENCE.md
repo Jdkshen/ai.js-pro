@@ -17,10 +17,16 @@
 | Java/dex | `Packages`、`runtime.loadDex` | `Java.type`、`DexClassLoader` | `$java`、`host.runtime.loadDex` |
 | 进程 | 脚本进程/主进程路径 | 脚本进程 | `:node24_1..3` 池；旧 UI/对话框在 `:nodeui` |
 
+**从内置示例开始**
+
+打开「示例」，进入「Rhino 引擎」「QuickJS 引擎」或「Node 引擎」下的「三引擎统一示例」，选择 `基础接口一致性.js`。点文件名查看源码，点右侧三角运行。要修改示例，先导入「我的脚本」，再编辑副本。
+
+这个示例会在 `/sdcard/脚本/__aijs_common_contract__/` 下临时读写文件。运行后在日志搜索 `COMMON_API_RESULT=`，查看 `failed` 数组里的检查名和原因。文件相关检查失败时，先确认脚本目录可以读写。要对比三个引擎，请分别运行各自目录中的同名脚本，保留文件开头的引擎标记。
+
 ## 1. 引擎标记与 `require` 安装
 下文含 `await` 的片段应放在 `async` 函数内，或支持顶层 await 的 ES Module 中。普通 `.js` 可用 `(async () => { /* 片段 */ })().catch(console.error)`。Node 的 require 片段与 Rhino/QuickJS 全局接口示例按标注分别使用，不要整段混合运行。
 
-引擎选择优先级（`JavaScriptSource.java`）：MCP 的 `engine` 参数 > 首行 `// @engine ...` 或字符串指令 > 工程 `project.json` 的 engine > 默认 Rhino。字符串指令必须独占一行；`"ui";`/`"auto";` 是执行模式，不是引擎，可出现在引擎指令之前。
+引擎选择优先级（`JavaScriptSource.java`）：MCP 的 `engine` 参数 > 首行 `// @engine ...` 或字符串指令 > 工程 `project.json` 的 engine > 默认 Rhino。建议把字符串指令写在文件开头并独占一行。`"ui";` 和 `"auto";` 指定执行模式，也可以放在引擎指令之前。
 ```js
 // Node：UI + 引擎标记；Java 包全局按需安装
 "ui";
@@ -60,6 +66,7 @@ const h = files.open('a.txt', 'r'); h.readline(); h.close();
 files.remove('a.txt');                      // 只删文件；目录用 removeDir
 ```
 - 三引擎共用 `common-api.js` 适配；`files.remove` 对目录不递归。Node 还有原生 `fs`/`fs.promises`，不要混用返回值。
+- 从 dev-1807 起，三引擎可用 `files.stat(path).readable` 或 `isReadable()`，同样支持 writable、executable、hidden 及对应的 is 方法。全局 `app.getInstalledApps({get:'GET_META_DATA',match:[0]})` 和 `app.getInstalledPackages(0)` 可按标志查询系统允许查看的应用。QuickJS 无参数的应用列表仍返回轻量 packageName、label。
 - Node 额外提供 `files.observe(path)`，返回 EventEmitter，带 `startWatching()/stopWatching()/isWatching()`；Rhino/QuickJS 的文件监听是各自实现，不能据此认为三引擎语义一致。
 - 对象存储用命名 JSON 存储；Node 的 `$autojs.storages.get/put` 是旧平铺字符串接口，不要拿它存对象：
 ```js
@@ -111,7 +118,7 @@ console.log(thread.result, thread.error);     // 结束后读取
 
 setTimeout(fn, 1000); setInterval(fn, 1000); clearTimeout(id);
 ```
-- Node 的 `threads.start` 是 **Worker 独立堆**：不能共享闭包，函数会 `toString()` 到 Worker，最多回传约 256 KiB JSON。`threads.exec`/`threads.atomic` 明确抛错，`threads.pool` 不是 Node API。
+- Node 的 `threads.start` 是 **Worker 独立堆**：不能共享闭包，函数会 `toString()` 到 Worker，最多回传约 256 KiB JSON。从 dev-1896 起，threads.exec(name, source, args) 在独立 Worker 执行脚本字符串，通过 __args 接收参数。threads.atomic(n) 创建共享整数，可作为 threads.start 的直接参数传给 Worker。普通对象仍按 JSON 复制。线程池接口暂不支持。
 - Rhino/QuickJS 的 `threads.start(fn)` 也是线程/Worker；QuickJS 参数用 `__args`、结果可用 `waitForResult()`，`join()` 在两端都阻塞；Rhino 另有 `threads.pool`（`__threads__.js`）。三者不要假设可共享可变 JS 对象。定时器在 Node 是原生 Timer，`Deferred`/`lang.delay` 会按需持活；自然退出取决于是否还有定时器/保活。
 
 ### 3.5 events / engines
@@ -131,6 +138,19 @@ ex.on('exception', (execution, error) => console.error(error));
 - Node 的全局 `events` 是新建的本地 EventEmitter，不污染 `require('node:events')`；模块级 `require('events').emit` 被接管为 `kind:"events"` 宿主事件，实例的 `emit` 仍是原生方法。
 - 跨引擎通信走 `engines.myEngine().on/emit` 或 `engines.execScriptFile`；Node execution 事件为 `start/success/exception`，可先 `on` 后 `engine()` 等待真实 ID，`engines.stopAll()` 影响全局。
 - Rhino/QuickJS 的 `engines.execScript`/`execScriptFile` 返回 Java/JS execution，`all()` 是当前运行引擎；子脚本参数通过 `execArgv`/`config.arguments` 传，`path/workingDirectory/loopTimes` 的传播仍需逐项验证。
+
+#### engines.startFloatingController(path, config, options)
+
+Rhino、QuickJS 和 Node.js 可以用 `engines` 或 `$engines` 打开脚本控制条。先获得悬浮窗权限。普通 JS 文件无需项目配置。相对路径以调用方工作目录为准，目标文件需要存在且可读。
+
+```js
+const bar = engines.startFloatingController("./worker.js", {
+    arguments: {mode: "demo"}
+}, {runImmediately: false});
+// 默认等用户点播放。改成 true 可在显示时立即执行。
+```
+
+参数支持 JSON 数据、`delay`、`interval`、`loopTimes`、`workingDirectory` 和模块搜索路径 `path`。返回对象提供 `start()`、`isRunning()`、`stop()`、`close()`、`getPath()`、`toggleLog()` 和 `isLogVisible()`。代码调用 `stop()` 只停止这个控制条启动的任务，`close()` 只收起并移除控制条。主屏上的控制条可以在启动脚本退出后使用，虚拟屏上的控制条随所属脚本退出。
 
 ### 3.6 $settings.isEnabled / $settings.setEnabled（Rhino / QuickJS / Node24）
 
@@ -206,6 +226,8 @@ const { accessibility, select } = require('accessibility');
 ```
 
 ## 5. 截图、images、OCR 与 YOLO
+从 dev-1807 起，三引擎的同步 `images.captureScreen()` 默认取最新可用帧，静态画面可以复用。普通录屏可用 `images.captureScreen({fresh:true,timeout:200})` 等待下一帧，已有可用帧时超时仍可能复用；请用预期像素变化验证操作结果。Node 的异步 `media_projection` 接口不变。
+
 ```js
 // Rhino / QuickJS：同步
 if (!requestScreenCapture()) throw new Error('未授权');
@@ -236,6 +258,126 @@ img.recycle(); tpl.recycle(); cap.stop();
 - YOLO：当前只支持 `backend:'opencv'`；Node `load({model|modelPath|modelAsset, labels, inputSize, threads})`，Rhino/QuickJS 主要用 `model`（也支持 `asset://`）；`detector.detect(image,{confidence,nms,region})` 返回含 `classId/label/score/bounds`（可选 `keypoints`）的数组。Node 用完 `release()/close()`，Rhino/QuickJS 用 `close()`；Node `yolo` 是同步宿主调用，`region` 会 clamp 到帧内。
 - YOLO 示例用 `model: "asset://sample/QuickJS 引擎/YOLO目标检测/DNN/models/yolo26_160.onnx"` 和 `inputSize: 160`。三引擎首次加载示例模型时自动下载并校验 `yolo-sample` 组件，以后可离线复用。首次加载请在脚本工作线程执行，也可先运行「YOLO运行环境测试.js」准备模型，无需录屏授权。自备的 ONNX 文件不会触发下载。
 - 权限：MediaProjection 需系统录屏授权（每次会话），无障碍截图需无障碍服务，模型/模板读取需文件权限；不要把“有 API”当成“已拿到授权”。
+
+### 5.1 images.openFrameStream 虚拟屏连续取帧（Rhino / QuickJS / Node.js）
+
+从「在虚拟屏运行」或 MCP 的 `vd_control` → `vdscript` 启动脚本。打开一次流，每次业务采样时读取当前最新画面。可只取一块区域，适合连续预览和区域找色。不申请手机录屏，不切换主屏。原有 `captureScreen()` 和 `takeScreenshot()` 保留原路径。
+
+- Rhino、QuickJS 在脚本工作线程同步调用 `images.openFrameStream({displayId: id})` 和 `stream.read(options)`。避免在 UI 线程等待。
+- Node.js 用 `await require('images').openFrameStream({displayId: id})` 和 `await stream.read(options)`。同一流请串行读取，等前一次完成再发下一次。
+- `displayId` 可省略，默认用任务绑定的虚拟屏。指定时只能传当前绑定的屏。普通运行或目标失效不会改抓手机主屏。打开失败或传参非法时需处理异常。
+- `stream.stats()` 查看本次订阅统计，`stream.close()` 释放订阅，均可同步调用。每张返回的图片用完单独 `recycle()`。关闭流不会关闭虚拟屏。
+
+| `stream.read(options)` 选项 | 含义 |
+|---|---|
+| `mode` | 支持 `'latest'`，取最新可用画面。两次读取间的中间帧可能跳过 |
+| `region` | 默认整屏。按虚拟屏原始像素传 `[x,y,width,height]` 或 `{x,y,width,height}`，宽高为正且区域须在屏内。单次最多 4,194,304 像素，超出时缩小区域。返回图的左上角为区域内 `(0,0)` |
+| `after` | 上一次成功消费的 `cursor`。首次读取、区域变化或本地没有副本时省略。游标不跨订阅复用 |
+| `compare` | 默认 `'exact'`，有对应游标时精确核对区域像素。`'off'` 关闭跨帧游标比较，仍识别相同来源序号。每次都要独立图片时省略 `after` |
+| `waitMs` | 等待预算，整数 0 到 5000，默认 1500 毫秒。传 0 不调度新复制 |
+| `maxAgeMs` | 可选非负整数，限制可接受的观测年龄。超龄画面不当新图返回 |
+
+| `status` | 如何处理 |
+|---|---|
+| `frame` | `image` 与 `meta` 来自同一次取样。处理成功后保存结果、`cursor` 和 `ref`，在 `finally` 中回收图片 |
+| `unchanged` | 无新图片。仅在本地仍有结果且 `ref` 相同时沿用，更新游标并保留原图时间。否则清空游标，下次完整读取 |
+| `noFrame` / `timeout` | 暂无可用帧或等待超时。跳过这次预览，不能判断为静止 |
+| `reset` | 来源或显示实例变化。清空旧游标和结果，复核当前屏后再读 |
+| `unavailable` / `error` | 来源不可用或读取失败。检查返回原因，不能用旧图代替本次结果 |
+
+`meta` 包含屏号 `displayId`、来源 `source`、世代 `epoch`、观测编号 `sampleId`、区域 `region` 和变化状态 `changed`（`true`、`false` 或 `'unknown'`）。`observedUptimeMs` 记录此次获取缓冲或完成复制的单调时间，`contentObservedUptimeMs` 保留已复用内容的原始观测时间。缓存淘汰后可能再次返回完整图片。
+
+后台读帧可以在像素完全一致时复用只读传输缓冲，包括 `compare:'off'`。每次 `frame` 都给脚本独立持有的图片，按原方式回收。`stats().transportHits` 统计传图时省去重复副本的次数，`transportCompareMs` 记录为复用传输缓冲单独进行的比对耗时。游标比对耗时记在 `compareMs`，同一次比对只计一处。
+
+小窗、收为图标及画中画可能要先执行 PixelCopy 才能确认像素相同。`unchanged` 不保证底层没有发生复制。用 `stats()` 对比 `requests`、`copies`、`unchanged`、`pixelBytes` 和 `copiedBytes`。图片句柄、复制完成时间或两次读取同一内容都不能证明点击已经生效，正式操作仍需独立回读预期变化。
+
+下面两个示例分别读取虚拟屏左上角 64×64 像素区域两次。每次收到新图时保留左上角的像素值，不长期持有图片。
+
+```js
+// Rhino / QuickJS
+(function () {
+    var s = images.openFrameStream({});
+    var last = null;
+    try {
+        for (var i = 0; i < 2; i++) {
+            var opts = {region: [0, 0, 64, 64], compare: 'exact'};
+            if (last) opts.after = last.cursor;
+            var r = s.read(opts);
+            if (r.status === 'frame') {
+                try {
+                    last = {pixel: images.pixel(r.image, 0, 0), ref: r.ref, cursor: r.cursor};
+                } finally { r.image.recycle(); }
+            } else if (r.status === 'unchanged' && last && last.ref === r.ref) {
+                last.cursor = r.cursor;
+            } else {
+                last = null;
+            }
+            console.log(r.status, last && last.pixel);
+        }
+        console.log(s.stats());
+    } finally { s.close(); }
+})();
+```
+
+```js
+"nodejs";
+(async () => {
+    const api = require('images');
+    const s = await api.openFrameStream({});
+    let last;
+    try {
+        for (let i = 0; i < 2; i++) {
+            const r = await s.read({region: [0, 0, 64, 64], after: last?.cursor, compare: 'exact'});
+            if (r.status === 'frame') {
+                try {
+                    last = {pixel: api.pixel(r.image, 0, 0), ref: r.ref, cursor: r.cursor};
+                } finally { r.image.recycle(); }
+            } else if (r.status === 'unchanged' && last && last.ref === r.ref) {
+                last.cursor = r.cursor;
+            } else {
+                last = undefined;
+            }
+            console.log(r.status, last?.pixel);
+        }
+        console.log(s.stats());
+    } finally { s.close(); }
+})().catch(console.error);
+```
+
+### 5.2 Node.js 虚拟屏独立截图和像素读回（dev-1885）
+
+`require('images').captureIndependent({waitMs, intent})` 每次向当前任务绑定的小窗或画中画单独请求 PixelCopy。只在脚本已绑定虚拟屏时可用，不接受屏号。请在输入操作提交完成后再请求。默认预算 1500 ms，可指定 1–5000 的整数。超时结果作废，底层复制结束前不复用工作位图。同步宿主桥调用可能占用 Node 线程，预算用于拒绝迟到结果。单帧原始图上限 16 MiB，超过限制不缩图。
+
+- 成功返回 `{status: 'frame', image, meta}`。核对 `requestId / displayId / epoch / source / width / height`，以及 `independent === true`、`cached === false`、`transport === 'raw'`。来源是 `PIXEL_COPY_FLOATING` 或 `PIXEL_COPY_PIP`。每张图有独立句柄，用完 `recycle()`。
+- `observedAt` 采用 `uptimeMillis`，表示本次复制成功回调的时间。静止时两次观测像素可以一样。必须用业务状态、文字或预期像素核验操作，不能用复制完成、帧号变化、流式预览或时钟先后替代。原图与 JPEG 解码图可能存在颜色差异，切换正式识别前须复验阈值和拒识。
+- `noFrame / timeout / busy / reset / cancelled / unsupported` 带 `reason`，不交付图像。后台 ImageReader 缺少同一时基的生产端证据时返回 `VD_INDEPENDENT_FENCE_UNAVAILABLE`。遇到切屏、旋转、世代失效、归属不明或取消，放弃本次判断。不会自动改抓主屏或缓存。
+- `require('image').readPixelsInto(image, buffer, {region})` 同步写入调用方的 Node Buffer，返回尺寸、字节数和布局。可省略选项读整图，或传 `region: [x, y, width, height]`。BGRA8、little-endian，按行连续，无补齐，每像素 4 字节。读取成功后 Buffer 归脚本所有。出错时丢弃本次缓冲内容。Android 11+ 尝试进程内匿名内存文件，每个任务同时只借出一份，正常、短读和异常均归还。旧系统或设备不支持时抛出 `PIXEL_SHARED_UNAVAILABLE`，可显式选择对同一图片调用原 `exportPixelsSync` 并完整读取。
+- 显式开启 `const t = images.startCaptureTrace({capacity: 2048})`，容量按事件计，范围 1–4096，默认 512。可给截图传 `intent` 为 `cycle/check/hand/full`。旧文件路径用 `t.measureRead(descriptor, () => readFileCompletely(descriptor))` 计同步读取。手动回退前可用 `t.markFallback(code)` 标记下一次尝试。最后调用 `t.stop({includeSamples:true})`，查看抓图和导出尝试次数、失败、丢弃、分组耗时、慢请求及明细。统计按保留样本计算，host 的 Ns 字段为纳秒时长，Node 汇总为毫秒，重叠区间不可相加。未启用时不记录样本。
+
+下面的函数只读取像素。expected 是调用方在动作前已确认的虚拟屏绑定和来源世代。要更换目标时先终止当前判断，再重新建立绑定。
+
+```js
+"nodejs";
+const images = require("images"), image = require("image");
+async function readBoundPixels(expected, waitMs) {
+    if (typeof images.captureIndependent !== "function" ||
+        typeof image.readPixelsInto !== "function") return null;
+    const r = await images.captureIndependent({waitMs, intent: "check"});
+    if (r.status !== "frame") return null;
+    try {
+        const m = r.meta;
+        if (!expected || !m || m.displayId !== expected.displayId ||
+            m.epoch !== expected.epoch || m.source !== expected.source ||
+            m.width !== expected.width || m.height !== expected.height ||
+            m.cached !== false || m.independent !== true || m.transport !== "raw") return null;
+        const pixels = Buffer.alloc(m.width * m.height * 4);
+        const d = image.readPixelsInto(r.image, pixels);
+        if (d.bytes !== pixels.length || d.formatDetail !== "BGRA8" ||
+            d.rowStride !== m.width * 4 || d.pixelStride !== 4) return null;
+        return {meta: m, pixels};
+    } finally { r.image.recycle(); }
+}
+```
 
 ## 6. UI、浮窗、Node Java 桥、资源与 recreate
 ### 6.1 Rhino / QuickJS 传统 UI
@@ -316,13 +458,24 @@ host.runtime.loadDex('/sdcard/x.dex');          // Node，同步 boolean
 const loader = host.runtime.getAndroidClassLoader();
 ```
 - Rhino `$plugins.load(pkg)`、QuickJS `$plugins.load(pkg)` 是同步，入口脚本 `module.exports` 的返回值就是 `load()` 结果。Node 普通插件返回 Promise，且要求宿主返回真实 `mainScriptPath` + Java 对象；入口缺失会明确失败。
+- 在文件菜单或编程器选择「在虚拟屏运行」，也可以在「虚拟屏 → 运行脚本 → 示例」选择三引擎统一示例「虚拟屏截图与尺寸」。先在虚拟屏打开应用提供画面。未指定目标的普通运行仍使用手机屏幕。
+- 有脚本运行时，放大小窗，点顶部三点菜单中的「停止虚拟屏脚本」，按名称、引擎和启动时间选择「停止」。虚拟屏页也能逐条停止。隐藏小窗、收为图标或切换应用均保留任务。结束虚拟屏会停止该屏脚本。
+- 最多三块虚拟屏。`vd_control` 用 `vdlist` 查 `phone` 与 `screens`。`vdstart` 指定 `slot`（1～3）新建时默认匹配手机像素尺寸和 DPI，可传 `w/h/dpi` 自定义。已有屏省略尺寸会复用。`vdscript` 传 `slot` 或实时 `displayId` 和脚本路径即可定向运行。用 `vdcompare` 将两到三块有画面的运行屏按顺序采集合成一张 JPEG。对比图坐标经过缩放，点击用各屏实际像素。
+- 新建屏可单独开启小窗预览目标 30 帧，底层虚拟屏沿用系统刷新率。先查 `vdlist.refreshRateSupported`，Android 14 及以上可用。`vdstart` 示例为 `{"op":"vdstart","slot":1,"refreshRate":30}`。三窗按槽设置，例如 `{"op":"vdtriple","mode":"show","sizes":[{"slot":2,"refreshRate":30}]}`。沿用手机尺寸可省略宽高和 DPI，三窗自定义尺寸要同时提供 `w/h/dpi`。不传 `refreshRate` 时新屏使用系统默认，现屏保持原配置。调整已有屏需保存任务并手动停止该屏后重建。用 `vdstatus` 查看 `requestedRefreshRate`（0 为默认）与 `refreshRate`（系统报告的 Hz，-1 为不可用）。游戏实际帧率和发热取决于应用与设备。
+- 单次检测应用帧率可传 `{"op":"vdfps","slot":1}` 或指定 `displayId`。只读取本服务的活动虚拟屏，按可见任务和图层父子关系核对归属。返回 `appLayerFps`（应用图层实际呈现帧率）、`source`、`package`、`spanMs`、`frameCount`、`frameIntervalP95Ms`，小窗有近期采样时另给 `previewFps`。图层呈现不代表内部逻辑更新。系统不可用、静止、样本不足、多个可见任务或图层不明确时报告失败，不以小窗帧数或刷新率代替。按需调用即可。
+- `vd_control` 一键并排三个小窗用 `{"op":"vdtriple","mode":"show"}`。三屏运行同一脚本用 `{"op":"vdtriple","mode":"run","path":"测试/界面对比.js","sizes":[{"slot":2,"w":720,"h":1600,"dpi":320}]}`。未指定尺寸的屏沿用现屏或匹配手机。已有屏尺寸冲突时保留原屏，已有任务的屏不重复启动。顶部 `count` 是成功数，部分失败也请按 `screens[]` 逐屏核对结果。单屏打开并归位用 `vdfloat` 的 `mode=tile`。
+- 用 `vdstatus` 获取指定屏状态，`vdfloat` 带 `displayId` 或 `slot` 和 `mode=show` 显示该屏独立小窗，可同时显示三个。收起、缩放和隐藏只作用于所选屏。系统画中画为单实例，与小窗互斥。用 `vdscripts` 列出该屏任务，`vdscriptstop` 传同一次运行的 `displayId` 与 `runId`。收到 `STOPPING` 后再查列表确认，不要用 `vdstop` 停单条。
+- 虚拟屏任务中，Rhino 和 QuickJS 用 `$plugins.getDisplayInfo()`，Node 用 `require('plugins').getDisplayInfo()`，同步读取 `{displayId, width, height, dpi}`。宽高以像素为单位。未指定虚拟屏的普通运行返回 `null`，目标已关闭则抛错。
+- 插件入口 `module.exports = function (plugin) { ... }` 里用 `plugin.getScriptDisplayInfo()` 读取同一目标。这个方法属于入口参数。插件自己的返回值、`unwrap()` 返回的 Java 对象不会自动增加该方法。虚拟屏运行时，SDK 工厂接收的宿主、插件包 Context 均绑定目标屏。旧 SDK 从这两个 Context 用无参数的 `startActivity` 或单个 Intent 的 `startActivities` 打开本包默认桌面入口时，入口 Activity 可在独立进程运行，无需修改插件。缩放只改变小窗尺寸。最小档保留预览，拖动画面后松手贴边，轻点放大。这些手势不传给应用。放大后拖顶部移动，拖底角缩放。在顶部三点菜单中收为图标，点图标按原大小恢复。独立进程的 Service 可以按[虚拟屏插件协议](虚拟屏插件独立进程.md)声明 `com.jdkshen.aijspro.vd.PROTOCOL=1`，读取目标并请求在该屏打开本包入口。缺少协议且有 Activity 时拒绝绑定，报 `VD_PLUGIN_PROTOCOL_REQUIRED`。旧版纯计算服务仍可绑定。未接入的独立进程、原生库或自行获取的其他 Context 不会自动重定向，只加载可信代码。
+- 三引擎的 `plugins.launch(pkg)` 与 `plugins.open(pkg)` 启动已安装 SDK 插件的桌面入口。虚拟屏运行时只向该屏请求启动，无启动页或目标失效则报错。SDK 收到的虚拟屏 Context 仅兼容上文所述的本包入口启动，拒绝其他直接启动、批量启动及 `startIntentSender`，避免误操作主屏。
 - `org.autojs.autojspro.plugin.mlkit.ocr` 在三个引擎中都有内置 MLKit 兼容路径（未安装该 APK 时使用内置 OCR）；其它包名仍要求真实安装的插件 APK。不能把“内置别名”当成插件已安装。
 - dex：Rhino 暴露 `runtime.loadDex(path)`；QuickJS 示例用 `new dalvik.system.DexClassLoader(...)`；Node 当前实际是 `host.runtime.loadDex(path)`/`getAndroidClassLoader()`。类型声明里写了 `$java.loadDex`，但当前 `prelude.js` 的 `$java` 没有该方法，不能照声明直接调用。动态代码没有额外安全沙箱，只加载可信 dex。
 
 ## 8. MCP 与终端入口
 - 高频入口的用途、参数、返回值、权限和清理说明见 [API 详解与实践](API_DETAILS.md)。MCP 搜索使用同名 category；搜索结果含 sectionTitles/exampleCount，`read_api_doc` 可传 section 精读“参数”等目录项。完整页返回带 language/code 的 examples 数组；分页时不额外返回整段示例，保留原文 content 分页契约。界面上的语法颜色不写入代码或 MCP 内容。
 - MCP 可用 `search_api_docs` 按关键词、引擎、专题和 guide/legacy 搜索本页与同源离线文档，再用 `read_api_doc(id,indexSha256)` 读参数说明及保留缩进的 Markdown 示例。搜索 limit 默认 10、最大 20，用 nextOffset 翻页；读取 maxChars 默认 16000、范围 128..32000，offset/nextOffset 为 UTF-16 字符偏移。索引更新后应重新搜索 ID。两项工具不启动脚本，不执行示例；传统 Rhino 参考不是其它引擎的支持证明。
-- App 内：抽屉 → **MCP 服务**，开启后默认 `0.0.0.0:8765`，占用时在 `8765..8795` 顺延；端点固定 `POST /mcp`（JSON-RPC 2.0，HTTP/Streamable HTTP）。USB 用 `adb forward tcp:8765 tcp:8765`，客户端填 `http://127.0.0.1:8765/mcp`。端口和地址以手机页面为准。
+- 在侧栏开启 **MCP 服务**，按设备页显示的地址和端口连接。日常编写脚本、查 API、读日志可用 `/mcp/core`，需要完整工具列表时使用 `/mcp`（JSON-RPC 2.0，Streamable HTTP）。切换后重新连接并刷新工具列表。
+- 默认端口为 8765。通过 USB 连接时可先执行 `adb forward tcp:8765 tcp:8765`，客户端填 `http://127.0.0.1:8765/mcp`。端口被占用时请按设备页修改端口。
 - 常用工具：`list_engines`、`get_status`、`list_scripts`/`read_script`、`run_script`、`check_syntax`、`call_engine_api`、`probe_engine_api`、`get_ui_layout`、`capture_screen`、`ui_*`、`app_*`、`workspace_*`、`list_overlays`/`close_overlays`、`terminal_*`、`get_build_tools`。工具名/参数以 `tools/list` 为准，不以本文或截图数量为准；`ui_*`/`capture_screen`/`get_ui_layout` 需要无障碍，截图还受 Android 11+/`FLAG_SECURE` 限制。
 - `run_script` 的 `path/file/source` 三选一；要拿结果/日志必须 `wait:true`（建议 `timeoutSeconds` 30–120）。`wait` 超时只表示 `timedOut=true`，任务可能仍在跑，用 `get_execution`/`wait_execution`/`stop_script` 继续。源码入口不落盘；文件/工作区路径限制在手机 MCP 操作目录内。
 - 终端与应用内终端复用同一底层，但 MCP 自管任务：`terminal_exec` 立即返回 `jobId`，`terminal_read` 按 `offset/nextOffset` 读合并 stdout/stderr，`terminal_write` 写 stdin（`eof` 关闭），`terminal_stop` 停同进程组，`terminal_list` 查询。默认超时 300s（1..3600），最多 3 个并发，单任务保留约 256Ki 字符；非 PTY，不支持全屏终端程序。
@@ -333,13 +486,13 @@ const loader = host.runtime.getAndroidClassLoader();
 **明确边界**
 - 不是“高级版全兼容”：类型/契约清单存在大量 `unverified` 记录，不能拿导出数、模块数、工具数当验证数；三引擎同名 API 也不保证参数、异常、线程和资源释放一致。
 - Rhino 传统 UI 仍有主进程路径；原“听海播放器”工程未取得，不能宣称全部高级版 UI/播放器场景已等价。Node UI 独立进程/overlay 与 Rhino/QuickJS 的 `ui` 不是同一实现。
-- Node 的 `shell` root/adb/Tap、`threads.exec/atomic`、`floaty`、`$java.loadDex`、完整 Pro UI 组件等未实现或仅部分实现；不要把示例中的目标态当现状。
+- Node 的 `shell` root/adb/Tap、`floaty`、`$java.loadDex`、完整 Pro UI 组件等未实现或仅部分实现；不要把示例中的目标态当现状。
 - Node 自动化在主 App 已覆盖，但打包运行时（inrt）和独立打包 APK 的能力面可能不同；Node UI/截图/无障碍需按实际包单独验证。
 - Android 11+ 的无障碍截图有频率/页面保护限制；MediaProjection 每次授权只对应一个 job 会话；设备厂商可能额外限制后台启动/悬浮窗。本文未逐项执行 Android 真机回归，类型声明、示例和源码只能证明入口存在。
 
 ### 9.1 Node UI 已知问题状态（dev-1297 真机复测，2026-10-31）
 
-来源：设备 `192.168.10.4` 上 `chess-auto/docs/已知问题.md` 第 2 章 / 第 2.15 节与 `chess-auto/node-port/ui/README.md` 第 6 章（Redmi 2602BRT18C / Android 16 / 宿主 dev-1294 实测）。**dev-1297 已完成代码修复并在 MI8 真机复测**；详见 [Node UI 事件与视图树修复](../reports/2026-10-31_NodeUI事件与视图树修复dev-1297.md)。
+下表记录早期版本的 Node.js 界面行为。问题来自 Android 16 上的 dev-1294，复测设备为小米 8，使用 dev-1297。接入新项目时，请用当前引擎验证布局加载、事件回调和资源解析。
 
 | 编号 | 现象 | dev-1294 实测状态 | 依据 |
 | --- | --- | --- | --- |
@@ -364,7 +517,7 @@ const loader = host.runtime.getAndroidClassLoader();
 
 **MCP 侧独立待办**（与本表不是同一实现）：`ui_input` 曾把待写入文本混进节点查找条件，代码未改，仍按“待修/待验”记录；见 [听海 Node UI 兼容修复](../reports/2026-10-26_听海NodeUI兼容修复.md)。
 
-> dev-1297 的 MI8 复测结论见 [修复报告](../reports/2026-10-31_NodeUI事件与视图树修复dev-1297.md)；chess-auto 设备（192.168.10.4）尚未安装 dev-1297，需要用户侧复测。
+> 复测步骤和结果见 [Node UI 事件与视图树修复](../reports/2026-10-31_NodeUI事件与视图树修复dev-1297.md)。
 
 **源码依据**
 - 引擎选择：`modules/engine/src/main/java/com/stardust/autojs/script/JavaScriptSource.java`（指令与优先级）；`Node24JavaScriptEngine.java`（60s/10min、feature 推断）。
@@ -508,7 +661,7 @@ clang main.c -O2 -o hello
 # .so：clang -shared -fPIC main.c -Wl,-z,max-page-size=16384 -o libdemo.so
 ```
 
-MCP 通过 `terminal_exec({backend:'app',command:'aijs-toolchain ...',timeoutSeconds:1800})` 创建异步任务，再用 terminal_read/write/stop；processActive=false 且 status=SUCCEEDED/exitCode=0 才表示任务完成。get_build_tools.optionalComponents的installCommand/publicManifests提供默认命令和公网地址。公网加速清单为`https://gh-proxy.org/https://github.com/Jdkshen/ai.js-pro/releases/download/toolchains-cpp-r29-v1/cpp-arm64-v1.json`，直连为`https://github.com/Jdkshen/ai.js-pro/releases/download/toolchains-cpp-r29-v1/cpp-arm64-v1.json`。备用加速清单为`https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/toolchains-cpp-r29-v1/cpp-arm64-v1.json`。需要局域网时显式传`--manifest http://192.168.10.7:8080/toolchains/cpp-arm64-v1.json`。
+MCP 通过 `terminal_exec({backend:'app',command:'aijs-toolchain ...',timeoutSeconds:1800})` 创建异步任务，再用 terminal_read/write/stop；processActive=false 且 status=SUCCEEDED/exitCode=0 才表示任务完成。get_build_tools.optionalComponents的installCommand/publicManifests提供默认命令和公网地址。公网加速清单为`https://gh-proxy.org/https://github.com/Jdkshen/ai.js-pro/releases/download/toolchains-cpp-r29-v1/cpp-arm64-v1.json`，直连为`https://github.com/Jdkshen/ai.js-pro/releases/download/toolchains-cpp-r29-v1/cpp-arm64-v1.json`。备用加速清单为`https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/toolchains-cpp-r29-v1/cpp-arm64-v1.json`。使用局域网时，将 `--manifest` 设为本机可访问的组件清单地址。
 
 安装后新命令自动配置 PATH/CC/CXX，同一任务的 install 成功后也刷新 PATH。编译无需 Shizuku，产物放 `$HOME` 等应用私有目录；共享存储通常不能执行 ELF。组件位于 no_backup 目录，不包含项目源码，也不进入主 APK/系统备份。
 

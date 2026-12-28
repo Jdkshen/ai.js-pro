@@ -34,7 +34,54 @@ public final class OpenCvYoloDetector implements AutoCloseable {
     private final Mat mLetterbox;
     // 预分配的 letterbox 填充色，避免每帧创建 Scalar 对象
     private static final Scalar LETTERBOX_GRAY = new Scalar(114, 114, 114);
-    private Net mNet;
+    private OwnedNet mNet;
+
+    /**
+     * OpenCV 5.0's generated Net has no close(). Its public ONNX reader immediately
+     * wraps the pointer in a finalizable Net. Invoking delete on that pointer would
+     * double free it later. Use the very same JNI factory with a single owner, and
+     * let normal close and the finalizer share one release guard.
+     */
+    static class OwnedNet extends Net implements AutoCloseable {
+        private boolean released;
+
+        OwnedNet(long pointer) {
+            super(pointer);
+        }
+
+        static OwnedNet read(String modelPath) throws ReflectiveOperationException {
+            java.lang.reflect.Method read = Dnn.class.getDeclaredMethod(
+                    "readNetFromONNX_0", String.class, int.class);
+            read.setAccessible(true);
+            try {
+                long ptr = (Long) read.invoke(null, modelPath, Dnn.ENGINE_AUTO);
+                if (ptr == 0) throw new IllegalStateException("OpenCV 返回空的网络指针");
+                return new OwnedNet(ptr);
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                throw new IllegalStateException("读取 ONNX 失败：" + e.getCause(), e.getCause());
+            }
+        }
+
+        void releaseNative() throws Throwable {
+            super.finalize();
+        }
+
+        @Override public final synchronized void close() {
+            if (released || nativeObj == 0) return;
+            released = true;
+            try {
+                releaseNative();
+            } catch (RuntimeException | Error e) {
+                throw e;
+            } catch (Throwable e) {
+                throw new IllegalStateException("释放 OpenCV 网络失败", e);
+            }
+        }
+
+        @Override protected final void finalize() {
+            close();
+        }
+    }
     private boolean mClosed;
 
     OpenCvYoloDetector(Yolo owner, Context context, String modelPath, int inputSize, int threads) {
@@ -48,11 +95,10 @@ public final class OpenCvYoloDetector implements AutoCloseable {
         mInputHeight = inputHeight;
         // 预分配 letterbox Mat，尺寸固定后不再重建
         mLetterbox = new Mat(inputHeight, inputWidth, CvType.CV_8UC3);
-        mLetterbox.setTo(LETTERBOX_GRAY);
         ensureOpenCv(context);
         try {
             Core.setNumThreads(Math.max(1, Math.min(threads, 8)));
-            mNet = Dnn.readNetFromONNX(modelPath, Dnn.ENGINE_AUTO);
+            mNet = OwnedNet.read(modelPath);
             if (mNet == null || mNet.empty()) {
                 throw new IllegalStateException("OpenCV 无法读取 ONNX 模型");
             }
@@ -209,7 +255,11 @@ public final class OpenCvYoloDetector implements AutoCloseable {
                     0.0, 0.0, Imgproc.INTER_LINEAR);
             Imgproc.cvtColor(mResizedRgba, mResizedRgb, Imgproc.COLOR_RGBA2RGB);
             // 复用预分配的 letterbox Mat，只需重置填充色
-            mLetterbox.setTo(LETTERBOX_GRAY);
+            // setTo returns a second Mat header sharing the same pixels. Releasing
+            // mLetterbox alone leaves the 3*w*h byte buffer pinned until GC.
+            if (resizedWidth != mInputWidth || resizedHeight != mInputHeight) {
+                mLetterbox.setTo(LETTERBOX_GRAY).release();
+            }
             Mat region = mLetterbox.submat(new Rect(padX, padY, resizedWidth, resizedHeight));
             try {
                 mResizedRgb.copyTo(region);
@@ -563,11 +613,15 @@ public final class OpenCvYoloDetector implements AutoCloseable {
     public synchronized void close() {
         if (mClosed) return;
         mClosed = true;
-        mNet = null;
-        mSource.release();
-        mResizedRgba.release();
-        mResizedRgb.release();
-        mLetterbox.release();
-        mOwner.unregister(this);
+        try {
+            if (mNet != null) mNet.close();
+        } finally {
+            mNet = null;
+            mSource.release();
+            mResizedRgba.release();
+            mResizedRgb.release();
+            mLetterbox.release();
+            mOwner.unregister(this);
+        }
     }
 }

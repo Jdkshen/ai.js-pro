@@ -67,7 +67,9 @@ class _PrivilegePageState extends State<PrivilegePage>
     with WidgetsBindingObserver {
   Map<String, dynamic> state = {};
   Timer? timer, discoveryLease;
-  String? error;
+  String? error, _modeError, _pcError;
+  bool _phone = false;
+  int _stateGeneration = 0;
   bool reading = false,
       submitting = false,
       foreground = true,
@@ -81,6 +83,9 @@ class _PrivilegePageState extends State<PrivilegePage>
       assistant['channelAllowed'] != false;
   bool get busy =>
       submitting || state['busy'] == true || state['stopping'] == true;
+  Map? get _pc => state['pcActivation'] is Map ? state['pcActivation'] as Map : null;
+  bool get _terminalActive =>
+      state['available'] == true && state['activationSource'] == 'terminal';
   bool get canRenewDiscovery =>
       mounted &&
       foreground &&
@@ -95,6 +100,7 @@ class _PrivilegePageState extends State<PrivilegePage>
     refresh(discover: true);
     timer = Timer.periodic(const Duration(seconds: 2), (_) {
       if (foreground &&
+          !submitting &&
           !dialogOpen &&
           ModalRoute.of(context)?.isCurrent != false)
         refresh();
@@ -107,7 +113,7 @@ class _PrivilegePageState extends State<PrivilegePage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState value) {
     foreground = value == AppLifecycleState.resumed;
-    if (foreground && !dialogOpen && ModalRoute.of(context)?.isCurrent == true)
+    if (foreground && !submitting && !dialogOpen && ModalRoute.of(context)?.isCurrent == true)
       refresh(discover: canRenewDiscovery);
   }
 
@@ -119,6 +125,12 @@ class _PrivilegePageState extends State<PrivilegePage>
     super.dispose();
   }
 
+  void _applyState(Map<String, dynamic> next) {
+    final previous = _pc?['enabled'];
+    state = next;
+    if (previous != _pc?['enabled'] || state['selected'] != true) _pcError = null;
+  }
+
   Future<void> refresh({bool discover = false}) async {
     if (reading) {
       // The 2 s status poll and 10 s renewal can fire on the same tick. Queue one
@@ -127,14 +139,16 @@ class _PrivilegePageState extends State<PrivilegePage>
       return;
     }
     reading = true;
+    final generation = _stateGeneration;
     try {
       final reply = await LocalBridge.call('privilegeControl', {
         'action': discover ? 'discover' : 'state',
       });
-      if (mounted && reply is Map)
-        setState(() => state = Map<String, dynamic>.from(reply));
+      if (mounted && generation == _stateGeneration && reply is Map)
+        setState(() => _applyState(Map<String, dynamic>.from(reply)));
     } catch (e) {
-      if (mounted) setState(() => error = e.toString());
+      if (mounted && generation == _stateGeneration)
+        setState(() => error = e.toString());
     } finally {
       reading = false;
       if (discoveryPending) {
@@ -146,15 +160,50 @@ class _PrivilegePageState extends State<PrivilegePage>
 
   Future<void> action(String method, Map<String, dynamic> args) async {
     if (submitting) return;
+    final op = args['action'];
+    final policy = op == 'keepAliveMode';
+    final terminal = op == 'pcDirect';
     setState(() {
+      _stateGeneration++;
       submitting = true;
       error = null;
+      if (policy) _modeError = null;
+      if (terminal) _pcError = null;
     });
     try {
-      await LocalBridge.call(method, args);
-      await refresh();
+      final reply = await LocalBridge.call(method, args);
+      if (!mounted) return;
+      if (policy || terminal) {
+        if (reply is! Map) throw '未收到操作结果，请刷新状态';
+        if (reply['ok'] == false) throw reply['error'] ?? '操作失败，请重试';
+        if (policy && reply['keepAliveMode'] != args['mode']) {
+          final reason = reply['keepAliveStatus']?.toString().trim() ?? '';
+          throw reason.isEmpty ? '保活模式未切换，请重试' : '保活模式未切换。$reason';
+        }
+        if (terminal) {
+          final direct = reply['pcActivation'];
+          if (direct is! Map || direct['enabled'] != args['enabled']) {
+            throw '终端直接启动设置未保存，请刷新后重试';
+          }
+        }
+      }
+      if (method == 'privilegeControl' && reply is Map) {
+        // An older poll may still be in flight when the switch is tapped.
+        _stateGeneration++;
+        setState(() => _applyState(Map<String, dynamic>.from(reply)));
+      } else {
+        await refresh();
+      }
     } catch (e) {
-      if (mounted) setState(() => error = e.toString());
+      if (mounted) setState(() {
+        if (policy) {
+          _modeError = BridgeCall.readable(e);
+        } else if (terminal) {
+          _pcError = BridgeCall.readable(e);
+        } else {
+          error = e.toString();
+        }
+      });
     } finally {
       if (mounted) setState(() => submitting = false);
     }
@@ -222,10 +271,174 @@ class _PrivilegePageState extends State<PrivilegePage>
     if (!mounted) return;
     if (reply != null)
       setState(() {
-        state = reply;
+        _applyState(reply);
         error = null;
       });
     await refresh();
+  }
+
+  Widget _keepAlive(BuildContext context, bool enabled) {
+    final theme = Theme.of(context);
+    final mode = state['keepAliveMode'];
+    final effective = state['effectiveKeepAliveMode'];
+    final paused = mode == 'continuous' && effective == 'eco';
+    final direct = _pc?['enabled'] == true;
+    final status = state['keepAliveStatus']?.toString().trim() ?? '';
+    const choices = {'eco': '省电', 'smart': '智能', 'continuous': '持续保活'};
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Divider(),
+        Text('内置服务保活', style: theme.textTheme.titleSmall),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          children: [
+            for (final choice in choices.entries)
+              ChoiceChip(
+                key: ValueKey('privilege-keep-alive-${choice.key}'),
+                label: Text(choice.value),
+                selected: mode == choice.key,
+                onSelected: !enabled ? null : (changed) {
+                  if (changed || (paused && choice.key == mode)) {
+                    action('privilegeControl', {
+                      'action': 'keepAliveMode', 'mode': choice.key,
+                    });
+                  }
+                },
+              ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          '已选 ${choices[mode] ?? '未知'} · 当前生效 ${choices[effective] ?? '待确认'}',
+          style: theme.textTheme.bodyMedium,
+        ),
+        Text(
+          mode == 'continuous' && _terminalActive
+              ? direct
+                  ? '已记住选择。请保持保活通知可用，覆盖安装时会尝试接续终端连接。'
+                  : '已关闭终端直接启动，当前服务可继续使用，覆盖安装时不会接续终端连接。'
+              : mode == 'continuous'
+              ? '已记住选择。无线调试已配对并开启自动重连时，覆盖安装后会尝试恢复连接。请保持无线调试和保活通知可用。系统仍可能回收服务，遇到后台限制请打开应用。'
+              : '省电模式空闲 30 秒后释放，智能模式空闲 15 分钟后释放。两者都按需连接，覆盖安装后打开应用不会主动启动服务。',
+          style: theme.textTheme.bodySmall,
+        ),
+        if (mode == 'continuous')
+          Text('在通知中点「结束保活」会切回省电并关闭自动重连，保留运行中的任务和屏幕。',
+              style: theme.textTheme.bodySmall),
+        if (status.isNotEmpty)
+          Text(status, style: TextStyle(color: theme.colorScheme.primary)),
+        if (paused && enabled)
+          TextButton.icon(
+            key: const ValueKey('privilege-keep-alive-retry'),
+            onPressed: () => action('privilegeControl', {
+              'action': 'keepAliveMode', 'mode': 'continuous',
+            }),
+            icon: const Icon(Icons.refresh, size: 18),
+            label: const Text('恢复持续保活'),
+          ),
+        if (_modeError != null)
+          Text(_modeError!, style: TextStyle(color: theme.colorScheme.error)),
+        const SizedBox(height: 8),
+      ],
+    );
+  }
+
+  Future<void> _copyCommand(String command) async {
+    try {
+      await Clipboard.setData(ClipboardData(text: command));
+      if (mounted) message(context, '已复制启动命令');
+    } catch (_) {
+      if (mounted) message(context, '复制失败，请长按命令手动复制');
+    }
+  }
+
+  Widget _terminalStart(BuildContext context) {
+    final theme = Theme.of(context);
+    final direct = _pc!;
+    final enabled = direct['enabled'] == true;
+    final canResume = _terminalActive &&
+        state['selected'] == true &&
+        enabled &&
+        state['stopping'] != true &&
+        state['keepAliveMode'] == 'continuous' &&
+        state['effectiveKeepAliveMode'] == 'continuous';
+    final command = direct[_phone ? 'phoneCommand' : 'command'];
+    return GlassSurface(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SwitchListTile(
+            key: const ValueKey('privilege-pc-direct'),
+            contentPadding: EdgeInsets.zero,
+            title: const Text('允许终端直接启动'),
+            subtitle: const Text('已获 ADB Shell 权限的终端可用命令启动内置服务，无需无线配对。'),
+            value: enabled,
+            onChanged: submitting
+                ? null
+                : (value) => action('privilegeControl', {
+                    'action': 'pcDirect', 'enabled': value,
+                  }),
+          ),
+          if (_pcError != null)
+            Text(_pcError!, style: TextStyle(color: theme.colorScheme.error)),
+          if (enabled || _terminalActive)
+            Text('关闭开关不会停止当前服务，只会禁用下次终端启动和更新接续。',
+                style: theme.textTheme.bodySmall),
+          if (enabled) ...[
+            if (state.containsKey('activationSource')) ...[
+              const SizedBox(height: 6),
+              Text(
+                canResume
+                    ? '当前终端服务在覆盖安装时可尝试接续，请保持持续保活通知可用。'
+                    : '要在覆盖安装时尝试接续，请选用内置 ADB，允许终端直接启动，保持持续保活通知有效，并用下方命令启动服务。',
+                key: const ValueKey('privilege-pc-update'),
+                style: theme.textTheme.bodySmall,
+              ),
+              Text('手动停止、手机重启、系统中止服务或接续超时后，请重新执行启动命令。',
+                  style: theme.textTheme.bodySmall),
+            ],
+            Wrap(
+              spacing: 8,
+              children: [
+                for (final phone in [false, true])
+                  ChoiceChip(
+                    key: ValueKey(phone ? 'privilege-pc-phone' : 'privilege-pc-desktop'),
+                    selected: _phone == phone,
+                    onSelected: (_) => setState(() => _phone = phone),
+                    label: Text(phone ? '手机' : '电脑'),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(_phone
+                ? '在已获 ADB Shell 权限的手机终端中运行。'
+                : '用 USB 连接已授权的电脑，在 PowerShell 中运行。'),
+            const SizedBox(height: 8),
+            if (command is String && command.trim().isNotEmpty) ...[
+              SelectableText(command,
+                key: const ValueKey('privilege-pc-command'),
+                maxLines: 5,
+                style: theme.textTheme.bodySmall?.copyWith(fontFamily: 'monospace'),
+              ),
+              TextButton.icon(
+                key: const ValueKey('privilege-pc-copy'),
+                onPressed: () => _copyCommand(command),
+                icon: const Icon(Icons.copy, size: 18),
+                label: const Text('复制命令'),
+              ),
+            ] else
+              Text('暂未获取启动命令，请稍后重试。', style: TextStyle(color: theme.colorScheme.error)),
+            Text('重装应用后请重新复制。',
+                style: theme.textTheme.bodySmall),
+            const SizedBox(height: 6),
+          ],
+        ],
+      ),
+    );
   }
 
   @override
@@ -235,6 +448,27 @@ class _PrivilegePageState extends State<PrivilegePage>
     final supported = state['wirelessSupported'] != false;
     final active = state['available'] == true;
     final helping = assistant['active'] == true;
+    final selected = state['selected'] == true;
+    final paired = state['paired'] == true;
+    final terminal = _terminalActive;
+    final terminalOption = terminal ||
+        (selected && !active && _pc?['enabled'] == true && !paired);
+    final showPairing = helping || (!paired && !terminalOption);
+    final reconnect = state['autoReconnect'] == true;
+    final onDemand = selected && state['backendOnDemand'] == true;
+    final hasPolicy = state.containsKey('keepAliveMode');
+    final continuous = state['keepAliveMode'] == 'continuous';
+    final locked = busy || helping || state['starting'] == true;
+    final timeout = state['idleTimeoutMs'];
+    final release = hasPolicy
+        ? ''
+        : timeout is int && timeout > 0
+        ? '空闲 ${(timeout / 1000).ceil()} 秒后自动释放内置服务，保留配对。'
+        : '内置服务空闲后自动释放，保留配对。';
+    final operationResult = state['operationResult']?.toString().trim() ?? '';
+    final reconnectStatus = state['reconnectStatus']?.toString().trim() ?? '';
+    final canEnable =
+        installed && supported && paired && selected && !locked;
     final helperMessage = assistant['message']?.toString() ?? '';
     final message =
         error ??
@@ -251,27 +485,57 @@ class _PrivilegePageState extends State<PrivilegePage>
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Text(
-                  active
-                      ? '内置 ADB 运行中 · UID 2000'
-                      : state['stopping'] == true
+                  state['stopping'] == true
                       ? '正在停止服务…'
+                      : active
+                      ? '内置 ADB 运行中 · UID 2000'
+                      : state['starting'] == true
+                      ? '正在连接内置 ADB…'
+                      : onDemand && paired && continuous && reconnect
+                      ? '内置 ADB 待连接'
+                      : onDemand
+                      ? '内置 ADB 待命 · 按需连接'
                       : '内置 ADB 未启动',
                   style: Theme.of(context).textTheme.titleMedium?.copyWith(
                     color: active
-                        ? AppTheme.successFor(colors.brightness == Brightness.dark)
+                        ? AppTheme.successFor(
+                            colors.brightness == Brightness.dark,
+                          )
                         : colors.onSurface,
                   ),
                 ),
                 const SizedBox(height: 8),
-                const Text('打开系统配对码窗口后，保持窗口可见，直接在通知栏输入配对码。'),
+                if (active && (terminal || state['activationSource'] == 'wireless'))
+                  Text(
+                    terminal
+                        ? state['resumedAfterUpdate'] == true
+                            ? '当前连接 · 终端启动 · 更新后已接续'
+                            : '当前连接 · 终端启动'
+                        : '当前连接 · 无线调试',
+                    key: const ValueKey('privilege-activation-source'),
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                Text(
+                  showPairing
+                      ? '打开系统配对码窗口后，保持窗口可见，直接在通知栏输入配对码。'
+                      : terminalOption
+                      ? '终端启动和更新接续无需无线配对。无线自动重连可单独设置。'
+                      : active
+                      ? '已配对，无需重新配对。'
+                      : '已配对，无需重新配对。请保持无线调试开启，也可输入连接端口手动启动。',
+                ),
                 const SizedBox(height: 12),
                 FilledButton.icon(
                   key: const ValueKey('privilege-notification-start'),
-                  onPressed: busy || helping || !installed || !supported
+                  onPressed: locked || !installed || !supported
                       ? null
                       : startAssistant,
                   icon: const Icon(Icons.notifications_active_outlined),
-                  label: const Text('通知栏配对并启动'),
+                  label: Text(paired
+                      ? '重新配对（可选）'
+                      : terminalOption
+                      ? '无线配对（可选）'
+                      : '通知栏配对并启动'),
                 ),
                 if (!notificationsAllowed)
                   TextButton(
@@ -309,11 +573,10 @@ class _PrivilegePageState extends State<PrivilegePage>
                     padding: const EdgeInsets.only(top: 8),
                     child: Text(message, style: TextStyle(color: colors.error)),
                   ),
-                if ((state['operationResult']?.toString() ?? '').isNotEmpty &&
-                    !helping)
+                if (operationResult.isNotEmpty && !helping)
                   Padding(
                     padding: const EdgeInsets.only(top: 8),
-                    child: Text(state['operationResult'].toString()),
+                    child: Text('上次操作 · $operationResult'),
                   ),
                 if (busy)
                   const Padding(
@@ -326,7 +589,7 @@ class _PrivilegePageState extends State<PrivilegePage>
           const SizedBox(height: 12),
           OutlinedButton.icon(
             key: const ValueKey('privilege-manual-connect'),
-            onPressed: busy || helping || !supported
+            onPressed: locked || !supported
                 ? null
                 : () => manual(false),
             icon: const Icon(Icons.play_arrow),
@@ -334,12 +597,80 @@ class _PrivilegePageState extends State<PrivilegePage>
           ),
           TextButton.icon(
             key: const ValueKey('privilege-manual-pair'),
-            onPressed: busy || helping || !supported
+            onPressed: locked || !supported
                 ? null
                 : () => manual(true),
             icon: const Icon(Icons.splitscreen_outlined),
             label: const Text('分屏手动配对'),
           ),
+          const SizedBox(height: 8),
+          GlassSurface(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      selected ? '当前默认：内置 ADB' : '当前默认：外部 Shizuku',
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                    TextButton(
+                      onPressed: locked
+                          ? null
+                          : () => action('privilegeControl', {
+                              'action': 'select',
+                              'provider': selected ? 'shizuku' : 'internal-adb',
+                            }),
+                      child: Text(selected ? '使用外部 Shizuku' : '使用内置 ADB'),
+                    ),
+                  ],
+                ),
+                SwitchListTile(
+                  key: const ValueKey('privilege-auto-reconnect'),
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('无线自动重连'),
+                  subtitle: Text(
+                    !selected
+                        ? '选择内置 ADB 后可开启'
+                        : !installed
+                        ? '无线重连需要配对组件'
+                        : !paired
+                        ? terminalOption ? '仅无线重连需要配对' : '请先完成本机配对'
+                        : continuous
+                        ? '开启后，持续保活可在更新后尝试重连'
+                        : '需要时自动连接，开机后不主动启动',
+                  ),
+                  value: reconnect,
+                  onChanged: submitting || (!reconnect && !canEnable)
+                      ? null
+                      : (enabled) => action('privilegeControl', {
+                          'action': 'autoReconnect',
+                          'enabled': enabled,
+                        }),
+                ),
+                if (reconnectStatus.isNotEmpty)
+                  Text(
+                    reconnectStatus,
+                    style: TextStyle(color: colors.primary),
+                  ),
+                Padding(
+                  padding: const EdgeInsets.only(top: 4, bottom: 8),
+                  child: Text(
+                    '$release${reconnect ? '手动停止会关闭无线自动重连。' : '关闭无线自动重连不影响终端启动。'}重启手机后请重新打开虚拟屏和任务。',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ),
+                if (hasPolicy) _keepAlive(context, selected && !locked),
+              ],
+            ),
+          ),
+          if (selected && _pc?['enabled'] is bool) ...[
+            const SizedBox(height: 8),
+            _terminalStart(context),
+          ],
           const SizedBox(height: 8),
           GlassSurface(
             padding: const EdgeInsets.all(12),
@@ -353,16 +684,20 @@ class _PrivilegePageState extends State<PrivilegePage>
                   key: const ValueKey('privilege-device-ip'),
                 ),
                 const SizedBox(height: 4),
-                Text(
-                  _privilegeDiscoveryHint(state, true),
-                  key: const ValueKey('privilege-discovered-pair'),
-                ),
-                Text(
-                  _privilegeDiscoveryHint(state, false),
-                  key: const ValueKey('privilege-discovered-connect'),
-                ),
-                if ((_privilegeDiscovery(state)['message']?.toString() ?? '')
-                    .isNotEmpty)
+                if (showPairing)
+                  Text(
+                    _privilegeDiscoveryHint(state, true),
+                    key: const ValueKey('privilege-discovered-pair'),
+                  ),
+                if ((!active && !terminalOption) ||
+                    _privilegeDiscoveredPort(state, false) > 0)
+                  Text(
+                    _privilegeDiscoveryHint(state, false),
+                    key: const ValueKey('privilege-discovered-connect'),
+                  ),
+                if (showPairing &&
+                    (_privilegeDiscovery(state)['message']?.toString() ?? '')
+                        .isNotEmpty)
                   Text(
                     _privilegeDiscovery(state)['message'].toString(),
                     style: Theme.of(context).textTheme.bodySmall,
@@ -396,31 +731,10 @@ class _PrivilegePageState extends State<PrivilegePage>
                       ? '配对组件 ' + (state['componentVersion']?.toString() ?? '')
                       : '配对组件未安装',
                 ),
-                subtitle: Text(
-                  state['selected'] == true ? '当前默认：内置 ADB' : '当前默认：外部 Shizuku',
-                ),
               ),
               Wrap(
                 spacing: 8,
                 children: [
-                  TextButton(
-                    onPressed: busy || helping
-                        ? null
-                        : () => action('privilegeControl', {
-                            'action': 'select',
-                            'provider': 'internal-adb',
-                          }),
-                    child: const Text('使用内置 ADB'),
-                  ),
-                  TextButton(
-                    onPressed: busy || helping
-                        ? null
-                        : () => action('privilegeControl', {
-                            'action': 'select',
-                            'provider': 'shizuku',
-                          }),
-                    child: const Text('使用外部 Shizuku'),
-                  ),
                   TextButton(
                     onPressed: busy || !active
                         ? null
@@ -428,7 +742,7 @@ class _PrivilegePageState extends State<PrivilegePage>
                     child: const Text('停止服务'),
                   ),
                   TextButton(
-                    onPressed: !active
+                    onPressed: busy || (!active && !onDemand)
                         ? null
                         : () => action('openTerminal', {'backend': 'adb'}),
                     child: const Text('打开 ADB 终端'),
@@ -437,7 +751,7 @@ class _PrivilegePageState extends State<PrivilegePage>
               ),
               const Padding(
                 padding: EdgeInsets.all(12),
-                child: Text('已配对时直接填写无线调试主页的连接端口。配对端口与连接端口不同；重启手机后需重新启动服务。'),
+                child: Text('已配对时直接填写无线调试主页的连接端口。连接端口与配对端口不同，重启后可能变化。'),
               ),
             ],
           ),

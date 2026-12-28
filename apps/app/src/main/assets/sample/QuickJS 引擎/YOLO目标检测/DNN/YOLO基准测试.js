@@ -10,10 +10,6 @@ const frameCount = 5;
 const CAPTURE_OPTIONS = { mode: 'fast', size: 720, fresh: false };
 const backend = 'dnn';
 
-if (!requestScreenCapture('portrait')) {
-    throw new Error('用户取消了屏幕捕获授权');
-}
-
 if (!yolo.isAvailable(backend)) {
     throw new Error('DNN 后端不可用：' + yolo.getUnavailableReason(backend));
 }
@@ -91,7 +87,12 @@ console.log('[模型] 本次识别使用：' + MODEL.name + '（' + shapeText(MO
 
 let detector = null;
 let averageMs = 0;
+var captureStarted = false;
 try {
+    if (!requestScreenCapture('portrait')) {
+        throw new Error('用户取消了屏幕捕获授权');
+    }
+    captureStarted = true;
     detector = yolo.load(loadOptionsFor(backend, MODEL));
 
     let totalMs = 0;
@@ -113,7 +114,11 @@ try {
         averageMs: averageMs
     });
 } finally {
-    if (detector) detector.close();
+    try {
+        if (detector) detector.close();
+    } finally {
+        if (captureStarted) images.stopScreenCapture();
+    }
 }
 
 toastLog('DNN 平均耗时 ' + averageMs.toFixed(0) + ' ms');

@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.*
 import com.google.gson.*
 import com.stardust.autojs.execution.ScriptProcessIdentity
+import com.jdkshen.aijspro.vd.VdFocusedInput
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.Semaphore
@@ -20,15 +21,23 @@ class McpAutomationProvider : ContentProvider() {
         // must remain reachable on a Binder thread even when that looper is blocked.
         if (method == McpViewHostRecovery.METHOD) return Bundle().apply {
             putBoolean("revoked", McpViewHostRecovery.revoke(System.getProperties(), arg.orEmpty(),
-                extras?.getLong("deadline") ?: 0L))
+                extras?.getLong("deadline") ?: 0L, extras?.getString("generation")))
         }
-        require(McpAutomationTransport.supports(method)) { "Unknown automation tool" }
+        if (method == VdFocusedInput.METHOD) {
+            val displayId = requireNotNull(extras).getInt("displayId", -1)
+            VdFocusedInput.append(displayId, requireNotNull(arg))
+            return Bundle().apply { putInt("displayId", displayId) }
+        }
+        val mailbox = method == McpViewHostMailbox.METHOD
+        require(mailbox || McpAutomationTransport.supports(method)) { "Unknown automation tool" }
         val request = extras?.getString("arguments") ?: "{}"
         require(request.toByteArray(Charsets.UTF_8).size <= 64 * 1024) { "Automation arguments too large" }
         check(permits.tryAcquire()) { "Automation host busy" }
         try {
             val app = requireNotNull(context)
-            val result = McpAutomationTransport.local(method, JsonParser().parse(request).asJsonObject,
+            val args = JsonParser().parse(request).asJsonObject
+            val result = if (mailbox) McpAutomationTransport.mailbox(args).toString()
+            else McpAutomationTransport.local(method, args,
                 compact = extras?.getBoolean("compact") == true).toString()
             check(result.toByteArray(Charsets.UTF_8).size <= McpAutomationTransport.MAX_BYTES) { "Automation result too large" }
             app.cacheDir.listFiles { file -> file.name.startsWith("mcp-automation-") && file.name.endsWith(".json") }
@@ -50,6 +59,8 @@ internal object McpAutomationTransport {
     const val MAX_BYTES = 48 * 1024 * 1024
     private val names = setOf("get_ui_layout", "capture_screen", "dev_screen_diff", "dev_gesture_probe", "ui_find", "ui_click", "ui_long_click", "ui_node_action",
         "ui_input", "ui_swipe", "ui_global", "ui_wait", "ui_scroll")
+    fun mailbox(args: JsonObject) = McpViewHostMailbox.exchange(System.getProperties(), args)
+        ?: ToolkitIo.json("notSubmitted" to true)
     fun supports(name: String) = name in names
     fun call(context: Context, name: String, args: JsonObject, compact: Boolean = false): JsonObject {
         if (ScriptProcessIdentity.suffix(context) == ":script") return local(name, args, compact)
@@ -66,6 +77,7 @@ internal object McpAutomationTransport {
     }
 
     fun local(name: String, args: JsonObject, compact: Boolean = false): JsonObject {
+        if (name == McpViewHostMailbox.METHOD) return mailbox(args)
         fun str(key: String, fallback: String = "") = args.get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString ?: fallback
         fun int(key: String, fallback: Int) = args.get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asInt ?: fallback
         fun bool(key: String, fallback: Boolean) = args.get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean ?: fallback

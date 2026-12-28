@@ -22,7 +22,7 @@ ui.layout(
             </viewpager>
         </vertical>
         <vertical layout_gravity="left" bg="#ffffff" w="280">
-            <img w="280" h="200" scaleType="fitXY" src="http://images.shejidaren.com/wp-content/uploads/2014/10/023746fki.jpg"/>
+            <img id="drawerIcon" w="280" h="200" bg="{{color}}" padding="48" scaleType="fitCenter"/>
             <list id="menu">
                 <horizontal bg="?selectableItemBackground" w="*">
                     <img w="50" h="50" padding="16" src="{{this.icon}}" tint="{{color}}"/>
@@ -51,6 +51,7 @@ ui.emitter.on("options_item_selected", (e, item) => {
     }
     e.consumed = true;
 });
+ui.drawerIcon.setImageDrawable(context.getApplicationInfo().loadIcon(context.getPackageManager()));
 activity.setSupportActionBar(ui.toolbar);
 
 //设置滑动页面的标题

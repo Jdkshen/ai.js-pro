@@ -11,6 +11,9 @@ try{
  check('equals_excludes_near_color',function(){return images.findColorEquals(image,'#000000')===null;});
  check('threshold_zero_excludes_near_color',function(){return images.findColor(image,'#000000',{threshold:0})===null;});
  check('threshold_four_includes_near_color',function(){return images.findColor(image,'#000000',{threshold:4})!==null;});
+ check('detects_zero_excludes_near_color',function(){return !images.detectsColor(image,'#000000',0,0,0);});
+ check('detects_zero_includes_exact_color',function(){return images.detectsColor(image,'#010101',0,0,0);});
+ check('detects_default_includes_near_color',function(){return images.detectsColor(image,'#000000',0,0);});
  check('all_points_threshold_zero',function(){return images.findAllPointsForColor(image,'#000000',{threshold:0}).length===0;});
  check('all_points_exact_match',function(){return images.findAllPointsForColor(image,'#010101',{threshold:0}).length===64;});
 }finally{image.recycle();}

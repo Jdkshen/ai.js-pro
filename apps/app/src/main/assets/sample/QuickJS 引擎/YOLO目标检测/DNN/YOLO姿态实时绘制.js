@@ -117,19 +117,13 @@ if (!drawingShown) {
     toast('未获得悬浮窗权限，无法绘制，请允许「显示在其他应用上层」');
 }
 
-if (!requestScreenCapture('portrait')) {
-    if (drawingShown) drawing.hide();
-    detector.close();
-    throw new Error('用户取消了屏幕捕获授权');
-}
-
 // ---- 统计 ----
 var frames = 0;
 var hitsTotal = 0;
 var kptsTotal = 0;
 var poseFrames = 0;
 var errors = 0;
-var startedAt = performance.now();
+var startedAt;
 function formatMs(value) {
     var n = Number(value) || 0;
     return n.toFixed(1);
@@ -158,12 +152,19 @@ function drawSkeletons(detections) {
     });
 }
 
+var captureStarted = false;
 try {
+    if (!requestScreenCapture('portrait')) {
+        throw new Error('用户取消了屏幕捕获授权');
+    }
+    captureStarted = true;
     // 预热 1 帧（首次推理含图优化，不计入统计）
     var warm = captureScreen(CAPTURE_OPTIONS);
-    try { detector.detect(warm, { confidence: 0.25, nms: 0.45 }); } catch (e) { /* ignore */ }
-    warm.recycle();
+    try { detector.detect(warm, { confidence: 0.25, nms: 0.45 }); } finally {
+        warm.recycle();
+    }
 
+    startedAt = performance.now();
     while (TOTAL_FRAMES === 0 || frames < TOTAL_FRAMES) {
         var frameStart = performance.now();
         var frame = captureScreen(CAPTURE_OPTIONS);
@@ -223,8 +224,12 @@ try {
         if (idle > 0) sleep(idle);
     }
 } finally {
-    if (drawingShown) drawing.hide();
-    detector.close();
+    try {
+        if (drawingShown) drawing.hide();
+        detector.close();
+    } finally {
+        if (captureStarted) images.stopScreenCapture();
+    }
 }
 
 var totalElapsed = performance.now() - startedAt;

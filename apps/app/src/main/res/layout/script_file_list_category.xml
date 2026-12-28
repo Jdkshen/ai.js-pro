@@ -16,6 +16,7 @@
         android:clickable="true"
         android:gravity="center_vertical"
         android:orientation="horizontal"
+        android:paddingEnd="0dp"
         android:paddingStart="8dp">
 
         <HorizontalScrollView
@@ -38,6 +39,7 @@
 
 
     <ImageView
+        android:contentDescription="@string/a11y_parent_directory"
         android:id="@+id/back"
         android:layout_width="48dp"
         android:layout_height="match_parent"
@@ -49,6 +51,7 @@
         app:tint="#828384"/>
 
     <ImageView
+        android:contentDescription="@string/a11y_project_settings"
         android:id="@+id/collapse"
         android:layout_width="48dp"
         android:layout_height="match_parent"
@@ -60,6 +63,7 @@
         app:tint="#828384"/>
 
     <ImageView
+        android:contentDescription="@string/a11y_change_sort_order"
         android:id="@+id/order"
         android:layout_width="48dp"
         android:layout_height="match_parent"
@@ -71,6 +75,7 @@
         app:tint="#828384"/>
 
     <ImageView
+        android:contentDescription="@string/text_sort"
         android:id="@+id/sort"
         android:layout_width="48dp"
         android:layout_height="match_parent"

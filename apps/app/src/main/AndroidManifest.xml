@@ -18,23 +18,27 @@
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
-    <!-- Bring the app task to the front before opening the virtual-display PiP activity. -->
+    <!-- Retained for restoring explicitly selected ViewHost tasks. -->
     <uses-permission android:name="android.permission.REORDER_TASKS"/>
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <!-- Android 16 live updates are separate from Xiaomi's app-id/certificate authorization. -->
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS"/>
     <!-- task-177：内置 MCP 服务从 src/miuix 源集搬到 main 后仍以 dataSync|connectedDevice
          前台服务运行（Android 14+ 需要对应类型权限）。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+    <!-- app.uninstall() requests the system confirmation dialog. -->
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES"/>
     <uses-permission
         android:name="android.permission.PACKAGE_USAGE_STATS"
         tools:ignore="ProtectedPermissions"/>
-    <!-- Granted once through Shizuku/ADB/root, then accessibility can be enabled immediately
-         without Xiaomi's restricted-settings countdown or a remote-shell startup on each use. -->
+    <!-- Developer builds can accept a separate, manual ADB grant. The default
+         release overlay removes this declaration. -->
     <uses-permission
         android:name="android.permission.WRITE_SECURE_SETTINGS"
         tools:ignore="ProtectedPermissions"/>
@@ -45,6 +49,7 @@
 
 
     <!-- 非AI.js Pro运行必需，不会主动申请，某些脚本可以自行申请-->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
 
@@ -53,7 +58,6 @@
 
 
     <application
-        xmlns:tools="http://schemas.android.com/tools"
         android:name=".App"
         android:extractNativeLibs="true"
         android:allowBackup="false"
@@ -74,7 +78,6 @@
             android:name=".ui.splash.SplashActivity"
             android:exported="true"
             android:hardwareAccelerated="true"
-            android:label="@string/app_name"
             android:theme="@style/AppTheme.Splash">
             <intent-filter>
                 <category android:name="android.intent.category.LAUNCHER"/>
@@ -82,24 +85,37 @@
                 <action android:name="android.intent.action.MAIN"/>
             </intent-filter>
         </activity>
+        <!-- Notification-only, opaque host for existing previews. Keep the main task intact. -->
+        <activity
+            android:name=".vd.VdPreviewActivity"
+            android:taskAffinity="${applicationId}.vdpreview"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:autoRemoveFromRecents="true"
+            android:hardwareAccelerated="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="stateAlwaysHidden|adjustResize"
+            android:theme="@style/AppTheme" />
         <!-- 虚拟屏画中画（路线 A）：SurfaceView 的 Surface 交给 :vd 建 VirtualDisplay，零拷贝直通。
              supportsPictureInPicture 必需，否则 enterPictureInPictureMode() 会抛 SecurityException。 -->
-        <!-- exported=true：调试阶段要能从 shell / am start / MCP 拉起（exported=false 时 shell 会被拒：
-             Permission Denial: starting Intent ... not exported from uid 10450，见交接文档 §4.5.4）。 -->
+        <!-- exported=false（SEC-02，2026-12-23）：预览只能由同 App 的 VdPipActivity.open() 拉起；
+             它带一次性 EXTRA_REQUEST token，VdPipActivity 也强制校验 pending request，不再接受 shell /
+             am start / 其他 App 直启。调试预览请走 App 内「显示小窗」、MCP pip / vdfloat 或 vdstart+vdfloat。 -->
         <activity
             android:name=".vd.VdPipActivity"
-            android:exported="true"
+            android:taskAffinity="${applicationId}.vdpip"
+            android:autoRemoveFromRecents="true"
+            android:exported="false"
             android:supportsPictureInPicture="true"
             android:resizeableActivity="true"
             android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|uiMode|density"
-            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+            android:theme="@style/VdPreviewTheme"
             android:excludeFromRecents="true"
             android:launchMode="singleTask" />
         <activity
             android:name=".ui.main.MainActivity"
             android:configChanges="uiMode"
             android:hardwareAccelerated="true"
-            android:label="@string/app_name"
             android:launchMode="singleTask"
             android:theme="@style/AppTheme.FullScreen">
         </activity>
@@ -184,6 +200,10 @@
             android:taskAffinity="${applicationId}.edit"
             android:theme="@style/EditorTheme">
         </activity>
+        <activity android:name=".tool.AccessibilityConsentActivity"
+            android:exported="false" android:excludeFromRecents="true"
+            android:taskAffinity="" android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
         <activity android:name=".ui.service.ServiceStatusActivity"/>
         <activity android:name=".ui.settings.AboutActivity"/>
         <activity
@@ -227,6 +247,8 @@
             android:process=":script" android:exported="false"/>
         <receiver android:name=".autojs.key.VolumeKeyRelayReceiver" android:exported="false"/>
         <provider android:name=".ui.editor.StudioLiveRegistry" android:authorities="${applicationId}.studio.live"
+            android:exported="false"/>
+        <provider android:name=".vd.VdScriptProvider" android:authorities="${applicationId}.vd.script"
             android:exported="false"/>
         <provider android:name=".mcp.McpAutomationProvider" android:authorities="${applicationId}.mcp.automation"
             android:process=":script" android:exported="false"/>
@@ -276,6 +298,32 @@
             android:exported="false"
             android:stopWithTask="false"
             android:foregroundServiceType="connectedDevice" />
+        <receiver android:name=".privilege.AdbUpdateReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+        <service
+            android:name=".privilege.AdbKeepAliveService"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+            android:value="Maintain a user-enabled local wireless debugging session for this app with an ongoing notification and a stop action." />
+        </service>
+        <!-- Main-process keepalive for active virtual displays (not for :vd/UserService).
+             Keeps this process, VdHost.attachHost and the internal ADB broker connection alive
+             after screen off while at least one virtual screen is active. -->
+        <service
+            android:name=".vd.VdKeepAliveService"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keep an active virtual display and its host process awake while the screen is off." />
+        </service>
 
         <activity android:name=".external.tasker.TaskPrefEditActivity"/>
 
@@ -440,11 +488,24 @@
             android:excludeFromRecents="true"
             android:exported="false"
             android:label="@string/text_select_image"
-            android:noHistory="true"
             android:taskAffinity="${applicationId}.external.select.SelectImageActivity"
             android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter>
                 <action android:name="com.jdkshen.aijspro.action.SELECT_IMAGE"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+            </intent-filter>
+        </activity>
+        <!-- The image callback lives in the process that launched the script. -->
+        <activity
+            android:name=".external.select.SelectImageActivity$Script"
+            android:process=":script"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:label="@string/text_select_image"
+            android:taskAffinity="${applicationId}.external.select.SelectImageActivity"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="com.jdkshen.aijspro.action.SELECT_IMAGE_SCRIPT"/>
                 <category android:name="android.intent.category.DEFAULT"/>
             </intent-filter>
         </activity>
@@ -500,6 +561,7 @@
 
         <service
             android:name="com.stardust.notification.NotificationListenerService"
+            android:process=":script"
             android:exported="true"
             android:label="@string/app_name"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">

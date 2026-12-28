@@ -81,8 +81,9 @@ try {
         var wf = captureScreen(CAPTURE_OPTIONS);
         try {
             images.findColor(wf, '#01FE02', { threshold: 0 });
-        } catch (e) { /* ignore warmup errors */ }
-        wf.recycle();
+        } finally {
+            wf.recycle();
+        }
     }
     baselineStats = readFrameStats('after-warmup');
     if (baselineStats) {
@@ -233,6 +234,10 @@ try {
     console.log('[FATAL] ' + String(e.message || e));
     throw e;
 } finally {
-    if (template) template.recycle();
-    if (screen) screen.recycle();
+    try {
+        if (template) template.recycle();
+        if (screen) screen.recycle();
+    } finally {
+        images.stopScreenCapture();
+    }
 }

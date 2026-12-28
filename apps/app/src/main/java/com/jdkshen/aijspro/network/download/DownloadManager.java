@@ -8,6 +8,7 @@ import com.afollestad.materialdialogs.MaterialDialog;
 import com.jdkshen.aijspro.BuildConfig;
 import com.jakewharton.retrofit2.adapter.rxjava2.RxJava2CallAdapterFactory;
 import com.stardust.pio.PFiles;
+import com.stardust.autojs.components.ComponentTransfer;
 
 import com.jdkshen.aijspro.R;
 import com.jdkshen.aijspro.model.script.ScriptFile;
@@ -52,25 +53,35 @@ public class DownloadManager {
     private final ConcurrentHashMap<String, DownloadTask> mDownloadTasks = new ConcurrentHashMap<>();
 
     public DownloadManager() {
+        this(new OkHttpClient.Builder().addInterceptor(chain -> {
+            Request request = chain.request();
+            Response response = chain.proceed(request);
+            int tryCount = 0;
+            while (!response.isSuccessful() && tryCount < RETRY_COUNT) {
+                tryCount++;
+                response.close();
+                response = chain.proceed(request);
+            }
+            return response;
+        }).build());
+    }
+
+    /** The updater retries a different verified mirror, never the same failed HTTP route four times. */
+    public static DownloadManager forUpdates() {
+        return new DownloadManager(new OkHttpClient.Builder()
+                .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                .retryOnConnectionFailure(false)
+                .build());
+    }
+
+    private DownloadManager(OkHttpClient client) {
         mRetrofit = new Retrofit.Builder()
                 // Downloads use absolute URLs. Keep the Retrofit base on a maintained HTTPS
                 // origin instead of constructing every download client with legacy autojs.org.
                 .baseUrl("https://api.github.com/")
                 .addCallAdapterFactory(RxJava2CallAdapterFactory.create())
-                .client(new OkHttpClient.Builder()
-                        .addInterceptor(chain -> {
-                            Request request = chain.request();
-                            Response response = chain.proceed(request);
-                            int tryCount = 0;
-                            while (!response.isSuccessful() && tryCount < RETRY_COUNT) {
-                                tryCount++;
-                                response.close();
-                                response = chain.proceed(request);
-                            }
-                            return response;
-                        })
-                        .build()
-                )
+                .client(client)
                 .build();
         mDownloadApi = mRetrofit.create(DownloadApi.class);
     }
@@ -93,14 +104,19 @@ public class DownloadManager {
     }
 
     public Observable<Integer> download(String url, String path) {
-        DownloadTask task = new DownloadTask(url, path);
+        return download(url, path, false);
+    }
+
+    /** Only a mirrored update can abandon a slow connection. Last routes get to finish. */
+    public Observable<Integer> download(String url, String path, boolean hasMirror) {
+        DownloadTask task = new DownloadTask(url, path, hasMirror);
         // Retrofit can throw while parsing the service method, before a request
         // exists. Deliver that failure through progress(), so the UI dismisses
         // its dialog instead of being stranded at 0%.
         task.setRequest(Observable.defer(() -> mDownloadApi.download(url))
                 .subscribeOn(Schedulers.io())
                 .subscribe(task::start, task::fail));
-        return task.progress();
+        return task.progress().doOnDispose(task::cancel);
     }
 
     public Observable<File> downloadWithProgress(Context context, String url, String path) {
@@ -182,7 +198,10 @@ public class DownloadManager {
         private final Subject<Integer> mProgress = ReplaySubject.<Integer>createWithSize(1).toSerialized();
         private Disposable mRequest;
 
-        public DownloadTask(String url, String path) {
+        private final boolean hasMirror;
+
+        public DownloadTask(String url, String path, boolean hasMirror) {
+            this.hasMirror = hasMirror;
             mUrl = url;
             mPath = path;
             DownloadTask previous = mDownloadTasks.put(mUrl, this);
@@ -195,12 +214,14 @@ public class DownloadManager {
         }
 
         private void startImpl(ResponseBody body) throws IOException {
-            byte[] buffer = new byte[4096];
+            byte[] buffer = new byte[32768];
             mFileOutputStream = new FileOutputStream(mPath);
             mOutputCreated = true;
             mInputStream = body.byteStream();
             long total = body.contentLength();
+            ComponentTransfer speed = hasMirror ? new ComponentTransfer() : null;
             long read = 0;
+            int lastPercent = -1;
             while (true) {
                 if (!mActive) {
                     return;
@@ -211,10 +232,17 @@ public class DownloadManager {
                 }
                 read += len;
                 mFileOutputStream.write(buffer, 0, len);
+                // APK fallback restarts at zero. Do not discard a large partial download.
+                if (speed != null && read < 4L * 1024 * 1024) {
+                    speed.progress(len, total < 0 ? Long.MAX_VALUE : total - read);
+                }
                 if (total > 0) {
-                    mProgress.onNext((int) (100 * read / total));
+                    int percent = (int) (100 * read / total);
+                    if (lastPercent != percent) mProgress.onNext(percent);
+                    lastPercent = percent;
                 }
             }
+            if (total >= 0 && read != total) throw new IOException("下载内容长度不符");
             complete();
         }
 

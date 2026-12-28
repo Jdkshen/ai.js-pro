@@ -19,6 +19,22 @@ public class RadialMenuGeometryTest {
         assertEquals(WIDTH - 24, RadialMenuGeometry.dockX(WIDTH, BALL, true, true));
     }
 
+    @Test public void releaseChoosesNearestEdgeUsingTheEntireBallWidth() {
+        for (int width : new int[]{390, 391}) {
+            for (int diameter : new int[]{48, 49}) {
+                for (int x = -diameter / 2; x <= width - diameter / 2; x++) {
+                    boolean right = RadialMenuGeometry.nearestEdgeIsRight(width, diameter, x);
+                    int target = RadialMenuGeometry.dockX(width, diameter, right, false);
+                    assertEquals(Math.min(Math.abs(x), Math.abs(width - diameter - x)),
+                            Math.abs(target - x));
+                    // Hiding half the ball must never change the edge on the next interaction.
+                    int halfHidden = RadialMenuGeometry.dockX(width, diameter, right, true);
+                    assertEquals(right, RadialMenuGeometry.nearestEdgeIsRight(width, diameter, halfHidden));
+                }
+            }
+        }
+    }
+
     @Test public void fiveTargetsMirrorAroundBothSides() {
         RadialMenuGeometry left = fit(WIDTH, TOP, BOTTOM, 24, 380, true);
         RadialMenuGeometry right = fit(WIDTH, TOP, BOTTOM, WIDTH - 24, 380, false);

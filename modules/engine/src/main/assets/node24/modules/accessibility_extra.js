@@ -427,6 +427,9 @@
   }
   function matchesSpec(raw, spec, tree, javaMatched) {
     var key;
+    if (spec.displayId > 0 && (raw.displayId !== spec.displayId || raw.windowId !== spec.windowId)) {
+      return false;
+    }
     if (Object.prototype.hasOwnProperty.call(spec, 'path')) {
       var actualPath = rawPath(raw);
       var expectedPath = spec.path;
@@ -724,6 +727,10 @@
     var raw = node._raw;
     var path = nodePathOrThrow(raw);
     var selector = { path: path.slice() };
+    if (raw.displayId > 0) {
+      selector.displayId = raw.displayId;
+      selector.windowId = raw.windowId;
+    }
     var fields = ['id', 'className', 'packageName', 'text', 'desc'];
     for (var i = 0; i < fields.length; i++) {
       var value = raw[fields[i]];
@@ -741,7 +748,8 @@
    */
   function nodeToken(raw) {
     if (!raw || typeof raw !== 'object') { return ''; }
-    return 'path=' + JSON.stringify(rawPath(raw))
+    return (raw.displayId > 0 ? 'display=' + raw.displayId + ';window=' + raw.windowId + ';' : '')
+      + 'path=' + JSON.stringify(rawPath(raw))
       + ';id=' + rawString(raw, 'id')
       + ';class=' + rawString(raw, 'className')
       + ';pkg=' + rawString(raw, 'packageName')
@@ -1709,6 +1717,8 @@
     Rect: Rect,
     NotFoundError: NotFoundError,
     currentPackage: function () {
+      var device = globalThis.$autojs && globalThis.$autojs.device && globalThis.$autojs.device.device;
+      if (device && device.info && device.info.displayId > 0) return automation('currentPackage');
       var nodes = getDump();
       return nodes.length ? rawString(nodes[0], 'packageName') || null : null;
     },

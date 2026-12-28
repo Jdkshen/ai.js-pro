@@ -5,6 +5,7 @@ import android.util.Log;
 
 import com.stardust.autojs.engine.node24.NodeHostedCommands;
 import com.stardust.autojs.execution.ExecutionConfig;
+import com.stardust.autojs.execution.ScriptUiDisplay;
 import com.stardust.autojs.runtime.api.Console;
 import com.stardust.autojs.runtime.exception.ScriptException;
 import com.stardust.autojs.runtime.exception.ScriptInterruptedException;
@@ -231,7 +232,7 @@ public class Node24JavaScriptEngine extends JavaScriptEngine {
                     .put("id", id)
                     .put("ownerEngineId", getId())
                     .put("source", script)
-                    .put("filename", absoluteFilename(scriptSource))
+                    .put("filename", filename)
                     .put("timeoutMillis", DEFAULT_TIMEOUT_MILLIS)
                     .put("holdMillis", holdMillis)
                     .put("uiScript", uiScript)
@@ -243,6 +244,14 @@ public class Node24JavaScriptEngine extends JavaScriptEngine {
                         args.getArgument(NodeHostedCommands.TICKET),
                         (scriptSource.getExecutionMode() & JavaScriptSource.EXECUTION_MODE_UI) != 0,
                         mPoolSlot != null && mPoolSlot.index() >= 0 && mPoolSlot.index() < 3);
+                ScriptUiDisplay display = args.getUiDisplay();
+                if (display != null) {
+                    if (ticket != null || (uiScript && mPoolSlot == null)) {
+                        throw new IllegalStateException("虚拟屏不能与托管共用，Node 界面需要独立进程池槽位");
+                    }
+                    display.checkAvailable(mContext);
+                    ScriptUiDisplay.write(request, display);
+                }
                 if (ticket != null) {
                     hosted = NodeHostedCommands.bind(ticket, id, client);
                     request.put(NodeHostedCommands.TICKET, ticket);
@@ -563,7 +572,13 @@ public class Node24JavaScriptEngine extends JavaScriptEngine {
         }
         String directory = cwd();
         if (directory == null || !directory.startsWith("/")) {
-            directory = new File(mContext.getCacheDir(), "node24-engine").getAbsolutePath();
+            // Node changes to the parent of the synthetic filename before evaluating
+            // an inline script. This cache directory may not exist on a fresh install.
+            File workDir = new File(mContext.getCacheDir(), "node24-engine");
+            if (!workDir.isDirectory() && !workDir.mkdirs() && !workDir.isDirectory()) {
+                throw new ScriptException("无法创建 Node.js 脚本工作目录：" + workDir);
+            }
+            directory = workDir.getAbsolutePath();
         }
         String name = source.getName();
         if (name == null || name.isEmpty()) {

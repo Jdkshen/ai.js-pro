@@ -17,6 +17,7 @@ import android.util.Log;
 import com.jdkshen.aijspro.Pref;
 import com.jdkshen.aijspro.external.fileprovider.AppFileProvider;
 import com.jdkshen.aijspro.model.sample.SampleFiles;
+import com.jdkshen.aijspro.model.sample.SampleFileWriter;
 import com.jdkshen.aijspro.model.script.ScriptFile;
 import com.jdkshen.aijspro.ui.explorer.MarkdownPreviewActivity;
 import com.jdkshen.aijspro.vm.AndroidGuestVm;
@@ -155,7 +156,6 @@ final class PocIntegration {
             case "projectSigningCreate":
             case "prepareSingleFile":
             case "projectBuildInstall":
-            case "projectBuildShare":
             case "nativePackagingRequest":
                 return PocPackaging.execute(activity, method, args);
             default:
@@ -167,16 +167,21 @@ final class PocIntegration {
 
     /** 需要系统选择器或网络的方法。 */
     static boolean isAsync(String method) {
-        return "importWorkspace".equals(method) || "importPlugin".equals(method)
+        return "projectBuildShare".equals(method)
+                || "importWorkspace".equals(method) || "importPlugin".equals(method)
                 || "importResource".equals(method) || "importCatalogResource".equals(method)
                 || "installPlugin".equals(method) || "computerPluginSet".equals(method)
                 || "importProjectIcon".equals(method) || "importProjectSigning".equals(method)
                 || "importAndroidGuestImage".equals(method) || "androidVmDocument".equals(method);
     }
 
-    static void startAsync(Activity activity, String method, JSONObject args, Callback callback)
+    static void startAsync(Activity activity, String method, JSONObject args,
+                           java.util.function.BooleanSupplier active, Callback callback)
             throws Exception {
         switch (method) {
+            case "projectBuildShare":
+                PocPackaging.shareArtifact(activity, args.getString("id"), active, callback);
+                return;
             case "importWorkspace":
                 pickFiles(activity, REQ_IMPORT_WORKSPACE, "workspace",
                         new File(args.getString("path")), true, callback);
@@ -1084,18 +1089,10 @@ final class PocIntegration {
         }
         String relative = disk.getPath().substring(samples.getPath().length()).replace(File.separatorChar, '/');
         String assetPath = SampleFiles.ASSET_ROOT + relative;
-        // 历史下载副本（task-129 已彻底禁用下载）只有磁盘没有内置 asset：先删再拷会直接丢示例，必须先拦住。
         if (!assetExists(activity, assetPath)) {
-            throw new IOException("安装包里没有这个示例，无法重置；"
-                    + "如果是旧版本留下的示例副本，删除后重新安装最新 APK 即可恢复");
+            throw new IOException("当前安装包没有这个示例，已保留本地副本");
         }
-        if (disk.isDirectory()) {
-            deleteTree(disk);
-            SampleFiles.copyAssetTree(activity, assetPath, disk, true, SampleFiles.MAX_SUBDIR_BYTES);
-        } else {
-            disk.delete();
-            SampleFiles.copyAssetTree(activity, assetPath, disk, true, 0);
-        }
+        SampleFiles.restore(activity, disk);
         return new JSONObject().put("path", disk.getPath());
     }
 
@@ -1165,8 +1162,7 @@ final class PocIntegration {
             case "import":
                 return copyExampleTree(activity, disk.getPath());
             case "resetAll": {
-                SampleFiles.copyAssetTree(activity, SampleFiles.ASSET_ROOT, samples, true,
-                        SampleFiles.MAX_SUBDIR_BYTES);
+                SampleFiles.restore(activity, samples);
                 return Boolean.TRUE;
             }
             default:
@@ -1289,17 +1285,8 @@ final class PocIntegration {
         if (target.isFile()) {
             return;
         }
-        File parent = target.getParentFile();
-        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
-            throw new IOException("无法创建目录 " + parent);
-        }
-        try (InputStream in = new FileInputStream(source);
-             OutputStream out = new FileOutputStream(target)) {
-            byte[] buffer = new byte[32 * 1024];
-            int count;
-            while ((count = in.read(buffer)) != -1) {
-                out.write(buffer, 0, count);
-            }
+        try (InputStream in = new FileInputStream(source)) {
+            SampleFileWriter.write(target, in, false);
         }
     }
 
@@ -1364,15 +1351,4 @@ final class PocIntegration {
         }
     }
 
-    private static void deleteTree(File file) {
-        if (file.isDirectory()) {
-            File[] children = file.listFiles();
-            if (children != null) {
-                for (File child : children) {
-                    deleteTree(child);
-                }
-            }
-        }
-        file.delete();
-    }
 }

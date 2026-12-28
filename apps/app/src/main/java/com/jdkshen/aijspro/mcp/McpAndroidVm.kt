@@ -4,13 +4,8 @@ import android.content.Context
 import android.os.ParcelFileDescriptor
 import com.jdkshen.aijspro.vm.LiteGuestFiles
 import android.util.Base64
-import com.jdkshen.aijspro.vm.AndroidGuestVm
+import com.jdkshen.aijspro.vm.GuestBackend
 import com.jdkshen.aijspro.vm.GuestAdb
-import com.jdkshen.aijspro.vm.GuestFloatWindow
-import com.jdkshen.aijspro.vm.GuestTransfer
-import com.jdkshen.aijspro.vm.GuestDiagnostics
-import android.provider.Settings
-import com.jdkshen.aijspro.vm.VmosGuestVm
 import com.google.gson.JsonObject
 import java.io.File
 import java.io.IOException
@@ -18,46 +13,64 @@ import java.nio.ByteBuffer
 
 internal class McpAndroidVm(private val context: Context, private val operationRoot: File) {
 
-    private enum class Backend(val id: String) { INTERNAL("internal"), VMOS("vmos") }
+    private fun backend(arguments: JsonObject, action: String): GuestBackend {
+        val id = if (arguments.has("backend")) string(arguments, "backend") else "internal"
+        McpGuestControls.validate(arguments, action, id)
+        return when (id) {
+            "internal" -> GuestBackend.Internal(context, arguments.get("instanceId")?.asString,
+                arguments.get("sessionId")?.asString)
+            "vmos" -> GuestBackend.Vmos(context, arguments.get("connectionId")?.asString)
+            else -> throw McpToolArgException("backend 必须是 internal 或 vmos。")
+        }
+    }
 
     fun action(arguments: JsonObject, action: String): JsonObject {
-        val backend = backend(arguments)
-        McpGuestControls.validate(arguments, action, backend.id)
-        if (backend == Backend.INTERNAL && action in McpGuestControls.transfers) {
-            return try { liteTransfer(arguments, action) } catch (e: IllegalArgumentException) {
-                throw McpToolArgException(e.message ?: "文件参数无效")
+        val backend = backend(arguments, action)
+        if (backend is GuestBackend.Internal) {
+            if (action in McpGuestControls.transfers) {
+                return try { liteTransfer(arguments, action, backend) } catch (e: IllegalArgumentException) {
+                    throw McpToolArgException(e.message ?: "文件参数无效")
+                }
+            }
+            when (action) {
+                "install_runtime", "download_rom" -> return state(backend, backend.download(action))
+                "create", "select", "rename" -> return state(backend, backend.profile(action,
+                    arguments.get("instanceId")?.asString.orEmpty(), arguments.get("name")?.asString.orEmpty(),
+                    arguments.get("localeMode")?.asString))
+                "start" -> return state(backend, backend.start(arguments.get("memoryMiB")?.asInt,
+                    arguments.get("resolution")?.asString, arguments.get("graphics")?.asString))
+                "stop", "pause", "resume" -> return state(backend, backend.session(action))
+            }
+        }
+        if (backend is GuestBackend.Vmos) {
+            when (action) {
+                "files", "push", "pull" -> return transfer(arguments, action, backend)
+                "cast_settings", "display_settings" -> return success("backend" to backend.id,
+                    *backend.files().openSettings(action).toList().toTypedArray())
+                "shell" -> {
+                    val command = string(arguments, "command")
+                    if (command.length > 8192 || '\u0000' in command) throw McpToolArgException("客体命令过长或包含空字符。")
+                    return backend.connection().use(DEFAULT_TIMEOUT) { adb ->
+                        shellResult(adb.shell(command), "backend" to backend.id)
+                    }
+                }
+                "install_apk" -> return install(string(arguments, "path"), backend)
             }
         }
         return when (action) {
-            "status" -> status(backend)
-            "capabilities" -> success("backend" to backend.id,
-                *McpGuestControls.capabilities(backend.id).toList().toTypedArray())
+            "status" -> state(backend, backend.status())
+            "capabilities" -> success("backend" to backend.id, *backend.capabilities().toList().toTypedArray())
             "diagnose" -> success("backend" to backend.id, "diagnostics" to
-                if (backend == Backend.INTERNAL) diagnosticSummary(AndroidGuestVm.diagnostics(context))
-                else GuestDiagnostics.probe(context, backend.id))
-            "install_runtime", "download_rom" -> state(backend, AndroidGuestVm.download(context, action))
-            "create" -> state(backend, AndroidGuestVm.profile(context, action, "", string(arguments, "name"),
-                arguments.get("localeMode")?.asString))
-            "start" -> state(backend, AndroidGuestVm.startGuest(context,
-                arguments.get("memoryMiB")?.asInt, arguments.get("resolution")?.asString,
-                arguments.get("instanceId")?.asString, arguments.get("graphics")?.asString))
-            "stop", "pause", "resume" -> state(backend, AndroidGuestVm.session(context, action, target(arguments)))
-            "select", "rename" -> state(backend, AndroidGuestVm.profile(context, action,
-                string(arguments, "instanceId"), arguments.get("name")?.asString.orEmpty()))
+                if (backend is GuestBackend.Internal) diagnosticSummary(backend.diagnose()) else backend.diagnose())
             "float" -> {
-                val expected = if (arguments.has("instanceId") || arguments.has("sessionId")) target(arguments) else null
-                if (arguments.get("show").asBoolean) GuestFloatWindow.show(context, backend.id, expected)
-                else GuestFloatWindow.hide(backend.id, expected)
-                status(backend)
+                backend.floating(arguments.get("show").asBoolean)
+                state(backend, backend.status())
             }
-            "files", "push", "pull" -> transfer(arguments, action, backend)
-            "cast_settings", "display_settings" -> success("backend" to backend.id,
-                *GuestTransfer(context, backend.id).openSettings(action).toList().toTypedArray())
             "tap" -> {
                 val x = coordinate(arguments, "x")
                 val y = coordinate(arguments, "y")
                 try {
-                    if (backend == Backend.VMOS) VmosGuestVm.tap(context, x, y) else AndroidGuestVm.tap(context, x, y, target(arguments))
+                    backend.tap(x, y)
                 } catch (failure: IllegalArgumentException) {
                     throw McpToolArgException(failure.message ?: "虚拟机坐标无效。")
                 }
@@ -65,34 +78,23 @@ internal class McpAndroidVm(private val context: Context, private val operationR
             }
             "swipe" -> {
                 sendSwipe(arguments, backend.id) { x, y, endX, endY ->
-                    if (backend == Backend.VMOS) VmosGuestVm.swipe(context, x, y, endX, endY)
-                    else AndroidGuestVm.swipe(context, x, y, endX, endY, target(arguments))
+                    backend.swipe(x, y, endX, endY)
                 }
                 success("backend" to backend.id, "sent" to true)
             }
             "key" -> {
                 val key = string(arguments, "key")
-                if (backend == Backend.VMOS) VmosGuestVm.key(context, key) else AndroidGuestVm.key(context, key, target(arguments))
+                backend.key(key)
                 success("backend" to backend.id, "sent" to true)
             }
-            "shell" -> {
-                val command = string(arguments, "command")
-                if (command.length > 8192 || '\u0000' in command) throw McpToolArgException("客体命令过长或包含空字符。")
-                adbSession(backend).use(DEFAULT_TIMEOUT) { adb -> shellResult(adb.shell(command), "backend" to backend.id) }
-            }
-            "install_apk" -> install(string(arguments, "path"), backend)
             else -> throw McpToolArgException("未知的 android_vm 操作。")
         }
     }
 
-    private fun target(arguments: JsonObject) = AndroidGuestVm.target(
-        context, arguments.get("instanceId")?.asString, arguments.get("sessionId")?.asString)
-
     fun screenshot(arguments: JsonObject): JsonObject {
-        val backend = backend(arguments)
-        McpGuestControls.validate(arguments, "screenshot", backend.id)
-        val target = if (backend == Backend.INTERNAL) target(arguments) else null
-        val png = if (target == null) VmosGuestVm.screen(context) else AndroidGuestVm.screen(context, target)
+        val backend = backend(arguments, "screenshot")
+        val target = (backend as? GuestBackend.Internal)?.target
+        val png = backend.screen()
         McpScreenshotOutput.checkSize(png.size.toLong())
         if (png.size < 24) throw IOException("虚拟机没有返回完整的屏幕截图。")
         val dimensions = ByteBuffer.wrap(png, 16, 8)
@@ -110,7 +112,7 @@ internal class McpAndroidVm(private val context: Context, private val operationR
         )
     }
 
-    private fun install(path: String, backend: Backend): JsonObject {
+    private fun install(path: String, backend: GuestBackend.Vmos): JsonObject {
         val apk = try {
             ToolkitIo.resolve(operationRoot, path)
         } catch (failure: IllegalArgumentException) {
@@ -121,7 +123,7 @@ internal class McpAndroidVm(private val context: Context, private val operationR
             throw McpToolArgException("请选择操作目录内的 APK 文件（不超过 512 MiB）。")
         }
         val guestPath = "/data/local/tmp/aijs-vm-${ToolkitIo.fresh()}.apk"
-        val session = adbSession(backend)
+        val session = backend.connection()
         return session.use(INSTALL_TIMEOUT) { adb ->
             try {
                 apk.inputStream().buffered().use { adb.push(it, size, guestPath) }
@@ -134,20 +136,8 @@ internal class McpAndroidVm(private val context: Context, private val operationR
         }
     }
 
-    private fun adbSession(backend: Backend): GuestTransfer.Connection =
-        GuestTransfer.bind(context, backend.id)
-
-    private fun backend(arguments: JsonObject): Backend {
-        if (!arguments.has("backend")) return Backend.INTERNAL
-        return when (string(arguments, "backend")) {
-            "internal" -> Backend.INTERNAL
-            "vmos" -> Backend.VMOS
-            else -> throw McpToolArgException("backend 必须是 internal 或 vmos。")
-        }
-    }
-
-    private fun liteTransfer(args: JsonObject, op: String): JsonObject {
-        val session = LiteGuestFiles(context, AndroidGuestVm.Target(string(args, "instanceId"), string(args, "sessionId")))
+    private fun liteTransfer(args: JsonObject, op: String, backend: GuestBackend.Internal): JsonObject {
+        val session = backend.files()
         val data = if (op == "files") {
             session.list(args.get("offset")?.asInt ?: 0, args.get("limit")?.asInt ?: 32)
         } else {
@@ -163,12 +153,12 @@ internal class McpAndroidVm(private val context: Context, private val operationR
             }
             result + ("path" to file.relativeTo(operationRoot.canonicalFile).invariantSeparatorsPath)
         }
-        return success("backend" to Backend.INTERNAL.id, *data.toList().toTypedArray())
+        return success("backend" to backend.id, *data.toList().toTypedArray())
     }
 
-    private fun transfer(args: JsonObject, op: String, backend: Backend): JsonObject {
+    private fun transfer(args: JsonObject, op: String, backend: GuestBackend.Vmos): JsonObject {
         val directory = args.get("directory")?.asString.orEmpty()
-        val session = GuestTransfer(context, backend.id)
+        val session = backend.files()
         val data = if (op == "files") {
             val listing = session.list(directory)
             val entries = listing.getValue("entries") as List<*>
@@ -194,12 +184,8 @@ internal class McpAndroidVm(private val context: Context, private val operationR
         return success("backend" to backend.id, *data.toList().toTypedArray())
     }
 
-    private fun status(backend: Backend): JsonObject = state(backend,
-        if (backend == Backend.VMOS) VmosGuestVm.status() else AndroidGuestVm.status(context))
-
-    private fun state(backend: Backend, state: Map<String, Any?>): JsonObject =
-        success("backend" to backend.id, "floating" to GuestFloatWindow.isShowing(backend.id),
-            "overlayAllowed" to Settings.canDrawOverlays(context), *state.toList().toTypedArray())
+    private fun state(backend: GuestBackend, state: Map<String, Any?>): JsonObject =
+        success(*backend.describe(state).toList().toTypedArray())
 
     private fun shellResult(result: GuestAdb.ShellResult, vararg details: Pair<String, Any?>): JsonObject =
         success("exitCode" to result.exitCode, "stdout" to result.stdout, "stderr" to result.stderr,

@@ -68,6 +68,7 @@ class _SkillLibraryState extends State<McpSkillLibraryPage> {
                       item['name'],
                       item['description'],
                       item['engines'],
+                      item['version'],
                     ].join(' ').toLowerCase().contains(_query),
               )
               .toList();
@@ -84,7 +85,7 @@ class _SkillLibraryState extends State<McpSkillLibraryPage> {
                     TextField(
                       decoration: const InputDecoration(
                         prefixIcon: Icon(Icons.search),
-                        hintText: '搜索名称、说明或引擎',
+                        hintText: '搜索名称、说明、引擎或版本',
                       ),
                       onChanged: (s) => setState(() => _query = s.trim().toLowerCase()),
                     ),
@@ -121,6 +122,7 @@ class _SkillLibraryState extends State<McpSkillLibraryPage> {
                 );
               final item = items[i - 1];
               final personal = item['source'] == 'personal';
+              final version = (item['version'] ?? '').toString().trim();
               final theme = Theme.of(context);
               return Material(
                 shape: GlassStyle.shape(theme.brightness == Brightness.dark),
@@ -131,9 +133,9 @@ class _SkillLibraryState extends State<McpSkillLibraryPage> {
                   title: Text(item['name'].toString()),
                   subtitle: Text(
                     [
-                      personal ? '个人' : '内置',
-                      if ((item['engines'] ?? '').toString().isNotEmpty) item['engines'],
+                      personal ? '个人' : version.isEmpty ? '内置' : '内置 $version',
                       if ((item['description'] ?? '').toString().isNotEmpty) item['description'],
+                      if ((item['engines'] ?? '').toString().isNotEmpty) item['engines'],
                     ].join(' · '),
                     maxLines: 3,
                     overflow: TextOverflow.ellipsis,

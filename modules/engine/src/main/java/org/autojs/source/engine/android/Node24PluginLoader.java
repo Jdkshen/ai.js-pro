@@ -8,6 +8,8 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
 import android.util.Log;
+import com.stardust.autojs.core.plugin.PluginDisplayContext;
+import com.stardust.autojs.execution.ScriptUiDisplay;
 import org.json.JSONObject;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -24,11 +26,17 @@ public final class Node24PluginLoader {
     public static final String KEY_REGISTRY = "org.autojs.plugin.sdk.registry";
     private static final String TAG = "Node24PluginLoader";
     private final Context context;
+    private final ScriptUiDisplay target;
     // A job owns its files: concurrent jobs and unload/reload cannot overwrite each other.
     private final File cacheRoot;
     private final Map<String, LoadedPlugin> loaded = new LinkedHashMap<>();
 
     public Node24PluginLoader(Context context) {
+        this(context, null);
+    }
+
+    Node24PluginLoader(Context context, ScriptUiDisplay target) {
+        this.target = target;
         this.context = context.getApplicationContext();
         cacheRoot = new File(context.getCacheDir(), "node24-plugin-scripts/" + UUID.randomUUID());
     }
@@ -36,16 +44,30 @@ public final class Node24PluginLoader {
     public synchronized JSONObject load(String packageName) throws Exception {
         if (packageName == null || packageName.trim().isEmpty())
             throw new IllegalArgumentException("plugins.load 需要 packageName");
+        if (target != null) target.checkAvailable(context);
         LoadedPlugin cached = loaded.get(packageName);
         if (cached != null) return record(cached);
+        Context host = PluginDisplayContext.forRun(context, target, packageName);
+        try {
+            return loadNew(packageName, host);
+        } catch (Exception | Error failure) {
+            loaded.remove(packageName);
+            PluginDisplayContext.release(host);
+            throw failure;
+        }
+    }
+
+    private JSONObject loadNew(String packageName, Context host) throws Exception {
         String componentId = com.stardust.autojs.components.ComponentPluginAliases.idForPackage(packageName);
-        if (componentId != null) {
-            PluginRuntime runtime = new PluginRuntime(new File(context.getFilesDir(), "plugins").getAbsolutePath());
+        if (componentId != null && com.stardust.autojs.components.ComponentPluginBridge
+                .preferFileComponent(context, packageName)) {
+            PluginRuntime runtime = new PluginRuntime(new File(context.getFilesDir(), "plugins").getAbsolutePath(), target);
             com.stardust.autojs.components.ComponentPluginBridge.Loaded component =
-                    com.stardust.autojs.components.ComponentPluginBridge.load(context, packageName,
+                    com.stardust.autojs.components.ComponentPluginBridge.load(host, packageName,
                             runtime, runtime.getTopLevelScope());
             LoadedPlugin item = new LoadedPlugin();
             item.name = packageName;
+            item.host = host;
             item.componentId = componentId;
             item.instance = component.instance;
             item.pluginContext = component.context;
@@ -65,22 +87,25 @@ public final class Node24PluginLoader {
         String registry = app.metaData == null ? null : app.metaData.getString(KEY_REGISTRY);
         if (registry == null || registry.isEmpty())
             throw new IllegalArgumentException("不是 Auto.js SDK 插件（缺少 " + KEY_REGISTRY + "）：" + packageName);
-        Context pluginContext = context.createPackageContext(packageName,
+        Context pluginContext = host.createPackageContext(packageName,
                 Context.CONTEXT_INCLUDE_CODE | Context.CONTEXT_IGNORE_SECURITY);
         Class<?> type = Class.forName(registry, true, pluginContext.getClassLoader());
         Method factory = type.getMethod("loadDefault", Context.class, Context.class, Object.class, Object.class);
-        PluginRuntime runtime = new PluginRuntime(new File(context.getFilesDir(), "plugins").getAbsolutePath());
+        PluginRuntime runtime = new PluginRuntime(new File(context.getFilesDir(), "plugins").getAbsolutePath(), target);
         Object plugin;
         try {
-            plugin = factory.invoke(null, context, pluginContext, runtime, runtime.getTopLevelScope());
+            plugin = factory.invoke(null, host, pluginContext, runtime, runtime.getTopLevelScope());
         } catch (InvocationTargetException failure) {
             throw new IllegalStateException("插件 Java 工厂失败：" + packageName, failure.getCause());
         }
-        if (plugin == null) throw new IllegalStateException("插件工厂返回 null：" + packageName);
+        if (plugin == null) {
+            throw new IllegalStateException("插件工厂返回 null：" + packageName);
+        }
         LoadedPlugin item = new LoadedPlugin();
         item.name = packageName;
         item.instance = plugin;
         item.pluginContext = pluginContext;
+        item.host = host;
         item.directory = new File(cacheRoot, UUID.randomUUID().toString());
         try {
             String assetDir = String.valueOf(plugin.getClass().getMethod("getAssetsScriptDir").invoke(plugin));
@@ -97,7 +122,7 @@ public final class Node24PluginLoader {
             if (item.version instanceof Number && ((Number) item.version).intValue() >= 2
                     && plugin instanceof ServiceConnection) {
                 ComponentName service = (ComponentName) plugin.getClass().getMethod("getService").invoke(plugin);
-                if (service == null || !context.bindService(new Intent().setComponent(service),
+                if (service == null || !host.bindService(new Intent().setComponent(service),
                         (ServiceConnection) plugin, Context.BIND_AUTO_CREATE))
                     throw new IllegalStateException("绑定插件 Service 失败：" + packageName);
                 item.bound = true;
@@ -151,10 +176,11 @@ public final class Node24PluginLoader {
 
     private void release(LoadedPlugin item) {
         if (item.bound) {
-            try { context.unbindService((ServiceConnection) item.instance); }
+            try { item.host.unbindService((ServiceConnection) item.instance); }
             catch (RuntimeException failure) { Log.w(TAG, "解绑插件失败", failure); }
             item.bound = false;
         }
+        PluginDisplayContext.release(item.host);
         // Optional SDK cleanup hook; absence is normal, thrown errors remain visible.
         try { item.instance.getClass().getMethod("onUnload").invoke(item.instance); }
         catch (NoSuchMethodException ignored) { }
@@ -209,7 +235,12 @@ public final class Node24PluginLoader {
     public static final class PluginRuntime {
         private final String pluginSearchDir;
         private final Object topLevelScope = new Object();
-        PluginRuntime(String directory) { pluginSearchDir = directory; }
+        private final ScriptUiDisplay display;
+        PluginRuntime(String directory, ScriptUiDisplay display) {
+            pluginSearchDir = directory;
+            this.display = display;
+        }
+        public ScriptUiDisplay getScriptDisplay() { return display; }
         public String getEngine() { return "nodejs"; }
         public String getPluginSearchDir() { return pluginSearchDir; }
         public Object getTopLevelScope() { return topLevelScope; }
@@ -220,7 +251,7 @@ public final class Node24PluginLoader {
         String name, mainScriptPath, assetDir, componentId;
         Object version;
         Object instance;
-        Context pluginContext;
+        Context pluginContext, host;
         File directory;
         boolean bound;
     }

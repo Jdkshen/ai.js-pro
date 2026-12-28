@@ -48,7 +48,8 @@ function setup() {
     teardown.runInContext(ctx);
     function add(items, id, hosted = true, stop = () => true) {
         const item = {name: 'same.js', background: true, hosted};
-        if (id) item.ownedLaunch = {
+        if (id) ctx.vhOwnedLaunches[id] = item.ownedLaunch = {
+            isReleased() { return false; },
             requestStop() {
                 events.push('stop');
                 stops.push(id);
@@ -61,7 +62,7 @@ function setup() {
     return {ctx, add, stops, events, close: () => ctx.teardownAndWait(100)};
 }
 
-test('close stops exactly the still-hosted launches after both kinds of views are restored', () => {
+test('close stops session launches including restored pages after both kinds of views are restored', () => {
     const {ctx, add, stops, events, close} = setup();
     add(ctx.reg, 'rhino');
     add(ctx.reg, 'quickjs');
@@ -73,14 +74,14 @@ test('close stops exactly the still-hosted launches after both kinds of views ar
     add(ctx.reg, null); // Same name, but hosted from targets instead of launched here.
     add(ctx.vhNodeItems, null);
     assert.equal(close(), true);
-    assert.deepEqual(stops.slice().sort(), ['node', 'quickjs', 'rhino']);
+    assert.deepEqual(stops.slice().sort(), ['already-restored-local','already-restored-node','node','quickjs','rhino']);
     assert.deepEqual(events.slice(0, events.indexOf('stop')),
         ['restore-node', 'restore-local', 'drain', 'verify', 'close-window']);
-    assert.equal(ctx.vhStopRequests, 3);
+    assert.equal(ctx.vhStopRequests, 5);
     assert.equal(ctx.vhClosingLaunches.length, 0);
     assert.equal(close(), true);
-    assert.equal(stops.length, 3);
-    assert.equal(ctx.vhStopRequests, 3);
+    assert.equal(stops.length, 5);
+    assert.equal(ctx.vhStopRequests, 5);
 });
 
 test('MCP close returns its receipt without reentering a stopped Rhino UI context', () => {
@@ -102,6 +103,33 @@ test('MCP close returns its receipt without reentering a stopped Rhino UI contex
     assert.equal(events.filter(e=>e==='close-window').length, 1);
 });
 
+test('cleanup failure can be retried without touching detached UI, repeating stops or claiming termination', () => {
+    const {ctx, add, stops, events} = setup();
+    const integration = fs.readFileSync(path.join(lib, 'integration.js'), 'utf8');
+    vm.runInContext(integration.slice(integration.indexOf('function vhCommand(')), ctx);
+    ctx.VH_CONFIG = {sessionId: 'owned', generation: 'first'};
+    ctx.vhClosing = false;
+    ctx.vhError = code => {throw new Error(code);};
+    const command = action => ctx.vhCommand({action, sessionId:'owned', generation:'first', deadline:Date.now()+1000});
+    let failed = false;
+    const item = add(ctx.reg,'quickjs',true,()=>{if(!failed){failed=true;throw Error('stop failed');}return true;});
+    item.ownedLaunch.isReleased = () => false;
+    add(ctx.reg,'rhino').ownedLaunch.isReleased = () => stops.includes('rhino');
+    assert.equal(command('close').lifecycle,'CLEANUP_FAILED');
+    const state = command('state');
+    assert.equal(state.closed,false);
+    assert.equal(state.restored,true);
+    assert.equal(state.pendingStopCount,1);
+    assert.throws(()=>command('tap'),/SERVICE_CLOSING/);
+    const retry = command('close');
+    assert.equal(retry.lifecycle,'CLOSED');
+    assert.equal(retry.stopRequestedCount,2);
+    assert.equal(retry.stopConfirmedCount,1);
+    assert.equal(retry.pendingStopCount,0);
+    assert.equal(events.filter(event=>event==='close-window').length,1);
+    assert.deepEqual(stops,['rhino','quickjs','quickjs']);
+});
+
 test('a failing window close never interrupts the hosted script before the retry', () => {
     const {ctx, add, stops, close} = setup();
     add(ctx.reg, 'rhino');
@@ -116,15 +144,17 @@ test('a failing window close never interrupts the hosted script before the retry
     assert.deepEqual(stops, ['rhino']);
 });
 
-test('restored and external windows alone never request a script stop', () => {
+test('restored launches remain owned after removal from both lists, but released or external pages do not stop', () => {
     const {ctx, add, stops, close} = setup();
     add(ctx.reg, 'restored', false);
     add(ctx.vhNodeItems, 'restored-node', false);
+    ctx.reg.length = ctx.vhNodeItems.length = 0;
+    add(ctx.reg, 'gone', false).ownedLaunch.isReleased = () => true;
     add(ctx.reg, null);
     add(ctx.vhNodeItems, null);
     assert.equal(close(), true);
-    assert.deepEqual(stops, []);
-    assert.equal(ctx.vhStopRequests, 0);
+    assert.deepEqual(stops.sort(), ['restored','restored-node']);
+    assert.equal(ctx.vhStopRequests, 2);
     assert.equal(ctx.vhClosingLaunches.length, 0);
 });
 
@@ -153,16 +183,28 @@ test('unavailable launches are terminal and failed stop requests alone are retri
         if (failing) throw new Error('stop dispatch unavailable');
         return true;
     });
-    add(ctx.vhNodeItems, 'gone', true, () => false);
+    add(ctx.vhNodeItems, 'gone', true, () => false).ownedLaunch.isReleased = () => true;
     assert.equal(close(), false);
-    assert.deepEqual(stops.slice().sort(), ['gone', 'handled', 'retry']);
+    assert.deepEqual(stops.slice().sort(), ['handled', 'retry']);
     assert.equal(ctx.vhClosingLaunches.length, 1);
     assert.equal(ctx.vhStopRequests, 1);
     assert.equal(ctx._tornDown, false);
     failing = false;
     assert.equal(close(), true);
     assert.equal(close(), true);
-    assert.deepEqual(stops.slice().sort(), ['gone', 'handled', 'retry', 'retry']);
+    assert.deepEqual(stops.slice().sort(), ['handled', 'retry', 'retry']);
     assert.equal(ctx.vhStopRequests, 2);
     assert.equal(ctx.vhClosingLaunches.length, 0);
+});
+
+test('a rejected stop on the last still registered launch retains its exact handle', () => {
+    const {ctx, add, close, stops} = setup();
+    const item = add(ctx.reg, 'waiting', true, () => false);
+    item.ownedLaunch.isReleased = () => false;
+    assert.equal(close(), false);
+    assert.equal(ctx.vhClosingLaunches[0], item.ownedLaunch);
+    item.ownedLaunch.isReleased = () => true;
+    assert.equal(close(), true);
+    assert.deepEqual(stops, ['waiting']);
+    assert.equal(ctx.vhStopRequests, 0);
 });

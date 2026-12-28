@@ -230,8 +230,11 @@ JSON = {};
         var partial;
         var value = holder[key];
 
-        if(value && value.getClass){
-            return gson.toJson(value);
+        if (value && value.getClass) {
+            // Gson runs before the JS replacer. Android styled text includes edit
+            // buffers (even deleted characters) and watchers that cannot round-trip.
+            if (!(value instanceof Packages.android.text.Spanned)) return gson.toJson(value);
+            value = String(value);
         }
 
 // If the value has a toJSON method, call it to obtain a replacement value.

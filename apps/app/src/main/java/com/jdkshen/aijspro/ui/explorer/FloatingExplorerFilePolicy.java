@@ -23,6 +23,11 @@ final class FloatingExplorerFilePolicy {
 
     static boolean runnable(String name) { return oneOf(extension(name), "js", "mjs", "auto", "xml"); }
 
+    /** A project resolves its own entry point. Other directories and recordings have no UI engine. */
+    static boolean hostable(String name, boolean directory, boolean project) {
+        return directory ? project : oneOf(extension(name), "js", "mjs");
+    }
+
     static String size(long bytes) {
         if (bytes < 1024) return bytes + " B";
         if (bytes < 1024 * 1024) return String.format(Locale.ROOT, "%.1f KB", bytes / 1024d);

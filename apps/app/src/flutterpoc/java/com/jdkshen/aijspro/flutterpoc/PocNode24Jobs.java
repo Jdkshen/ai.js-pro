@@ -5,7 +5,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.os.Build;
+import androidx.core.content.ContextCompat;
 import android.util.Log;
 
 import com.stardust.app.GlobalAppContext;
@@ -88,11 +88,7 @@ final class PocNode24Jobs {
                 }
             };
             IntentFilter filter = new IntentFilter(Node24Service.ACTION_NODE24_STATE);
-            if (Build.VERSION.SDK_INT >= 33) {
-                target.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
-            } else {
-                target.registerReceiver(receiver, filter);
-            }
+            ContextCompat.registerReceiver(target, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
             installed = true;
             Log.i(TAG, "node24 job registry installed");
             // 进程重启/登记晚于任务启动时，向 :node24 主动 query 一次补登记。

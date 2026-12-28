@@ -30,21 +30,24 @@ object VmosGuestVm {
         val release: String,
         val androidId: String,
     )
-    internal class Instance(val socket: Socket, val adb: GuestAdb, val identity: GuestIdentity)
+    internal class Instance(val socket: Socket, val adb: GuestAdb, val identity: GuestIdentity) {
+        // Never expose the device's android_id or rely on a reused TCP port.
+        val connectionId: String = java.util.UUID.randomUUID().toString()
+    }
 
     @JvmStatic
     fun status(): Map<String, Any?> = synchronized(lock) {
         val instance = current
-        mapOf(
+        GuestCapabilities.status("vmos", mapOf(
             "state" to if (instance == null) "DISCONNECTED" else "RUNNING",
             "active" to (instance != null),
             "screenAvailable" to (instance != null),
             "port" to instance?.socket?.port,
+            "connectionId" to instance?.connectionId,
             "adbTransport" to "local_tcp",
-            "controlTransport" to "adb",
             "model" to instance?.identity?.model,
             "release" to instance?.identity?.release,
-        )
+        ))
     }
 
     @JvmStatic
@@ -74,28 +77,34 @@ object VmosGuestVm {
     }
 
     @JvmStatic
-    fun disconnect(): Map<String, Any?> {
-        selectNewInstance()
+    @JvmOverloads
+    fun disconnect(connectionId: String? = null): Map<String, Any?> {
+        selectNewInstance(connectionId)
         return status()
     }
 
     @JvmStatic
-    fun screen(context: Context): ByteArray = withAdb(context, instance(), DEFAULT_TIMEOUT, GuestAdb::screenshot)
+    @JvmOverloads
+    fun screen(context: Context, connectionId: String? = null): ByteArray =
+        withAdb(context, instance(connectionId), DEFAULT_TIMEOUT, GuestAdb::screenshot)
 
     @JvmStatic
-    fun tap(context: Context, x: Int, y: Int) {
+    @JvmOverloads
+    fun tap(context: Context, x: Int, y: Int, connectionId: String? = null) {
         require(x >= 0 && y >= 0) { "点击坐标必须是非负整数" }
-        sendInput(context, "input tap $x $y")
+        sendInput(context, connectionId, "input tap $x $y")
     }
 
     @JvmStatic
-    fun swipe(context: Context, x: Int, y: Int, endX: Int, endY: Int) {
+    @JvmOverloads
+    fun swipe(context: Context, x: Int, y: Int, endX: Int, endY: Int, connectionId: String? = null) {
         require(minOf(x, y, endX, endY) >= 0 && (x != endX || y != endY)) { "请使用客体截图中的不同起止坐标" }
-        sendInput(context, "input swipe $x $y $endX $endY 300")
+        sendInput(context, connectionId, "input swipe $x $y $endX $endY 300")
     }
 
     @JvmStatic
-    fun key(context: Context, key: String) {
+    @JvmOverloads
+    fun key(context: Context, key: String, connectionId: String? = null) {
         val keyCode = when (key) {
             "enter" -> "KEYCODE_ENTER"
             "back" -> "KEYCODE_BACK"
@@ -105,10 +114,17 @@ object VmosGuestVm {
             "volume_down" -> "KEYCODE_VOLUME_DOWN"
             else -> throw IllegalArgumentException("未知的虚拟机按键：$key")
         }
-        sendInput(context, "input keyevent $keyCode")
+        sendInput(context, connectionId, "input keyevent $keyCode")
     }
 
-    internal fun instance(): Instance = synchronized(lock) {
+    internal fun requireConnection(expected: String?, actual: String?) {
+        check(expected == null || expected.isNotBlank() && expected == actual) {
+            "VMOS+ 连接已变化，请刷新状态"
+        }
+    }
+
+    internal fun instance(connectionId: String? = null): Instance = synchronized(lock) {
+        requireConnection(connectionId, current?.connectionId)
         checkNotNull(current) { "请先在工具链连接 VMOS+ 实例" }
     }
 
@@ -131,8 +147,9 @@ object VmosGuestVm {
             }
         }
 
-    private fun selectNewInstance(): Long {
+    private fun selectNewInstance(connectionId: String? = null): Long {
         val (requested, previous) = synchronized(lock) {
+            requireConnection(connectionId, current?.connectionId)
             val previous = current
             current = null
             ++selection to previous
@@ -152,8 +169,8 @@ object VmosGuestVm {
         synchronized(lock) { check(current === instance) { "VMOS+ 连接已改变，请重试" } }
     }
 
-    private fun sendInput(context: Context, command: String) {
-        val result = withAdb(context, instance(), DEFAULT_TIMEOUT) { it.shell(command) }
+    private fun sendInput(context: Context, connectionId: String?, command: String) {
+        val result = withAdb(context, instance(connectionId), DEFAULT_TIMEOUT) { it.shell(command) }
         if (result.exitCode != 0) throw IOException(result.stderr.ifBlank { "VMOS+ 输入失败" })
     }
 

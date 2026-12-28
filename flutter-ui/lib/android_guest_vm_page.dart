@@ -241,7 +241,8 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
     with WidgetsBindingObserver {
   Map<String, dynamic> _state = {};
   final _texture = _GuestTexture();
-  MemoryImage? _screen;
+  final _previewImage = ValueNotifier<MemoryImage?>(null);
+  MemoryImage? get _screen => _previewImage.value;
   bool _routeVisible = true;
   Size? _screenSize;
   Offset? _dragOrigin;
@@ -257,7 +258,38 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
   int _sinceSeq = -1;
   int _statusSkips = 0;
   int _idleFrames = 0;
-  bool get _incremental => !widget.isVmos && _state['preview'] == true;
+  // Only old hosts omit capabilities. A supplied action list is authoritative.
+  Map? get _caps => _state['capabilities'] as Map?;
+  bool _supports(String action) {
+    final caps = _caps;
+    if (caps != null)
+      return (caps['supportedActions'] as List).contains(action);
+    return !widget.isVmos ||
+        !const {
+          'start',
+          'stop',
+          'pause',
+          'resume',
+          'create',
+          'rename',
+          'select',
+          'install_runtime',
+          'download_rom',
+        }.contains(action);
+  }
+
+  bool _feature(String key) => _caps == null
+      ? (key == 'manualConnection' ? widget.isVmos : !widget.isVmos)
+      : _caps![key] == true;
+  bool get _manualConnection => _feature('manualConnection');
+  bool get _pinned => _feature('sessionPinned');
+  bool get _guestHealth => _feature('guestHealth');
+  bool get _canManageApps =>
+      _feature('guestAppManagement') && _state['guestAppsAvailable'] == true;
+  bool get _incremental =>
+      _feature('incrementalPreview') &&
+      _supports('screenshot') &&
+      _state['preview'] == true;
   bool get _fastPreview =>
       _incremental &&
       !_bootPreview &&
@@ -277,11 +309,11 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
   String _graphics = 'auto';
 
   String? get _status => _state['state'] as String?;
-  bool get _paused => !widget.isVmos && _guestPaused(_state);
+  bool get _paused => _guestPaused(_state);
   bool get _active => _paused || _state['active'] == true;
-  bool get _changingImage => !widget.isVmos && _status == 'IMPORTING';
+  bool get _changingImage => _status == 'IMPORTING';
   bool get _idle =>
-      !widget.isVmos &&
+      !_manualConnection &&
       const {'NO_IMAGE', 'NO_RUNTIME', 'STOPPED', 'FAILED'}.contains(_status) &&
       _readError == null &&
       !_active &&
@@ -292,13 +324,14 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
   bool get _installed => _state['imageInstalled'] == true;
   bool get _canReadScreen =>
       _canInteract ||
-      (!widget.isVmos &&
+      (_supports('screenshot') &&
           _status == 'STARTING' &&
           _state['screenAvailable'] == true &&
           !_working &&
           !_paused);
 
   bool get _canInteract =>
+      _supports('screenshot') &&
       _status == 'RUNNING' &&
       !_paused &&
       _state['screenAvailable'] == true &&
@@ -306,7 +339,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
 
   // Document pickers can stay open across a guest restart. Capture the
   // current identity before showing any dialog and recheck it on the host.
-  bool get _canInstall => widget.isVmos
+  bool get _sessionReady => !_pinned
       ? _canInteract
       : _status == 'RUNNING' &&
             !_working &&
@@ -314,8 +347,11 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
             _readError == null &&
             _state['bootCompleted'] == true &&
             _target.length == 2;
+  bool get _canInstall => _supports('install_apk') && _sessionReady;
+  bool get _fileActions =>
+      _supports('files') && _supports('push') && _supports('pull');
   bool get _canTransfer =>
-      _canInstall && (widget.isVmos || _state['storageReady'] != false);
+      _fileActions && _sessionReady && _state['storageReady'] != false;
 
   int? get _connectionPort {
     if (!RegExp(r'^[0-9]{1,5}$').hasMatch(_portInput)) return null;
@@ -335,6 +371,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
     WidgetsBinding.instance.removeObserver(this);
     _refreshTimer?.cancel();
     _replaceScreen(null, null);
+    _previewImage.dispose();
     super.dispose();
   }
 
@@ -375,12 +412,17 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
 
   // Pin control events to the exact guest that produced the visible frame.
   // A concurrent MCP client may restart even the same instance under a new session.
-  Map<String, String> get _target => widget.isVmos
-      ? const {}
-      : {
-          for (final key in const ['instanceId', 'sessionId'])
-            if (_state[key] case final String id when id.isNotEmpty) key: id,
-        };
+  Map<String, String> get _target {
+    if (widget.isVmos) {
+      final id = _state['connectionId'];
+      return id is String && id.isNotEmpty ? {'connectionId': id} : const {};
+    }
+    if (!_pinned) return const {};
+    return {
+      for (final key in const ['instanceId', 'sessionId'])
+        if (_state[key] case final String id when id.isNotEmpty) key: id,
+    };
+  }
 
   Future<dynamic> _control(
     String action, [
@@ -399,7 +441,9 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
     final arguments = {
       'action': action,
       ...options,
-      if (targeted.contains(action)) ..._target,
+      if (targeted.contains(action) ||
+          (widget.isVmos && action != 'connect' && action != 'status'))
+        ..._target,
     };
     return widget.isVmos
         ? LocalBridge.call('androidVmosControl', arguments)
@@ -410,18 +454,44 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
     if (value is! Map || value['state'] is! String) {
       throw StateError('无法读取虚拟机状态');
     }
+    final caps = value['capabilities'];
+    if (value['backend'] != null &&
+        value['backend'] != (widget.isVmos ? 'vmos' : 'internal')) {
+      throw StateError('虚拟机后端已变化，请重新进入');
+    }
+    // Never downgrade a target-pinned command to control the current instance.
+    if (caps != null &&
+        (caps is! Map ||
+            caps['supportedActions'] is! List ||
+            caps['sessionPinned'] != !widget.isVmos)) {
+      throw StateError('无法确认虚拟机控制能力，请刷新状态');
+    }
+    if (widget.isVmos &&
+        caps is Map &&
+        caps['connectionPinSupported'] == true &&
+        value['active'] == true) {
+      final id = value['connectionId'];
+      if (id is! String || id.trim().isEmpty) {
+        throw StateError('缺少 VMOS+ 连接标识，请刷新状态');
+      }
+    }
     return Map<String, dynamic>.from(value);
   }
 
   void _updateStatus(Map<String, dynamic> value) {
     final changed =
+        _state['connectionId'] != value['connectionId'] ||
         _state['instanceId'] != value['instanceId'] ||
         _state['sessionId'] != value['sessionId'];
     final resized = _guestSurfaceSize(_state) != _guestSurfaceSize(value);
+    final wasIncremental = _incremental;
     _state = value;
-    if (changed || resized || _floating || _paused)
+    final invalidated =
+        wasIncremental != _incremental || !_supports('screenshot');
+    if (changed || resized || invalidated || _floating || _paused)
       _texture.release(reset: true);
     if (changed ||
+        invalidated ||
         resized ||
         _paused ||
         value['screenAvailable'] != true ||
@@ -447,12 +517,12 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
       _dragOrigin = null;
       _dragSize = null;
     }
-    _screen = image;
     _screenSize = dimensions;
+    _previewImage.value = image;
     if (previous != null) unawaited(previous.evict());
   }
 
-  bool get _bootPreview => !widget.isVmos && _state['bootFinished'] == false;
+  bool get _bootPreview => _guestHealth && _state['bootFinished'] == false;
 
   Future<void> _refresh({bool periodic = false}) async {
     if (!mounted ||
@@ -540,13 +610,13 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
           _misses = _idleFrames = 0;
           return;
         }
-        setState(
-          () => _replaceScreen(
-            bytes == null ? null : MemoryImage(bytes),
-            frame.size,
-            seq: frame.seq,
-          ),
-        );
+        final image = bytes == null ? null : MemoryImage(bytes);
+        if (image != null && _screen != null && _screenSize == frame.size) {
+          // PNG fallback: a new frame does not change controls or hit geometry.
+          _replaceScreen(image, frame.size, seq: frame.seq);
+        } else {
+          setState(() => _replaceScreen(image, frame.size, seq: frame.seq));
+        }
       }
     } catch (failure) {
       if (mounted && generation == _generation) {
@@ -631,7 +701,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
               const SizedBox(height: 8),
               Text('旧独立版的实例仍在原组件中，不会自动迁移。若需保留，请勿卸载原组件。', style: secondary),
             ],
-            if (needsRuntime) ...[
+            if (needsRuntime && _supports('install_runtime')) ...[
               const Divider(height: 24),
               Text('首次启动前，从局域网下载运行组件 ZIP。校验后由应用加载，无需另装 APK。', style: secondary),
               const SizedBox(height: 10),
@@ -642,7 +712,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
               ),
             ],
             const Divider(height: 24),
-            if (_installed) ...[
+            if (_installed && _supports('create')) ...[
               FilledButton.tonalIcon(
                 onPressed: _canChangeImage ? _createInstance : null,
                 icon: const Icon(Icons.add_rounded),
@@ -650,7 +720,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
               ),
               const SizedBox(height: 8),
               Text('复用已导入的系统包，各实例的应用数据相互独立。', style: secondary),
-            ] else ...[
+            ] else if (!_installed) ...[
               Text('创建实例', style: theme.textTheme.titleSmall),
               const SizedBox(height: 6),
               Text(
@@ -664,18 +734,22 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  FilledButton.tonalIcon(
-                    onPressed: _canChangeImage
-                        ? () => _change('download_rom')
-                        : null,
-                    icon: const Icon(Icons.download_outlined),
-                    label: const Text('下载系统包'),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: _canChangeImage ? () => _change('import') : null,
-                    icon: const Icon(Icons.file_open_outlined),
-                    label: const Text('导入 .vrom'),
-                  ),
+                  if (_supports('download_rom'))
+                    FilledButton.tonalIcon(
+                      onPressed: _canChangeImage
+                          ? () => _change('download_rom')
+                          : null,
+                      icon: const Icon(Icons.download_outlined),
+                      label: const Text('下载系统包'),
+                    ),
+                  if (_feature('imageImport'))
+                    OutlinedButton.icon(
+                      onPressed: _canChangeImage
+                          ? () => _change('import')
+                          : null,
+                      icon: const Icon(Icons.file_open_outlined),
+                      label: const Text('导入 .vrom'),
+                    ),
                 ],
               ),
             ],
@@ -714,7 +788,12 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
   }
 
   Future<void> _input(String action, Map<String, dynamic> options) async {
-    if (!_canInteract || !_foreground || !_routeVisible || _childOpen) return;
+    if (!_supports(action) ||
+        !_canInteract ||
+        !_foreground ||
+        !_routeVisible ||
+        _childOpen)
+      return;
     final fast = _fast;
     if (fast) {
       // The host serializes input separately from previews. Send every gesture
@@ -772,7 +851,10 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
 
   Future<void> _togglePause() async {
     final instance = _state['instanceId'];
-    if (widget.isVmos || _working || instance is! String || instance.isEmpty)
+    if (!_supports(_paused ? 'resume' : 'pause') ||
+        _working ||
+        instance is! String ||
+        instance.isEmpty)
       return;
     final resume = _paused;
     if (!resume && (_status != 'RUNNING' || _state['canPause'] == false))
@@ -808,9 +890,9 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
     );
   }
 
-  bool get _canSwipe => _canInteract;
+  bool get _canSwipe => _supports('swipe') && _canInteract;
 
-  Widget _preview(MemoryImage? preview, Size size) => Semantics(
+  Widget _preview(Size size) => Semantics(
     label: 'Android 虚拟机画面',
     child: ConstrainedBox(
       constraints: BoxConstraints(
@@ -827,7 +909,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
           onVerticalDragEnd: _canSwipe ? _finishSwipe : null,
           onHorizontalDragDown: _canSwipe ? _beginSwipe : null,
           onHorizontalDragEnd: _canSwipe ? _finishSwipe : null,
-          onTapUp: _canInteract
+          onTapUp: _supports('tap') && _canInteract
               ? (details) => _input('tap', {
                   'x': details.localPosition.dx.round().clamp(
                     0,
@@ -839,24 +921,32 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
                   ),
                 })
               : null,
-          child: preview == null
+          child: _screen == null
               ? _texture.display(size)
-              : Image(
-                  image: preview,
-                  width: size.width,
-                  height: size.height,
-                  gaplessPlayback: true,
-                  errorBuilder: (context, error, stack) {
-                    WidgetsBinding.instance.addPostFrameCallback((_) {
-                      if (mounted && identical(_screen, preview)) {
-                        setState(() {
-                          _readError = '虚拟机画面解码失败';
-                          _replaceScreen(null, null);
-                        });
-                      }
-                    });
-                    return const SizedBox.shrink();
-                  },
+              : RepaintBoundary(
+                  child: ValueListenableBuilder<MemoryImage?>(
+                    valueListenable: _previewImage,
+                    builder: (context, preview, _) {
+                      if (preview == null) return SizedBox.fromSize(size: size);
+                      return Image(
+                        image: preview,
+                        width: size.width,
+                        height: size.height,
+                        gaplessPlayback: true,
+                        errorBuilder: (context, error, stack) {
+                          WidgetsBinding.instance.addPostFrameCallback((_) {
+                            if (mounted && identical(_screen, preview)) {
+                              setState(() {
+                                _readError = '虚拟机画面解码失败';
+                                _replaceScreen(null, null);
+                              });
+                            }
+                          });
+                          return const SizedBox.shrink();
+                        },
+                      );
+                    },
+                  ),
                 ),
         ),
       ),
@@ -1112,7 +1202,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
       });
       if (!mounted || result == null) return;
       if (result['installed'] != true) throw StateError('未确认安装成功，请检查虚拟机内的应用列表');
-      if (!widget.isVmos && _state['guestAppsAvailable'] == true) {
+      if (_canManageApps) {
         installed = result['packageName'] as String?;
       } else {
         message(
@@ -1136,7 +1226,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
   }
 
   Future<void> _openApps([String? installed]) async {
-    if (!_canInstall || widget.isVmos || _childOpen) return;
+    if (!_canManageApps || !_sessionReady || _childOpen) return;
     final target = _target;
     final page = await _openGuestPage<String>(
       _GuestAppsPage(target: target, initialPackage: installed),
@@ -1300,32 +1390,36 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
         borderRadius: BorderRadius.circular(18),
         child: Row(
           children: [
-            item(
-              '安装应用',
-              Icons.install_mobile_outlined,
-              _canInstall ? _install : null,
-            ),
-            if (!widget.isVmos && _state['guestAppsAvailable'] == true)
+            if (_supports('install_apk'))
+              item(
+                '安装应用',
+                Icons.install_mobile_outlined,
+                _canInstall ? _install : null,
+              ),
+            if (_canManageApps)
               item(
                 '应用权限',
                 Icons.admin_panel_settings_outlined,
-                _canInstall ? () => _openApps() : null,
+                _sessionReady ? () => _openApps() : null,
               ),
-            item(
-              '文件互传',
-              Icons.swap_vert_rounded,
-              _canTransfer ? _openFiles : null,
-            ),
-            item(
-              widget.isVmos ? '投屏' : '全屏',
-              Icons.fullscreen_rounded,
-              _canInteract ? _openCast : null,
-            ),
-            item(
-              _floating ? '收起小窗' : '小窗',
-              Icons.picture_in_picture_alt_rounded,
-              _canInteract ? _toggleFloat : null,
-            ),
+            if (_fileActions)
+              item(
+                '文件互传',
+                Icons.swap_vert_rounded,
+                _canTransfer ? _openFiles : null,
+              ),
+            if (_supports('screenshot'))
+              item(
+                _manualConnection ? '投屏' : '全屏',
+                Icons.fullscreen_rounded,
+                _canInteract ? _openCast : null,
+              ),
+            if (_supports('float'))
+              item(
+                _floating ? '收起小窗' : '小窗',
+                Icons.picture_in_picture_alt_rounded,
+                _canInteract ? _toggleFloat : null,
+              ),
           ],
         ),
       ),
@@ -1350,7 +1444,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
       if (bytes is num && !_active) '共享系统包 ${_diskSize(bytes)}',
     ].join(' · ');
     final fault = _state['guestFault']?.toString();
-    final health = widget.isVmos ? null : _state['health'];
+    final health = _guestHealth ? _state['health'] : null;
     final good =
         _status == 'RUNNING' &&
         !_paused &&
@@ -1436,7 +1530,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
                     ],
                   ),
                 ),
-                if (selected != null && !widget.isVmos)
+                if (selected != null && _supports('rename'))
                   IconButton(
                     tooltip: '重命名实例',
                     onPressed: _canChangeImage
@@ -1446,7 +1540,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
                   ),
               ],
             ),
-            if (!widget.isVmos &&
+            if (_guestHealth &&
                 !_paused &&
                 (_status == 'RUNNING' || _status == 'STARTING') &&
                 (health != null || _state['servicesReady'] is bool)) ...[
@@ -1469,7 +1563,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
                 ),
               ),
             ],
-            if (!widget.isVmos && _status == 'RUNNING' && !_paused) ...[
+            if (_guestHealth && _status == 'RUNNING' && !_paused) ...[
               const SizedBox(height: 8),
               Text(
                 [
@@ -1553,10 +1647,12 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
               trailing: PopupMenuButton<String>(
                 enabled: _canChangeImage,
                 onSelected: (action) => _manage(entry, action),
-                itemBuilder: (_) => const [
-                  PopupMenuItem(value: 'select', child: Text('切换至此实例')),
-                  PopupMenuItem(value: 'rename', child: Text('重命名')),
-                  PopupMenuItem(value: 'remove', child: Text('删除实例')),
+                itemBuilder: (_) => [
+                  const PopupMenuItem(value: 'select', child: Text('切换至此实例')),
+                  if (_supports('rename'))
+                    const PopupMenuItem(value: 'rename', child: Text('重命名')),
+                  if (_feature('instanceRemoval'))
+                    const PopupMenuItem(value: 'remove', child: Text('删除实例')),
                 ],
               ),
             ),
@@ -1570,7 +1666,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final builtInRunning =
-        !widget.isVmos &&
+        _guestHealth &&
         !_paused &&
         (_status == 'RUNNING' || _status == 'STARTING');
     final bootMessage = builtInRunning
@@ -1583,7 +1679,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
         if (_state['memoryMiB'] case final int mem) '${mem ~/ 1024} GiB',
         if (width is int && width > 0 && height is int && height > 0)
           '$width × $height',
-        if (!widget.isVmos)
+        if (_guestHealth)
           switch (_state['guestGraphics']) {
             'software' => '软件渲染',
             'gfxstream' => 'gfxstream',
@@ -1603,7 +1699,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
       'STOPPED' when !_installed || _state['instanceId'] == '' => '待创建实例',
       'STOPPED' => '已停止',
       'STARTING' => '正在启动 Android',
-      'RUNNING' when widget.isVmos => '已连接',
+      'RUNNING' when _manualConnection => '已连接',
       'RUNNING' when _state['health'] == 'DEGRADED' => '正在运行 · 部分功能受限',
       'RUNNING' when _bootPreview => '正在启动 Android',
       'RUNNING' => '正在运行',
@@ -1613,7 +1709,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
       null => '正在读取状态',
       _ => '状态未确认',
     };
-    final readyToStart = !widget.isVmos && _guestCanStart(_state);
+    final readyToStart = _supports('start') && _guestCanStart(_state);
     final phonePixels = _guestPhonePixels(_state);
     final canStart =
         _canChangeImage &&
@@ -1640,7 +1736,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
             ),
           ],
         ),
-        bottomNavigationBar: _active && !_paused
+        bottomNavigationBar: _supports('key') && _active && !_paused
             ? SafeArea(
                 child: Wrap(
                   alignment: WrapAlignment.center,
@@ -1682,7 +1778,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
               ),
             if (error != null && error.isNotEmpty)
               DegradedLine(error, error: true, maxLines: 5),
-            if (widget.isVmos) ..._connectionControls(),
+            if (_manualConnection) ..._connectionControls(),
             if (readyToStart)
               Padding(
                 padding: const EdgeInsets.only(bottom: 8),
@@ -1692,7 +1788,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
                       : '本次启动  ${_memoryMiB ~/ 1024} GiB · ${_guestResolutionLabel(_resolution, phonePixels)} · ${_guestGraphics[_graphics]}',
                 ),
               ),
-            if (!widget.isVmos && (_active || readyToStart))
+            if (_active || readyToStart)
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
@@ -1700,6 +1796,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
                   if (_state['instanceId'] case final String id
                       when id.isNotEmpty &&
                           _active &&
+                          _supports(_paused ? 'resume' : 'pause') &&
                           (_paused ||
                               (_status == 'RUNNING' &&
                                   _state['canPause'] != false)))
@@ -1712,7 +1809,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
                       ),
                       label: Text(_paused ? '继续运行' : '暂停虚拟机'),
                     ),
-                  if (_active)
+                  if (_active && _supports('stop'))
                     FilledButton.tonalIcon(
                       onPressed: _working || _status == 'STOPPING'
                           ? null
@@ -1720,7 +1817,7 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
                       icon: const Icon(Icons.stop_outlined),
                       label: const Text('停止虚拟机'),
                     )
-                  else
+                  else if (!_active && readyToStart)
                     FilledButton.icon(
                       onPressed: canStart
                           ? () => _change('start', {
@@ -1735,27 +1832,35 @@ class _AndroidGuestVmPageState extends State<AndroidGuestVmPage>
                     ),
                 ],
               ),
-            if (_status != null && !_paused && (widget.isVmos || _active))
+            if (_status != null && !_paused && (_manualConnection || _active))
               _tools(theme),
             if (_active && !_paused && _floating)
               const Padding(
                 padding: EdgeInsets.symmetric(vertical: 16),
                 child: Text('正在小窗中显示，收起小窗后恢复页面预览。'),
               ),
-            if (_active && !_paused && !_floating) ...[
+            if (_supports('screenshot') &&
+                _active &&
+                !_paused &&
+                !_floating) ...[
               const SizedBox(height: 12),
               if ((screen != null || _texture.id != null) && screenSize != null)
-                _preview(screen, screenSize)
+                _preview(screenSize)
               else
                 const Padding(
                   padding: EdgeInsets.symmetric(vertical: 20),
                   child: Center(child: Text('等待 Android 画面')),
                 ),
             ],
-            if (!widget.isVmos) _otherInstances(theme),
-            if (!widget.isVmos && !_active && _status != null)
+            if (_supports('select')) _otherInstances(theme),
+            if (!_active &&
+                _status != null &&
+                (_supports('install_runtime') ||
+                    _supports('create') ||
+                    _supports('download_rom') ||
+                    _feature('imageImport')))
               _setupPanel(theme),
-            if (widget.isVmos)
+            if (_manualConnection)
               Padding(
                 padding: const EdgeInsets.only(top: 16),
                 child: Text(

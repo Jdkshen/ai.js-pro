@@ -28,6 +28,8 @@ import androidx.core.view.accessibility.AccessibilityNodeInfoCompat.Accessibilit
 open class UiObject(info: Any?, private val allocator: AccessibilityNodeInfoAllocator?, depth: Int, private val mIndexInParent: Int) : AccessibilityNodeInfoCompat(info) {
 
 
+    // The originating execution owns the coordinate route, including after another script starts.
+    var boundClicker: ((Int, Int) -> Boolean)? = null
     private var mStackTrace = ""
     private var mDepth = 0
 
@@ -50,7 +52,7 @@ open class UiObject(info: Any?, private val allocator: AccessibilityNodeInfoAllo
     open fun parent(): UiObject? {
         try {
             val parent = super.getParent() ?: return null
-            return UiObject(parent.info, mDepth - 1, -1)
+            return UiObject(parent.info, mDepth - 1, -1).also { it.boundClicker = boundClicker }
         } catch (e: IllegalStateException) {
             // FIXME: 2017/5/5
             return null
@@ -61,7 +63,7 @@ open class UiObject(info: Any?, private val allocator: AccessibilityNodeInfoAllo
     open fun child(i: Int): UiObject? {
         try {
             val child = super.getChild(i) ?: return null
-            return UiObject(child.info, mDepth + 1, i)
+            return UiObject(child.info, mDepth + 1, i).also { it.boundClicker = boundClicker }
         } catch (e: IllegalStateException) {
             // FIXME: 2017/5/5
             return null
@@ -175,7 +177,7 @@ open class UiObject(info: Any?, private val allocator: AccessibilityNodeInfoAllo
      * 因此由引擎侧通过 [coordinateClicker] 注入（SimpleActionAutomator 初始化时挂上）。
      */
     fun clickCenter(): Boolean {
-        val clicker = coordinateClicker ?: return false
+        val clicker = boundClicker ?: coordinateClicker ?: return false
         val b = bounds()
         // 越界/倒置的 bounds 会触发 GestureDescription "Path bounds must not be negative"；
         // 这类节点没有可点击中点，按失败处理，不把异常抛给脚本。

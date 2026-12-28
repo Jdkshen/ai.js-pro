@@ -15,6 +15,7 @@ import com.stardust.pio.PFile;
 
 import com.jdkshen.aijspro.R;
 import com.jdkshen.aijspro.autojs.AutoJs;
+import com.jdkshen.aijspro.mcp.ManualViewHost;
 import com.jdkshen.aijspro.model.explorer.ExplorerChangeEvent;
 import com.jdkshen.aijspro.model.explorer.ExplorerItem;
 import com.jdkshen.aijspro.model.explorer.Explorers;
@@ -48,6 +49,11 @@ public class ExplorerProjectToolbar extends CardView {
         inflate(getContext(), R.layout.explorer_project_toolbar, this);
         mProjectName = findViewById(R.id.project_name);
         findViewById(R.id.run).setOnClickListener(v -> run());
+        findViewById(R.id.run).setOnLongClickListener(v -> {
+            if (mDirectory == null || mProjectConfig == null) return false;
+            ManualViewHost.launch(getContext(), mDirectory);
+            return true;
+        });
         findViewById(R.id.build).setOnClickListener(v -> build());
         findViewById(R.id.sync).setOnClickListener(v -> sync());
         setOnClickListener(view -> edit());

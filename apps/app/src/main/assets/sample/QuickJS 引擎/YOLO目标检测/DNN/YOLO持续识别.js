@@ -93,12 +93,6 @@ if (!drawingShown) {
     toast('未获得悬浮窗权限，无法绘制检测框，请在系统设置里允许悬浮窗');
 }
 
-if (!requestScreenCapture(captureChannel === 1
-        ? { mode: 'accessibility' } : captureChannel === 2 ? { mode: 'auto' } : 'portrait')) {
-    detector.close();
-    throw new Error('用户取消了屏幕捕获授权');
-}
-
 // ---- 统计工具 ----
 function percentile(sorted, ratio) {
     var index = Math.min(sorted.length - 1, Math.ceil(sorted.length * ratio) - 1);
@@ -157,15 +151,22 @@ console.log('========================================');
 
 var frameIndex = 0;
 var dimensions = '';
+var captureStarted = false;
 try {
+    if (!requestScreenCapture(captureChannel === 1
+            ? { mode: 'accessibility' } : captureChannel === 2 ? { mode: 'auto' } : 'portrait')) {
+        throw new Error('用户取消了屏幕捕获授权');
+    }
+    captureStarted = true;
     // ---- 预热 ----
     console.log('[YOLO] 预热 ' + WARMUP_FRAMES + ' 帧...');
     for (var w = 0; w < WARMUP_FRAMES; w++) {
         var wf = captureScreen(CAPTURE_OPTIONS);
         try {
             detector.detect(wf, { confidence: 0.25, nms: 0.45 });
-        } catch (e) { /* ignore warmup errors */ }
-        wf.recycle();
+        } finally {
+            wf.recycle();
+        }
     }
     baselineStats = readFrameStats('after-warmup');
     if (baselineStats) {
@@ -305,6 +306,10 @@ try {
         throw error;
     }
 } finally {
-    if (drawingShown) drawing.hide();
-    detector.close();
+    try {
+        if (drawingShown) drawing.hide();
+        detector.close();
+    } finally {
+        if (captureStarted) images.stopScreenCapture();
+    }
 }

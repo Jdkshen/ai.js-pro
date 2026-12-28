@@ -58,6 +58,11 @@ public final class ComponentDescriptor {
      * @param versionDir 形如 {@code <root>/<id>/<version>}
      */
     public static ComponentDescriptor read(File versionDir) {
+        return readVersion(versionDir, versionDir == null ? "" : versionDir.getName());
+    }
+
+    /** The installer also verifies quarantined directories before restoring their real name. */
+    static ComponentDescriptor readVersion(File versionDir, String dirVersion) {
         if (versionDir == null || !versionDir.isDirectory()) {
             throw new ComponentException("COMPONENT_VERSION_DIR_MISSING", null,
                     versionDir == null ? null : versionDir.getAbsolutePath(),
@@ -65,7 +70,6 @@ public final class ComponentDescriptor {
         }
         File parent = versionDir.getParentFile();
         String dirId = parent == null ? "" : parent.getName();
-        String dirVersion = versionDir.getName();
         File readyFile = new File(versionDir, ComponentStore.READY_MARKER);
         if (!readyFile.isFile()) {
             throw new ComponentException("COMPONENT_NOT_READY", dirId, versionDir.getAbsolutePath(),

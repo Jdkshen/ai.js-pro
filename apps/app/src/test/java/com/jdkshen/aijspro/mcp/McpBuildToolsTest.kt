@@ -52,6 +52,11 @@ class McpBuildToolsTest {
         val recovery = payload.getAsJsonObject("recovery")
         assertNotNull(recovery)
         assertTrue(recovery.has("apk_component_install"))
+        val supported = recovery.getAsJsonObject("apk_component_install")
+            .getAsJsonArray("supportedComponents").map { it.asString }
+        assertEquals(ToolkitComponentSources.ENTRIES.keys.toList(), supported)
+        assertTrue(supported.containsAll(listOf("cpp", "android-jdk", "android-sdk", "android-gradle")))
+        assertTrue("python3" !in supported && "aidl" !in supported)
         assertTrue(recovery.getAsJsonObject("localDeps").getAsJsonArray("commands").size() >= 2)
         assertTrue(recovery.getAsJsonArray("nextActions").size() >= 2)
         assertTrue(recovery.getAsJsonArray("nextActions").any {

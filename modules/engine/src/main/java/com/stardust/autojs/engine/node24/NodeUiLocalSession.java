@@ -21,9 +21,14 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 import org.autojs.source.engine.android.Node24GeneratedClasses;
+import org.autojs.source.engine.android.Node24LocalOverlay;
+import com.stardust.autojs.ScriptEngineService;
 import com.stardust.autojs.core.console.ScriptRunLog;
+import com.stardust.autojs.core.console.GlobalConsoleView;
 import com.stardust.autojs.execution.ViewHostActivityOwner;
+import com.stardust.autojs.execution.ScriptUiDisplay;
 import com.stardust.autojs.core.console.ConsoleImpl;
+import com.stardust.autojs.core.console.ConsoleView;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
@@ -108,6 +113,8 @@ public final class NodeUiLocalSession {
     private NodeUiLocalSession() {}
     private static final class Pending {
         final String hostedTicket = NodeHostedWindow.ticket();
+        final ScriptUiDisplay uiDisplay;
+        Pending(ScriptUiDisplay display) { uiDisplay = display; }
         String owner;
         String javaClassOwner;
         final CountDownLatch ready = new CountDownLatch(1);
@@ -132,7 +139,7 @@ public final class NodeUiLocalSession {
 
     public static JSONObject show(Context context, String projectDir, JSONObject request) throws Exception {
         setApplicationContext(context);
-        Pending opening = new Pending();
+        Pending opening = new Pending(ScriptUiDisplay.read(request));
         opening.owner = request == null ? "" : request.optString("owner", "");
         opening.javaClassOwner = request == null ? "" : request.optString("javaClassOwner", "");
         opening.backHandled = request != null && request.optBoolean("backHandled", false);
@@ -165,7 +172,9 @@ public final class NodeUiLocalSession {
             intent.putExtra("hostResourcesOnly", request.optBoolean("hostResourcesOnly", false));
             intent.putExtra("token", opening.token);
             intent.putExtra("javaClassOwner", request.optString("javaClassOwner"));
-            if (opening.hostedTicket != null) {
+            if (opening.uiDisplay != null) {
+                opening.uiDisplay.launch(context, intent);
+            } else if (opening.hostedTicket != null) {
                 NodeHostedWindow.launchLocal(context, intent, opening.hostedTicket, opening.token);
             } else {
                 // Only ordinary UI launches enter the Android task stack.
@@ -192,6 +201,7 @@ public final class NodeUiLocalSession {
         synchronized (STATE) {
             Pending opening = pending;
             if (opening == null || opening.error != null || !opening.token.equals(token)) return false;
+            if (opening.uiDisplay != null) opening.uiDisplay.verify(source);
             if (!NodeHostedWindow.attached(opening.hostedTicket, source, root)) return false;
             boolean recreated = opening.recreating || opening.recreated || opening.attached;
             if (activity != source) IMAGE_LOADER.reset();
@@ -210,6 +220,7 @@ public final class NodeUiLocalSession {
             enqueueEvent("start", recreated);
             enqueueEvent("resume", recreated);
             enqueueEvent("content_view_set", recreated);
+            if (opening.uiDisplay != null) opening.uiDisplay.confirm(source, root);
             opening.ready.countDown();
             return true;
         }
@@ -611,7 +622,7 @@ public final class NodeUiLocalSession {
         ActivityCallbacks listener = callbacks;
         return listener != null && listener.onOptionsItemSelected(item);
     }
-    public static synchronized void bindConsoleView(com.stardust.autojs.core.console.ConsoleView view) {
+    public static synchronized void bindConsoleView(ConsoleView view) {
         if (pending == null && activity == null) return;
         if (console == null) {
             console = new com.stardust.autojs.core.console.ConsoleImpl(
@@ -619,6 +630,33 @@ public final class NodeUiLocalSession {
             loadRecentRunLog(view.getContext(), console);
         }
         view.setConsole(console);
+    }
+
+    /** Wake Node through the normal UI event queue. Never enter V8 from a log listener. */
+    @androidx.annotation.Keep
+    public static String startLogFilter(ConsoleView view, int handle) {
+        Pending owner = pending;
+        if (owner == null) throw new IllegalStateException("日志筛选需要运行中的 Node UI");
+        // In a Node pool process the process-wide console is not the stdout sink.
+        // Keep an explicitly supplied script console, including on GlobalConsoleView.
+        ScriptEngineService service = ScriptEngineService.getInstance();
+        boolean processGlobal = view instanceof GlobalConsoleView && service != null
+                && service.getGlobalConsole() instanceof ConsoleImpl
+                && view.usesConsole((ConsoleImpl) service.getGlobalConsole());
+        if (!view.hasConsole() || processGlobal) bindConsoleView(view);
+        String token = view.beginLogFilter();
+        view.setLogFilterReadyListener(token, () -> {
+            try {
+                JSONObject event = new JSONObject().put("type", "console_filter_ready")
+                        .put("handle", handle).put("token", token);
+                synchronized (EVENTS) {
+                    if (owner == pending) EVENTS.addLast(event);
+                }
+            } catch (org.json.JSONException impossible) {
+                throw new IllegalStateException(impossible);
+            }
+        });
+        return token;
     }
 
     /** 把最近一次运行日志文件回放到 Node UI 控制台，进入日志页时能看到历史。 */
@@ -658,9 +696,10 @@ public final class NodeUiLocalSession {
     }
     public static void onConsoleLine(String text) {
         com.stardust.autojs.core.console.ConsoleImpl current = console;
-        if (current == null) return;
+        if (current == null && !Node24LocalOverlay.hasOverlay()) return;
         org.autojs.source.engine.android.Node24ConsoleLine line = org.autojs.source.engine.android.Node24ConsoleLine.decode(text);
-        current.println(line.level, line.text);
+        if (current != null) current.println(line.level, line.text);
+        Node24LocalOverlay.onConsoleLine(line);
     }
 
     // ------------------------------------------------------------------

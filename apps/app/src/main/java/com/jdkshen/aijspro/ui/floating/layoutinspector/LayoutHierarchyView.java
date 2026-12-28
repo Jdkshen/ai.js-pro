@@ -306,9 +306,9 @@ public class LayoutHierarchyView extends MultiLevelListView {
             size = paint.getTextSize(); scale = paint.getTextScaleX();
             skew = paint.getTextSkewX(); spacing = paint.getLetterSpacing();
             typeface = paint.getTypeface();
-            locales = android.os.Build.VERSION.SDK_INT >= 24 ? paint.getTextLocales() : paint.getTextLocale();
+            locales = paint.getTextLocales();
             features = paint.getFontFeatureSettings();
-            variations = android.os.Build.VERSION.SDK_INT >= 26 ? paint.getFontVariationSettings() : null;
+            variations = paint.getFontVariationSettings();
             elegant = paint.isElegantTextHeight();
         }
 
@@ -432,7 +432,8 @@ public class LayoutHierarchyView extends MultiLevelListView {
             NodeInfo nodeInfo = (NodeInfo) object;
             ViewHolder viewHolder;
             if (convertView == null) {
-                convertView = LayoutInflater.from(getContext()).inflate(R.layout.layout_hierarchy_view_item, null);
+                convertView = LayoutInflater.from(getContext()).inflate(
+                        R.layout.layout_hierarchy_view_item, (ListView) LayoutHierarchyView.this.getChildAt(0), false);
                 viewHolder = new ViewHolder(convertView);
                 convertView.setTag(viewHolder);
             } else {

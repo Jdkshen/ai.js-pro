@@ -10,6 +10,45 @@ import static org.junit.Assert.*;
 public class ScriptDirectoryTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
+    @Test public void privateWorkspaceAndSamplesWorkWhenExternalRootCannotBeCreated() throws Exception {
+        File blocked = new File(temporary.newFile("denied"), "scripts");
+        File samples = temporary.newFolder("samples");
+        File files = temporary.newFolder("files");
+        File local = ScriptDirectory.privateRoot(files);
+        assertFalse(local.exists());
+        ScriptDirectory.ensureListDirectory(samples, blocked);
+        assertFalse(blocked.exists());
+        try { ScriptDirectory.ensureListDirectory(blocked, blocked); fail(); }
+        catch (IOException expected) { assertTrue(expected.getMessage().contains("存储权限")); }
+        assertEquals(new File(files, "scripts").getCanonicalFile(),
+                ScriptDirectory.prepare(local.getPath(), blocked, samples));
+        assertTrue(local.isDirectory());
+        File child = new File(local, "deleted");
+        try { ScriptDirectory.ensureListDirectory(child, local); fail(); }
+        catch (IOException expected) { assertFalse(child.exists()); }
+    }
+
+    @Test public void restoringOnlySelectsTheExistingOriginalDirectory() throws Exception {
+        File old = temporary.newFolder("shared");
+        File samples = temporary.newFolder("samples").getCanonicalFile();
+        File local = ScriptDirectory.privateRoot(temporary.newFolder("files"));
+        ScriptDirectory.ensureListDirectory(local, local);
+        File original = new File(old, "main.js");
+        File copy = new File(local, "main.js");
+        assertTrue(original.createNewFile());
+        assertTrue(copy.createNewFile());
+        assertEquals(old.getCanonicalFile(), ScriptDirectory.restoreRoot(old.getCanonicalPath(), local, samples));
+        File missing = new File(old, "missing");
+        for (String invalid : new String[]{null, "relative", local.getPath(), samples.getPath(),
+                original.getCanonicalPath(), missing.getCanonicalPath(), new File(old, "../shared").getPath()}) {
+            try { ScriptDirectory.restoreRoot(invalid, local, samples); fail("restored: " + invalid); }
+            catch (IOException expected) { assertNotNull(expected.getMessage()); }
+        }
+        assertFalse(missing.exists());
+        assertTrue(original.isFile());
+        assertTrue(copy.isFile());
+    }
+
     @Test public void absolutePathDoesNotGetExternalRootPrefixedAgain() throws Exception {
         File external = temporary.newFolder("external");
         File target = new File(temporary.getRoot(), "another/脚本 空格");

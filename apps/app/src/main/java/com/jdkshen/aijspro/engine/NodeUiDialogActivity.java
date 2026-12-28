@@ -6,6 +6,7 @@ import android.util.Log;
 import com.stardust.autojs.engine.node24.NodeDialogSurface;
 import com.stardust.autojs.engine.node24.NodeUiBridgeFacade;
 import com.stardust.autojs.engine.node24.NodeUiProtocol;
+import com.stardust.autojs.execution.ScriptUiDisplay;
 
 import org.json.JSONObject;
 
@@ -48,7 +49,10 @@ public class NodeUiDialogActivity extends Activity {
         try {
             JSONObject request = new JSONObject(raw == null ? "{}" : raw);
             mOwner = request.optString("owner", "");
+            ScriptUiDisplay target = ScriptUiDisplay.read(request);
+            if (target != null) target.verify(this);
             mSurface.open(request);
+            if (target != null) target.confirm(this, getWindow().getDecorView());
         } catch (Throwable error) {
             Log.w(TAG, "show dialog failed", error);
             mSurface.fail(error);

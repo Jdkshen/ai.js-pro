@@ -5,6 +5,8 @@ var VH_PID = Number(android.os.Process.myPid());
 var VH_ENGINE = String(engines.myEngine().id);
 var VH_VIEW_CLASS = java.lang.Class.forName("android.view.View");
 var vhClosing = false, vhInFlight = null, vhFailedRevision = 0;
+var vhUnknownRevision = 0, vhLastDrain = null;
+var vhLifecycle = "STARTING", vhInFlightId = null;
 function vhOwnsIndex(record) {
     return !!record && record.sessionId===VH_CONFIG.sessionId &&
         record.generation===VH_CONFIG.generation && record.ownerId===VH_CONFIG.ownerId;
@@ -14,10 +16,17 @@ function vhCurrent() {
     catch(e) {return false;}
 }
 function vhRequestLive(request) {
-    return request===vhInFlight && Date.now()<request.deadline && vhCurrent();
+    return !!request && request===vhInFlight && Date.now()<request.deadline &&
+        (!vhInFlightId || (request.requestId===vhInFlightId && request.sessionId===VH_CONFIG.sessionId &&
+            request.generation===VH_CONFIG.generation)) && vhCurrent();
+}
+// A newly launched page can still be inflating its first list or calendar.
+// Allow its first layout to settle without extending the command's own deadline.
+function vhLaunchHost(request) {
+    return !!(request && request.action === "host" && request.params && request.params.launchTicket);
 }
 function vhUi(work) {
-    var value, failure, request=vhInFlight, deadline=Date.now()+1700;
+    var value, failure, request=vhInFlight, deadline=Date.now()+(vhLaunchHost(vhInFlight) ? 4500 : 1700);
     if(request) deadline=Math.min(deadline,request.deadline);
     var ran=Packages.com.jdkshen.aijspro.viewhost.ViewHostUi.runBefore(deadline,function () {
         try {
@@ -184,17 +193,37 @@ function vhVerifyRestored(requireAll, expected) {
     return true;
 }
 
-function vhError(code, message) { var e = new Error(message); e.viewhostCode = code; throw e; }
+function vhError(code, message, detail) {
+    var e = new Error(message);
+    e.viewhostCode = code;
+    if (detail && detail.topmost) e.vhTopmost=detail.topmost;
+    if (detail && detail.candidates) {
+        e.vhCandidates = detail.candidates;
+        e.vhCandidateCount = detail.candidateCount;
+    }
+    throw e;
+}
+function vhAttachment(item) {
+    if (item.dead || item.restoreOutcome==="target_gone") return "GONE";
+    if (item.restorePending || item.restoreFailure || (!item.hosted && item.restoreRecord)) return "RESTORE_PENDING";
+    if (item.hosted) return "HOSTED";
+    return item.restored || item.restoreOutcome==="restored" ? "RESTORED" : "AVAILABLE";
+}
 function vhInfo() {
     return { active: !closed, sessionId: VH_CONFIG.sessionId, ownerId: VH_CONFIG.ownerId, assetVersion: VH_CONFIG.assetVersion, engine: "rhino",
+        lifecycle: vhLifecycle, generation: VH_CONFIG.generation, correlationVersion: 2,
+        windowState: _winClosed ? "CLOSED" : (collapsed ? "COLLAPSED" : "EXPANDED"),
+        cleanupRetryable: vhLifecycle==="CLEANUP_FAILED" && !closed,
+        cleanupError: vhLifecycle==="CLEANUP_FAILED" ? vhLastUiError : null,
         engineId: VH_ENGINE, process: { pid: VH_PID, name: String(context.getPackageName()) + ":script" },
         backend: "native_geometry_rhino_control", acceptedRevision: vhAcceptedRevision,
         appliedRevision: vhAppliedRevision, failedRevision: vhFailedRevision,
+        unknownRevision: vhUnknownRevision, lastDrain: vhLastDrain,
         targetGoneCount: reg.filter(function(item){return item.restoreOutcome==="target_gone";}).length,
         restoredTargetCount: reg.filter(function(item){return item.restoreOutcome==="restored";}).length,
         restorePending: reg.filter(function(item){return !!item.restoreRecord && (!item.hosted || !!item.restoreFailure);}).length +
             vhNodeItems.filter(function(item){return !!item.restorePending;}).length,
-        applying: vhAcceptedRevision > Math.max(vhAppliedRevision, vhFailedRevision) };
+        applying: vhAcceptedRevision > Math.max(vhAppliedRevision, vhFailedRevision, vhUnknownRevision) };
 }
 // A View or its position in reg is not an Activity identity. Retain no View,
 // Activity or listener after pruning. A popup has no recreation contract.
@@ -258,11 +287,23 @@ registerAutoHide = function () {};
 unregisterAutoHide = function () {};
 // Registration by class or by table index alone can select a newly created
 // Activity. Accept an independent popup only with a unique live script token.
-// Background launch dialogs use their page-owned layer, never the overlay token.
+// All local tabs share the same WMS token. The bridge also pins the actual
+// PopupWindow decor to its anchor's Activity, including launch-behind pages.
+function vhPagePopup(item, decor) {
+    return !!item && item.hosted && !item.dead && item.a && !item.a.isDestroyed() &&
+        !item.a.isFinishing() && item.v && item.v.isShown() &&
+        typeof item.a.getHostedDialogRoot === "function" &&
+        vhSame(item.a.getHostedDialogRoot(), decor) && !stackMode && vhViewportActive(item);
+}
 function vhPopupOwner(decor,params) {
     if (!params || !params.token) return null;
     var owner=null;
     try {
+        if (win.root && typeof win.root.getWindowToken === "function" &&
+                vhSame(params.token, win.root.getWindowToken())) {
+            var current = currentItem();
+            return vhPagePopup(current, decor) ? current : null;
+        }
         for (var i=0;i<reg.length;i++) {
             var item=reg[i];
             if (item.dead || !item.a || item.a.isFinishing() || item.a.isDestroyed()) continue;
@@ -291,10 +332,18 @@ function vhScan() {
         if (!owner || !decor.getWindowToken()) continue;
         var known = null;
         for (var ri = 0; ri < reg.length; ri++) if (!reg[ri].dead && reg[ri].decor && reg[ri].decor.equals(decor)) { known = reg[ri]; break; }
-        if (known) { known.winIdx = wi; continue; }
-        var content = contentOf(decor); if (!content || !content.v) continue;
+        if (known) {
+            if (known.popupOwner === owner && vhSame(known.popupToken,decor.getWindowToken()))
+                known.winIdx = wi;
+            continue;
+        }
+        // PopupDecorView may have only one child (a plain TextView) or a
+        // whole menu with several rows. Never descend to only its first row.
+        var observed = owner.hosted && vhPagePopup(owner,decor);
+        var content = observed ? {cv:null, v:decor} : contentOf(decor);
+        if (!content || !content.v) continue;
         var item = { a: null, cv: content.cv, v: content.v, decor: decor, winIdx: wi,
-            popupOwner:owner,popupToken:decor.getWindowToken(),
+            popupOwner:owner,popupToken:decor.getWindowToken(),pagePopup:observed,
             name: String(decor.getClass().getSimpleName()), ph: null, hosted: false, dead: false,
             autoTried: true, seq: ++_regSeq };
         reg.push(item); attachWinListener(item); dirty = true;
@@ -302,11 +351,14 @@ function vhScan() {
     var found = [];
     for (var i = 0; i < reg.length; i++) {
         var it = reg[i]; if (it.dead || it.nodeTab) continue;
+        if (it.pagePopup && (vhTargetGone(it) || !vhPagePopup(it.popupOwner,it.decor))) continue;
         // First enumeration can precede decor attachment. Learn the token when
         // available without changing an ID that was already returned to MCP.
         if (it.vhTargetId && it.a && (!it.vhIdentity || !it.vhIdentity.token))
             it.vhIdentity = vhActivityIdentity(it) || it.vhIdentity;
         found.push({ targetId: vhOwnTargetId(it), name: it.name, kind: it.decor ? "window" : "activity",
+            ownerTargetId:it.pagePopup ? vhOwnTargetId(it.popupOwner) : undefined,
+            attachment:vhAttachment(it), ownedBySession:!!it.ownedLaunch,
             restorePending:!!it.restoreRecord && (!it.hosted || !!it.restoreFailure), restoreError:it.restoreFailure||null,
             processId: VH_PID, hosted: !!it.hosted, selected: currentItem() === it, launchBehind: !!it.background, widthPx: it.vw || (it.v ? it.v.getWidth() : 0),
             heightPx: it.vh || (it.v ? it.v.getHeight() : 0) });
@@ -319,6 +371,11 @@ function vhTarget(params, requireHosted) {
         var it = reg[i];
         if (vhOwnTargetId(it) !== String(params.targetId)) continue;
         if (vhTargetGone(it)) vhError("TARGET_GONE", "Target ended. Refresh targets before hosting again");
+        if (it.pagePopup) {
+            if (!vhPagePopup(it.popupOwner,it.decor)) vhError("TARGET_GONE","托管弹出菜单已关闭或切换");
+            if (requireHosted) return it.popupOwner;
+            vhError("TARGET_UNSUPPORTED","临时弹出菜单跟随原页面，请使用 ownerTargetId 管理页面");
+        }
         if (requireHosted && !it.hosted) vhError("TARGET_NOT_HOSTED", "Host this target first");
         // Query and snapshot must not silently retarget the visible tab.
         return it;
@@ -341,6 +398,13 @@ function vhRequireInteraction(it) {
         vhError("TARGET_NOT_VISIBLE", "请先用 host 展开并选中目标标签页");
 }
 function vhQueryVisibility(result, active) {
+    if (!active && result.scope === "visible") {
+        result.nodes = [];
+        result.total = 0;
+        result.nextOffset = null;
+        result.truncated = result.scanTruncated = false;
+        return result;
+    }
     if (!active) (result.nodes || []).forEach(function (node) {
         node.vis = false;
         node.visibleBounds = null;
@@ -352,7 +416,7 @@ function vhLocalAction(it, action, p) {
     if (action !== "query") vhRequireInteraction(it);
     var api = Packages.com.stardust.autojs.engine.node24.NodeHostedActions;
     var result = JSON.parse(String(api.performLocal(surface.v,action,JSON.stringify(p))));
-    if (result.code) vhError(result.code,result.message);
+    if (result.code) vhError(result.code,result.message,result);
     result.targetId = vhOwnTargetId(it);
     result.dialog = surface !== it;
     return action === "query" ? vhQueryVisibility(result,vhViewportActive(it)) : result;
@@ -368,9 +432,13 @@ function vhInteractionItem(it, allowHiddenSnapshot) {
 }
 // Only the private launch route may acquire ownership. Ordinary host(targetId)
 // must never claim another task, even when its file and title are identical.
-function vhCaptureLaunch(ticket) {
+function vhCaptureLaunch(ticket, targetId) {
     var launch = Packages.com.stardust.autojs.execution.ViewHostLaunch.capture(String(ticket));
     if (!launch) vhError("VIEWHOST_SCRIPT_ENDED","找不到唯一的托管脚本执行记录");
+    vhPruneLaunches();
+    if (!targetId || vhOwnedLaunches[targetId])
+        vhError("TARGET_AMBIGUOUS","托管目标已绑定其他执行记录");
+    vhOwnedLaunches[targetId] = launch;
     return launch;
 }
 function vhLaunchedTarget(activity) {
@@ -385,19 +453,42 @@ function vhLaunchedTarget(activity) {
     if (!match || !match.v) vhError("TARGET_GONE", "Launched Activity no longer has content");
     return vhTarget({targetId:vhOwnTargetId(match)}, false);
 }
-function vhDrain(deadline) {
-    if (!drainUiQueue(Math.max(1, Math.min(1500, deadline - Date.now())))) return false;
-    while (Date.now() < deadline) {
-        if (!_fitQueued && !_fitFollowupQueued && !_pendQueued && !_dragActive && (typeof _zoomActive === "undefined" || !_zoomActive))
-            return drainUiQueue(Math.max(1, Math.min(1000, deadline - Date.now())));
-        sleep(10);
+function vhLayoutFlags() {
+    var flags=[];
+    if (_fitQueued) flags.push("_fitQueued");
+    if (_fitFollowupQueued) flags.push("_fitFollowupQueued");
+    if (_pendQueued) flags.push("_pendQueued");
+    if (_dragActive) flags.push("_dragActive");
+    if (typeof _zoomActive !== "undefined" && _zoomActive) flags.push("_zoomActive");
+    return flags;
+}
+function vhDrain(deadline, input) {
+    var start=Date.now(), launch=vhLaunchHost(vhInFlight) ? vhInFlight : null;
+    var end=input ? deadline-60 : deadline; // leave room for the IPC receipt
+    function marker(cap) {
+        var remaining=end-Date.now();
+        if (remaining <= 0 || !drainUiQueue(Math.min(launch ? 4500 : cap,remaining))) return false;
+        return Date.now()<deadline && (!launch || vhRequestLive(launch));
     }
-    return false;
+    function record(phase, ok) {
+        vhLastDrain={revision:vhAcceptedRevision, action:vhInFlight ? vhInFlight.action : null,
+            phase:phase, confirmed:ok, elapsedMs:Date.now()-start, pending:vhLayoutFlags()};
+        return ok;
+    }
+    if (!marker(1500)) return record("marker",false);
+    // scroll and setText have already run synchronously. Drag/fit may continue
+    // independently. Mount and teardown still require fully settled geometry.
+    var until=input ? Math.min(end,Date.now()+350) : end;
+    while (Date.now()<until && vhLayoutFlags().length) sleep(Math.min(10,Math.max(1,until-Date.now())));
+    if (input) return record(vhLayoutFlags().length ? "layoutPending" : "applied",true);
+    if (Date.now()>=deadline) return record("layout",false);
+    return record("settledMarker",marker(1000));
 }
 function vhMutationDone(data, deadline, returns) {
-    if (!vhDrain(deadline)) {
-        // A late or rejected UI marker is not proof that the target was restored.
-        if (returns) vhFailedRevision=vhAcceptedRevision;
+    var input=!returns && vhInFlight && (vhInFlight.action==="scroll" || vhInFlight.action==="setText");
+    if (!vhDrain(deadline, input)) {
+        // An unconfirmed marker proves neither success nor failure.
+        vhUnknownRevision=vhAcceptedRevision;
         return { accepted:true, applied:false, unknownOutcome:true,
             result:returns ? {restorePending:true} : data };
     }
@@ -594,10 +685,15 @@ function vhNodeInvoke(item,action,p,deadline) {
     if(!reply.ok) {
         var reason=reply.error||{},err=new Error(reason.message||"Node ViewHost failed");
         err.viewhostCode=reason.code||"NODE_HOST_FAILED";
+        if (reason.topmost) err.vhTopmost=reason.topmost;
+        if (reason.candidates) {
+            err.vhCandidates=reason.candidates;
+            err.vhCandidateCount=reason.candidateCount;
+        }
         err.unknownOutcome=!!reply.unknownOutcome;
         if ((action==="restore" || action==="host") && (err.unknownOutcome || err.viewhostCode==="RESTORE_FAILED")) {
             item.restorePending=true; item.restoreError=String(err.message); item.restored=false;
-            if (action==="restore") vhFailedRevision=vhAcceptedRevision;
+            if (action==="restore" && !err.unknownOutcome) vhFailedRevision=vhAcceptedRevision;
         }
         throw err;
     }
@@ -638,6 +734,7 @@ function vhNodeTargets(out,deadline) {
         catch(e) { stale=true; }
         var tab = it.tab;
         out.push({targetId:it.id,processId:it.pid,name:tab ? tab.name : "Node.js",kind:"activity",
+            attachment:vhAttachment(it),ownedBySession:!!it.ownedLaunch,
             launchBehind:true,hosted:it.hosted,selected:tab ? currentItem()===tab : !!it.hosted,
             stale:stale,ready:it.ready,mounted:it.mounted,restored:!!it.restored,
             restorePending:!!it.restorePending,restoreError:it.restoreError||null,
@@ -782,8 +879,8 @@ function vhNodeRoute(action,p,deadline) {
     if (!shared && action==="host" && !target.hosted && active) vhError("NODE_HOST_BUSY","Restore the current Node view first");
     if (!target.hosted && action!=="host" && action!=="restore")
         vhError("TARGET_NOT_HOSTED","Host this Node target first");
-    if (launching) target.ownedLaunch=vhCaptureLaunch(p.launchTicket);
-    if (shared && (action==="tap" || action==="setText"))
+    if (launching) target.ownedLaunch=vhCaptureLaunch(p.launchTicket, target.id);
+    if (shared && (action==="tap" || action==="setText" || action==="scroll"))
         vhUi(function () { vhRequireInteraction(target.tab); });
     if (shared && action==="host") vhLastUiError = null;
     if (action!=="query" && action!=="tap") vhAcceptedRevision++;
@@ -807,9 +904,16 @@ function vhNodeRoute(action,p,deadline) {
 function vhCommand(request) {
     var action = request.action, p = request.params || {}, data = {}, item, returns;
     if (String(request.sessionId) !== VH_CONFIG.sessionId) vhError("SESSION_MISMATCH", "Session is not this service's session");
+    if (request.generation!==undefined && request.generation!==VH_CONFIG.generation) vhError("GENERATION_MISMATCH","Stale ViewHost session generation");
     if (request.ownerOnly && (!request.ownerId || request.ownerId !== VH_CONFIG.ownerId)) vhError("OWNER_MISMATCH","Automatic cleanup owner does not own this service");
     if (Date.now() >= request.deadline) vhError("REQUEST_EXPIRED", "Request expired before execution");
+    if (action === "close" && p.targetId !== undefined)
+        vhError("INVALID_ARGUMENT", "close 关闭整场会话。仅关闭一个标签请用 closeTarget");
+    if (action === "closeTarget") return vhCloseTarget(p, request.deadline);
     if (vhClosing && action !== "state" && action !== "close") vhError("SERVICE_CLOSING", "Only state/close are accepted during cleanup");
+    // A close retry must not reconcile a detached tab or enter an already stopped UI engine.
+    if (action === "close") return vhClose(Math.max(1, Math.min(2000, request.deadline - Date.now())));
+    if (vhClosing) return vhCloseReceipt();
     vhNodeReconcile();
     if (action === "state") {
         data = vhUi(function () { return stateData(); });
@@ -823,19 +927,10 @@ function vhCommand(request) {
         if (nodeAnswer) return nodeAnswer;
     }
     if (action === "query") return vhUi(function () {
-        return vhLocalAction(vhTarget(p, true), action, {});
+        return vhLocalAction(vhTarget(p, true), action, p);
     });
-    if (action === "close") {
-        vhClosing = true; shuttingDown = true;
-        var restored = teardownAndWait(Math.max(1, Math.min(2000, request.deadline - Date.now())));
-        if (!restored) return { closed: false, restored: vhClosedAfterRestore, stopRequestedCount: vhStopRequests,
-            accepted: true, applied: false, unknownOutcome: true };
-        closed = true;
-        return { closed: true, restored: true, stopRequestedCount: vhStopRequests,
-            accepted: true, applied: true, unknownOutcome: false };
-    }
     if (action === "tap") return vhAsyncTap(request, p);
-    if (["host", "resize", "fit", "setText", "snap", "restore"].indexOf(action) < 0)
+    if (["host", "resize", "fit", "setText", "scroll", "snap", "restore"].indexOf(action) < 0)
         vhError("UNSUPPORTED_ACTION", "Unsupported viewhost action: " + action);
     vhLastUiError = null; vhAcceptedRevision++;
     if (action === "host") {
@@ -856,7 +951,7 @@ function vhCommand(request) {
                 vhError("RESTORE_PENDING","Retry restore before hosting this target");
             return candidate;
         });
-        if (p.launchTicket) item.ownedLaunch=vhCaptureLaunch(p.launchTicket);
+        if (p.launchTicket) item.ownedLaunch=vhCaptureLaunch(p.launchTicket, item.vhTargetId);
         vhUi(function () {
             item.hostFailure = null;
             if (item.hosted) { expandHostedPanel(); showOnly(item); dirty = true; }
@@ -896,13 +991,15 @@ function vhCommand(request) {
             cmdFit({mode:p.mode,uni:p.uni}, fitResult);
         });
         if (fitResult.err) vhError("INVALID_ARGUMENT", fitResult.err); data = fitResult.data;
+    } else if (action === "scroll") {
+        data = vhUi(function () { return vhLocalAction(vhTarget(p, true), action, p); });
     } else if (action === "setText") {
         data = vhUi(function () {
             var it = vhTarget(p, true);
-            var index = vhStrictNumber(p, "index", 0, 299, 0);
+            var index = vhStrictNumber(p, "index", 0, 4095, 0);
             if (Math.floor(index) !== index) vhError("INVALID_ARGUMENT", "index must be an integer");
             if (typeof p.value !== "string" || p.value.length > 65536) vhError("INVALID_ARGUMENT", "value must be a string of at most 65536 characters");
-            return vhLocalAction(it, action, {index:index,value:p.value});
+            return vhLocalAction(it, action, {index:index,value:p.value,autofill:p.autofill});
         });
     } else if (action === "snap") {
         data = vhUi(function () {
@@ -919,10 +1016,28 @@ function vhCommand(request) {
     }
     return vhMutationDone(data, request.deadline, returns);
 }
+// UI exit and MCP close share one cleanup path. Stop requests and engine
+// termination are independent of successful window restoration.
+function vhCloseReceipt() {
+    return { closed: closed, restored: vhClosedAfterRestore, lifecycle: vhLifecycle,
+        stopRequestedCount: vhStopRequests, pendingStopCount: vhClosingLaunches ? vhClosingLaunches.length : 0,
+        stopConfirmedCount: vhConfirmedStops(), accepted: true, applied: closed, unknownOutcome: !closed };
+}
+function vhClose(ms) {
+    vhClosing = true; shuttingDown = true; vhLifecycle = "CLOSING";
+    if (VH_CONFIG.namespace) vhPublishReady();
+    vhLastUiError = null;
+    try { closed = teardownAndWait(ms); }
+    catch (failure) { closed = false; vhLastUiError = String(failure); }
+    if (!closed && !vhLastUiError) vhLastUiError = "Restoration could not be confirmed";
+    vhLifecycle = closed ? "CLOSED" : "CLEANUP_FAILED";
+    return vhCloseReceipt();
+}
 function vhPublishReady() {
     var current = String(java.lang.System.getProperty(VH_INDEX) || "");
     var info; try { info = JSON.parse(current); } catch (e) { vhError("SESSION_LOST", "Session reservation disappeared"); }
     if (!vhOwnsIndex(info)) vhError("SESSION_LOST", "Session reservation changed");
+    if (vhLifecycle==="STARTING") vhLifecycle="READY";
     var next = vhInfo(); next.status = "ready"; next.startedAt = info.startedAt; next.namespace = VH_CONFIG.namespace;
     next.generation = VH_CONFIG.generation;
     if (!java.lang.System.getProperties().replace(VH_INDEX, current, JSON.stringify(next))) vhError("SESSION_LOST", "Session reservation changed");
@@ -936,16 +1051,27 @@ function vhForget() {
         reg.some(function(item){return !!item.restoreRecord || !!item.hosted;}) ||
         vhNodeItems.some(function(item){return !!item.hosted || !!item.restorePending;});
     if (!_tornDown && pending) {
+        var failure={closed:false,restored:typeof vhClosedAfterRestore!=="undefined" && vhClosedAfterRestore,
+            lifecycle:"CLEANUP_FAILED",generation:VH_CONFIG.generation,at:Date.now(),engineId:VH_ENGINE,
+            cleanupRetryable:false,unknownOutcome:true,error:vhLastUiError||"Restoration could not be confirmed",
+            stopRequestedCount:typeof vhStopRequests!=="undefined" ? vhStopRequests : undefined,
+            stopConfirmedCount:typeof vhConfirmedStops==="function" ? vhConfirmedStops() : undefined,
+            pendingStopCount:typeof vhClosingLaunches!=="undefined" && vhClosingLaunches ? vhClosingLaunches.length : undefined};
+        java.lang.System.setProperty(VH_CONFIG.namespace+"terminal",JSON.stringify(failure));
         var retained;
         try { retained=JSON.parse(current); if(vhOwnsIndex(retained)) {
             retained.active=false;retained.status="cleanup_failed";retained.unknownOutcome=true;
-            retained.restoreError=vhLastUiError||"Restoration could not be confirmed";
+            retained.lifecycle="CLEANUP_FAILED";retained.cleanupRetryable=false;
+            retained.restored=failure.restored;retained.restoreError=failure.error;
+            retained.stopRequestedCount=failure.stopRequestedCount;retained.stopConfirmedCount=failure.stopConfirmedCount;
+            retained.pendingStopCount=failure.pendingStopCount;
             java.lang.System.getProperties().replace(VH_INDEX,current,JSON.stringify(retained));
         }} catch(retainError){}
-        java.lang.System.setProperty(VH_CONFIG.namespace+"terminal",JSON.stringify({closed:false,restored:false,at:Date.now(),engineId:VH_ENGINE,error:vhLastUiError}));
         return;
     }
-    java.lang.System.setProperty(VH_CONFIG.namespace + "terminal", JSON.stringify({closed:closed,restored:_tornDown,at:Date.now(),engineId:VH_ENGINE}));
+    java.lang.System.setProperty(VH_CONFIG.namespace + "terminal", JSON.stringify({closed:closed,restored:_tornDown,
+        lifecycle:"CLOSED",generation:VH_CONFIG.generation,stopRequestedCount:vhStopRequests,
+        stopConfirmedCount:vhConfirmedStops(),at:Date.now(),engineId:VH_ENGINE}));
     java.lang.System.getProperties().remove(VH_INDEX,current);
     var all = java.lang.System.getProperties().stringPropertyNames().toArray();
     for (var i=0;i<all.length;i++) {

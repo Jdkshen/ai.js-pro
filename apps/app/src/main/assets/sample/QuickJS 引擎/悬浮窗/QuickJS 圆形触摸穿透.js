@@ -9,11 +9,17 @@ var info = floaty.touchRegionInfo();
 console.log('按区域输入能力 = ' + JSON.stringify(info));
 
 // 1) 圆形视觉 + 轮廓裁剪：XML 直接写 cardCornerRadius="50%" + clipToOutline="true"
-var BALL = 200;
+// 虚拟屏按长边排布球和菜单，面板放在球下方。普通运行保持原坐标。
+var target = $plugins.getDisplayInfo();
+var landscape = target && target.width > target.height;
+var zoom = target ? Math.min(1, landscape
+    ? target.width / 940 : target.width / 560, landscape ? target.height / 600 : target.height / 1080) : 1;
+function scaled(px) { return Math.max(1, Math.floor(px * zoom)); }
+var BALL = scaled(200);
 var ball = floaty.window(
     '<card id="c" w="' + BALL + 'px" h="' + BALL + 'px"'
     + ' cardCornerRadius="50%" cardBackgroundColor="#F01E88E5" clipToOutline="true"/>',
-    { x: 200, y: 1200 });
+    target ? { x: scaled(110), y: scaled(44) } : { x: 200, y: 1200 });
 sleep(600);
 console.log('球窗口 = ' + ball.getWidth() + '×' + ball.getHeight()
     + '，触摸区域 = ' + JSON.stringify(ball.getTouchRegion()));
@@ -28,11 +34,11 @@ ball.c.onTouch(function (ev) {
 
 // 2) 圆外“穿透”的正确做法（实测有效）：容器窗口 setTouchable(false) 整窗不吃触摸，
 //    可点的菜单项各自独立小窗口 —— 容器整块矩形都不再拦截触摸。
-var RING = 520;
-var ITEM = 120;
+var RING = scaled(520);
+var ITEM = scaled(120);
 var ITEMS = ['图色', '点击', '滑动', '脚本', '设置'];
-var baseX = 560;
-var baseY = 1200;
+var baseX = target ? (landscape ? scaled(400) : Math.floor((target.width - RING) / 2)) : 560;
+var baseY = target ? (landscape ? scaled(40) : scaled(528)) : 1200;
 var container = floaty.window(
     '<frame w="' + RING + 'px" h="' + RING + 'px" bg="#00000000"/>', { x: baseX, y: baseY });
 container.setTouchable(false);      // ← 关键：整窗穿透（点击落到下层 App / 下层小窗口）
@@ -58,7 +64,8 @@ for (var i = 0; i < ITEMS.length; i++) {
 console.log('菜单项窗口数 = ' + items.length + '（每项只遮挡自身小方块）');
 
 // 3) 非 XML 场景：轮廓形状 API（只影响绘制与裁剪，不改窗口输入区域）
-var panel = floaty.window('<frame w="300px" h="200px" bg="#CC111111"/>', { x: 120, y: 1900 });
+var panel = floaty.window('<frame w="' + scaled(300) + 'px" h="' + scaled(200) + 'px" bg="#CC111111"/>',
+    target ? { x: scaled(60), y: scaled(292) } : { x: 120, y: 1900 });
 panel.setOutlineShape('roundRect', 24);
 console.log('面板轮廓 = ' + panel.__outlineShape + '，圆角 = ' + panel.__outlineRadius);
 panel.setCornerRadius('50%');       // 50% → 圆形轮廓（正方形控件就是圆）

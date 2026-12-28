@@ -8,3 +8,4 @@
 /.autojs.build.ignore
 /.autojs.source.ignore
 /main.node.js
+/preview

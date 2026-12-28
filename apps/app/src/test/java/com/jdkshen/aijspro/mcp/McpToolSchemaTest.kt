@@ -58,6 +58,48 @@ class McpToolSchemaTest {
         assertFalse(rish.get("additionalProperties").asBoolean)
     }
 
+    @Test fun runScriptAdvertisesOptInTestCleanupForSourceOrCodeOnly() {
+        val schema = McpToolSchema.runSchema()
+        val properties = schema.getAsJsonObject("properties")
+        val mode = properties.getAsJsonObject("testMode")
+        assertEquals("boolean", mode.get("type").asString)
+        assertFalse(mode.get("default").asBoolean)
+        assertTrue(mode.get("description").asString.contains("testCleanup.state"))
+        assertEquals("string", properties.getAsJsonObject("code").get("type").asString)
+        assertEquals(setOf("path", "file", "source", "code"),
+            schema.getAsJsonArray("oneOf").map { it.asJsonObject.getAsJsonArray("required").single().asString }.toSet())
+        val condition = schema.getAsJsonObject("if")
+        assertEquals("testMode", condition.getAsJsonArray("required").single().asString)
+        assertTrue(condition.getAsJsonObject("properties").getAsJsonObject("testMode").get("const").asBoolean)
+        val restricted = schema.getAsJsonObject("then").getAsJsonObject("properties")
+        listOf("path", "file", "workingDirectory").forEach { assertFalse(restricted.get(it).asBoolean) }
+        val config = restricted.getAsJsonObject("config").getAsJsonObject("properties")
+        listOf("path", "workingDirectory").forEach { assertFalse(config.get(it).asBoolean) }
+    }
+
+    @Test fun runTestOnlyOffersInlineSourceWithAutomaticCleanupAndWait() {
+        val schema = McpToolSchema.testRunSchema()
+        assertFalse(schema.has("if"))
+        assertFalse(schema.has("then"))
+        assertEquals(setOf("source", "code"), schema.getAsJsonArray("oneOf")
+            .map { it.asJsonObject.getAsJsonArray("required").single().asString }.toSet())
+        val fields = schema.getAsJsonObject("properties")
+        val config = fields.getAsJsonObject("config").getAsJsonObject("properties")
+        listOf("path", "file", "workingDirectory").forEach {
+            assertFalse(fields.has(it))
+            assertFalse(config.has(it))
+        }
+        assertTrue(config.has("arguments"))
+        assertTrue(fields.getAsJsonObject("testMode").get("const").asBoolean)
+        assertTrue(fields.getAsJsonObject("testMode").get("default").asBoolean)
+        assertTrue(fields.getAsJsonObject("wait").get("default").asBoolean)
+        val regular = McpToolSchema.runSchema().getAsJsonObject("properties")
+        listOf("source", "code").forEach {
+            assertTrue(regular.getAsJsonObject(it).get("description").asString.contains("run_test"))
+            assertTrue(regular.getAsJsonObject(it).get("description").asString.contains("testMode:true"))
+        }
+    }
+
     @Test fun runScriptPublishesMcpWaitBoundsSeparateFromNodeScriptLifetime() {
         val properties = McpToolSchema.runSchema().getAsJsonObject("properties")
         val timeout = properties.getAsJsonObject("timeoutSeconds")

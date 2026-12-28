@@ -1,5 +1,6 @@
 package com.jdkshen.aijspro.ui.editor;
 
+import com.jdkshen.aijspro.R;
 import android.app.*;
 import android.content.Intent;
 import android.graphics.Typeface;
@@ -147,7 +148,7 @@ final class NativeLayoutDialog extends Dialog implements NativeLayoutCanvas.List
         runBox.setVisibility(to==3?View.VISIBLE:View.GONE);
         code.setVisibility(to==1?View.GONE:View.VISIBLE);canvas.setVisibility(to==0?View.GONE:View.VISIBLE);
         if(to==3 && job==null){
-            try {runStatus.setText(NativeLayoutBuild.projectRoot(file).getPath()+"\n\n先编译，再按系统提示安装。虚拟屏运行需要已授权的 Shizuku，使用本机已安装的同一份 APK。");}
+            try {runStatus.setText(host.getString(R.string.host_layout_compile_hint, NativeLayoutBuild.projectRoot(file).getPath()));}
             catch(Exception e){runStatus.setText(message(e));}
         }
     }
@@ -173,8 +174,9 @@ final class NativeLayoutDialog extends Dialog implements NativeLayoutCanvas.List
     }
     private void schedule(long delay){
         rev++;main.removeCallbacks(redraw);main.postDelayed(redraw,delay);
-        title.setText((source.equals(baseline)?"":"• ")+file.getName());
-        dimensions.setText(width+" × "+height);theme.setText(dark?"深色":"浅色");
+        title.setText(source.equals(baseline) ? file.getName() : host.getString(R.string.host_modified_title, file.getName()));
+        dimensions.setText(host.getString(R.string.host_view_size, width, height));
+        theme.setText(dark ? R.string.host_layout_dark : R.string.host_layout_light);
         save.setEnabled(!busy);save.setAlpha(busy?.45f:1);
     }
     private void prepare(){
@@ -199,14 +201,16 @@ final class NativeLayoutDialog extends Dialog implements NativeLayoutCanvas.List
         });
     }
     private void failure(Exception e) {
-        notice.setTextColor(p.danger);notice.setText(warnings="画布未更新 · "+message(e));
+        notice.setTextColor(p.danger);
+        warnings = host.getString(R.string.host_layout_failure, message(e));
+        notice.setText(warnings);
     }
     @Override public void info(String msg){
         warnings=msg;notice.setTextColor(p.textSecondary);notice.setText(msg);
     }
     @Override public void select(String id){
         if(doc==null||id==null||doc.find(id)==null)return;
-        currentId=id;canvas.select(id);selected.setText(simple(doc.find(id).tag)+" · "+id);
+        currentId=id;canvas.select(id);selected.setText(host.getString(R.string.host_joined_label, simple(doc.find(id).tag), id));
     }
     private boolean fresh(){
         if(doc!=null && source.equals(doc.source))return true;
@@ -383,8 +387,10 @@ final class NativeLayoutDialog extends Dialog implements NativeLayoutCanvas.List
             JSONObject item=NativeLayoutBuild.status(host,job);
             String state=item.optString("status");
             boolean ok=state.equals("succeeded"),error=state.equals("failed");
-            runStatus.setText((ok?"编译与验签通过":error?"编译失败":"正在编译")+" · "+item.optString("route")+"\n"+item.optString("project")
-                +"\n\n"+item.optString("log")+"\n"+(ok?item.optString("apkPath"):item.optString("error")));
+            String status = host.getString(ok ? R.string.host_layout_compile_ok :
+                    error ? R.string.host_layout_compile_error : R.string.host_layout_compiling);
+            runStatus.setText(host.getString(R.string.host_build_details, status, item.optString("route"),
+                    item.optString("project"), item.optString("log"), item.optString(ok ? "apkPath" : "error")));
             if(ok)artifact=item;
             else if(error)job=null;
             else main.postDelayed(this::poll,900);
@@ -432,11 +438,9 @@ final class NativeLayoutDialog extends Dialog implements NativeLayoutCanvas.List
                 if(!result.has("ok") || !result.get("ok").getAsBoolean())throw new IllegalArgumentException(result.toString());
                 com.google.gson.JsonObject args=new com.google.gson.JsonObject();
                 args.addProperty("op","pip");args.addProperty("on",true);
-                main.post(()->{
-                    if(ended)return;
-                    try {com.jdkshen.aijspro.mcp.McpVdTool.INSTANCE.call(args);}
-                    catch(Exception e){problem(e);}
-                });
+                if(ended)return;
+                com.google.gson.JsonObject preview=com.jdkshen.aijspro.mcp.McpVdTool.INSTANCE.call(args);
+                if(!preview.get("ok").getAsBoolean())throw new IllegalStateException(preview.toString());
             }catch(Exception e){problem(e);}
         });
     }

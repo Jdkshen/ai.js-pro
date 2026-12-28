@@ -10,6 +10,12 @@ import html
 from html.parser import HTMLParser
 import json
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from api_handbook import (LABELS, START, SNAPSHOT, GLOSSARIES, LANGUAGE, EXTRA_PAGES, PICTURES,
+                          START_PICTURES, guide_meta, quick_reference)
+from api_details import SOURCES as DETAIL_SOURCES
+from api_surfaces import inventory
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,7 +33,6 @@ LEGACY = ['app', 'console', 'coordinates-based-automation', 'device', 'dialogs',
           'threads', 'timers', 'ui', 'io', 'plugins', 'canvas']
 GUIDE_ENGINE_OVERRIDES = {
     '4.1 dev-1294：Node 快照完整性、分页与跨布局身份': ['nodejs'],
-    '9.1 Node UI 已知问题状态（dev-1295 文档线，2026-10-31）': ['nodejs'],
     '6.1 Rhino / QuickJS 传统 UI': ['rhino', 'quickjs'],
     '6.2 Node `ui.Activity`': ['nodejs'],
     '6.3 Node `ctx.loadResources` 与 `recreate`': ['nodejs'],
@@ -197,6 +202,14 @@ def detailed_sections(lines):
     flush(); return sections
 
 
+def picture(name):
+    """Only curated local files can enter the WebView, never user markup or paths."""
+    if name not in PICTURES or not (ASSETS / 'images' / name).is_file():
+        raise ValueError('Missing local illustration: ' + name)
+    caption = html.escape(PICTURES[name], quote=True)
+    return f'<figure><img src="images/{name}" alt="{caption}" loading="lazy"><figcaption>{caption}</figcaption></figure>'
+
+
 class LegacySections(HTMLParser):
     ALLOWED = {'p', 'code', 'pre', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tr', 'td', 'th',
                'em', 'strong', 'b', 'i', 'blockquote', 'br', 'a', 'div', 'span', 'dl', 'dt', 'dd'}
@@ -219,6 +232,11 @@ class LegacySections(HTMLParser):
             self.anchor = attrs.get('id', ''); return
         if self.heading:
             if attrs.get('id'): self.anchor = attrs['id']
+            return
+        if self.active and tag == 'img':
+            src = attrs.get('src', '')
+            if src.startswith('images/') and src[7:] in PICTURES:
+                self.body.append(picture(src[7:]))
             return
         if not self.active or tag not in self.ALLOWED: return
         rendered = ''
@@ -247,43 +265,77 @@ class LegacySections(HTMLParser):
 
 
 def build():
-    records, sources = [], []
-    for file, engines, category in GUIDES:
+    records, sources, additions = [], [], []
+    manuals = [('docs/guides/' + f, [engine], '动手实践') for f,engine in START.items()]
+    manuals += [('docs/guides/API_EXTRAS.md', list(LABELS), '控件与回调'),
+                ('docs/guides/三引擎常用接口兼容说明.md', list(LABELS), '接口兼容说明')]
+    for file, engines, category in GUIDES + manuals:
         text = (ROOT / file).read_text(encoding='utf-8-sig')
         sources.append({'path': file, 'sha256': hashlib.sha256(text.encode()).hexdigest()})
         title, lines, fence = category, [], False
         def flush_guide():
             body = markdown(lines)
             section_engines = GUIDE_ENGINE_OVERRIDES.get(title, engines) if file == 'docs/guides/API_REFERENCE.md' else engines
-            if file == 'docs/guides/API_DETAILS.md' and title.startswith('Node '): section_engines = ['nodejs']
-            if plain(body): records.append({'title': title, 'html': body, 'engines': section_engines,
-                'category': category, 'kind': 'guide', 'source': file, 'link': None,
+            if not plain(body): return
+            meta = guide_meta(file, title, section_engines, category)
+            if not meta: return
+            if Path(file).name in START:
+                for topic,(image,_) in START_PICTURES.items():
+                    if title.endswith(topic): body = body.replace('</p>', '</p>' + picture(image), 1)
+            if title.startswith('5.1 images.openFrameStream'):
+                body = picture('guide-frames.svg') + body
+            dest = additions if (file, engines, category) in manuals else records
+            dest.append({**meta, 'html': body, 'kind': 'guide', 'source': file, 'link': None,
                 'content': '\n'.join(lines).strip(), 'sections': detailed_sections(lines)})
         for line in text.splitlines():
             if line.lstrip().startswith('```'): fence = not fence
-            heading = None if fence else re.match(r'^#{1,2}\s+(.+)' if file == 'docs/guides/API_DETAILS.md' else r'^#{1,4}\s+(.+)', line)
+            heading = None if fence else re.match(r'^#{1,2}\s+(.+)' if file == 'docs/guides/API_DETAILS.md' or (file, engines, category) in manuals else r'^#{1,4}\s+(.+)', line)
             if heading:
                 flush_guide(); title = heading[1]; lines = []
             else: lines.append(line)
         flush_guide()
-    for name in LEGACY:
+    for name in LEGACY + list(EXTRA_PAGES):
         file = ASSETS / (name + '.html')
         text = file.read_text(encoding='utf-8-sig')
         sources.append({'path': file.relative_to(ROOT).as_posix(), 'sha256': hashlib.sha256(text.encode()).hexdigest()})
         parser = LegacySections(file.name); parser.feed(text); parser.flush()
         for title, body, anchor in parser.rows:
-            if len(plain(body)) < 8 or title in ['AI.js Pro 4.1.0 文档']: continue
-            records.append({'title': title, 'html': body, 'engines': ['rhino'], 'category': '传统 API · ' + name,
-                'kind': 'legacy', 'source': file.relative_to(ROOT).as_posix(),
+            summary = plain(body)
+            if not summary or title == 'AI.js Pro 4.1.0 文档': continue
+            # Keep existing api-N links stable. Even short properties have useful definitions.
+            dest = additions if len(summary) < 8 or name in EXTRA_PAGES else records
+            engines = ['rhino']
+            if name in ['window-capture-imgui', 'touch-and-shared-capture', 'web', 'RootAutomator', 'yolo']:
+                engines.append('quickjs')
+            if name == 'window-capture-imgui' and anchor not in ['', 'available', 'windows', 'capture']:
+                engines = ['quickjs']
+            if name == 'window-capture-imgui' and title == '象棋示例': engines = ['quickjs']
+            dest.append({'title': title, 'html': body, 'engines': engines,
+                'category': EXTRA_PAGES.get(name, '传统 API · ' + name),
+                'kind': 'guide' if name in EXTRA_PAGES else 'legacy', 'source': file.relative_to(ROOT).as_posix(),
                 'link': file.name + ('#' + anchor if anchor else ''), 'content': readable_markdown(body)})
+    records.extend(additions)
+    extracted = inventory(ROOT)
+    for path in sorted({SNAPSHOT, *GLOSSARIES, *DETAIL_SOURCES, LANGUAGE, 'tools/api_cv_help.py', 'tools/api_surfaces.py', 'tools/api_handbook.py',
+                        *(entry['source'] for entry in extracted),
+                        *((ASSETS/'images'/name).relative_to(ROOT).as_posix() for name in PICTURES)}):
+        raw = (ROOT / path).read_bytes()
+        if not path.endswith('.png'): raw = raw.replace(b'\r\n', b'\n')
+        sources.append({'path': path, 'sha256': hashlib.sha256(raw).hexdigest()})
+    directory, counts = quick_reference(ROOT, extracted)
+    for record in directory:
+        record['html'] = markdown(record['content'].splitlines())
+    records.extend(directory)
     for index, record in enumerate(records):
         record['id'] = 'api-' + str(index + 1)
         record['text'] = plain(record['html'])
-        record['search'] = (record['title'] + ' ' + record['category'] + ' ' + record['text']).lower()
+        record['search'] = ' '.join([record['title'], record['category'], record['text'],
+                                     *record.get('members', []), *record.get('aliases', [])]).lower()
         record.setdefault('sections', [])
         record['examples'] = code_examples(record['html'])
     result = {'schemaVersion': 3, 'sources': sources, 'records': records,
-        'scope': '现行三引擎指南与 Node 专题；传统 API 原文供 Rhino 查询，不能据此推断 QuickJS/Node 全量支持。'}
+        'memberCounts': counts,
+        'scope': '三引擎实践、模块速查和专题。速查包含本地源码和设备枚举，按访问入口计数，存在同名项。未逐项验证行为。'}
     return 'window.AIJS_API_REFERENCE=' + json.dumps(result, ensure_ascii=False, separators=(',', ':')) + ';\n'
 
 
@@ -295,7 +347,7 @@ def main():
             raise SystemExit('API reference assets are stale; run python tools/build-api-reference.py')
     else: target.write_text(result, encoding='utf-8')
     data = json.loads(result[len('window.AIJS_API_REFERENCE='):-2])
-    print(json.dumps({'records': len(data['records']), 'sources': len(data['sources']), 'bytes': len(result.encode()), 'checked': args.check}))
+    print(json.dumps({'records': len(data['records']), 'sources': len(data['sources']), 'bytes': len(result.encode()), 'checked': args.check, 'memberCounts': data['memberCounts']}))
 
 
 if __name__ == '__main__': main()

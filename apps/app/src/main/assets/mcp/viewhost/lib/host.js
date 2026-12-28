@@ -406,12 +406,19 @@ function setWinSizeCached(w, h) {
     catch (e) { logAlways("setSize fail: " + e); return false; }
 }
 function invalidateWinSize() { _lastWinW = -1; _lastWinH = -1; }
+function constrainHostedSize() {
+    var oldW = setW, oldH = setH;
+    if (setW > 0) setW = Math.min(setW, hostedWidthLimit());
+    if (setH > 0) setH = Math.min(setH, hostedHeightLimit(setW));
+    return setW !== oldW || setH !== oldH;
+}
 function applySize(w, h, quiet) {
     if (w > 0) setW = w;
     if (h > 0) setH = h;
     postToWin(function () {
         try {
             if (!win || !win.root) return;                   // 引擎正在被强停：窗口已经没了
+            constrainHostedSize();
             var wantW = setW > 0 ? setW : -2;
             var lpR = win.root.getLayoutParams();
             if (lpR.width !== wantW || lpR.height !== -2) {   // 宽度没变就别碰：一次 setLayoutParams = 一次整树重排
@@ -429,7 +436,7 @@ function applySize(w, h, quiet) {
                  * ⚠ 原来直接写 itc.vh（原始内容高），拖动松手后（setH=0）会立刻弹回原始高 ——
                  *   跟拖动中看到的对不上，"拉伸松开就跳"就是这么来的。 */
                 var itc = currentItem();
-                wantAreaH = (setH > 0) ? setH : ((itc && itc.vh > 0) ? itc.vh : Math.round(device.height * 0.6));
+                wantAreaH = Math.min(hostedHeightLimit(setW), (itc && itc.vh > 0) ? itc.vh : Math.round(device.height * 0.6));
             }
             if (lpH.height !== wantAreaH) {
                 lpH.height = wantAreaH;
@@ -463,6 +470,10 @@ function positionResizer() {
         // The Node surface owns touch inside its rectangle. Reserve a strip
         // outside it for the resize grip, without reducing the script viewport.
         var item = currentItem(), bottom = 0;
+        // Even a one-line script or a one-pixel explicit content height must
+        // not let the resize grip obscure the title, close key or tab actions.
+        var panelMin = visible && cornerStyle !== "none" ? gripExtent(setW) + hostedTabsHeight() : 0;
+        if (win.panel.getMinimumHeight() !== panelMin) win.panel.setMinimumHeight(panelMin);
         if (visible && item && item.nodeTab && cornerStyle !== "none") {
             var lp = win.bResize.getLayoutParams();
             bottom = lp.height + lp.bottomMargin;
@@ -499,6 +510,11 @@ function cancelDragPreview() {
     _dragActive = false;
 }
 function hostedMaxBox() {
+    // Tabs are independent pages. Only stacked overlays share a scale.
+    if (!stackMode) {
+        var page = currentItem();
+        return page ? {w:page.vw, h:page.vh} : {w:0, h:0};
+    }
     var mw = 0, mh = 0;
     for (var i = 0; i < reg.length; i++) {
         var it = reg[i];
@@ -525,6 +541,7 @@ function setHostedGeometry(it, sx, sy) {
             it.v, it.wrap, it.vw, it.vh, sx, sy, fitMode === "stretch");
         if (it.dialogLayer) Packages.com.jdkshen.aijspro.viewhost.ViewHostGeometry.apply(
             it.dialogLayer, it.wrap, it.vw, it.vh, sx, sy, fitMode === "stretch");
+        if (it.nodeTab) insetNodeSurface(it.wrap, Math.round(it.vw * sx));
         var flags = Number(nativeResult[1]);
         if (flags & 1) resizePerf.attaches++;
         if (flags & 2) resizePerf.detaches++;
@@ -674,8 +691,8 @@ function bindResizer() {
         var dx = e.getRawX() - downX, dy = e.getRawY() - downY;
         if (Math.abs(dx) > px(4) || Math.abs(dy) > px(4)) moved = true;
         if (!moved) return false;
-        var maxW = Math.max(minWinW(), device.width - win.getX());
-        var maxH = Math.max(px(240), device.height - win.getY() - px(60));
+        var maxW = Math.max(minWinW(), hostedWidthLimit() - win.getX());
+        var maxH = Math.max(px(240), hostedHeightLimit(w0) - win.getY());
         var nw = Math.max(minWinW(), Math.min(w0 + dx, maxW));
         var nh = Math.max(px(240), Math.min(h0 + dy, maxH));
         if (fitMode === "scale") {
@@ -687,7 +704,8 @@ function bindResizer() {
                 nw = Math.max(minWinW(), Math.min(targetW, maxW)); nh = Math.round(nw * box.h / box.w);
             }
         }
-        lastLiveW = Math.round(nw); lastLiveH = Math.round(nh);
+        lastLiveW = Math.min(hostedWidthLimit(), Math.round(nw));
+        lastLiveH = Math.min(hostedHeightLimit(lastLiveW), Math.round(nh));
         return true;
     }
     win.bResize.setOnTouchListener(function (v, e) {
@@ -730,7 +748,10 @@ function autoScale(vw, vh, targetW, targetH) {
     if (!(W > 0)) { try { W = win.hostArea.getWidth(); } catch (e) { } }
     if (!(W > 0)) W = px(648);
     if (!(vw > 0) || !(vh > 0)) return 1;
-    if (!(H > 0) && fitMode === "scale") return W / vw;
+    if (fitMode === "scale") {
+        var limit = hostedHeightLimit(W);
+        return Math.min(W / vw, (H > 0 ? Math.min(H, limit) : limit) / vh);
+    }
     if (!(H > 0)) { try { H = win.hostArea.getHeight(); } catch (eH) { } }
     if (!(H > 0)) H = Math.max(1, Math.round(vh * W / vw));
     return Math.min(W / vw, H / vh);
@@ -785,6 +806,7 @@ function hugContentHeight(it) {
 /* 单页与叠加都保留原始内容尺寸，拉伸也走变换，避免每次缩放触发整页重新布局。 */
 function applyFit(item) {
     if (!item || !item.v || !item.hosted || item.dead || !(item.vw > 0) || !(item.vh > 0)) return;
+    if (barMode !== "dot" && constrainHostedSize()) applySize(0, 0, true);
     try { bumpLayout(); showPanelNow(); } catch (e) { }
     var z = stackScale(item);
     setHostedGeometry(item, z.sx, z.sy);
@@ -831,7 +853,7 @@ function stackScale(it, targetW, targetH, overrideZoom) {
         if (!(W > 0)) W = vw;
         if (!(H > 0)) { try { H = win.hostArea.getHeight(); } catch (eH) { } }
         if (!(H > 0)) H = Math.round(vh * W / vw);
-        return { sx: W / vw, sy: H / vh };
+        return { sx: W / vw, sy: Math.min(H, hostedHeightLimit(W)) / vh };
     }
     var fit = (uniFit ? uniScale(targetW, targetH) : 0) || autoScale(vw, vh, targetW, targetH);
     var zoom = typeof overrideZoom === "number" ? overrideZoom : zoomV;
@@ -844,6 +866,7 @@ var _stackDimmer = null;
 function applyStackNow() {
     resizePerf.fitPasses++;
     try {
+        if (barMode !== "dot" && constrainHostedSize()) applySize(0, 0, true);
         try { bumpLayout(); showPanelNow(); } catch (eSP) { }
         win.hostArea.setClipChildren(false); win.hostArea.setClipToPadding(false);
         var hosted = [], i;
@@ -933,6 +956,7 @@ function showOnly(item) {
 }
 
 function doHost(item, openPanel) {
+    if (item.pagePopup) return false; // page-bound PopupWindow must never become a separate tab
     if (item.hosting) {
         /* 牌子超时接管：回调被丢弃或异常未复位时，之后每次 host 都会静默失败。 */
         if (Date.now() - (item.hostingAt || 0) < 2500) return false;
@@ -1023,13 +1047,17 @@ function doHost(item, openPanel) {
             } else {
                 try { item.wrap.removeAllViews(); } catch (e) { }
             }
-            /* 底色跟着"窗口自己的背景"走（圆角照抄原生；Activity 项铺白）—— 单显/叠加两条路都在用 */
+            /* 只补承载层，不改变脚本根布局的背景、透明度和边距。 */
             try { var _wbg0 = itemWrapBg(item); if (_wbg0) item.wrap.setBackground(_wbg0); else item.wrap.setBackground(null); } catch (eBg0) { }
             /* 命中 AndroidX/Compose 的树：先补 owner 再挂（wrapper 和视图本身都补，onMeasure 是沿父链找的） */
             if (item.needOwners || (item.risky && item.risky.length)) {
                 /* 补 owner 有副作用（真去 set），返回值无用途，故不留字段 */
-                injectOwners(item.wrap, item.a);
-                injectOwners(v0, item.a);
+                if (item.nativeOwners) {
+                    Packages.com.jdkshen.aijspro.viewhost.ViewHostGeometry.bindOwners(item.wrap, item.a);
+                } else {
+                    injectOwners(item.wrap, item.a);
+                    injectOwners(v0, item.a);
+                }
             }
             item.v = v0;
             item.wrap.addView(v0, new android.widget.FrameLayout.LayoutParams(item.vw, item.vh));
@@ -1412,11 +1440,16 @@ function measureWinItem(item) {
  *   通常就是那个带圆角的 GradientDrawable）是画在它的 PopupBackgroundView 上的，Dialog 画在 decor 上；
  *   照抄过来 → 托管出来的卡片圆角/描边跟原生一模一样，圆角外透出的是被压暗的页面（跟原生一致）。
  *   窗口压根没设背景 → 留透明：原生那种窗口在内容之外本来就画透明。
- * Activity 项：仍旧铺白（页面自己的底色之外那点是面板底，白一点不像"两个界面糊在一起"）。 */
+ * Activity 项使用原页面主题。Node 的独立 Surface 在所属进程内补底。 */
 function itemWrapBg(it) {
     try {
         var isWin = (it && it.winIdx !== undefined && it.winIdx !== null);
-        if (!isWin) return new android.graphics.drawable.ColorDrawable(C(0xffffffff));
+        if (!isWin) {
+            var color = C(0xffffffff);
+            if (it && it.a && typeof VH_CONFIG !== "undefined")
+                color = Packages.com.stardust.autojs.execution.HostedPageBackground.color(it.a);
+            return new android.graphics.drawable.ColorDrawable(color);
+        }
         var cand = [];
         try { if (it.decor) cand.push(it.decor); } catch (e0) { }
         try { if (it.cv) cand.push(it.cv); } catch (e1) { }
@@ -1666,16 +1699,23 @@ var safetyMode = "auto";   // 定成常量：命中 AndroidX 就补 owner 再搬
 
 function riskyViews(root) {
     var hits = [];
+    if (typeof VH_CONFIG !== "undefined") {
+        var names = Packages.com.jdkshen.aijspro.viewhost.ViewHostGeometry.inspectHierarchy(root);
+        for (var i = 0; i < names.length; i++) hits.push(String(names[i]));
+        return hits;
+    }
+    // Standalone service without the Android helper.
+    var androidX = /^(androidx\.(recyclerview\.|viewpager|fragment\.app\.FragmentContainerView|appcompat\.widget\.Toolbar)|com\.google\.android\.material\.appbar\.MaterialToolbar)/;
     (function rec(v, d) {
-        if (!v || hits.length > 8 || d > 18) return;
-        try {
-            var cn = String(v.getClass().getName());
-            if (cn.indexOf("androidx.compose") >= 0 || COMPOSE_CLS.test(cn)) hits.push("C:" + cn);
-            else if (RISKY_RE.test(cn) && RISKY_CLS.test(cn)) hits.push("A:" + cn);
-        } catch (e) { }
+        if (!v || d > 18) return false;
+        var cn = String(v.getClass().getName());
+        if (COMPOSE_CLS.test(cn)) { hits.push("C:" + cn); return true; }
+        if (hits.length < 9 && androidX.test(cn)) hits.push("A:" + cn);
         if (v instanceof android.view.ViewGroup) {
-            try { for (var i = 0; i < v.getChildCount(); i++) rec(v.getChildAt(i), d + 1); } catch (e2) { }
+            for (var j = 0, n = v.getChildCount(); j < n; j++)
+                if (rec(v.getChildAt(j), d + 1)) return true;
         }
+        return false;
     })(root, 0);
     return hits;
 }
@@ -1739,7 +1779,9 @@ function hostPrecheck(item) {
         out.hits = item.risky;
         if (!item.risky.length) return out;
         out.compose = composeHits(item.risky);
-        out.injectable = ownerSetters();
+        item.nativeOwners = typeof VH_CONFIG !== "undefined" &&
+            Packages.com.jdkshen.aijspro.viewhost.ViewHostGeometry.supportsOwners(item.a);
+        out.injectable = item.nativeOwners ? 3 : ownerSetters();
         if (out.compose > 0 && !item.force) {
             out.ok = false;
             out.advice = "Compose 界面不能搬（实测：补 owner 也照样崩进程）→ 走 {\"op\":\"start\"} 真窗口";
@@ -1757,5 +1799,5 @@ function hostPrecheck(item) {
         }
         out.advice = "先补 " + out.injectable + "/3 个 ViewTree*Owner 再挂（AndroidX 树实测可用）";
         return out;
-    } catch (e) { out.ok = true; logAlways("precheck fail: " + e); return out; }
+    } catch (e) { out.ok = false; out.advice = "窗口预检失败: " + e; logAlways(out.advice); return out; }
 }

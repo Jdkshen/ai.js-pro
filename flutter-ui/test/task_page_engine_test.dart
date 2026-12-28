@@ -19,6 +19,8 @@ void main() {
     expect(_task('quickjs').engine, 'QuickJS');
     expect(_task('node').engine, 'Node');
     expect(_task('nodejs').engine, 'Node');
+    expect(_task('Node.js').engine, 'Node');
+    expect(_task('Node').matches('node.js'), isTrue);
     expect(_task('node24').engine, 'Node');
     expect(_task('rhino').engine, 'Rhino');
     expect(_task('com.stardust.autojs.script.JavaScriptSource.Node24').engine, 'Node');

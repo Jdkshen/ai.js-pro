@@ -23,6 +23,8 @@ import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.Semaphore
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
@@ -40,12 +42,16 @@ class McpHttpServer(
     /** 危险选项：局域网(非 loopback)请求也不校验令牌。 */
     val allowUnauthenticatedLan: Boolean = false,
     private val coreHandler: ((JsonObject) -> JsonObject?)? = null,
+    private val transfers: McpFileTransfers? = null,
     val handler: (JsonObject) -> JsonObject?
 ) {
     private val connections = ConcurrentHashMap.newKeySet<Socket>()
     @Volatile private var listener: ServerSocket? = null
     private var workers: ThreadPoolExecutor? = null
     private var waitWorkers: ThreadPoolExecutor? = null
+    // Reserve at least half the HTTP pool for control messages, including file_resume.
+    private val transferSlots = Semaphore(WORKER_COUNT / 2)
+    @Volatile private var transferDeadlines: ScheduledThreadPoolExecutor? = null
     private var acceptThread: Thread? = null
 
     /**
@@ -62,9 +68,10 @@ class McpHttpServer(
         private set
 
     /** 记录监听侧失败。只记录不抛出：调用方决定是否继续循环（这里一律继续）。 */
+    @Synchronized
     private fun noteListenerFailure(where: String, failure: Throwable) {
-        listenerFailureCount += 1
         lastListenerFailure = where + ": " + failure.javaClass.simpleName + ": " + (failure.message ?: "")
+        listenerFailureCount += 1
     }
 
     /** The bound port; supports port zero for isolated JVM tests. -1 means stopped. */
@@ -107,6 +114,11 @@ class McpHttpServer(
         listener = server
         workers = executor
         waitWorkers = waiting
+        if (transfers != null) {
+            transferDeadlines = ScheduledThreadPoolExecutor(1) { task ->
+                Thread(task, "mcp-transfer-deadline").apply { isDaemon = true }
+            }.apply { removeOnCancelPolicy = true }
+        }
         acceptLoopAlive = true
         acceptThread = Thread({ acceptConnections(server, executor, waiting) }, "mcp-http-accept").apply {
             isDaemon = true
@@ -124,6 +136,8 @@ class McpHttpServer(
         workers = null
         waitWorkers?.shutdownNow()
         waitWorkers = null
+        transferDeadlines?.shutdownNow()
+        transferDeadlines = null
         connections.clear()
         acceptThread?.interrupt()
         acceptThread = null
@@ -134,6 +148,13 @@ class McpHttpServer(
      * 「accept() 抛一次瞬时 IOException 之后是否还能继续 accept」（W4 task-5 A 的 seam）。运行时行为不变。
      */
     internal fun acceptConnections(server: ServerSocket, executor: ThreadPoolExecutor, waiting: Executor? = null) {
+        // One bounded pool per listener generation. Never run slow drains on the accept thread.
+        val rejects = ThreadPoolExecutor(
+            REJECT_WORKERS, REJECT_WORKERS, 5L, TimeUnit.SECONDS,
+            ArrayBlockingQueue(ACCEPT_BACKLOG),
+            { task -> Thread(task, "mcp-http-reject").apply { isDaemon = true } },
+            ThreadPoolExecutor.AbortPolicy()
+        ).apply { allowCoreThreadTimeOut(true) }
         try {
             while (!server.isClosed) {
                 val socket = try { server.accept() } catch (failure: IOException) {
@@ -169,28 +190,22 @@ class McpHttpServer(
                         }
                     }
                 } catch (failure: RejectedExecutionException) {
-                    // `.4` P1-G：503 也要给结构化 body（含恢复建议），别让调用方靠超时猜。
-                    // ⚠️ 写 socket 会抛异常（对端已断开时 IOException；OOM 时是 Error），绝不能让它穿出
-                    // while —— 那会杀死 accept 线程且无人重启（listener 仍占端口却再也不 accept，比 503 更糟）。
-                    // W4 task-10 A：这里从 catch (_: Exception) 扩到 Throwable（覆盖 Error），并且**记录失败**：
-                    // 记录 = 不会变成静默僵尸（get_status.mcp.listener.lastFailure/failureCount 可查），
-                    // 继续循环 = 不回到「占着端口再也不 accept」。close/remove 一律放 finally。
-                    // P0-02 T3 Linux CI 复现：respond() 已 shutdownOutput 发完 503，但请求体还没被读走；
-                    // 立刻 close() 会让内核对未读数据发 RST，客户端正在写请求就会 Broken pipe。
-                    // 所以把「写 503 → 短时 drain → close」放到独立 daemon 线程：accept 循环不能
-                    // 被静默连接/慢客户端拖住（既有 floodedQueue 测试：40 个静默连接必须在 3s 内
-                    // 仍能让新 probe 拿到 503），而每个拒绝仍能在自身有界 750ms 内优雅收尾。
-                    Thread({
-                        try {
-                            respondJson(socket, 503, serviceBusyBody(), null)
-                            drainRejectedRequest(socket)
-                        } catch (writeFailure: Throwable) {
-                            noteListenerFailure("respond_503", writeFailure)
-                        } finally {
-                            runCatching { socket.close() }
-                            connections.remove(socket)
+                    try {
+                        rejects.execute {
+                            try {
+                                respondJson(socket, 503, serviceBusyBody(), null)
+                                drainRejectedRequest(socket)
+                            } catch (writeFailure: Throwable) {
+                                noteListenerFailure("respond_503", writeFailure)
+                            } finally {
+                                finishConnection(socket)
+                            }
                         }
-                    }, "mcp-http-reject").apply { isDaemon = true }.start()
+                    } catch (rejected: Throwable) {
+                        // Over both capacities: release this socket rather than queueing indefinitely.
+                        finishConnection(socket)
+                        noteListenerFailure("reject_queue", rejected)
+                    }
                 } catch (failure: IOException) {
                     noteListenerFailure("prepare_socket", failure)
                     runCatching { socket.close() }
@@ -198,6 +213,8 @@ class McpHttpServer(
                 }
             }
         } finally {
+            // stop() also closes all tracked sockets, unblocking active reads.
+            rejects.shutdown()
             // 循环真的退出了（stop() 或 break）：get_status.mcp 必须能看出「已不在监听」。
             //
             // task-55（真机 flaky 的根因，产品侧）：这里必须**只在自己仍是当前监听器时**才清标志。
@@ -283,11 +300,19 @@ class McpHttpServer(
                     throw HttpError(400, "Bad Request")
                 }
             }
-            val origin = headers["origin"]
-            corsOrigin = McpCors.allowedOrigin(origin)
-            if (origin != null && corsOrigin == null) throw HttpError(403, "Forbidden")
-            if (!validHost(headers["host"], socket)) throw HttpError(403, "Forbidden")
             val path = requestLine[1].substringBefore('?')
+            val origin = headers["origin"]
+            val binary = path.startsWith(TRANSFER_PREFIX)
+            if (!binary) corsOrigin = McpCors.allowedOrigin(origin)
+            if ((origin != null && corsOrigin == null) || !validHost(headers["host"], socket)) {
+                if (!binary) throw HttpError(403, "Forbidden")
+                transferError(socket, 403, "FORBIDDEN")
+                return false
+            }
+            if (binary) {
+                serveTransfer(socket, input, requestLine[0], requestLine[1], headers)
+                return false
+            }
             val requestHandler = when (path) {
                 "/mcp" -> handler
                 "/mcp/core" -> coreHandler
@@ -371,7 +396,7 @@ class McpHttpServer(
                         // InterruptedException 分支会让它提前收尾并释放槽位。正常等待不经过这条路径。
                         val lease = WaiterDisconnectLease(socket, input, Thread.currentThread())
                         lease.start()
-                        try { dispatchRpc(socket, request, requestHandler, responseOrigin) }
+                        try { dispatchRpc(socket, request, requestHandler, responseOrigin, headers.getValue("host")) }
                         catch (_: IOException) { /* Client disconnected or service stopped. */ }
                         finally {
                             lease.complete()
@@ -384,7 +409,7 @@ class McpHttpServer(
                 }
                 return true
             }
-            dispatchRpc(socket, request, requestHandler, corsOrigin)
+            dispatchRpc(socket, request, requestHandler, corsOrigin, headers.getValue("host"))
         } catch (e: HttpError) {
             runCatching { respond(socket, e.status, e.reason, origin = corsOrigin) }
         } catch (_: SocketTimeoutException) {
@@ -395,14 +420,133 @@ class McpHttpServer(
         return false
     }
 
+    /** Only an opaque transfer ID crosses this route. Paths and commits go through tools/call. */
+    private fun serveTransfer(socket: Socket, input: BufferedInputStream, method: String,
+                              target: String, headers: Map<String, String>) {
+        val store = transfers ?: return transferError(socket, 404, "NOT_FOUND")
+        val suffix = target.substringBefore('?').removePrefix(TRANSFER_PREFIX)
+        val stream = suffix.endsWith("/content")
+        val id = suffix.removeSuffix("/content")
+        if (!HEX_256.matches(id)) return transferError(socket, 404, "NOT_FOUND")
+        if (method != "PUT" && method != "GET" && !(stream && method == "HEAD"))
+            return transferError(socket, 405, "METHOD_NOT_ALLOWED")
+        val timers = transferDeadlines ?: return transferError(socket, 503, "TRANSFER_BUSY")
+        if (!transferSlots.tryAcquire()) return transferError(socket, 503, "TRANSFER_BUSY")
+        try {
+            // SO_TIMEOUT bounds reads only. A client that stops reading a download must
+            // not retain the worker, socket and chunk forever.
+            val progress = java.util.concurrent.atomic.AtomicLong(System.nanoTime())
+            val timeout = timers.scheduleWithFixedDelay({
+                if (System.nanoTime() - progress.get() >= TimeUnit.MILLISECONDS.toNanos(TRANSFER_TIMEOUT_MS))
+                    runCatching { socket.close() }
+            }, TRANSFER_TIMEOUT_MS, 1000, TimeUnit.MILLISECONDS)
+            try {
+                if (stream) {
+                    if ('?' in target) throw HttpError(400, "Unexpected query")
+                    socket.soTimeout = TRANSFER_TIMEOUT_MS.toInt()
+                    val channel = McpTransferStream(store, socket, id, headers) { progress.set(System.nanoTime()) }
+                    if (method == "PUT") {
+                        val next = channel.upload(input)
+                        respondJson(socket, 200, JsonObject().apply {
+                            addProperty("offset", next)
+                            addProperty("next", "file_resume(action=finish)")
+                        }, null)
+                    } else channel.download(head = method == "HEAD")
+                    return
+                }
+                if ("expect" in headers) throw HttpError(417, "Expectation Failed")
+                if ("transfer-encoding" in headers || "content-encoding" in headers || "range" in headers)
+                    throw HttpError(400, "Unsupported transfer framing")
+                val uploading = method == "PUT"
+                val query = target.substringAfter('?', "").split('&')
+                val fields = mutableMapOf<String, Long>()
+                for (field in query) {
+                    val key = field.substringBefore('=')
+                    val value = field.substringAfter('=', "")
+                    if (key in fields || (key != "offset" && (uploading || key != "length")))
+                        throw HttpError(400, "Invalid transfer query")
+                    fields[key] = unsignedLong(value)
+                }
+                val offset = fields["offset"] ?: throw HttpError(400, "Missing offset")
+                val length = if (uploading) {
+                    val type = headers["content-type"]
+                    if (type != null && !type.equals("application/octet-stream", ignoreCase = true))
+                        throw HttpError(415, "Expected application/octet-stream")
+                    unsignedLong(headers["content-length"] ?: throw HttpError(411, "Length Required"))
+                } else {
+                    if ((headers["content-length"] ?: "0") != "0") throw HttpError(400, "Unexpected body")
+                    fields["length"] ?: throw HttpError(400, "Missing length")
+                }
+                if (length > McpFileTransfers.MAX_CHUNK) throw HttpError(413, "Chunk too large")
+                if (length == 0L || offset > Long.MAX_VALUE - length) throw HttpError(400, "Invalid range")
+                if (uploading) {
+                    val sha = headers["x-chunk-sha256"].orEmpty().lowercase(Locale.ROOT)
+                    if (!HEX_256.matches(sha)) throw HttpError(400, "Invalid X-Chunk-SHA256")
+                    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TRANSFER_TIMEOUT_MS)
+                    val bytes = readExact(socket, input, deadline, length.toInt())
+                    val next = store.put(id, offset, bytes, sha)
+                    respondJson(socket, 200, JsonObject().apply { addProperty("offset", next) }, null)
+                } else {
+                    val bytes = store.get(id, offset, length.toInt())
+                    respond(socket, 200, "OK", bytes, contentType = "application/octet-stream",
+                        extraHeaders = listOf("X-Chunk-SHA256" to ToolkitIo.version(bytes),
+                            "Cross-Origin-Resource-Policy" to "same-origin"))
+                }
+            } catch (e: TransferFailure) {
+                transferError(socket, e.status, e.code, e.message ?: e.code)
+            } catch (e: HttpError) {
+                transferError(socket, e.status, "INVALID_TRANSFER_REQUEST", e.reason)
+            } catch (_: SocketTimeoutException) {
+                transferError(socket, 408, "TRANSFER_TIMEOUT")
+            } catch (_: RuntimeException) {
+                transferError(socket, 500, "TRANSFER_FAILED")
+            } finally {
+                timeout.cancel(false)
+            }
+        } catch (_: RejectedExecutionException) {
+            // Listener stopped between header parsing and timer registration.
+        } finally {
+            transferSlots.release()
+        }
+    }
+
+    private fun unsignedLong(value: String): Long {
+        if (value.isEmpty() || value.any { it !in '0'..'9' }) throw HttpError(400, "Expected unsigned integer")
+        return value.toLongOrNull() ?: throw HttpError(400, "Integer out of range")
+    }
+
+    private fun transferError(socket: Socket, status: Int, code: String, message: String = code) {
+        val body = JsonObject().apply { addProperty("code", code); addProperty("message", message) }
+        respond(socket, status, reasonPhraseFor(status), body.toString().toByteArray(), allow = "GET, PUT")
+    }
+
     private fun dispatchRpc(socket: Socket, request: JsonObject,
-                            handler: (JsonObject) -> JsonObject?, origin: String?) {
+                            handler: (JsonObject) -> JsonObject?, origin: String?, authority: String) {
         val response = try {
             handler(request) ?: rpcError(request.get("id"), -32603, "Internal error")
         } catch (_: Exception) {
             rpcError(request.get("id"), -32603, "Internal error")
         }
+        if (transfers != null && request["method"].asString == "tools/call" && !response.has("error")) {
+            val name = request["params"]?.takeIf { it.isJsonObject }?.asJsonObject
+                ?.get("name")?.takeIf { it.isJsonPrimitive }?.asString
+            if (name == "file_upload" || name == "file_download" || name == "file_resume")
+                response["result"]?.takeIf { it.isJsonObject }?.let { attachStreamUrl(it.asJsonObject, authority) }
+        }
         respondJson(socket, 200, response, origin)
+    }
+
+    // Host has already passed validHost (IP literal/localhost + optional port).
+    // Preserve the incoming port for USB forwarding. Never trust forwarded headers.
+    private fun attachStreamUrl(result: JsonObject, authority: String) {
+        if (result["isError"]?.asBoolean == true) return
+        val data = result.getAsJsonObject("structuredContent")?.getAsJsonObject("data") ?: return
+        if (data["state"]?.asString != "active") return
+        val id = data["transferId"]?.asString ?: return
+        if (!HEX_256.matches(id)) return
+        data.addProperty("streamUrl", "http://$authority$TRANSFER_PREFIX$id/content")
+        result.getAsJsonArray("content")?.firstOrNull()?.asJsonObject
+            ?.addProperty("text", McpFileTransferGuide.statusText(data))
     }
 
     private fun readHeader(socket: Socket, input: BufferedInputStream, deadline: Long): String {
@@ -585,8 +729,17 @@ class McpHttpServer(
         404 -> "Not Found"
         405 -> "Method Not Allowed"
         406 -> "Not Acceptable"
+        408 -> "Request Timeout"
+        409 -> "Conflict"
+        410 -> "Gone"
+        411 -> "Length Required"
+        412 -> "Precondition Failed"
+        413 -> "Content Too Large"
         415 -> "Unsupported Media Type"
+        416 -> "Range Not Satisfiable"
         417 -> "Expectation Failed"
+        422 -> "Unprocessable Content"
+        429 -> "Too Many Requests"
         500 -> "Internal Server Error"
         503 -> "Service Unavailable"
         else -> if (status in 200..299) "OK" else "Error"
@@ -626,7 +779,7 @@ class McpHttpServer(
     /**
      * P0-02 T3：accept 队列已满时还没读请求。respond() 的 shutdownOutput 让客户端能读到 503；
      * 短暂 drain 未读请求直到对端关闭，避免 Linux close() 带未读数据触发 RST（Broken pipe）。
-     * 有界等待：慢客户端最多占用 accept 循环约 750ms。正常请求的 serve() 已读完请求，不走这里。
+     * 有界等待：没有更多数据就尽早归还拒绝线程，持续发送的客户端有单独的总时限。
      */
     private fun drainRejectedRequest(socket: Socket) {
         try {
@@ -638,7 +791,7 @@ class McpHttpServer(
                 try {
                     if (input.read(buffer) < 0) return
                 } catch (_: SocketTimeoutException) {
-                    // 对端可能还没开始关；到 deadline 为止继续等它读完响应后关闭。
+                    return
                 }
             }
         } catch (_: IOException) {
@@ -699,7 +852,9 @@ class McpHttpServer(
         reason: String,
         body: ByteArray = ByteArray(0),
         origin: String? = null,
-        extraHeaders: List<Pair<String, String>> = emptyList()
+        extraHeaders: List<Pair<String, String>> = emptyList(),
+        contentType: String = "application/json; charset=utf-8",
+        allow: String = "POST"
     ) {
         val header = buildString {
             append("HTTP/1.1 $status $reason\r\n")
@@ -707,9 +862,9 @@ class McpHttpServer(
             append("X-Content-Type-Options: nosniff\r\n")
             if (origin != null) append("Access-Control-Allow-Origin: $origin\r\nVary: Origin\r\n")
             extraHeaders.forEach { (name, value) -> append("$name: $value\r\n") }
-            if (body.isNotEmpty()) append("Content-Type: application/json; charset=utf-8\r\n")
+            if (body.isNotEmpty()) append("Content-Type: $contentType\r\n")
             if (status == 401) append("WWW-Authenticate: Bearer realm=\"AI.js Pro MCP\"\r\n")
-            if (status == 405) append("Allow: POST\r\n")
+            if (status == 405) append("Allow: $allow\r\n")
             // W4 task-12 A：503 补标准退避头（Retry-After 单位是秒），与 body.retryAfterMs 同源。
             if (status == 503) append("Retry-After: " + busyRetryAfterSeconds() + "\r\n")
             append("\r\n")
@@ -722,11 +877,15 @@ class McpHttpServer(
 
     companion object {
         private const val MAX_BODY_BYTES = 256 * 1024
+        private const val TRANSFER_PREFIX = "/mcp/transfer/"
+        private const val TRANSFER_TIMEOUT_MS = 20_000L
+        private val HEX_256 = Regex("[0-9a-f]{64}")
         private const val MAX_HEADER_BYTES = 16 * 1024
         private const val MAX_CHUNK_LINE_BYTES = 128
         private const val MAX_JSON_DEPTH = 64
         private const val READ_TIMEOUT_MS = 5000
         private const val WORKER_COUNT = 4
+        private const val REJECT_WORKERS = 4
         private const val WAIT_WORKER_COUNT = 2
         private const val QUEUED_CONNECTIONS = 16
         /** P0-02 T3：ServerSocket listen backlog（与 4 worker + QUEUED_CONNECTIONS 的排队容量无关）。 */

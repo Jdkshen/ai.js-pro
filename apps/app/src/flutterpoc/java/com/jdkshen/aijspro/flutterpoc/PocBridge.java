@@ -1,11 +1,9 @@
 package com.jdkshen.aijspro.flutterpoc;
 
-import android.Manifest;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -22,15 +20,14 @@ import com.jdkshen.aijspro.Pref;
 import com.jdkshen.aijspro.autojs.AutoJs;
 import com.jdkshen.aijspro.flutterpoc.nativeproc.PocNativeRunner;
 import com.jdkshen.aijspro.flutterpoc.scriptproc.HostConsoleSink;
+import com.jdkshen.aijspro.flutterpoc.scriptproc.FlutterLogWindow;
 import com.jdkshen.aijspro.flutterpoc.scriptproc.PocScriptHost;
 import com.jdkshen.aijspro.model.sample.SampleFiles;
 import com.jdkshen.aijspro.storage.file.ScriptDirectory;
 import com.jdkshen.aijspro.theme.AppThemeRepository;
 import com.jdkshen.aijspro.tool.AccessibilityServiceTool;
 import com.jdkshen.aijspro.vm.AndroidGuestVm;
-import com.jdkshen.aijspro.vm.GuestFloatWindow;
-import com.jdkshen.aijspro.vm.GuestTransfer;
-import com.jdkshen.aijspro.vm.LiteGuestFiles;
+import com.jdkshen.aijspro.vm.GuestBackend;
 import com.stardust.autojs.execution.ScriptExecution;
 
 import org.json.JSONArray;
@@ -98,6 +95,15 @@ final class PocBridge {
                 thread.setDaemon(true);
                 return thread;
             });
+    // Binding a cold Shizuku UserService can take tens of seconds. Don't block
+    // either the UI or the guest VM/catalogue queues, or pile up stale taps.
+    private static final ExecutorService VIRTUAL_DISPLAY_CONTROL = new java.util.concurrent.ThreadPoolExecutor(
+            1, 1, 0L, java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue<>(4),
+            task -> {
+                Thread thread = new Thread(task, "poc-virtual-display");
+                thread.setDaemon(true);
+                return thread;
+            });
     private static final ExecutorService ANDROID_GUEST_CONTROL = Executors.newSingleThreadExecutor(task -> {
         Thread thread = new Thread(task, "poc-android-guest");
         thread.setDaemon(true);
@@ -121,6 +127,15 @@ final class PocBridge {
         thread.setDaemon(true);
         return thread;
     });
+    // The tasks snapshot reads scheduled tasks and project metadata from disk.
+    // Keep it independent from log paging and command submission.
+    private static final ExecutorService TASK_READER = new java.util.concurrent.ThreadPoolExecutor(
+            1, 1, 0L, java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue<>(4),
+            task -> {
+                Thread thread = new Thread(task, "poc-task-reader");
+                thread.setDaemon(true);
+                return thread;
+            });
     private static final ExecutorService CATALOG_READER = Executors.newSingleThreadExecutor(task -> {
         Thread thread = new Thread(task, "poc-catalog-reader");
         thread.setDaemon(true);
@@ -140,8 +155,18 @@ final class PocBridge {
         return "mcpSet".equals(method) || "mcpState".equals(method);
     }
 
+    // 只把纯文件操作交给目录队列。查看、运行和构建仍由主线程打开界面。
+    private static boolean isSampleFileOperation(String method, JSONObject args) {
+        if ("resetSample".equals(method) || "copyExampleTree".equals(method)) return true;
+        if (!"sampleAction".equals(method)) return false;
+        String action = args.optString("action", "");
+        return "import".equals(action) || "resetAll".equals(action);
+    }
+
     /** 为需要后台执行的操作选用对应的串行队列。 */
     private static ExecutorService readerFor(String method) {
+        if ("virtualDisplayControl".equals(method) || "ownDisplayControl".equals(method))
+            return VIRTUAL_DISPLAY_CONTROL;
         if (isMcpControl(method)) {
             return MCP_CONTROL;
         }
@@ -151,10 +176,15 @@ final class PocBridge {
         if ("toolkitCall".equals(method)) {
             return TOOL_READER;
         }
-        if ("list".equals(method) || "scriptsRoot".equals(method)) {
+        if ("list".equals(method) || "scriptsRoot".equals(method)
+                || "sampleAction".equals(method) || "resetSample".equals(method)
+                || "copyExampleTree".equals(method)) {
             return DIRECTORY_READER;
         }
-        if ("logs".equals(method)) {
+        if ("tasks".equals(method)) {
+            return TASK_READER;
+        }
+        if ("logs".equals(method) || "liveLogs".equals(method)) {
             return LOG_READER;
         }
         if ("componentsFileInstall".equals(method) || "componentsFileDeactivate".equals(method)) {
@@ -184,26 +214,64 @@ final class PocBridge {
     private PocBridge() {
     }
 
-    interface Replier {
-        void reply(String json);
-    }
-
     /** 处理一条桥请求：同步方法立即回复，系统选择器/下载类方法稍后回复。 */
-    static void handle(Activity activity, String message, Replier replier) {
+    static void handle(Activity activity, JSONObject request, FlutterBridgeProtocol.Call replier) {
         String method = "?";
         try {
-            JSONObject request = message == null || message.trim().isEmpty()
-                    ? new JSONObject() : new JSONObject(message);
             method = request.optString("method", "");
             JSONObject args = request.optJSONObject("args");
             if (args == null) {
                 args = new JSONObject();
             }
             final String resolvedMethod = method;
+            switch (method) {
+                case "projectBuild":
+                    // Only the admitted outer request may identify this build.
+                    args.put("buildRequestId", request.opt("requestId"));
+                    break;
+            }
+            if ("virtualDisplayControl".equals(method) && "comparePage".equals(args.optString("op"))) {
+                boolean active = args.getBoolean("active");
+                activity.runOnUiThread(() -> {
+                    try {
+                        if (!activity.isDestroyed()) {
+                            com.jdkshen.aijspro.vd.VdFloatingPreview.comparePage(activity, active);
+                        }
+                        replier.reply(replier.json(new JSONObject().put("ok", true), null));
+                    } catch (Exception e) {
+                        replier.reply(replier.json(null, e));
+                    }
+                });
+                return;
+            }
+            if ("virtualDisplayControl".equals(method) && "appSettings".equals(args.optString("op"))) {
+                final String pkg = args.optString("packageName");
+                FlutterBridgeReply.submit(CATALOG_READER, () -> {
+                    final Intent intent;
+                    try {
+                        intent = com.jdkshen.aijspro.vd.VirtualDisplayControl.settingsIntent(activity, pkg);
+                    } catch (RuntimeException e) {
+                        MAIN.post(() -> replier.reply(replier.json(null, e)));
+                        return;
+                    }
+                    MAIN.post(() -> {
+                        try {
+                            if (activity.isFinishing() || activity.isDestroyed() || !activity.hasWindowFocus()) {
+                                throw new IllegalStateException("请回到虚拟屏页面后重试");
+                            }
+                            activity.startActivity(intent);
+                            replier.reply(replier.json(new JSONObject().put("ok", true).put("opened", true), null));
+                        } catch (Exception e) {
+                            replier.reply(replier.json(null, e));
+                        }
+                    });
+                }, replier::rejected);
+                return;
+            }
             if ("androidGuestVmControl".equals(method)) {
                 String op = args.optString("action");
                 if ("phone_share".equals(op)) {
-                    GuestPhoneShare.share(activity, args, (value, error) -> replier.reply(replyJson(value, error)));
+                    GuestPhoneShare.share(activity, args, (value, error) -> replier.reply(replier.json(value, error)));
                     return;
                 }
                 if ("phone_settings".equals(op)) {
@@ -211,13 +279,14 @@ final class PocBridge {
                     String screen = args.getString("op");
                     if ("bluetooth".equals(screen)) target = Settings.ACTION_BLUETOOTH_SETTINGS;
                     else if ("network".equals(screen)) target = Settings.ACTION_WIRELESS_SETTINGS;
-                    else if ("data".equals(screen)) target = Settings.ACTION_DATA_USAGE_SETTINGS;
+                    else if ("data".equals(screen)) target = Build.VERSION.SDK_INT >= 28
+                            ? Settings.ACTION_DATA_USAGE_SETTINGS : Settings.ACTION_WIRELESS_SETTINGS;
                     else throw new IllegalArgumentException("未知的手机设置");
                     try { activity.startActivity(new Intent(target)); }
                     catch (android.content.ActivityNotFoundException | SecurityException e) {
                         throw new IllegalStateException("系统不支持此入口，请从手机设置中打开");
                     }
-                    replier.reply(replyJson(new JSONObject().put("opened", true), null));
+                    replier.reply(replier.json(new JSONObject().put("opened", true), null));
                     return;
                 }
             }
@@ -225,7 +294,7 @@ final class PocBridge {
                     || ("screen".equals(args.optString("action")) && args.optBoolean("texture")))) {
                 if (!(activity instanceof GlassFlutterActivity)) throw new IllegalStateException("此页面不支持硬件预览");
                 ((GlassFlutterActivity) activity).guestTexture().handle(args,
-                        (data, error) -> replier.reply(replyJson(data, error)));
+                        (data, error) -> replier.reply(replier.json(data, error)));
                 return;
             }
             // Asset traversal and PackageManager/icon decoding can take hundreds
@@ -236,6 +305,8 @@ final class PocBridge {
             // task-153：文件形态组件三个方法**也必须在名单里**（历史教训：名单与 switch 只登记一处 ⇒
             // 真机上表现为「点了没反应」）；install/deactivate 由 readerFor 再分到 COMPONENT_READER。
             if (isMcpControl(method) || "list".equals(method) || "scriptsRoot".equals(method) || "logs".equals(method)
+                    || "drawerPermissions".equals(method) || isSampleFileOperation(method, args)
+                    || "tasks".equals(method) || "liveLogs".equals(method)
                     || "localCatalog".equals(method) || "pluginIcon".equals(method) || "toolkitCall".equals(method)
                     || "componentsList".equals(method) || "componentsTrim".equals(method)
                     || "previewFilePage".equals(method)
@@ -245,6 +316,7 @@ final class PocBridge {
                     || "projectLoad".equals(method) || "mcpWorkspaceReview".equals(method)
                     || "mcpSkillLibrary".equals(method)
                     || "androidToolchainStatus".equals(method) || "androidToolchainConfigure".equals(method)
+                    || "virtualDisplayControl".equals(method) || "ownDisplayControl".equals(method)
                     || "androidGuestVmControl".equals(method) || "androidVmosControl".equals(method)
                     || "componentsFileList".equals(method) || "componentsFileInstall".equals(method)
                     || "componentsFileDeactivate".equals(method)
@@ -253,23 +325,27 @@ final class PocBridge {
                     || "componentsAutoStatus".equals(method) || "privilegeControl".equals(method)
                     || "privilegePairingControl".equals(method)) {
                 final JSONObject catalogArgs = args;
-                ExecutorService reader = "androidGuestVmControl".equals(method)
+                // Listing launcher entries is a PackageManager read. Keep it independent
+                // of a cold display bind and the lifecycle mutation queue.
+                ExecutorService reader = "virtualDisplayControl".equals(method)
+                        && ("apps".equals(args.optString("op")) || "appIcon".equals(args.optString("op")))
+                        ? CATALOG_READER : "androidGuestVmControl".equals(method)
                         && "screen".equalsIgnoreCase(args.optString("action")) && args.optBoolean("preview")
                         ? GUEST_PREVIEW : readerFor(method);
-                reader.execute(() -> {
+                FlutterBridgeReply.submit(reader, () -> {
                     String response;
                     Trace.beginSection("AJS.reader." + resolvedMethod);
                     try {
-                        response = replyJson(execute(activity, resolvedMethod, catalogArgs), null);
+                        response = replier.json(execute(activity, resolvedMethod, catalogArgs), null);
                     } catch (Throwable error) {
                         Log.w(TAG, "bridge failure: " + resolvedMethod, error);
-                        response = replyJson(null, error);
+                        response = replier.json(null, error);
                     } finally {
                         Trace.endSection();
                     }
                     final String json = response;
                     MAIN.post(() -> replier.reply(json));
-                });
+                }, replier::rejected);
                 return;
             }
             if (PocWorkspace.isAsync(method)) {
@@ -277,7 +353,7 @@ final class PocBridge {
                     if (error != null) {
                         Log.w(TAG, "bridge failure: " + resolvedMethod, error);
                     }
-                    replier.reply(replyJson(data, error));
+                    replier.reply(replier.json(data, error));
                 });
                 return;
             }
@@ -286,46 +362,30 @@ final class PocBridge {
                     if (error != null) {
                         Log.w(TAG, "bridge failure: " + resolvedMethod, error);
                     }
-                    replier.reply(replyJson(data, error));
+                    replier.reply(replier.json(data, error));
                 });
                 return;
             }
             if (PocIntegration.isAsync(method)) {
-                PocIntegration.startAsync(activity, method, args, (data, error) -> {
+                PocIntegration.startAsync(activity, method, args, replier::active, (data, error) -> {
                     if (error != null) {
                         Log.w(TAG, "bridge failure: " + resolvedMethod, error);
                     }
-                    replier.reply(replyJson(data, error));
+                    replier.reply(replier.json(data, error));
                 });
                 return;
             }
             Trace.beginSection("AJS.bridge." + method);
             try {
                 Object data = execute(activity, method, args);
-                replier.reply(replyJson(data, null));
+                replier.reply(replier.json(data, null));
             } finally {
                 Trace.endSection();
             }
         } catch (Throwable error) {
             Log.w(TAG, "bridge failure: " + method, error);
-            replier.reply(replyJson(null, error));
+            replier.reply(replier.json(null, error));
         }
-    }
-
-    private static String replyJson(Object data, Throwable error) {
-        JSONObject result = new JSONObject();
-        try {
-            if (error != null) {
-                result.put("ok", false);
-                result.put("error", error.getMessage() == null ? error.toString() : error.getMessage());
-            } else {
-                result.put("ok", true);
-                result.put("data", data == null ? JSONObject.NULL : data);
-            }
-        } catch (JSONException ignored) {
-            return "{\"ok\":false,\"error\":\"bridge failure\"}";
-        }
-        return result.toString();
     }
 
     private static Object execute(Activity activity, String method, JSONObject args) throws Exception {
@@ -346,7 +406,7 @@ final class PocBridge {
                 JSONObject helper = com.jdkshen.aijspro.privilege.InternalAdbPairingService.status(activity);
                 Intent settings = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                         .putExtra(Settings.EXTRA_APP_PACKAGE, activity.getPackageName());
-                if (Build.VERSION.SDK_INT >= 26 && helper.optBoolean("notificationsAllowed", true)
+                if (helper.optBoolean("notificationsAllowed", true)
                         && !helper.optBoolean("channelAllowed", true)) {
                     settings.setAction(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
                             .putExtra(Settings.EXTRA_CHANNEL_ID, helper.optString("channelId", "internal_adb_pairing_assistant"));
@@ -375,6 +435,7 @@ final class PocBridge {
             // ---- 运行 / 任务 / 日志（PocRuntime）--------------------------------
             case "run":
             case "runProject":
+            case "hostedRun":
             case "floatRun":
             case "tasks":
             case "stopAllScripts":
@@ -492,6 +553,10 @@ final class PocBridge {
             }
             case "deviceState":
                 return deviceState(activity);
+            case "drawerPermissions":
+                return PocDrawerPermissions.snapshot(activity);
+            case "drawerPermissionOpen":
+                return PocDrawerPermissions.open(activity, args.getString("key"));
 
             // ---- 示例库（task-129：下载已彻底禁用，恒返回空清单，示例页不出下载行）----
             case "sampleLibrary":
@@ -510,6 +575,10 @@ final class PocBridge {
                 return com.jdkshen.aijspro.autojs.build.NativeApkCompiler.toolchainStatus(activity);
             case "androidToolchainConfigure":
                 return com.jdkshen.aijspro.autojs.build.NativeApkCompiler.configureToolchain(activity, args);
+            case "ownDisplayControl":
+                return com.jdkshen.aijspro.vd.own.OwnDisplayControl.handle(activity, args);
+            case "virtualDisplayControl":
+                return com.jdkshen.aijspro.vd.VirtualDisplayControl.handle(activity.getApplicationContext(), args);
             case "androidGuestVmControl":
                 return androidGuestVmControl(activity.getApplicationContext(), args);
             case "androidVmosControl":
@@ -553,7 +622,6 @@ final class PocBridge {
             case "projectSigningCreate":
             case "prepareSingleFile":
             case "projectBuildInstall":
-            case "projectBuildShare":
             case "nativePackagingRequest":
             case "pendingAction":
                 return PocIntegration.execute(activity, method, args);
@@ -577,6 +645,7 @@ final class PocBridge {
 
             // ---- 系统选择器 / 网络（异步回复）----------------------------------
             case "androidVmDocument":
+            case "projectBuildShare":
             case "importWorkspace":
             case "importPlugin":
             case "importResource":
@@ -586,21 +655,14 @@ final class PocBridge {
             case "installPlugin":
                 throw new IllegalStateException("异步桥方法不应走到同步分支");
             case "accessibilitySettings":
-                AccessibilityServiceTool.goToAccessibilitySetting();
+                PocDrawerPermissions.openAccessibility(activity);
                 return Boolean.TRUE;
             case "overlaySettings": {
-                Intent intent;
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                            Uri.parse("package:" + activity.getPackageName()));
-                } else {
-                    intent = appDetailsIntent(activity);
-                }
-                activity.startActivity(intent);
+                PocDrawerPermissions.open(activity, "overlay");
                 return Boolean.TRUE;
             }
             case "storagePermission":
-                requestStoragePermission(activity);
+                PocDrawerPermissions.open(activity, "storage");
                 return Boolean.TRUE;
             // ---- 系统服务（Shizuku / 修复无障碍 / 悬浮菜单，PocServices）----------
             case "shizukuState":
@@ -664,73 +726,48 @@ final class PocBridge {
         STATUS, CONNECT, DISCONNECT, SCREEN, TAP, SWIPE, KEY, FILES, FLOAT, DIAGNOSE, CAST_SETTINGS, DISPLAY_SETTINGS
     }
 
-    private static JSONObject guestStatus(Context context, String backend) throws JSONException {
-        JSONObject value = "internal".equals(backend)
-                ? new JSONObject(AndroidGuestVm.status(context))
-                : new JSONObject(com.jdkshen.aijspro.vm.VmosGuestVm.status());
-        return value.put("overlayAllowed", android.provider.Settings.canDrawOverlays(context))
-                .put("floating", GuestFloatWindow.isShowing(backend));
-    }
-
-    private static JSONObject guestFloat(Context context, String backend, JSONObject args) throws JSONException {
-        boolean show = args.getBoolean("show");
-        AndroidGuestVm.Target expected = "internal".equals(backend) && (args.has("instanceId") || args.has("sessionId"))
-                ? guestTarget(context, args) : null;
-        if (show) {
-            if (!android.provider.Settings.canDrawOverlays(context)) {
-                throw new IllegalStateException("请先允许 AI.js Pro 显示悬浮窗");
-            }
-            GuestFloatWindow.show(context, backend, expected);
-        } else {
-            GuestFloatWindow.hide(backend, expected);
-        }
-        return guestStatus(context, backend);
-    }
-
     private static Object androidVmosControl(Context context, JSONObject args) throws JSONException {
         if (hasGuestBootOptions(args)) {
             throw new IllegalArgumentException("内存和显示模式仅可用于启动内置虚拟机");
         }
+        GuestBackend.Vmos guest = GuestBackend.vmos(context, args);
         AndroidVmosAction action = AndroidVmosAction.valueOf(args.getString("action").toUpperCase(Locale.ROOT));
         switch (action) {
             case STATUS:
-                return guestStatus(context, "vmos");
+                return new JSONObject(guest.current());
             case FLOAT:
-                return guestFloat(context, "vmos", args);
+                guest.floating(args.getBoolean("show"));
+                return new JSONObject(guest.current());
             case DIAGNOSE:
-                return new JSONObject(com.jdkshen.aijspro.vm.GuestDiagnostics.probe(context, "vmos"));
+                return new JSONObject(guest.diagnose());
             case CAST_SETTINGS:
             case DISPLAY_SETTINGS:
-                return new JSONObject(new GuestTransfer(context, "vmos").openSettings(args.getString("action")));
+                return new JSONObject(guest.files().openSettings(args.getString("action")));
             case FILES:
-                return new JSONObject(new GuestTransfer(context, "vmos").list(args.optString("directory", "")));
+                return new JSONObject(guest.files().list(args.optString("directory", "")));
             case CONNECT:
-                return new JSONObject(com.jdkshen.aijspro.vm.VmosGuestVm.connect(context, args.getInt("port")));
+                return new JSONObject(guest.connect(args.getInt("port")));
             case DISCONNECT:
-                return new JSONObject(com.jdkshen.aijspro.vm.VmosGuestVm.disconnect());
+                return new JSONObject(guest.disconnect());
             case SCREEN:
-                return Base64.encodeToString(com.jdkshen.aijspro.vm.VmosGuestVm.screen(context), Base64.NO_WRAP);
+                return Base64.encodeToString(guest.screen(), Base64.NO_WRAP);
             case TAP:
-                com.jdkshen.aijspro.vm.VmosGuestVm.tap(context, args.getInt("x"), args.getInt("y"));
+                guest.tap(args.getInt("x"), args.getInt("y"));
                 return true;
             case SWIPE:
-                com.jdkshen.aijspro.vm.VmosGuestVm.swipe(context, args.getInt("x"), args.getInt("y"),
+                guest.swipe(args.getInt("x"), args.getInt("y"),
                         args.getInt("endX"), args.getInt("endY"));
                 return true;
             case KEY:
-                com.jdkshen.aijspro.vm.VmosGuestVm.key(context, args.getString("key"));
+                guest.key(args.getString("key"));
                 return true;
             default:
                 throw new IllegalArgumentException("未知的 VMOS+ 操作");
         }
     }
 
-    private static AndroidGuestVm.Target guestTarget(Context context, JSONObject args) throws JSONException {
-        return AndroidGuestVm.target(context, args.has("instanceId") ? args.getString("instanceId") : null,
-                args.has("sessionId") ? args.getString("sessionId") : null);
-    }
-
     private static Object androidGuestVmControl(Context context, JSONObject args) throws JSONException {
+        GuestBackend.Internal guest = GuestBackend.internalGuest(context, args);
         String setting = args.optString("action");
         if ("guest_apps".equals(setting) || "guest_phone".equals(setting)) {
             AndroidGuestVm.Target pin = new AndroidGuestVm.Target(
@@ -750,32 +787,30 @@ final class PocBridge {
         }
         switch (action) {
             case STATUS:
-                return guestStatus(context, "internal");
+                return new JSONObject(guest.current());
             case FILES: {
                 if (args.has("directory")) throw new IllegalArgumentException("轻量客体只支持固定的共享目录");
-                AndroidGuestVm.Target pin = new AndroidGuestVm.Target(
-                        args.getString("instanceId"), args.getString("sessionId"));
                 Integer offset = guestInteger(args, "offset"), limit = guestInteger(args, "limit");
-                return new JSONObject(new LiteGuestFiles(context, pin).list(offset == null ? 0 : offset, limit == null ? 80 : limit));
+                return new JSONObject(guest.files().list(offset == null ? 0 : offset, limit == null ? 80 : limit));
             }
             case FLOAT:
-                return guestFloat(context, "internal", args);
+                guest.floating(args.getBoolean("show"));
+                return new JSONObject(guest.current());
             case DIAGNOSE:
-                return new JSONObject(AndroidGuestVm.diagnostics(context));
+                return new JSONObject(guest.diagnose());
             case INSTALL_RUNTIME:
             case DOWNLOAD_ROM:
-                return new JSONObject(AndroidGuestVm.download(context, args.getString("action")));
+                return new JSONObject(guest.download(args.getString("action")));
             case CREATE:
             case SELECT:
             case RENAME:
             case REMOVE:
-                return new JSONObject(AndroidGuestVm.profile(context, args.getString("action"),
+                return new JSONObject(guest.profile(args.getString("action"),
                         args.optString("id", ""), args.optString("name", ""),
                         args.has("localeMode") ? args.getString("localeMode") : null));
             case START:
-                return new JSONObject(AndroidGuestVm.startGuest(context,
+                return new JSONObject(guest.start(
                         guestInteger(args, "memoryMiB"), args.has("resolution") ? args.getString("resolution") : null,
-                        args.has("instanceId") ? args.getString("instanceId") : null,
                         args.has("graphics") ? args.getString("graphics") : null));
             case STOP:
             case PAUSE:
@@ -783,15 +818,13 @@ final class PocBridge {
                 if (action != AndroidGuestAction.STOP && !args.has("instanceId")) {
                     throw new IllegalArgumentException("暂停或继续需要指定实例");
                 }
-                return new JSONObject(AndroidGuestVm.session(context, args.getString("action"), guestTarget(context, args)));
+                return new JSONObject(guest.session(args.getString("action")));
             case SCREEN:
                 if (args.optBoolean("preview")) {
                     Object raw = args.get("sinceSeq");
                     if (!(raw instanceof Long || raw instanceof Integer))
                         throw new IllegalArgumentException("sinceSeq 必须是整数");
-                    AndroidGuestVm.Target target = new AndroidGuestVm.Target(
-                            args.getString("instanceId"), args.getString("sessionId"));
-                    AndroidGuestVm.Preview preview = AndroidGuestVm.preview(context, target, ((Number) raw).longValue(), args.optBoolean("fast"));
+                    AndroidGuestVm.Preview preview = guest.preview(((Number) raw).longValue(), args.optBoolean("fast"));
                     JSONObject result = new JSONObject().put("frameSeq", preview.getFrameSeq())
                             .put("unchanged", preview.getPng() == null && preview.getJpeg() == null);
                     if (preview.getJpeg() != null)
@@ -800,70 +833,29 @@ final class PocBridge {
                         result.put("png", Base64.encodeToString(preview.getPng(), Base64.NO_WRAP));
                     return result;
                 }
-                byte[] png = AndroidGuestVm.screen(context, guestTarget(context, args));
+                byte[] png = guest.screen();
                 return Base64.encodeToString(png, Base64.NO_WRAP);
             case TAP:
-                AndroidGuestVm.tap(context, args.getInt("x"), args.getInt("y"), guestTarget(context, args));
+                guest.tap(args.getInt("x"), args.getInt("y"));
                 return null;
             case SWIPE:
-                AndroidGuestVm.swipe(context, args.getInt("x"), args.getInt("y"),
-                        args.getInt("endX"), args.getInt("endY"), guestTarget(context, args));
+                guest.swipe(args.getInt("x"), args.getInt("y"),
+                        args.getInt("endX"), args.getInt("endY"));
                 return null;
             case KEY:
-                AndroidGuestVm.key(context, args.getString("key"), guestTarget(context, args));
+                guest.key(args.getString("key"));
                 return null;
             default:
                 throw new IllegalArgumentException("未知的 Android 虚拟机操作");
         }
     }
 
-    private static final int STORAGE_PERMISSION_REQUEST = 0x53A7;
-
-    /**
-     * 申请存储权限。
-     *
-     * <p>本应用 targetSdk=28，Android 11+ 仍是 legacy storage（安装后 LEGACY_STORAGE allow）。
-     * 这种情况下系统设置里的「所有文件访问」页面对 target&lt;30 的应用是不可授予的，
-     * 真正需要的是运行时 READ/WRITE_EXTERNAL_STORAGE 授权；拿到后 legacy 模式下即可读写
-     * /sdcard 任意目录。所以这里优先弹系统运行时授权框，而不是把用户带进死胡同。
-     */
-    private static void requestStoragePermission(Activity activity) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            boolean readGranted = activity.checkSelfPermission(
-                    Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
-            // Android 13+ 的 WRITE_EXTERNAL_STORAGE 已废弃，不再要求。
-            boolean writeGranted = Build.VERSION.SDK_INT >= 33 || activity.checkSelfPermission(
-                    Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
-            boolean dirReadable = new File(Pref.getScriptDirPath()).canRead();
-            if ((!readGranted || !writeGranted) && !dirReadable) {
-                try {
-                    activity.requestPermissions(new String[]{
-                            Manifest.permission.READ_EXTERNAL_STORAGE,
-                            Manifest.permission.WRITE_EXTERNAL_STORAGE
-                    }, STORAGE_PERMISSION_REQUEST);
-                    Log.i(TAG, "request storage runtime permission");
-                    return;
-                } catch (Throwable error) {
-                    Log.w(TAG, "request storage permission failed", error);
-                }
-            }
-        }
-        if (hasStorageAccess(activity)) {
-            return;
-        }
-        // 兜底：打开应用详情页（权限 → 文件和媒体），不再进不可用的「所有文件访问」页。
-        try {
-            activity.startActivity(appDetailsIntent(activity));
-        } catch (Throwable ignored) {
-            // 没有可打开的设置页时保持静默，界面会按未授权展示。
-        }
-    }
-
     private static JSONObject bootstrap(Activity activity) throws Exception {
-        File scripts = new File(Pref.getScriptDirPath()).getCanonicalFile();
+        File scripts = new File(Pref.getScriptDirPath()).getAbsoluteFile();
         File samples = SampleFiles.sampleRoot(activity).getCanonicalFile();
         return appearance(activity)
                 .put("scripts", scripts.getPath())
+                .put("privateWorkspace", within(scripts, ScriptDirectory.privateRootPath(activity.getFilesDir())))
                 .put("samples", samples.getPath())
                 .put("storagePermission", storageState(activity))
                 .put("frontend", "dart-glass-poc")
@@ -878,35 +870,27 @@ final class PocBridge {
     }
 
     private static JSONObject storageState(Activity activity) throws JSONException {
-        boolean granted = hasStorageAccess(activity);
-        // prompted=true：POC 不弹授权引导，交给原生权限流程。
-        return new JSONObject().put("granted", granted).put("prompted", true).put("allFiles", granted);
+        // The setup guide owns the prompt. A legacy runtime grant is not all-files access.
+        boolean manager = false;
+        if (Build.VERSION.SDK_INT >= 30) {
+            try { manager = Environment.isExternalStorageManager(); }
+            catch (RuntimeException error) { Log.w(TAG, "all-files state unavailable", error); }
+        }
+        return new JSONObject().put("granted", hasStorageAccess(activity)).put("prompted", true)
+                .put("allFiles", manager);
     }
 
     private static boolean hasStorageAccess(Activity activity) {
-        boolean granted = new File(Pref.getScriptDirPath()).canRead();
-        if (!granted) {
-            try {
-                granted = activity.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
-                        == PackageManager.PERMISSION_GRANTED;
-            } catch (Throwable ignored) {
-                granted = false;
-            }
+        try {
+            // The workspace may be private or temporarily readable without a storage grant.
+            return "granted".equals(PocDrawerPermissions.storage(activity));
+        } catch (RuntimeException error) {
+            Log.w(TAG, "storage permission state unavailable", error);
+            return false;
         }
-        if (!granted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            try {
-                granted = Environment.isExternalStorageManager();
-            } catch (Throwable ignored) {
-                granted = false;
-            }
-        }
-        return granted;
     }
 
     private static boolean hasOverlayPermission(Context context) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
-            return true;
-        }
         try {
             return Settings.canDrawOverlays(context);
         } catch (Throwable ignored) {
@@ -914,22 +898,18 @@ final class PocBridge {
         }
     }
 
-    private static Intent appDetailsIntent(Context context) {
-        return new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                Uri.parse("package:" + context.getPackageName()));
-    }
-
     private static JSONObject deviceState(Activity activity) throws JSONException {
         boolean accessibility = false;
+        boolean readable = false;
         try {
-            accessibility = AccessibilityServiceTool.isAccessibilityServiceEnabled(activity);
-        } catch (Throwable error) {
+            accessibility = com.stardust.view.accessibility.AccessibilityServiceUtils.INSTANCE
+                    .settingsContainsComponent(AccessibilityServiceTool.readEnabledAccessibilityServices(activity),
+                            AccessibilityServiceTool.getAccessibilityServiceComponentName(activity));
+            readable = true;
+        } catch (RuntimeException error) {
             Log.w(TAG, "accessibility state unavailable", error);
         }
-        // task-54：无障碍处于开启状态即记录「用户开过」，供下次启动检测/自动恢复使用。
-        if (accessibility && !Pref.isAccessibilityUserEnabled()) {
-            Pref.setAccessibilityUserEnabled(true);
-        }
+        boolean connected = com.jdkshen.aijspro.automation.AutomationConnectionState.isReady(activity);
         boolean shizukuAvailable = false;
         boolean shizukuAuthorized = false;
         try {
@@ -939,10 +919,14 @@ final class PocBridge {
             Log.w(TAG, "shizuku state unavailable", error);
         }
         return new JSONObject()
+                .put("packageName", activity.getPackageName())
                 .put("accessibilityEnabled", accessibility)
-                // task-54：用户曾开启过但当前关闭 → 界面可显示「点击重新开启」非阻塞提示。
+                .put("accessibilityConnected", connected)
+                .put("accessibilitySettingsReadable", readable)
+                .put("accessibilityAdbOnDemand", AccessibilityServiceTool.accessibilityAdbOnDemand(activity))
+                .put("hasSecureSettingsPermission", AccessibilityServiceTool.hasSecureSettingsPermission())
                 .put("accessibilityUserEnabled", Pref.isAccessibilityUserEnabled())
-                .put("accessibilityNeedsAttention", Pref.isAccessibilityUserEnabled() && !accessibility)
+                .put("accessibilityNeedsAttention", accessibility && !connected)
                 .put("floatingWindowShowing", PocServices.floatingMenuShowing())
                 .put("floatingUserEnabled", Pref.isFloatingMenuShown())
                 .put("overlayGranted", hasOverlayPermission(activity))
@@ -1109,7 +1093,7 @@ final class PocBridge {
 
     private static JSONObject scriptsRoot(Activity activity, JSONObject args) throws Exception {
         if (args.has("browse")) {
-            if (args.has("path") || !(args.get("browse") instanceof String))
+            if (args.has("workspace") || args.has("path") || !(args.get("browse") instanceof String))
                 throw new IOException("浏览目录不能同时修改脚本路径");
             File storage = Environment.getExternalStorageDirectory().getCanonicalFile();
             ScriptDirectory.Listing listing = ScriptDirectory.browse(args.getString("browse"), storage,
@@ -1121,37 +1105,71 @@ final class PocBridge {
                     .put("writable", listing.directory.canWrite()).put("truncated", listing.truncated)
                     .put("folders", new JSONArray(listing.folders));
         }
-        if (args.has("path")) {
-            if (!(args.get("path") instanceof String)) throw new IOException("脚本目录必须是文字路径");
-            if (args.has("expectedRoot") && !new File(Pref.getScriptDirPath()).getCanonicalPath()
-                    .equals(args.getString("expectedRoot"))) throw new IOException("脚本目录已更改，请重新选择");
-            File directory = ScriptDirectory.prepare(args.getString("path"),
-                    android.os.Environment.getExternalStorageDirectory(), SampleFiles.sampleRoot(activity));
-            Pref.setScriptDirPath(directory.getPath());
+        return scriptRootSelection(activity, args);
+    }
+
+    // Compare, validate and commit the two roots as one change, even across queued requests.
+    private static synchronized JSONObject scriptRootSelection(Activity activity, JSONObject args) throws Exception {
+        File samples = SampleFiles.sampleRoot(activity).getCanonicalFile();
+        File privateDir = ScriptDirectory.privateRootPath(activity.getFilesDir());
+        // Pref resolves the root. Querying or replacing it must work even if the old volume is offline.
+        File current = new File(Pref.getScriptDirPath()).getAbsoluteFile();
+        String previous = Pref.getPreviousScriptDir();
+        boolean switchWorkspace = args.has("workspace");
+        boolean saving = switchWorkspace || args.has("path");
+        if (saving) {
+            if (switchWorkspace && (args.has("path") || !args.has("expectedRoot")))
+                throw new IOException("请确认当前脚本目录后再切换");
+            if (args.has("expectedRoot") && !current.getPath().equals(args.getString("expectedRoot")))
+                throw new IOException("脚本目录已更改，请重新选择");
+            File directory;
+            if (!switchWorkspace) {
+                if (!(args.get("path") instanceof String)) throw new IOException("脚本目录必须是文字路径");
+                directory = ScriptDirectory.prepare(args.getString("path"),
+                        Environment.getExternalStorageDirectory(), samples);
+            } else if ("private".equals(args.getString("workspace"))) {
+                File safe = ScriptDirectory.privateRoot(activity.getFilesDir());
+                directory = ScriptDirectory.prepare(safe.getPath(), Environment.getExternalStorageDirectory(), samples);
+                if (!directory.equals(privateDir)) throw new IOException("应用专属目录已变化");
+            } else if ("previous".equals(args.getString("workspace")) && within(current, privateDir)) {
+                directory = ScriptDirectory.restoreRoot(previous, privateDir, samples);
+            } else {
+                throw new IOException("无法切换到指定脚本目录，请刷新后重试");
+            }
+            String remember = within(directory, privateDir) && !within(current, privateDir)
+                    ? current.getPath() : null;
+            Pref.setScriptDirPath(directory.getPath(), remember);
+            if (remember != null) previous = remember;
+            current = directory;
         }
-        return new JSONObject().put("path", Pref.getScriptDirPath()).put("saved", args.has("path"));
+        boolean isPrivate = within(current, privateDir);
+        return new JSONObject().put("path", current.getPath()).put("saved", saving)
+                .put("samples", samples.getPath()).put("privateWorkspace", isPrivate)
+                .put("previousRoot", isPrivate ? previous : null);
     }
 
     private static JSONArray list(Activity activity, JSONObject args) throws Exception {
-        File scripts = new File(Pref.getScriptDirPath()).getCanonicalFile();
         File samples = SampleFiles.sampleRoot(activity).getCanonicalFile();
-        if (!scripts.exists() && !scripts.mkdirs() && !scripts.isDirectory()) {
-            throw new IOException("无法创建脚本目录，请允许存储访问");
-        }
         String owner = args.optString("owner", "default");
         if (!"scripts".equals(owner) && !"samples".equals(owner) && !"default".equals(owner)) {
             throw new IOException("目录请求来源无效");
         }
         String rawPath = args.optString("path", "").trim();
-        File directory = rawPath.isEmpty() ? scripts : new File(rawPath).getCanonicalFile();
-        boolean inScripts = within(directory, scripts);
+        boolean sampleRequest = "samples".equals(owner);
+        File scripts;
+        File directory;
+        try {
+            scripts = sampleRequest ? null : new File(Pref.getScriptDirPath()).getCanonicalFile();
+            directory = rawPath.isEmpty() ? (sampleRequest ? samples : scripts)
+                    : new File(rawPath).getCanonicalFile();
+        } catch (IOException | SecurityException error) {
+            throw new IOException(sampleRequest ? "无法读取示例目录" : "无法读取目录，请检查路径或存储权限", error);
+        }
         boolean inSamples = within(directory, samples);
-        if (!inScripts && !inSamples) {
-            throw new IOException("目录不在 POC 允许的工作区内");
+        if (!inSamples && (sampleRequest || !within(directory, scripts))) {
+            throw new IOException("目录不在允许的工作区内");
         }
-        if (!directory.isDirectory()) {
-            throw new IOException("目录已经不存在，请返回上一级");
-        }
+        ScriptDirectory.ensureListDirectory(directory, inSamples ? null : scripts);
         String query = args.optString("query", "").trim();
         if (query.length() > 256) {
             throw new IOException("搜索表达式不能超过 256 个字符");
@@ -1339,11 +1357,6 @@ final class PocBridge {
     /** 主进程脚本在统一流里的 token（:script/:native 用协议 token 原值）。 */
     private static final String LIVE_TOKEN_MAIN = "main";
 
-    /** liveLogs 行时间戳格式：与 ScriptRunLog / Flutter parseLogItems 的行格式一致。 */
-    private static final java.text.SimpleDateFormat LIVE_TIME_FORMAT =
-            new java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.getDefault());
-
-
     /**
      * 实时统一流：从 {@link HostConsoleSink} 取最近/增量行（主进程脚本 + :script + :native 汇总）。
      *
@@ -1367,11 +1380,13 @@ final class PocBridge {
         String token = normalizeLiveToken(sanitizeTaskKey(args.optString("token", "")));
         com.jdkshen.aijspro.log.ConsoleLogBuffer.Page<HostConsoleSink.Entry> page =
                 HostConsoleSink.pageSince(since, maxLines, token, args.optLong("generation", -1L));
-        List<HostConsoleSink.Entry> entries = page.entries;
+        boolean textOnly = args.optBoolean("textOnly", false);
+        FlutterLogWindow window = new FlutterLogWindow(page, since, textOnly);
+        List<HostConsoleSink.Entry> entries = window.entries;
         StringBuilder content = new StringBuilder();
         // Older bridge clients retain the structured payload by default. The
         // Flutter log viewer consumes only text and opts out of duplicate rows.
-        JSONArray structured = args.optBoolean("textOnly", false) ? null : new JSONArray();
+        JSONArray structured = textOnly ? null : new JSONArray();
         try {
             for (HostConsoleSink.Entry entry : entries) {
                 if (content.length() > 0) {
@@ -1391,12 +1406,12 @@ final class PocBridge {
                     .put("content", content.toString())
                     .put("entries", structured)
                     .put("count", page.count)
-                    .put("version", page.version)
+                    .put("version", window.version)
                     .put("generation", page.generation)
                     .put("headVersion", page.headVersion)
-                    .put("more", page.more)
+                    .put("more", window.more)
                     .put("reset", page.reset)
-                    .put("truncated", page.truncated)
+                    .put("truncated", window.truncated)
                     .put("running", isAnyScriptRunning())
                     .put("returned", entries.size())
                     .put("token", token);

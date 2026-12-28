@@ -32,7 +32,7 @@ public class QuickJsJavaScriptEngine extends JavaScriptEngine {
     private volatile android.app.Activity mHostActivity;
     private int mOriginalThreadPriority = Process.THREAD_PRIORITY_DEFAULT;
     private boolean mPriorityRaised;
-    /** forceStop() 过：用于把 native 的通用“interrupted”异常识刷为正常停止。 */
+    /** Prevent evaluation if forceStop arrived before the native call. */
     private volatile boolean mInterruptRequested;
 
     @Override
@@ -91,8 +91,7 @@ public class QuickJsJavaScriptEngine extends JavaScriptEngine {
                 throw new com.stardust.autojs.runtime.exception.ScriptInterruptedException();
             }
             hostBridge.attachEngine(handle);
-            // task-90：注册要用**有效**的引擎 id —— 构造期 getId() 可能还是 0（id 由 ScriptEngineManager 后分配），
-            // 那时 setOwnerEngineId 会跳过注册（只登记 >0），于是 JS 侧 forEngine(id)/兜底都拿不到 bridge。
+            // 若构造期间重新分配了 ID，在 attach 时同步到 bridge 注册表。
             hostBridge.setOwnerEngineId(getId());
             hostBridge.setUiHostActivity(mHostActivity);
             mNativeHandle = handle;
@@ -105,13 +104,13 @@ public class QuickJsJavaScriptEngine extends JavaScriptEngine {
 
     /**
      * task-90：引擎 id 是 `ScriptEngineManager` **后分配**的（`ScriptEngineManager.java:115 engine.setId(id)`），
-     * 而 bridge 注册需要有效 id（`QuickJsHostBridge.setOwnerEngineId` 只登记 >0）⇒ 这里在 id 落定后**补登记**。
+     * 已创建 bridge 时同步登记，包括首次运行的 ID 0。
      */
     @Override
     public void setId(int id) {
         super.setId(id);
         QuickJsHostBridge bridge = mHostBridge;
-        if (bridge != null && id > 0) {
+        if (bridge != null && id >= 0) {
             bridge.setOwnerEngineId(id);
             android.util.Log.i("QuickJsEngine", "quickjs bridge registered for engine id=" + id);
         }
@@ -139,18 +138,13 @@ public class QuickJsJavaScriptEngine extends JavaScriptEngine {
             return QuickJsNativeBridge.evaluate(handle,
                     XmlLiteralPreprocessor.apply(scriptSource.getScript()),
                     scriptSource.toString());
-        } catch (QuickJsException error) {            // 主动停止 / 超时会中断 JS 执行，native 侧抛的是通用 QuickJsException，
-            // 这里换成引擎统一的 ScriptInterruptedException，让上层（MCP / 历史记录）
-            // 能把“正常停止”和“真出错”区分开。
-            if (mInterruptRequested || isInterruptMessage(error.getMessage())) {
+        } catch (QuickJsException error) {
+            // Script text is untrusted. Only classify a cancellation actually delivered by QuickJS.
+            if (QuickJsNativeBridge.consumeInterruption(handle)) {
                 throw new com.stardust.autojs.runtime.exception.ScriptInterruptedException(error);
             }
             throw EngineSyntaxHint.decorateQuickJs(error);
         }
-    }
-
-    private static boolean isInterruptMessage(String message) {
-        return message != null && message.contains("interrupted");
     }
 
     @Override

@@ -192,4 +192,22 @@ check("对照组：同一个方法名出现在 src/main 里就必须 STALE（排
     rmSync(root, { recursive: true, force: true });
 });
 
+check("AOT 的中文可以按 UTF-16LE 保存", () => {
+    const root = makeRepo({ templateTime: NEW, payloadTime: NEW, sourceTime: MID });
+    try {
+        const dart = join(root, "flutter-ui/lib/project_page.dart");
+        const payload = join(root, "output/flutter-poc/payload/jniLibs/arm64-v8a/libapp.so");
+        writeFileSync(dart, "const msg = '页面已关闭';");
+        utimesSync(dart, MID, MID);
+        writeFileSync(payload, Buffer.from("页面已关闭", "utf16le"));
+        utimesSync(payload, NEW, NEW);
+        const result = runChecker(root, ["-SkipTemplate", "-Deep", "-Json"]);
+        assert.equal(result.code, 0, result.stdout);
+        assert.match(result.stdout, /aot markers .*missing=\[\]/);
+        assert.doesNotMatch(result.stdout, /aot-deep/);
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
 console.log("RESULT " + checks + " artifact-freshness checks passed");

@@ -20,6 +20,20 @@ import java.util.Arrays;
  */
 public class OpenCvYoloDetectorDecodeTest {
 
+    @Test public void ownedNetReleasesOnlyOnceEvenAfterFinalization() throws Exception {
+        // Lock the single-owner factory signature to the bundled OpenCV AAR.
+        assertEquals(long.class, org.opencv.dnn.Dnn.class
+                .getDeclaredMethod("readNetFromONNX_0", String.class, int.class).getReturnType());
+        final int[] releases = {0};
+        OpenCvYoloDetector.OwnedNet net = new OpenCvYoloDetector.OwnedNet(1) {
+            @Override void releaseNative() { releases[0]++; }
+        };
+        net.close();
+        net.close();
+        net.finalize();
+        assertEquals(1, releases[0]);
+    }
+
     @Test
     public void detectRowsPackWithStrideSix() {
         // rows=2：第一条过阈值、第二条 0.10 < 0.25 被过滤

@@ -36,13 +36,24 @@ final class InternalAdbPolicy {
     /** One-use activation lease. Expired/cancelled handoffs can never be revived. */
     static final class Lease {
         final String token;
+        final InternalAdbPc pc;
         final long created;
         final long duration;
         private boolean consumed;
 
         Lease(String token, long created, long duration) {
+            this(token, created, duration, null);
+        }
+
+        Lease(InternalAdbPc pc, long created) {
+            this(java.util.UUID.randomUUID().toString(), created, InternalAdbPc.HANDOFF_MS,
+                    java.util.Objects.requireNonNull(pc));
+        }
+
+        private Lease(String token, long created, long duration, InternalAdbPc pc) {
             if (!ShizukuCompatPolicy.validToken(token)) throw new IllegalArgumentException("无效的引导租约");
             this.token = token;
+            this.pc = pc;
             this.created = created;
             this.duration = timeout(duration);
         }
@@ -52,7 +63,19 @@ final class InternalAdbPolicy {
         }
 
         synchronized boolean consume(String offered, int callingUid, int requestedAppUid, int appUid, long now) {
-            if (!valid(now) || !token.equals(offered) || !acceptsAttach(callingUid, requestedAppUid, appUid)) return false;
+            return consume(offered, null, null, callingUid, requestedAppUid, appUid, now);
+        }
+
+        synchronized boolean matches(String offered, String pcRequest, String pcApk,
+                                     int callingUid, int requestedAppUid, int appUid, long now) {
+            if (!valid(now) || !acceptsAttach(callingUid, requestedAppUid, appUid)) return false;
+            if (pc != null) return offered == null && pc.matches(pcRequest, pcApk, appUid);
+            return pcRequest == null && pcApk == null && token.equals(offered);
+        }
+
+        synchronized boolean consume(String offered, String pcRequest, String pcApk,
+                                     int callingUid, int requestedAppUid, int appUid, long now) {
+            if (!matches(offered, pcRequest, pcApk, callingUid, requestedAppUid, appUid, now)) return false;
             consumed = true;
             return true;
         }

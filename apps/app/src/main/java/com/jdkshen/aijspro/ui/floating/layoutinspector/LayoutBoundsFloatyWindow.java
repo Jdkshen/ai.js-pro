@@ -9,6 +9,10 @@ import com.stardust.view.accessibility.NodeInfo;
 public class LayoutBoundsFloatyWindow extends InspectorFloatyWindow {
     private LayoutBoundsView bounds;
     public LayoutBoundsFloatyWindow(NodeInfo root) { super(root, false); }
+    public LayoutBoundsFloatyWindow(NodeInfo root, com.jdkshen.aijspro.vd.VdInspectionTarget target) {
+        this(root);
+        session.target = target;
+    }
     LayoutBoundsFloatyWindow(InspectorSession session) { super(session, false); }
     public static void capture(LayoutInspector inspector, Context context) {
         LayoutInspector.CaptureAvailableListener listener = new LayoutInspector.CaptureAvailableListener() {
@@ -24,6 +28,7 @@ public class LayoutBoundsFloatyWindow extends InspectorFloatyWindow {
     }
     @Override View createInspectorView() {
         bounds = new LayoutBoundsView(context);
+        bounds.setInspectorSession(session);
         bounds.getBoundsPaint().setStrokeWidth(context.getResources().getDisplayMetrics().density);
         bounds.setOnNodeInfoSelectListener(node -> selectedByTouch(node, bounds));
         bounds.setOnEmptyTapListener(this::showEmptyBoundsMenu);

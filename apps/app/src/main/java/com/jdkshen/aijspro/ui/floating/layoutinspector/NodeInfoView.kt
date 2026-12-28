@@ -76,7 +76,7 @@ class NodeInfoView : RecyclerView {
         else if (node.text.isNotBlank()) selected.add("text")
         else if (node.className != null) selected.add("className")
         if (node.packageName != null) selected.add("packageName")
-        adapter!!.notifyDataSetChanged()
+        adapter?.notifyItemRangeChanged(0, PROPERTY_ROWS.size)
         changeListener?.run()
         startRead()
     }
@@ -104,9 +104,13 @@ class NodeInfoView : RecyclerView {
     }
 
     private fun applySelection(names: Set<String>) {
+        val previous = selected.toSet()
         selected.clear()
         selected.addAll(names.filter { NodeSelectorCode.selectable(it, values[it]) })
-        adapter!!.notifyDataSetChanged()
+        PROPERTY_ROWS.forEachIndexed { index, row ->
+            val key = row.name ?: return@forEachIndexed
+            if ((key in previous) != (key in selected)) adapter?.notifyItemChanged(index)
+        }
         changeListener?.run()
     }
 
@@ -143,7 +147,7 @@ class NodeInfoView : RecyclerView {
             selected.clear()
             selected.addAll(pending.filter { NodeSelectorCode.selectable(it, values[it]) })
         }
-        adapter!!.notifyDataSetChanged()
+        adapter?.notifyItemRangeChanged(0, PROPERTY_ROWS.size)
         changeListener?.run()
     }
 

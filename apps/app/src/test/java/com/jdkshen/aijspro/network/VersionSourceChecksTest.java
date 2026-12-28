@@ -63,6 +63,21 @@ public class VersionSourceChecksTest {
         assertEquals(Arrays.asList("http://lan/private.apk"), result.downloadCandidates());
     }
 
+    @Test public void parallelChecksPreserveSizeAndOnlyFillItFromTheSameArtifact() {
+        String hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        VersionInfo legacy = release(1876, "https://custom/app.apk", hash);
+        VersionInfo direct = release(1876, "https://public/app.apk", "sha256:" + hash);
+        direct.downloadSize = 111614289L;
+        assertEquals(111614289L, VersionSourceChecks.combine(500, new String[]{"custom", "public"},
+                Observable.just(legacy), Observable.just(direct)).blockingFirst().downloadSize);
+        assertEquals(0L, legacy.downloadSize);
+        legacy.downloadDigest = null;
+        assertEquals(0L, VersionSourceChecks.combine(500, new String[]{"custom", "public"},
+                Observable.just(legacy), Observable.just(direct)).blockingFirst().downloadSize);
+        assertEquals(111614289L, VersionSourceChecks.combine(500, new String[]{"public", "custom"},
+                Observable.just(direct), Observable.just(legacy)).blockingFirst().downloadSize);
+    }
+
     @Test public void missingHashDoesNotAuthorizeCrossSourcePayloadSwitch() {
         VersionInfo result = VersionSourceChecks.combine(500, new String[]{"lan", "public"},
                 Observable.just(release(1621, "http://lan/app.apk", null)),

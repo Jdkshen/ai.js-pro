@@ -1,5 +1,211 @@
 part of 'main.dart';
 
+// The drawer and the device page use the same permission snapshot. A native
+// event only invalidates the snapshot. Only an explicit tap may enable a service.
+mixin _DevicePermissions<T extends StatefulWidget> on State<T> {
+  static const _settings = 'accessibilitySettings';
+  Map<String, dynamic>? device;
+  String? deviceError;
+  final permissionErrors = <String, String>{};
+  final openingPermissions = <String>{};
+  bool requestingShizuku = false;
+  bool _disablingAccessibility = false;
+  bool? _failedAccessibilityTarget;
+  Future<bool>? _readingDevice;
+  int _deviceRevision = 0;
+  late final StreamSubscription<Map<String, dynamic>> _accessibilityEvents;
+
+  bool get observing;
+  bool get accessibilityBusy =>
+      requestingShizuku || _disablingAccessibility ||
+      openingPermissions.contains(_settings);
+  bool get accessibilityReadable =>
+      deviceError == null && device?['accessibilityEnabled'] is bool &&
+      device?['accessibilitySettingsReadable'] != false;
+  bool get accessibilityConnected =>
+      accessibilityReadable && device?['accessibilityEnabled'] == true &&
+      device?['accessibilityConnected'] == true;
+  bool get _accessibilityDisconnected =>
+      accessibilityReadable && device?['accessibilityEnabled'] == false &&
+      device?['accessibilityConnected'] == false;
+  // A configured but unbound service must still be switchable off. Likewise
+  // a lingering connection is not a confirmed shutdown.
+  bool get accessibilitySwitchOn => device?['accessibilityEnabled'] == true ||
+      device?['accessibilityConnected'] == true ||
+      ((_disablingAccessibility || _failedAccessibilityTarget == false) &&
+          !_accessibilityDisconnected);
+  bool get secureSettingsGranted =>
+      deviceError == null && device?['hasSecureSettingsPermission'] == true;
+  bool get accessibilityAdbOnDemand => device?['accessibilityAdbOnDemand'] == true;
+  bool get mayEnableAccessibility => accessibilityReadable &&
+      (secureSettingsGranted || device?['shizukuAuthorized'] == true ||
+          accessibilityAdbOnDemand);
+
+  String get accessibilityLabel {
+    if (_disablingAccessibility) return '正在关闭并确认断开…';
+    if (requestingShizuku) return '正在启用并确认连接…';
+    if (!accessibilityReadable) return '权限状态未确认 · 点击打开系统设置';
+    if (accessibilityConnected) return '已连接 · 拨动开关关闭';
+    if (device?['accessibilityEnabled'] == true) {
+      return device?['accessibilityConnected'] == false
+          ? '系统已开启 · 服务未连接'
+          : '系统已开启 · 连接待确认';
+    }
+    if (accessibilitySwitchOn) return '尚未确认服务断开 · 点击检查系统设置';
+    if (mayEnableAccessibility) {
+      if (secureSettingsGranted) return 'ADB 已授权 · 拨动开关一键开启';
+      if (accessibilityAdbOnDemand && device?['shizukuAuthorized'] != true) {
+        return '内置 ADB 待命 · 拨动开关连接并开启';
+      }
+      return 'Shizuku / ADB 已授权 · 一键开启';
+    }
+    return '未启用 · 点击打开系统设置';
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _accessibilityEvents = LocalBridge.accessibilityState.listen((_) {
+      if (mounted && observing) refreshDevice(fresh: true);
+    });
+  }
+
+  @override
+  void dispose() {
+    _accessibilityEvents.cancel();
+    super.dispose();
+  }
+
+  // A poll already in flight must not undo a confirmed action, resume, or
+  // native state change. Concurrent passive polls still share one request.
+  Future<bool> refreshDevice({bool fresh = false}) {
+    if (!observing) return Future.value(false);
+    if (!fresh && _readingDevice != null) return _readingDevice!;
+    final revision = ++_deviceRevision;
+    final request = _readDevice(revision);
+    _readingDevice = request;
+    request.whenComplete(() {
+      if (identical(_readingDevice, request)) _readingDevice = null;
+    });
+    return request;
+  }
+
+  Future<bool> _readDevice(int revision) async {
+    try {
+      final reply = await LocalBridge.call('deviceState');
+      if (reply is! Map ||
+          ['accessibilityEnabled', 'overlayGranted', 'storageGranted']
+              .any((key) => reply[key] is! bool)) {
+        throw StateError('系统授权状态格式异常');
+      }
+      if (!mounted || revision != _deviceRevision) return false;
+      final next = Map<String, dynamic>.from(reply);
+      if (deviceError == null &&
+          _failedAccessibilityTarget == null &&
+          mapEquals(device, next)) {
+        return true;
+      }
+      setState(() {
+        device = next;
+        deviceError = null;
+        if (_failedAccessibilityTarget == true && accessibilityConnected ||
+            _failedAccessibilityTarget == false && _accessibilityDisconnected) {
+          permissionErrors.remove(_settings);
+          _failedAccessibilityTarget = null;
+        }
+      });
+      return true;
+    } catch (e) {
+      if (mounted && revision == _deviceRevision && deviceError != BridgeCall.readable(e)) {
+        setState(() => deviceError = BridgeCall.readable(e));
+      }
+      return false;
+    }
+  }
+
+  Future<void> permission(String method) async {
+    if (openingPermissions.contains(method) ||
+        method == _settings && accessibilityBusy) return;
+    setState(() {
+      openingPermissions.add(method);
+      permissionErrors.remove(method);
+    });
+    try {
+      await LocalBridge.call(method);
+      if (mounted && observing) await refreshDevice(fresh: true);
+    } catch (e) {
+      if (mounted) {
+        setState(() => permissionErrors[method] = BridgeCall.readable(e));
+        message(context, BridgeCall.readable(e));
+      }
+    } finally {
+      if (mounted) setState(() => openingPermissions.remove(method));
+    }
+  }
+
+  void changeAccessibility(bool enable) {
+    if (accessibilityBusy || !observing) return;
+    if (!enable || mayEnableAccessibility) {
+      _setAccessibility(enable, authorizedOnly: true);
+    } else {
+      permission(_settings);
+    }
+  }
+
+  void acceptAccessibilityReply(Map<String, dynamic> reply) {}
+
+  Future<void> enableAccessibilityWithShizuku() =>
+      _setAccessibility(true, authorizedOnly: false);
+
+  Future<void> _setAccessibility(bool enable, {required bool authorizedOnly}) async {
+    if (accessibilityBusy || !observing) return;
+    setState(() {
+      requestingShizuku = enable;
+      _disablingAccessibility = !enable;
+      _failedAccessibilityTarget = null;
+      permissionErrors.remove(_settings);
+    });
+    try {
+      final reply = enable
+          ? await LocalBridge.call('shizukuEnableAccessibility', {
+              if (authorizedOnly) 'authorizedOnly': true,
+            })
+          : await LocalBridge.call('disableAccessibility');
+      if (!mounted) return;
+      if (reply is! Map) throw StateError('无障碍操作结果格式异常');
+      if (enable) acceptAccessibilityReply(Map<String, dynamic>.from(reply));
+      final refreshed = await refreshDevice(fresh: true);
+      if (!mounted || !observing) return;
+      if (reply['phase'] != 'success' || reply['busy'] == true) {
+        final hint = reply['hint']?.toString() ?? '尚未确认无障碍请求';
+        throw enable ? hint : '$hint。可点击无障碍服务一行，在系统设置中关闭';
+      }
+      if (!refreshed && _readingDevice != null) await _readingDevice;
+      if (!enable && !_accessibilityDisconnected) {
+        throw '尚未确认服务已断开，可点击无障碍服务一行，在系统设置中关闭';
+      }
+      if (enable && !accessibilityConnected) {
+        throw '尚未确认无障碍服务已连接，请检查系统设置';
+      }
+    } catch (e) {
+      if (mounted && observing) {
+        setState(() {
+          _failedAccessibilityTarget = enable;
+          permissionErrors[_settings] = BridgeCall.readable(e);
+        });
+        message(context, BridgeCall.readable(e));
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          requestingShizuku = false;
+          _disablingAccessibility = false;
+        });
+      }
+    }
+  }
+}
+
 class ServiceDrawer extends StatefulWidget {
   final bool active;
   final String root;
@@ -21,14 +227,11 @@ class ServiceDrawer extends StatefulWidget {
 }
 
 class _ServiceDrawerState extends State<ServiceDrawer>
-    with WidgetsBindingObserver {
+    with WidgetsBindingObserver, _DevicePermissions<ServiceDrawer> {
   Map<String, dynamic>? state;
-  Map<String, dynamic>? device;
-  String? error, deviceError, operationError;
-  final permissionErrors = <String, String>{};
-  final openingPermissions = <String>{};
+  String? error, operationError;
   Timer? timer;
-  Future<bool>? reading, readingDevice;
+  Future<bool>? reading;
   bool foreground = true, pending = false;
   bool? target;
   bool? failedTarget;
@@ -46,8 +249,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
   List<String> debugDiscovery = const [];
   bool debugClientKnown = false;
   Future<bool>? readingDebugServer;
-  // 开发者调试按原版折叠，展开后才显示远程调试各项；存储权限收在“更多...”里
-  bool debugExpanded = false, moreExpanded = false;
+  bool debugExpanded = false, permissionsExpanded = false;
 
   bool get observing => widget.active && foreground;
 
@@ -91,7 +293,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
     timer?.cancel();
     if (!observing) return;
     refresh();
-    refreshDevice();
+    refreshDevice(fresh: true);
     refreshDebugServer();
     timer = Timer.periodic(const Duration(seconds: 2), (_) {
       if (!pending) refresh();
@@ -134,7 +336,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
     try {
       await LocalBridge.call('exitApp');
     } catch (error) {
-      if (mounted) message(context, '退出失败：$error');
+      if (mounted) message(context, '退出失败：${BridgeCall.readable(error)}');
     }
   }
 
@@ -164,7 +366,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
         }
       });
     } catch (error) {
-      if (mounted) message(context, '抽屉设置保存失败：$error');
+      if (mounted) message(context, '抽屉设置保存失败：${BridgeCall.readable(error)}');
     }
   }
 
@@ -201,13 +403,26 @@ class _ServiceDrawerState extends State<ServiceDrawer>
       if (listening == null) throw StateError('调试服务状态格式异常');
       final clientKnown = value['clientStateKnown'] == true;
       if (!mounted) return false;
+      final server = computerServerStateOf(value);
+      final client = computerClientStateOf(value);
+      final protocol = computerProtocolTypeOf(value);
+      final discovery = computerDiscoveryMethodsOf(value);
+      if (debugServerKnown &&
+          (debugServerPending || remoteDebug == listening) &&
+          debugServerState == server &&
+          debugClientKnown == clientKnown &&
+          debugClientState == client &&
+          debugProtocol == protocol &&
+          mapEquals(debugDiscovery.asMap(), discovery.asMap())) {
+        return true;
+      }
       setState(() {
         debugServerKnown = true;
-        debugServerState = computerServerStateOf(value);
+        debugServerState = server;
         debugClientKnown = clientKnown;
-        debugClientState = computerClientStateOf(value);
-        debugProtocol = computerProtocolTypeOf(value);
-        debugDiscovery = computerDiscoveryMethodsOf(value);
+        debugClientState = client;
+        debugProtocol = protocol;
+        debugDiscovery = discovery;
         // 开关命令还在路上时，别用轮询结果覆盖乐观状态。
         if (!debugServerPending) remoteDebug = listening;
       });
@@ -249,7 +464,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
     } catch (e) {
       if (mounted) {
         setState(() => remoteDebug = previous);
-        message(context, '远程调试${value ? '开启' : '关闭'}失败：$e');
+        message(context, '远程调试${value ? '开启' : '关闭'}失败：${BridgeCall.readable(e)}');
       }
     } finally {
       if (mounted) setState(() => debugServerPending = false);
@@ -295,6 +510,15 @@ class _ServiceDrawerState extends State<ServiceDrawer>
   }
 
   void acceptMcpState(Map<String, dynamic> value) {
+    // 侧栏只显示这些字段。心跳时间变化无需重建，错误恢复仍要更新。
+    final current = state;
+    if (current != null &&
+        error == null &&
+        failedTarget == null &&
+        const ['running', 'port', 'stale', 'state', 'liveRunning', 'error']
+            .every((key) => current[key] == value[key])) {
+      return;
+    }
     setState(() {
       state = value;
       error = null;
@@ -313,60 +537,10 @@ class _ServiceDrawerState extends State<ServiceDrawer>
       acceptMcpState(value);
       return true;
     } catch (e) {
-      if (mounted && revision == mcpStateRevision) {
-        setState(() => error = e.toString());
+      if (mounted && revision == mcpStateRevision && error != BridgeCall.readable(e)) {
+        setState(() => error = BridgeCall.readable(e));
       }
       return false;
-    }
-  }
-
-  Future<bool> refreshDevice() {
-    if (readingDevice != null) return readingDevice!;
-    if (!observing) return Future.value(false);
-    final request = readDevice();
-    readingDevice = request;
-    request.whenComplete(() {
-      if (identical(readingDevice, request)) readingDevice = null;
-    });
-    return request;
-  }
-
-  Future<bool> readDevice() async {
-    try {
-      final reply = await LocalBridge.call('deviceState');
-      if (reply is! Map ||
-          ['accessibilityEnabled', 'overlayGranted', 'storageGranted']
-              .any((key) => reply[key] is! bool)) {
-        throw StateError('系统授权状态格式异常');
-      }
-      if (!mounted) return false;
-      setState(() {
-        device = Map<String, dynamic>.from(reply);
-        deviceError = null;
-      });
-      return true;
-    } catch (e) {
-      if (mounted) setState(() => deviceError = e.toString());
-      return false;
-    }
-  }
-
-  Future<void> permission(String method) async {
-    if (openingPermissions.contains(method)) return;
-    setState(() {
-      openingPermissions.add(method);
-      permissionErrors.remove(method);
-    });
-    try {
-      await LocalBridge.call(method);
-      if (mounted && observing) refreshDevice();
-    } catch (e) {
-      if (mounted) {
-        setState(() => permissionErrors[method] = e.toString());
-        message(context, e.toString());
-      }
-    } finally {
-      if (mounted) setState(() => openingPermissions.remove(method));
     }
   }
 
@@ -382,14 +556,14 @@ class _ServiceDrawerState extends State<ServiceDrawer>
     });
     try {
       final reply = await LocalBridge.call(action, {'enabled': value});
-      if (mounted && observing) await refreshDevice();
+      if (mounted && observing) await refreshDevice(fresh: true);
       if (mounted && reply is Map && reply['granted'] == false) {
         message(context, '请先授予悬浮窗权限');
       }
     } catch (e) {
       if (mounted) {
-        setState(() => permissionErrors[action] = e.toString());
-        message(context, e.toString());
+        setState(() => permissionErrors[action] = BridgeCall.readable(e));
+        message(context, BridgeCall.readable(e));
       }
     } finally {
       if (mounted) setState(() => openingPermissions.remove(action));
@@ -416,7 +590,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
     } catch (e) {
       if (mounted) {
         setState(() {
-          operationError = e.toString();
+          operationError = BridgeCall.readable(e);
           failedTarget = value;
         });
         if (observing) unawaited(readState());
@@ -436,7 +610,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
     try {
       action();
     } catch (e) {
-      if (mounted) message(context, e.toString());
+      if (mounted) message(context, BridgeCall.readable(e));
     }
   }
 
@@ -467,7 +641,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
       }
       message(context, '已请求创建快捷方式（结果以系统桌面为准）');
     } catch (error) {
-      if (mounted) message(context, '创建桌面快捷方式失败：$error');
+      if (mounted) message(context, '创建桌面快捷方式失败：${BridgeCall.readable(error)}');
     }
   }
 
@@ -476,7 +650,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
     try {
       await LocalBridge.call('openTerminal', {'path': widget.root});
     } catch (e) {
-      if (mounted) message(context, e.toString());
+      if (mounted) message(context, BridgeCall.readable(e));
     }
   }
 
@@ -540,24 +714,32 @@ class _ServiceDrawerState extends State<ServiceDrawer>
                   size: 20, color: expanded ? colors.primary : null)),
           onTap: onTap);
 
+  String get _accessibilitySummary {
+    if (accessibilityBusy || !accessibilityReadable) return accessibilityLabel;
+    if (accessibilityConnected) return '已连接';
+    if (accessibilitySwitchOn) return accessibilityLabel;
+    if (!mayEnableAccessibility) return '未启用';
+    if (secureSettingsGranted) return '未启用 · ADB 已授权';
+    if (device?['shizukuAuthorized'] == true) return '未启用 · 可直接开启';
+    return '内置 ADB 待命';
+  }
+
   Widget service(ColorScheme colors, String label, String key, String method, IconData icon,
       {bool toggle = false}) {
     final known = device?[key] is bool;
-    // Permission entries open system settings; MCP state does not authorize or
-    // block them, and opening settings does not optimistically revoke a grant.
-    // The floating-window entry is a real switch instead: it shows or hides the
-    // script control button through the original runtime receiver.
+    final accessibility = key == 'accessibilityEnabled';
     final action = toggle ? 'floatingWindow' : method;
-    final enabled = !openingPermissions.contains(action);
-    final checked = device?[key] == true;
+    final enabled = accessibility
+        ? !accessibilityBusy : !openingPermissions.contains(action);
+    final checked = accessibility ? accessibilitySwitchOn : device?[key] == true;
     final granted = device?['overlayGranted'] == true;
-    final grantStatus = deviceError != null
+    final grantStatus = accessibility
+        ? _accessibilitySummary
+        : deviceError != null
         ? '权限状态未确认'
         : !known
             ? '正在读取状态'
-            : toggle
-                ? (!granted ? '需要悬浮窗权限' : checked ? '已显示' : '已隐藏')
-                : checked ? '已启用 · 系统设置' : '未启用 · 系统设置';
+            : !granted ? '需要悬浮窗权限' : checked ? '已显示' : '已隐藏';
     final status = permissionErrors.containsKey(action)
         ? '$grantStatus · 操作失败'
         : grantStatus;
@@ -586,11 +768,11 @@ class _ServiceDrawerState extends State<ServiceDrawer>
                 child: Switch(
                     key: ValueKey('service-$key'),
                     value: checked,
-                    onChanged: enabled
-                        ? (value) => toggle
-                            ? setFloatingWindow(value)
-                            : permission(method)
-                        : null))
+                    onChanged: !enabled
+                        ? null
+                        : accessibility
+                            ? changeAccessibility
+                            : setFloatingWindow))
             : SizedBox(
                 width: 48,
                 child: Center(
@@ -711,15 +893,16 @@ class _ServiceDrawerState extends State<ServiceDrawer>
               Icons.picture_in_picture_alt_outlined,
               toggle: true),
           groupTile(colors,
-              icon: Icons.more_horiz,
-              title: '更多...',
-              expanded: moreExpanded,
-              onTap: () => setState(() => moreExpanded = !moreExpanded)),
-          if (moreExpanded)
-            Material(
-                color: tinted(.048),
-                child: service(colors, '存储权限', 'storageGranted', 'storagePermission',
-                    Icons.folder_outlined)),
+              icon: Icons.shield_outlined,
+              title: '权限管理',
+              expanded: permissionsExpanded,
+              onTap: () => setState(() => permissionsExpanded = !permissionsExpanded)),
+          if (permissionsExpanded)
+            _DrawerPermissions(
+                active: widget.active,
+                packageName: device?['packageName'] as String?,
+                onDeviceRefresh: () => refreshDevice(fresh: true),
+                onConnections: () => page(const PrivilegePage())),
           if (deviceError != null)
             Padding(
                 padding: const EdgeInsets.fromLTRB(16, 4, 8, 4),
@@ -874,6 +1057,8 @@ class _ServiceDrawerState extends State<ServiceDrawer>
                     () => page(const GuidePage())),
               ]),
             ),
+          link(Icons.picture_in_picture_alt_outlined, '虚拟屏',
+              () => page(const VirtualDisplayPage())),
           link(Icons.terminal, '终端', terminal),
           link(Icons.construction_outlined, '文件与 APK 工具', () => page(const ToolkitPage())),
           heading('其他', colors),
@@ -888,7 +1073,7 @@ class _ServiceDrawerState extends State<ServiceDrawer>
                       try {
                         widget.onTheme(value);
                       } catch (e) {
-                        message(context, e.toString());
+                        message(context, BridgeCall.readable(e));
                       }
                     }),
           // task-155：桌面快捷方式入口（W2 的 createLauncherShortcut 桥；pin 只是**请求** ✓）

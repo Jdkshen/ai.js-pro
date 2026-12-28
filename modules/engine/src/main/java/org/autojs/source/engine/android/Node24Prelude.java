@@ -81,10 +81,15 @@ public final class Node24Prelude {
 
     /** 组装完整 Node 源码；prelude 缺失时返回原脚本。 */
     public static String wrap(Context context, String source, String absoluteFilename) {
+        return wrap(context, source, absoluteFilename, false);
+    }
+
+    static String wrap(Context context, String source, String absoluteFilename, boolean displayShell) {
         String prelude;
         try {
             prelude = prelude(context);
         } catch (Throwable error) {
+            if (displayShell) throw new IllegalStateException("VD_SHELL_BRIDGE_UNAVAILABLE", error);
             Log.w(TAG, "load prelude failed, run script without Auto.js bridge", error);
             return source;
         }
@@ -94,6 +99,7 @@ public final class Node24Prelude {
         builder.append("globalThis.__ajsScriptFile = ").append(JSONObject.quote(
                 absoluteFilename == null ? "" : absoluteFilename)).append(";\n");
         builder.append("globalThis.__ajsProjectDir = ").append(JSONObject.quote(projectDir)).append(";\n");
+        if (displayShell) builder.append("Object.defineProperty(globalThis,'__ajsDisplayShell',{value:true});\n");
         builder.append(prelude).append("\n;\n");
         String ui = optionalAsset(context, UI_ASSET);
         if (ui != null && !ui.isEmpty()) {
@@ -114,17 +120,14 @@ public final class Node24Prelude {
         // 支持 module.exports、顶层 return、require.cache/require.resolve（原生 require 已提供）。
         String parent = absoluteFilename == null || absoluteFilename.isEmpty()
                 ? "" : new File(absoluteFilename).getParent();
-        builder.append(";(function(){var __ajsMainModule={id:'.',filename:")
-                .append(JSONObject.quote(absoluteFilename == null ? "" : absoluteFilename))
-                .append(",loaded:false,exports:{},children:[],paths:[]};")
-                .append("globalThis.module=__ajsMainModule;globalThis.exports=__ajsMainModule.exports;")
-                .append("(function(module,exports,require,__filename,__dirname){\n")
-                .append(source)
-                .append("\n}).call(__ajsMainModule.exports,__ajsMainModule,__ajsMainModule.exports,require,")
+        // 独立编译入口，避免语法错误阻止 prelude 初始化，且堆栈行号从用户源码第 1 行开始。
+        builder.append(";globalThis.__ajsRunMain(\n")
+                .append(JSONObject.quote(source))
+                .append(",\nrequire,")
                 .append(JSONObject.quote(absoluteFilename == null ? "" : absoluteFilename))
                 .append(",")
                 .append(JSONObject.quote(parent == null ? "" : parent))
-                .append(");\n__ajsMainModule.loaded=true;globalThis.__ajsMainModule=__ajsMainModule;})();");
+                .append(");\n");
         return builder.toString();
     }
 

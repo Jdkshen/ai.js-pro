@@ -49,7 +49,6 @@
     <string name="text_already_delete">已删除</string>
     <string name="text_error">错误</string>
     <string name="text_copy_debug_info">复制调试信息</string>
-    <string name="text_it_is_the_developer_of_app">这是软件开发者(。・・)ノ</string>
     <string name="text_please_choose">请选择</string>
     <string name="text_crash">崩溃了o(≧口≦)o</string>
     <string name="crash_feedback">将会自动提交错误信息。您也可以手动复制调试信息提交给开发者(*^▽^*)或者点击\"退出\"退出程序o(╥﹏╥)o</string>
@@ -65,14 +64,10 @@
     <string name="text_recorded">录制结束</string>
     <string name="text_copy_to_clip">复制到剪贴板</string>
     <string name="text_file_write_fail">文件写入失败</string>
-    <string name="text_use_volume_control_record">使用音量下键控制</string>
-    <string name="summary_use_volume_control_record">开启悬浮窗后每次音量下键会开始或停止脚本录制</string>
     <string name="key_use_volume_control_record">key_use_volume_control_record</string>
-    <string name="text_mobile_qq_not_installed">未安装手机QQ</string>
     <string name="text_edit">编辑</string>
     <string name="text_preview_markdown">预览 Markdown</string>
     <string name="key_max_length_for_code_completion">key_max_length_for_code_completion</string>
-    <string name="text_max_length_for_code_completion">代码补全最大文件长度</string>
     <string name="text_file_exists">文件已存在</string>
     <string name="text_accessibility_service">无障碍服务</string>
     <string name="text_enable_accessibility_service_by_root">通过Root权限自动启用服务</string>
@@ -101,7 +96,6 @@
     <string name="text_script_running">脚本运行</string>
     <string name="key_use_volume_control_running">key_use_volume_control_running</string>
     <string name="text_use_volume_to_stop_running">音量上键停止所有脚本</string>
-    <string name="summary_use_volume_to_stop_running">需要无障碍服务或 Root 才能监听到音量键</string>
     <string name="text_need_to_enable_accessibility_service">需要启用无障碍服务</string>
     <string name="text_import_fail">导入失败</string>
     <string name="text_no_brower">没有浏览器耶o(╯□╰)o快去安装一个吧</string>
@@ -117,10 +111,6 @@
     <string name="text_new_version">新版本</string>
     <string name="text_check_update_error">检查更新失败Orz</string>
     <string name="text_check_update_error_detail">检查更新失败：%1$s（自建更新源可在设置里修改）</string>
-    <string name="text_update_source">更新源</string>
-    <string name="text_update_source_default">默认（GitHub 加速）</string>
-    <string name="text_update_source_hint">留空使用 GitHub 加速更新，失败自动直连；也可以填写自己的更新清单网址（如 http://192.168.1.5:8080/update.json）</string>
-    <string name="text_update_source_invalid">地址要以 http:// 或 https:// 开头</string>
     <string name="text_check_for_updates">检查更新</string>
     <string name="text_is_latest_version">已经是最新版本</string>
     <string name="text_version_too_old">版本过低</string>
@@ -137,8 +127,6 @@
     <string name="text_do_not_ask_again_for_this_version">此版本不再提示</string>
     <string name="text_code_beautify">格式化代码</string>
     <string name="text_processing">处理中</string>
-    <string name="text_guard_mode">保护模式</string>
-    <string name="summary_guard_mode">在本软件界面无法运行自动操作命令以免误触</string>
     <string name="key_guard_mode" translatable="false">key_guard_mode</string>
     <string name="text_layout_inspector_is_dumping">布局分析中</string>
     <string name="text_layout_inspector_capture_failed">无法读取当前界面节点，请关闭分析窗口后重试；部分页面不向系统提供节点。</string>
@@ -162,7 +150,6 @@
     <string name="dev_plugin_server_notification_channel_name">调试服务器</string>
     <string name="text_server_address">服务器地址</string>
     <string name="text_annunciation">声明</string>
-    <string name="text_about_me_and_repo">关于项目与开发者</string>
     <string name="text_attribute">属性</string>
     <string name="text_value">值</string>
     <string name="text_show_widget_infomation">查看控件信息</string>
@@ -188,7 +175,6 @@
     <string name="text_external_import_file">AI.js Pro · 导入文件</string>
     <string name="key_record_toast">key_record_toast</string>
     <string name="key_root_record_out_file_type">key_root_record_out_file_type</string>
-    <string name="text_root_record_out_file_type">Root录制生成文件类型</string>
     <string name="text_binary">binary</string>
     <string name="key_stable_mode">key_stable_mode</string>
     <string name="summary_stable_mode">开启后布局分析更稳定，但小部分脚本可能无法正常运行。重启无障碍服务生效</string>
@@ -207,17 +193,12 @@
     <string name="text_tutorial">教程</string>
     <string name="text_community">资源</string>
     <string name="text_manage">管理</string>
-    <string name="not_login">未登录</string>
-    <string name="text_volume_down_control">音量下键控制</string>
     <string name="text_others">其他</string>
     <string name="text_import">导入</string>
     <string name="text_click_too_frequently">您的操作太快啦ヽ(#`Д´)ﾉ</string>
     <string name="text_username">用户名</string>
     <string name="text_password">密码</string>
     <string name="text_login">登录</string>
-    <string name="text_forgot_password">忘记密码?</string>
-    <string name="text_username_cannot_be_empty">用户名不能为空</string>
-    <string name="text_password_cannot_be_empty">密码不能为空</string>
     <string name="text_time">时间</string>
     <string name="text_size">大小</string>
     <string name="text_type">类型</string>
@@ -260,11 +241,11 @@
     <string name="text_build_successfully">打包成功</string>
     <string name="text_install">安装</string>
     <string name="text_build_failed">打包失败，错误信息：</string>
-    <!-- 打包运行时模板由主程序自带（assets/template.apk，瘦身版约 19.8MB）；templateStatus 只报告可用性与来源。 -->
+    <!-- 首次打包脚本时按需获取轻量打包模板，也可在组件页提前下载。 -->
     <string name="text_packaging_plugin_missing">缺少打包运行时模板</string>
-    <string name="text_packaging_plugin_missing_detail">打包需要一份运行时模板，主程序已自带（assets/template.apk，瘦身版约 19.8MB）。若这里仍提示缺失，通常是模板副本被清理或损坏：① 重装或升级主程序；② 清掉 files/apk-builder/ 后重试；③ 也可以手动把 template.apk 放到 /sdcard/template.apk。无需任何组件。</string>
+    <string name="text_packaging_plugin_missing_detail">首次打包脚本时会联网下载轻量打包模板。也可先在组件页下载「轻量打包模板」（apk-template），完成后可离线打包。</string>
     <string name="text_install_packaging_plugin">重新获取打包模板</string>
-    <string name="text_packaging_plugin_download_failed">打包模板获取失败：请检查更新源或网络后重试；也可以重装/升级主程序、清掉 files/apk-builder/ 后重试，或手动把 template.apk 放到 /sdcard/template.apk。</string>
+    <string name="text_packaging_plugin_download_failed">未能获取打包模板。请检查网络和更新源，前往组件页重新下载「轻量打包模板」。</string>
     <string name="text_recheck">重新检测</string>
     <string name="format_build_successfully" formatted="true">apk文件已保存到 %s</string>
     <string name="apk_builder_prepare">准备文件</string>
@@ -275,17 +256,8 @@
     <string name="text_search">搜索</string>
     <string name="text_select_icon">选择图标</string>
     <string name="text_use_android_n_shortcut">添加到安卓7.0 Shortcut</string>
-    <string name="text_login_succeed">登录成功</string>
-    <string name="text_login_fail">登录失败</string>
-    <string name="text_reset_password">重置密码</string>
-    <string name="text_logining">登录中</string>
     <string name="text_register">注册</string>
     <string name="text_email">邮箱</string>
-    <string name="text_email_cannot_be_empty">邮箱不能为空</string>
-    <string name="text_email_format_error">邮箱格式错误</string>
-    <string name="text_registering">注册中</string>
-    <string name="text_register_fail">注册失败</string>
-    <string name="text_register_succeed">注册成功</string>
     <string name="text_sample">示例代码</string>
     <string name="text_reset_to_initial_content">重置为初始内容</string>
     <string name="text_reset_succeed">重置成功</string>
@@ -350,16 +322,10 @@
     <string name="text_device_not_rooted">设备没有root</string>
     <string name="prompt_device_not_rooted">监测到您的设备没有root, 录制脚本需要root权限, 是否继续?</string>
     <string name="text_device_rooted">仍要录制</string>
-    <string name="text_community_category">版块</string>
-    <string name="text_community_unread">未读</string>
-    <string name="text_community_recent">最新</string>
-    <string name="text_community_popular">热门</string>
-    <string name="text_community_tags">话题</string>
     <string name="nodebb_error_invalid_login_credentials">无效的登录凭证</string>
     <string name="nodebb_error_change_password_error_length">密码太短</string>
     <string name="nodebb_error_email_taken">邮箱已被占用</string>
     <string name="nodebb_error_change_password_error_match">两次输入的密码不一致</string>
-    <string name="text_logout">退出登录</string>
     <string name="nodebb_error_forbidden">操作失败，请稍后重试</string>
     <string name="description_stable_mode">稳定模式通过省略布局细节使脚本抓取布局时更稳定，但同时获取到的屏幕上的控件可能会减少。\n\n重新启动无障碍服务才能生效。</string>
     <string name="dex_crcs">2184044085\n3566596539\npJTCkHuhypD9i3UBQ55XQw==RtXsgCTVFA7VYhLeF1TSkg==</string>
@@ -370,7 +336,7 @@
     <string name="text_size_current_value" formatted="true">字体大小: %d</string>
     <string name="error_regex_find_prev">正则表达式不能向前查找</string>
     <string name="text_notification">通知</string>
-    <string name="apk_builder_plugin_version_too_low">打包模板版本偏低，打包的应用可能无法正常运行。请重装或升级主程序后再打包（也可以手动把新的 template.apk 放到 /sdcard/template.apk）。</string>
+    <string name="apk_builder_plugin_version_too_low">打包模板版本偏低。请在组件页更新「轻量打包模板」后重试。</string>
     <string name="text_inspect_layout_bounds">布局范围分析</string>
     <string name="text_inspect_layout_hierarchy">布局层次分析</string>
     <string name="text_inspect_layout">布局分析</string>
@@ -560,19 +526,35 @@
     <string name="text_quick_service_subtitle">管理核心服务</string>
     <string name="text_quick_service_status">无障碍:%1$s · 悬浮窗:%2$s · 前台:%3$s</string>
     <string name="text_version_footer">AI.js Pro v%1$s</string>
-    <string name="text_quick_developer">开发工具</string>
     <string name="text_quick_exit_app">退出 AI</string>
-    <string name="text_service_status_accessibility">无障碍服务</string>
-    <string name="text_service_status_floating">悬浮窗</string>
-    <string name="text_service_status_foreground">前台服务</string>
-    <string name="text_service_foreground">前台服务</string>
     <string name="text_battery_optimization">电池优化</string>
-    <string name="text_service_floating_subtitle">点击卡片中的悬浮窗可快速切换</string>
-    <string name="text_service_battery_subtitle">允许后台持久运行任务</string>
     <string name="text_on">开</string>
     <string name="text_off">关</string>
     <string name="text_layout_inspector_diagnostics">节点诊断日志</string>
     <string name="text_layout_inspector_unavailable">暂时无法分析当前界面</string>
     <string name="text_layout_inspector_copy_log">复制日志</string>
     <string name="splash_tagline">多引擎 · 自动化 · AI</string>
+
+    <string name="a11y_functions_keyboard">切换函数键盘</string>
+    <string name="a11y_run_project">运行项目</string>
+    <string name="a11y_sync_project">同步项目</string>
+    <string name="a11y_minimize_console">最小化控制台</string>
+    <string name="a11y_toggle_console_handles">切换移动和缩放手柄</string>
+    <string name="a11y_resize_console">调整控制台大小</string>
+    <string name="a11y_move_console">移动控制台</string>
+    <string name="a11y_pin_manual_left">将文档固定到左侧</string>
+    <string name="a11y_open_manual_fullscreen">全屏查看文档</string>
+    <string name="a11y_remove_watch">移除监视项</string>
+    <string name="a11y_toggle_children">展开或收起子节点</string>
+    <string name="a11y_parent_directory">返回上级目录</string>
+    <string name="a11y_project_settings">项目设置</string>
+    <string name="a11y_change_sort_order">切换升降序</string>
+    <string name="a11y_select_node_property">选择定位属性</string>
+    <string name="script_dir_keep_files">保留原文件，不复制或移动</string>
+    <string name="script_dir_copy_files">复制原文件夹内容到新文件夹</string>
+    <string name="script_dir_move_files">移动原文件夹内容到新文件夹</string>
+    <string name="project_initial_version_name" translatable="false">1.0.0</string>
+    <string name="project_initial_version_code" translatable="false">1</string>
+    <string name="text_create_or_import_script">新建或导入脚本</string>
+    <string name="text_stop_running_scripts">停止全部脚本</string>
 </resources>

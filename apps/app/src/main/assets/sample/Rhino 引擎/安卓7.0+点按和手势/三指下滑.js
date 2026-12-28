@@ -8,6 +8,8 @@
  * 每一个的时长都为350毫秒
  */
 
+// 虚拟屏按原稿 1080 × 1920 缩放，避免第三指落在屏外。
+if ($plugins.getDisplayInfo()) setScreenMetrics(1080, 1920);
 gestures([350, [300, 400],
         [300, 1400]
     ],

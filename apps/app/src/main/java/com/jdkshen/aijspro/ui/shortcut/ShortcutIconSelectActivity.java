@@ -130,10 +130,12 @@ public class ShortcutIconSelectActivity extends BaseActivity {
     private class AppItem {
         Drawable icon;
         ApplicationInfo info;
+        final CharSequence label;
 
         public AppItem(ApplicationInfo info) {
             this.info = info;
             icon = info.loadIcon(mPackageManager);
+            label = info.loadLabel(mPackageManager);
         }
     }
 
@@ -144,7 +146,12 @@ public class ShortcutIconSelectActivity extends BaseActivity {
         public AppIconViewHolder(View itemView) {
             super(itemView);
             icon = (ImageView) itemView;
-            icon.setOnClickListener(v -> selectApp(mAppList.get(getAdapterPosition())));
+            icon.setOnClickListener(v -> {
+                int index = getBindingAdapterPosition();
+                if (index != RecyclerView.NO_POSITION && index < mAppList.size()) {
+                    selectApp(mAppList.get(index));
+                }
+            });
         }
     }
 
@@ -159,7 +166,10 @@ public class ShortcutIconSelectActivity extends BaseActivity {
 
         @Override
         public void onBindViewHolder(AppIconViewHolder holder, int position) {
-            holder.icon.setImageDrawable(mAppList.get(position).icon);
+            AppItem app = mAppList.get(position);
+            holder.icon.setImageDrawable(app.icon);
+            holder.icon.setContentDescription(android.text.TextUtils.isEmpty(app.label)
+                    ? app.info.packageName : app.label);
         }
 
         @Override

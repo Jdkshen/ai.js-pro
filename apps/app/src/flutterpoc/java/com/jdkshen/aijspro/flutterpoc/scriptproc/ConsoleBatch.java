@@ -35,6 +35,7 @@ public final class ConsoleBatch {
 
     /** 单批最大字符数（Binder 事务约 1MB，这里远低于上限，避免日志刷屏卡住脚本线程）。 */
     static final int MAX_CHARS = 8000;
+    static final String TRUNCATED = "\n…（单条日志过长，已截断）";
     /** 单批最大行数。 */
     static final int MAX_LINES = 40;
     /** 单批最大段数：每段至少占一行，所以不会超过 40（供主进程校验可选 metadata）。 */
@@ -107,7 +108,7 @@ public final class ConsoleBatch {
             int end = MAX_CHARS;
             if (Character.isHighSurrogate(text.charAt(end - 1))
                     && Character.isLowSurrogate(text.charAt(end))) end--;
-            text = text.substring(0, end) + "\n…（单条日志过长，已截断）";
+            text = text.substring(0, end) + TRUNCATED;
         }
         if (!mSegmentTexts.isEmpty()
                 && !mSegmentTexts.get(mSegmentTexts.size() - 1).endsWith("\n")) {
