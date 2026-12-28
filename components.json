@@ -1,7 +1,52 @@
 {
   "schema": 1,
-  "generatedAt": "2026-12-26T08:16:32.766307+00:00",
+  "generatedAt": "2026-12-28T04:46:43.647391+00:00",
   "components": [
+    {
+      "id": "apk-template",
+      "name": "轻量打包模板",
+      "version": "1.0.20",
+      "versionCode": 21,
+      "minAppVersion": 1905,
+      "abi": "arm64-v8a",
+      "sizeBytes": 19535500,
+      "sha256": "cf4f230fa6d2ff5d3df7a65a8240cf985643319e77cc01d2fc310cb0dd414a57",
+      "notes": "更新三引擎独立运行时，修复旧版文件选择器滚动与跨目录选择、文本路径回填和内嵌日志对比度。",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.20.zip",
+      "mirrors": [
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.20.zip"
+      ]
+    },
+    {
+      "id": "apk-template",
+      "name": "轻量打包模板",
+      "version": "1.0.19",
+      "versionCode": 20,
+      "minAppVersion": 1880,
+      "abi": "arm64-v8a",
+      "sizeBytes": 19494374,
+      "sha256": "97eb4f1fc5cc0dfe2be3a9112453119f712dfc5b75345b86e0b0cb3e874833a2",
+      "notes": "统一独立 APK 的脚本悬浮条、深色日志与折叠操作，支持 Rhino、QuickJS 和 Node.js。",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.19.zip",
+      "mirrors": [
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.19.zip"
+      ]
+    },
+    {
+      "id": "apk-template",
+      "name": "轻量打包模板",
+      "version": "1.0.18",
+      "versionCode": 19,
+      "minAppVersion": 1878,
+      "abi": "arm64-v8a",
+      "sizeBytes": 19477523,
+      "sha256": "25844c14ddb3bcddb8975baf4aeb26d695d3f5efa13e8ae1039284134678fb9f",
+      "notes": "同步 dev-1878 独立 APK 运行时，支持通过 startFloatingController 启动脚本悬浮控制器。",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.18.zip",
+      "mirrors": [
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.18.zip"
+      ]
+    },
     {
       "id": "apk-template",
       "name": "轻量打包模板",
@@ -165,6 +210,51 @@
       "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.0.zip",
       "mirrors": [
         "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.0.zip"
+      ]
+    },
+    {
+      "id": "apkbuilder",
+      "name": "APK 打包组件",
+      "version": "1.0.26",
+      "versionCode": 27,
+      "minAppVersion": 1905,
+      "abi": "arm64-v8a",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apkbuilder-component-1.0.26.zip",
+      "sha256": "f853a539e668f6f7b1283e522230c23a50017693a7cc442cecbd58e99313eadf",
+      "sizeBytes": 83870268,
+      "notes": "更新三引擎独立运行时，修复旧版文件选择器滚动与跨目录选择、文本路径回填和内嵌日志对比度。",
+      "mirrors": [
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apkbuilder-component-1.0.26.zip"
+      ]
+    },
+    {
+      "id": "apkbuilder",
+      "name": "APK 打包组件",
+      "version": "1.0.25",
+      "versionCode": 26,
+      "minAppVersion": 1880,
+      "abi": "arm64-v8a",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apkbuilder-component-1.0.25.zip",
+      "sha256": "31f6abd1139c80efec8ad8f01fcb0e8611f668deed9c3cb041f10f38b6aa82eb",
+      "sizeBytes": 83829249,
+      "notes": "统一独立 APK 的脚本悬浮条、深色日志与折叠操作，支持 Rhino、QuickJS 和 Node.js。",
+      "mirrors": [
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apkbuilder-component-1.0.25.zip"
+      ]
+    },
+    {
+      "id": "apkbuilder",
+      "name": "APK 打包组件",
+      "version": "1.0.24",
+      "versionCode": 25,
+      "minAppVersion": 1878,
+      "abi": "arm64-v8a",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apkbuilder-component-1.0.24.zip",
+      "sha256": "6befa8e6acc154acf13583e8a906a1acea80c0be6a909346c31ec0a2d538bef0",
+      "sizeBytes": 83812007,
+      "notes": "同步 dev-1878 独立 APK 运行时，支持通过 startFloatingController 启动脚本悬浮控制器。",
+      "mirrors": [
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apkbuilder-component-1.0.24.zip"
       ]
     },
     {
