@@ -97,6 +97,11 @@ jobs:
         run: |
           LOG="$RUNNER_TEMP/gradle-verify.log"
           if [ -f "$LOG" ]; then
+            REPORT=apps/app/build/reports/lint-results-miuixCompatDebug.txt
+            if [ -f "$REPORT" ]; then
+              echo "=== Android lint errors ==="
+              grep -F ': Error: ' "$REPORT" || true
+            fi
             echo "=== gradle tail ==="
             tail -n 150 "$LOG" || true
             echo "=== failure lines (annotations) ==="

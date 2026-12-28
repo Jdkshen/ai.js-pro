@@ -22,10 +22,15 @@ internal object VdFocusedInput {
         check(result?.getInt("displayId", -1) == id) { "VD_TEXT_NOT_CONFIRMED" }
     }
 
-    @Suppress("DEPRECATION")
     fun append(id: Int, insertion: String) {
         require(id > 0 && insertion.isNotEmpty() && insertion.length <= 4096) { "VD_INVALID_TEXT" }
-        check(Build.VERSION.SDK_INT >= 30) { "VD_WINDOW_UNAVAILABLE" }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) error("VD_WINDOW_UNAVAILABLE")
+        appendOnDisplay(id, insertion)
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.R)
+    @Suppress("DEPRECATION")
+    private fun appendOnDisplay(id: Int, insertion: String) {
         val service = AccessibilityService.instance ?: error("VD_ACCESSIBILITY_UNAVAILABLE")
         val windows = service.windowsOnAllDisplays[id].orEmpty()
         try {

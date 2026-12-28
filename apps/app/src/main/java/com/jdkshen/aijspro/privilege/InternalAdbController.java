@@ -1,6 +1,5 @@
 package com.jdkshen.aijspro.privilege;
 
-import android.app.Application;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.nsd.NsdManager;
@@ -10,6 +9,7 @@ import android.os.Build;
 import android.os.SystemClock;
 import android.os.UserManager;
 import com.jdkshen.aijspro.adbkeepalive.KeepAliveMode;
+import com.jdkshen.aijspro.external.HostProcess;
 import com.jdkshen.aijspro.privilege.InternalAdbReconnectPolicy.Restore;
 import com.jdkshen.aijspro.privilege.InternalAdbReconnectPolicy.Trigger;
 import com.jdkshen.aijspro.vd.VdHost;
@@ -416,7 +416,7 @@ public final class InternalAdbController {
     }
 
     private static boolean beginRecovery(Context app, Trigger trigger, long expectedEpoch) {
-        if (busy || !app.getPackageName().equals(Application.getProcessName())) return false;
+        if (busy || !app.getPackageName().equals(HostProcess.name())) return false;
         Recovery owner = new Recovery(trigger);
         if (!RECOVERY_OWNER.compareAndSet(null, owner)) return true;
         if (expectedEpoch != InternalAdbKeepAlive.epoch() || !owner.allowed(app)) {
