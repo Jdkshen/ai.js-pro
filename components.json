@@ -1,7 +1,37 @@
 {
   "schema": 1,
-  "generatedAt": "2026-12-28T04:46:43.647391+00:00",
+  "generatedAt": "2026-12-29T04:59:46.188596+00:00",
   "components": [
+    {
+      "id": "apk-template",
+      "name": "轻量打包模板",
+      "version": "1.0.22",
+      "versionCode": 23,
+      "minAppVersion": 1906,
+      "abi": "arm64-v8a",
+      "sizeBytes": 19533399,
+      "sha256": "9f041dcdcb70175d5492aff36e04bfe54225242805d14a5980102212a528b440",
+      "notes": "支持 Rhino 与 QuickJS 编译加密界面入口，修复 Node.js 大脚本加载及中文处理。请使用新版主程序重新打包。",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.22.zip",
+      "mirrors": [
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apk-template-component-1.0.22.zip"
+      ]
+    },
+    {
+      "id": "apkbuilder",
+      "name": "APK 打包组件",
+      "version": "1.0.28",
+      "versionCode": 29,
+      "minAppVersion": 1906,
+      "abi": "arm64-v8a",
+      "url": "https://gh-proxy.com/https://github.com/Jdkshen/ai.js-pro/releases/download/components/apkbuilder-component-1.0.28.zip",
+      "sha256": "e91eb85bb792f4e2084a8e05ba624fe644fe2626369dc3ec42917ced3ba5040f",
+      "sizeBytes": 83873160,
+      "notes": "支持 Rhino 与 QuickJS 编译加密界面入口，修复 Node.js 大脚本加载及中文处理。请使用新版主程序重新打包。",
+      "mirrors": [
+        "https://github.com/Jdkshen/ai.js-pro/releases/download/components/apkbuilder-component-1.0.28.zip"
+      ]
+    },
     {
       "id": "apk-template",
       "name": "轻量打包模板",
