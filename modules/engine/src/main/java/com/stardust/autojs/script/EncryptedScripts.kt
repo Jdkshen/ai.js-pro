@@ -105,7 +105,8 @@ object EncryptedScripts {
         val flags = EncryptedScriptFileHeader.readFlags(bytes)
         val plain = decryptBytes(bytes)
         val executionMode = flags.toInt() and
-                (JavaScriptSource.EXECUTION_MODE_UI or JavaScriptSource.EXECUTION_MODE_AUTO)
+                (JavaScriptSource.EXECUTION_MODE_UI or JavaScriptSource.EXECUTION_MODE_AUTO or
+                        JavaScriptSource.EXECUTION_MODE_ACTIVITY_HOST)
         return when (EncryptedScriptFileHeader.payloadTypeOf(flags)) {
             EncryptedScriptFileHeader.PAYLOAD_TYPE_RHINO_CLASS -> {
                 val payload = CompiledScriptPayload.read(plain)

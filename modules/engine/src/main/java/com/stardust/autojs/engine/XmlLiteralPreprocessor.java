@@ -1,7 +1,5 @@
 package com.stardust.autojs.engine;
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -39,9 +37,11 @@ public final class XmlLiteralPreprocessor {
         if (script == null || script.isEmpty() || script.indexOf('<') < 0) {
             return script;
         }
-        List<int[]> spans = new ArrayList<>();
+        StringBuilder builder = null;
+        int copied = 0;
         Matcher matcher = CALL.matcher(script);
         while (matcher.find()) {
+            if (matcher.start() < copied) continue;
             int open = matcher.end() - 1;
             int argumentStart = skipWhitespace(script, matcher.end());
             if (argumentStart >= script.length() || script.charAt(argumentStart) != '<') {
@@ -55,19 +55,14 @@ public final class XmlLiteralPreprocessor {
             if (argumentEnd < 0) {
                 continue;
             }
-            spans.add(new int[]{argumentStart, argumentEnd + 1});
+            // Append once in source order. Replacing spans backwards repeatedly moves the
+            // entire suffix of a large screen, and matches inside an XML span overlap it.
+            if (builder == null) builder = new StringBuilder(script.length() + 2);
+            builder.append(script, copied, argumentStart);
+            appendLiteral(builder, script, argumentStart, argumentEnd + 1);
+            copied = argumentEnd + 1;
         }
-        if (spans.isEmpty()) {
-            return script;
-        }
-        // 从后往前替换，前面的下标才不会被前面的改动带偏。始终用原始 script 取子串。
-        StringBuilder builder = new StringBuilder(script);
-        for (int i = spans.size() - 1; i >= 0; i--) {
-            int[] span = spans.get(i);
-            builder.replace(span[0], span[1],
-                    toTemplateLiteral(script.substring(span[0], span[1])));
-        }
-        return builder.toString();
+        return builder == null ? script : builder.append(script, copied, script.length()).toString();
     }
 
     private static int skipWhitespace(String script, int from) {
@@ -135,20 +130,18 @@ public final class XmlLiteralPreprocessor {
     }
 
     /** XML 文本 → 跨行模板字符串（保留换行，行号不变）。 */
-    private static String toTemplateLiteral(String xml) {
-        StringBuilder builder = new StringBuilder(xml.length() + 2);
+    private static void appendLiteral(StringBuilder builder, String xml, int from, int end) {
         builder.append('`');
-        for (int i = 0; i < xml.length(); i++) {
+        for (int i = from; i < end; i++) {
             char c = xml.charAt(i);
             if (c == '\\' || c == '`') {
                 builder.append('\\').append(c);
-            } else if (c == '$' && i + 1 < xml.length() && xml.charAt(i + 1) == '{') {
+            } else if (c == '$' && i + 1 < end && xml.charAt(i + 1) == '{') {
                 builder.append('\\').append(c);
             } else {
                 builder.append(c);
             }
         }
         builder.append('`');
-        return builder.toString();
     }
 }

@@ -34,6 +34,8 @@ public abstract class JavaScriptSource extends ScriptSource {
     public static final int EXECUTION_MODE_NORMAL = 0;
     public static final int EXECUTION_MODE_UI = 0x00000001;
     public static final int EXECUTION_MODE_AUTO = 0x00000002;
+    // Set by the packager only, for compiled UI entries whose source cannot be inspected.
+    public static final int EXECUTION_MODE_ACTIVITY_HOST = 0x00000004;
 
     private static final Map<String, Integer> EXECUTION_MODES = new MapBuilder<String, Integer>()
             .put("ui", EXECUTION_MODE_UI)

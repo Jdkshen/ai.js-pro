@@ -51,6 +51,20 @@ public final class ScriptCompiler {
     private ScriptCompiler() {
     }
 
+    /** Rhino successfully parsed the script but its bytecode exceeded a class-file limit. */
+    public static final class ClassLimitException extends IOException {
+        private ClassLimitException(String name) {
+            super("Rhino 入口超出单个类或方法的编译限制：" + name
+                    + "。可将脚本加密等级选为「加密」后重新编译。");
+        }
+    }
+
+    /** Activity entries need their original source at runtime. Validate without loading a class. */
+    public static void checkSyntax(android.content.Context androidContext, String source, String scriptName)
+            throws IOException {
+        compileScript(androidContext, source, scriptName, new ContextFactory(), -1);
+    }
+
     /** 把一个 {@link GeneratedClassLoader} 包装成供编译使用的工厂。 */
     public static ContextFactory factoryFor(final GeneratedClassLoader loader) {
         return new ContextFactory() {
@@ -78,14 +92,38 @@ public final class ScriptCompiler {
     /** Compiles a standalone APK entry, with modern syntax lowering available on Android. */
     public static CompiledClass compile(android.content.Context androidContext, String source,
             String scriptName, ContextFactory factory, Map<String, byte[]> sink) throws IOException {
+        if (!sink.isEmpty()) throw new IOException("Rhino 编译缓存必须为空：" + scriptName);
+        RhinoSourceCompiler.Result result = compileScript(androidContext, source, scriptName,
+                factory, OPTIMIZATION_LEVEL);
+        if (sink.isEmpty()) {
+            // Rhino 1.7.15.1 retries ClassFileFormatException with its interpreter. Only
+            // interpreted scripts expose InterpreterData through this public API.
+            if (Context.getDebuggableView(result.script) != null) throw new ClassLimitException(scriptName);
+            throw new IOException("Rhino 类加载器未记录入口字节码：" + scriptName);
+        }
+        String entryName = result.script.getClass().getName();
+        byte[] entryBytes = sink.get(entryName);
+        if (entryBytes == null || entryBytes.length == 0) {
+            throw new IOException("Rhino 编译产物缺少入口类：" + scriptName);
+        }
+        return new CompiledClass(entryName, entryBytes);
+    }
+
+    private static RhinoSourceCompiler.Result compileScript(android.content.Context androidContext, String source,
+            String scriptName, ContextFactory factory, int level) throws IOException {
+        // enterContext() would otherwise borrow and change the executing script's thread-bound context.
+        if (Context.getCurrentContext() != null) {
+            throw new IOException("Rhino 编译需要独立工作线程：" + scriptName);
+        }
         Context context = factory.enterContext();
         try {
             context.setLanguageVersion(Context.VERSION_ES6);
-            context.setOptimizationLevel(OPTIMIZATION_LEVEL);
-            // 关键：生成 Java 字节码，而不是「解释模式的 AST + 源码副本」。
-            // 关掉源码编码，避免产物里出现脚本原文（Rhino 默认会带上供堆栈显示用）。
+            context.setOptimizationLevel(level);
+            if (context.getFactory() != factory || context.getOptimizationLevel() != level) {
+                throw new IOException("Rhino 编译环境不可用：" + scriptName);
+            }
             context.setGeneratingSource(false);
-            RhinoSourceCompiler.compile(context, androidContext, source, scriptName, "");
+            return RhinoSourceCompiler.compile(context, androidContext, source, scriptName, "");
         } catch (RhinoException e) {
             // 打包页会撞上和「运行」同一类语法错误（典型是反引号模板字符串），
             // 提示保持一致，不要在这里又变回一句干巴巴的 illegal character。
@@ -93,28 +131,5 @@ public final class ScriptCompiler {
         } finally {
             Context.exit();
         }
-        if (sink.isEmpty()) {
-            throw new IOException("编译没有产出任何类：scriptName=" + scriptName
-                    + "（类加载器是否把 defineClass 的字节写进了 sink？）");
-        }
-        // 顶层脚本会编译成一个主类（内部函数作为它的方法），因此正常情况下只捕获到一个类。
-        String entryName = null;
-        byte[] entryBytes = null;
-        for (Map.Entry<String, byte[]> entry : sink.entrySet()) {
-            if (entryBytes == null) {
-                entryName = entry.getKey();
-                entryBytes = entry.getValue();
-                continue;
-            }
-            // 万一只捕到多个，优先取 Rhino 为顶层脚本生成的那个（名字里带 gen）。
-            if (entry.getKey().contains(".gen.") && !entryName.contains(".gen.")) {
-                entryName = entry.getKey();
-                entryBytes = entry.getValue();
-            }
-        }
-        if (entryBytes == null || entryBytes.length == 0) {
-            throw new IOException("编译产物为空：scriptName=" + scriptName);
-        }
-        return new CompiledClass(entryName, entryBytes);
     }
 }

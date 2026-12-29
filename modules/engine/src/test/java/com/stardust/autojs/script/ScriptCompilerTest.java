@@ -14,6 +14,7 @@ import java.util.Map;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 /**
  * 打包编译等级（encryptLevel ≥ 2）用的编译器单测。
@@ -50,6 +51,51 @@ public class ScriptCompilerTest {
         Map<String, byte[]> sink = new HashMap<>();
         ContextFactory factory = ScriptCompiler.factoryFor(new RecordingLoader(sink));
         return ScriptCompiler.compile(source, "main.js", factory, sink);
+    }
+
+    @Test public void oversizedMethodHasExplicitSignalButCanBeValidatedWithoutRunningIt() throws Exception {
+        String source = "throw Error('must not run'); var n=0;"
+                + String.join("", java.util.Collections.nCopies(7000, "n++;"));
+        Map<String, byte[]> bytes = new HashMap<>();
+        try {
+            ScriptCompiler.compile(source, "中文大脚本_测试版.js",
+                    ScriptCompiler.factoryFor(new RecordingLoader(bytes)), bytes);
+            fail("expected interpreter fallback");
+        } catch (ScriptCompiler.ClassLimitException expected) {
+            assertTrue(expected.getMessage().contains("中文大脚本_测试版.js"));
+            assertTrue(bytes.isEmpty());
+        }
+        ScriptCompiler.checkSyntax(null, source, "中文大脚本_测试版.js");
+        assertEquals(null, Context.getCurrentContext());
+    }
+
+    @Test public void invalidSourceNeverBecomesAFallback() throws Exception {
+        try {
+            compile("function broken( {");
+            fail("invalid syntax");
+        } catch (org.mozilla.javascript.RhinoException expected) {
+            assertEquals(null, Context.getCurrentContext());
+        }
+    }
+
+    @Test public void unrelatedLoaderAndNestedContextAreNotSizeErrors() throws Exception {
+        try {
+            ScriptCompiler.compile("1;", "test.js", ScriptCompiler.factoryFor(
+                    new RecordingLoader(new HashMap<>())), new HashMap<>());
+            fail("missing bytes");
+        } catch (java.io.IOException expected) {
+            assertFalse(expected instanceof ScriptCompiler.ClassLimitException);
+        }
+        Context outer = Context.enter();
+        try {
+            outer.setOptimizationLevel(-1);
+            compile("2;");
+            fail("borrowed context");
+        } catch (java.io.IOException expected) {
+            assertFalse(expected instanceof ScriptCompiler.ClassLimitException);
+            assertEquals(-1, outer.getOptimizationLevel());
+            assertEquals(outer, Context.getCurrentContext());
+        } finally { Context.exit(); }
     }
 
     private static Object execute(ScriptCompiler.CompiledClass compiled) throws Exception {

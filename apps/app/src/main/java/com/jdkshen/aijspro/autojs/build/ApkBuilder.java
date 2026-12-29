@@ -27,7 +27,6 @@ import com.stardust.autojs.script.CompiledScriptPayload;
 import com.stardust.autojs.script.EmbeddedScriptFooter;
 import com.stardust.autojs.script.ScriptCompiler;
 import com.stardust.autojs.script.EncryptedScriptFileHeader;
-import com.stardust.autojs.script.StringScriptSource;
 import com.stardust.autojs.script.JavaScriptFileSource;
 import com.stardust.autojs.script.JavaScriptSource;
 import com.stardust.app.GlobalAppContext;
@@ -148,6 +147,9 @@ public class ApkBuilder {
     private String mScriptFile;
     private String mEntryEngine;
     private boolean mCompileActivityEntryAsText;
+    private boolean mCompiledActivityHost;
+    private boolean mAllowRhinoTextFallback;
+    private boolean mRhinoClassLimit;
     // 脚本保护等级（project.json 的 encryptLevel）：0 明文、1 AES、≥2 编译后加密。
     // 默认跟工程配置走，打包页显式选过则以 AppConfig 为准（见 syncProjectJsonAndDeriveKeys）。
     private int mEncryptLevel = ScriptProtection.DEFAULT_LEVEL;
@@ -569,11 +571,12 @@ public class ApkBuilder {
             boolean nodeEntry = JavaScriptSource.ENGINE_NODE24.equals(mEntryEngine);
             boolean quickJsEntry = JavaScriptSource.ENGINE_QUICKJS.equals(mEntryEngine);
             String engine = entryEngineId(mEntryEngine);
-            boolean syntaxOnly = nodeEntry || mCompileActivityEntryAsText;
+            boolean syntaxOnly = nodeEntry || mCompileActivityEntryAsText || mRhinoClassLimit;
             JSONObject scriptBuild = new JSONObject()
                     .put("engine", engine)
                     .put("mode", nodeEntry ? "node-syntax-check"
                             : mCompileActivityEntryAsText ? engine + "-syntax-check"
+                            : mRhinoClassLimit ? "rhino-encrypted-source"
                             : quickJsEntry ? "quickjs-bytecode" : "rhino-class")
                     .put("entry", mMainScriptFile)
                     .put("compileSource", true)
@@ -582,6 +585,8 @@ public class ApkBuilder {
                     .put("payloadKind", mPayloadKind.name());
             if (mCompileActivityEntryAsText) {
                 scriptBuild.put("fallbackReason", "activity-host-requires-source");
+            } else if (mRhinoClassLimit) {
+                scriptBuild.put("fallbackReason", "rhino-class-limit");
             }
             report("scriptBuild", scriptBuild);
         }
@@ -1315,6 +1320,11 @@ public class ApkBuilder {
                 report("excludedProjectPaths", new org.json.JSONArray(excluded));
             }
             copyDir(source.getPath(), mWorkspacePath + "/assets/project", excluded);
+            // The runtime always treats this root entry as its module archive, even for
+            // plaintext projects. Do not replace an unrelated resource or ship a broken APK.
+            if (new File(mWorkspacePath, "assets/project/" + ScriptProtection.SCRIPT_PACK_FILE).exists()) {
+                throw new IOException("项目根目录的 scripts.pack 与打包器保留文件重名，请将该资源移至子目录");
+            }
             JavaScriptFileSource entry = syncProjectJsonAndDeriveKeys(null);
             if (mAppConfig.compileSource) checkScriptDependencies();
             writeEntryScript(entry);
@@ -1360,7 +1370,6 @@ public class ApkBuilder {
                 ? new JSONObject(new String(PFiles.readBytes(projectFile.getPath()), "UTF-8")) : null;
         File target = getStagedEntryFile();
         boolean alreadyStaged = source.getCanonicalFile().equals(target);
-        byte[] activitySource = null;
         if (compileSource) {
             if (mProgressCallback != null) {
                 mProgressCallback.onCompile(this, entryEngineId(engineName));
@@ -1376,12 +1385,11 @@ public class ApkBuilder {
                 source = target;
                 alreadyStaged = true;
             } else if (mCompileActivityEntryAsText) {
-                activitySource = PFiles.readBytes(source.getPath());
-                String text = new String(activitySource, StandardCharsets.UTF_8);
+                String text = entry.getScript();
                 if (quickJsEntry) {
                     compileQuickJsEntry(text, source.getName());
                 } else {
-                    compileEntryScript(text, source.getName());
+                    ScriptCompiler.checkSyntax(GlobalAppContext.get(), text, source.getName());
                 }
             }
         }
@@ -1407,22 +1415,21 @@ public class ApkBuilder {
                     strictRuntime);
         }
         if (!ScriptProtection.shouldEncrypt(mEncryptLevel)) {
-            if (activitySource != null) {
-                writeBytes(target, activitySource);
-            } else if (!alreadyStaged) {
+            if (!alreadyStaged) {
                 copyFile(source, target);
             }
             return;
         }
-        byte[] sourceBytes = activitySource == null ? PFiles.readBytes(source.getPath()) : activitySource;
-        String sourceText = new String(sourceBytes, "UTF-8");
-        short modeFlags = (short) (new StringScriptSource(source.getName(), sourceText)
-                .getExecutionMode() & 0xFF);
+        // Reuse the entry parsed during engine selection. Large bytecode builds do not
+        // need a second decoded script and a full byte[] live throughout compilation.
+        short modeFlags = (short) (entry.getExecutionMode() & 0xFF);
+        if (mCompiledActivityHost) modeFlags |= JavaScriptSource.EXECUTION_MODE_ACTIVITY_HOST;
         byte[] payload;
         short flags;
         if (mPayloadKind == NodeScriptProtection.PayloadKind.RHINO_CLASS
                 || mPayloadKind == NodeScriptProtection.PayloadKind.QUICKJS_BYTECODE
                 || mPayloadKind == NodeScriptProtection.PayloadKind.SOURCE_FREE_TEXT) {
+            String sourceText = entry.getScript();
             if (nodeEntry) {
                 // Node：没有可搬运的 V8 字节码，等级 2 = 自解包加载器（源码不可读，仍走 AES）。
                 // 载荷类型保持 TEXT，运行端解密后按普通源码执行，不引入新的引擎常量依赖。
@@ -1435,12 +1442,26 @@ public class ApkBuilder {
                 flags = EncryptedScriptFileHeader.INSTANCE.flagsWithPayloadType(
                         EncryptedScriptFileHeader.PAYLOAD_TYPE_QUICKJS_BYTECODE, modeFlags);
             } else {
-                payload = compileEntryScript(sourceText, source.getName());
-                flags = EncryptedScriptFileHeader.INSTANCE.flagsWithPayloadType(
-                        EncryptedScriptFileHeader.PAYLOAD_TYPE_RHINO_CLASS, modeFlags);
+                try {
+                    payload = compileEntryScript(sourceText, source.getName());
+                    flags = EncryptedScriptFileHeader.INSTANCE.flagsWithPayloadType(
+                            EncryptedScriptFileHeader.PAYLOAD_TYPE_RHINO_CLASS, modeFlags);
+                } catch (ScriptCompiler.ClassLimitException limit) {
+                    // Only an automatic bytecode upgrade may fall back. Never lower
+                    // an explicitly requested protection level or mask a compiler error.
+                    if (!mAllowRhinoTextFallback || project == null) throw limit;
+                    payload = sourceText.getBytes(StandardCharsets.UTF_8);
+                    flags = modeFlags;
+                    mRhinoClassLimit = true;
+                    mEncryptLevel = ScriptProtection.LEVEL_ENCRYPT;
+                    mPayloadKind = NodeScriptProtection.PayloadKind.ENCRYPTED_TEXT;
+                    project.put("encryptLevel", mEncryptLevel);
+                    writeBytes(projectFile, project.toString(2).getBytes(StandardCharsets.UTF_8));
+                    mPackagingWarnings.add(0, "Rhino 入口超过字节码限制，已使用 AES-GCM 加密源码，由 Rhino 解释运行。");
+                }
             }
         } else {
-            payload = sourceBytes;
+            payload = PFiles.readBytes(source.getPath());
             flags = modeFlags;
         }
         if (ScriptProtection.usesNativeStorage(mScriptStorage) && mEncryptLevel > 0) {
@@ -1598,16 +1619,17 @@ public class ApkBuilder {
         writeBytes(new File(projectDir, ScriptProtection.SCRIPT_PACK_FILE),
                 encryptedPayload(archive, flags));
         for (File script : scripts) {
-            //noinspection ResultOfMethodCallIgnored
-            script.delete();
+            if (!script.delete()) {
+                throw new IOException("未能从打包工作区移除模块明文：" + script.getName());
+            }
         }
         pruneEmptyDirs(projectDir);
     }
 
-    private static void collectScriptFiles(File dir, List<File> out) {
+    private static void collectScriptFiles(File dir, List<File> out) throws IOException {
         File[] children = dir.listFiles();
         if (children == null) {
-            return;
+            throw new IOException("无法检查打包工作区中的脚本：" + dir.getName());
         }
         for (File child : children) {
             if (child.isDirectory()) {
@@ -2166,13 +2188,19 @@ public class ApkBuilder {
                 level = mAppConfig.encryptLevel;
             }
             mEncryptLevel = ScriptProtection.normalize(level);
-            mCompileActivityEntryAsText = compileSource && !nodeEntry
+            mAllowRhinoTextFallback = compileSource && !ScriptProtection.shouldCompile(mEncryptLevel);
+            mRhinoClassLimit = false;
+            boolean activity = !nodeEntry && (compileSource || ScriptProtection.shouldCompile(mEncryptLevel))
                     && requiresActivityHost(entry, jsonFile.getParentFile());
+            mCompiledActivityHost = activity && ScriptProtection.shouldCompile(mEncryptLevel);
+            if (mCompiledActivityHost && !new File(mWorkspacePath, "assets/template/compiled-activity-v1").isFile()) {
+                throw new IOException("当前模板不支持界面入口的编译加密，请更新打包模板或选择普通加密");
+            }
+            mCompileActivityEntryAsText = activity && !mCompiledActivityHost;
             if (compileSource && !nodeEntry) {
-                // 现有模板需要入口正文来识别 Activity 路由，编译验证后保留原保护选择下的正文格式。
-                mEncryptLevel = mCompileActivityEntryAsText
-                        ? Math.min(mEncryptLevel, ScriptProtection.LEVEL_ENCRYPT)
-                        : ScriptProtection.LEVEL_COMPILE;
+                // Ordinary UI entries keep their original text mode. An explicit level 2/3
+                // uses compiled code and carries the host choice in the authenticated header.
+                if (!mCompileActivityEntryAsText) mEncryptLevel = ScriptProtection.LEVEL_COMPILE;
             }
 
             // 脚本存放位置：工程里写了就以工程为准，打包页显式选过以页面为准。

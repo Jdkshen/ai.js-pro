@@ -85,6 +85,9 @@ open class RhinoJavaScriptEngine(private val mAndroidContext: android.content.Co
             // 编译型（受保护产物）入口同样要刷新 require 根：它没有文本源码，但
             // EncryptedScripts.toSource(file) 会把原始路径带进来（`.4` 的加密产物实测）。
             applyRequireRootFor(source)
+            if ((source.executionMode and JavaScriptSource.EXECUTION_MODE_ACTIVITY_HOST) != 0) {
+                runUiResourcePrelude()
+            }
             return executeCompiledScript(source)
         }
         try {

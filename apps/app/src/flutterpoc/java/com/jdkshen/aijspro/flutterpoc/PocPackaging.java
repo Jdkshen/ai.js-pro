@@ -631,6 +631,9 @@ final class PocPackaging {
                 job.packagingReport = report;
                 if (report != null) job.entryEngine = report.optString("entryEngine", "");
                 if (report != null) job.scriptBuild = report.optJSONObject("scriptBuild");
+                if (job.scriptBuild != null && "rhino-class-limit".equals(job.scriptBuild.optString("fallbackReason"))) {
+                    job.event("Rhino 入口超过字节码限制，已改用 AES-GCM 加密源码，运行时由 Rhino 解释执行");
+                }
                 org.json.JSONArray warningArray = report == null ? null : report.optJSONArray("packagingWarnings");
                 if (warningArray != null) {
                     for (int i = 0; i < warningArray.length(); i++) warningList.add(warningArray.optString(i));

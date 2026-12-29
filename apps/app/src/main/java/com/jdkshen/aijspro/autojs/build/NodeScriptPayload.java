@@ -1,8 +1,6 @@
 package com.jdkshen.aijspro.autojs.build;
 
 import java.nio.charset.Charset;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -57,15 +55,8 @@ final class NodeScriptPayload {
     private static final String HEADER =
             "// [aijs-node-payload] 该文件不包含可读源码；已按保护等级 2 处理，运行时自解包后执行。\n";
 
-    /** 首行能安全改写成赋值绑定（保留名字）的包名；其余包名保守地不建绑定。 */
-    private static final Pattern SIMPLE_PACKAGE_NAME =
-            Pattern.compile("^[A-Za-z_$][A-Za-z0-9_$]*(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)*$");
-
-    /** 单次 base64 解码的码元数：一次最多产出 3KB，避免大脚本一次申请过多内存。 */
-    private static final int DECODE_CHUNK = 4096;
-
-    /** 每个 base64 分片的前缀（生成与回读共用，避免两边各写一份字符串）。 */
-    private static final String PAYLOAD_CHUNK_PREFIX = "s+=u(\"";
+    private static final String PAYLOAD_PREFIX = "var s=Buffer.from(\"";
+    private static final String LEGACY_CHUNK_PREFIX = "s+=u(\"";
 
     private static final Charset UTF8 = Charset.forName("UTF-8");
 
@@ -84,39 +75,24 @@ final class NodeScriptPayload {
         }
         String prologue = extractPrologue(sourceText);
         String base64 = base64Of(sourceText.getBytes(UTF8));
-        String safeName = scriptName == null || scriptName.isEmpty() ? "main.js" : scriptName;
+        String safeName = scriptName == null || scriptName.isEmpty() ? "main.js" :
+                scriptName.replace('\r', '_').replace('\n', '_').replace('\u2028', '_').replace('\u2029', '_');
 
         StringBuilder out = new StringBuilder(base64.length() + prologue.length() + 640);
         out.append(prologue);
         out.append(HEADER);
-        out.append(bindingsFromPrologue(prologue));
-        out.append("(function(){");
-        out.append("var s=\"\";");
-        // 用构造器本身解码（Buffer.from），不要先 Buffer.from("") 再取 .from —— 那拿到的是
-        // 一个 Buffer 实例，实例上没有 from()，会在运行时抛 "d.from is not a function"。
-        out.append("var B=typeof Buffer!=='undefined'?Buffer:null;");
-        out.append("function u(t){");
-        out.append("if(!B){throw new Error('[aijs-node-payload] Buffer 不可用，无法还原入口脚本');}");
-        out.append("return B.from(t,'base64').toString('utf8');}");
-        out.append("for(var i=0;i<");
-        out.append(base64.length());
-        out.append(";i+=");
-        out.append(DECODE_CHUNK);
-        out.append("){");
-        out.append(PAYLOAD_CHUNK_PREFIX);
-        for (int i = 0; i < base64.length(); i += DECODE_CHUNK) {
-            if (i > 0) {
-                out.append("\");").append(PAYLOAD_CHUNK_PREFIX);
-            }
-            out.append(base64, i, Math.min(base64.length(), i + DECODE_CHUNK));
-        }
-        out.append("\");}");
-        // 用直接 eval（不是 (0,eval)）：直接 eval 继承 IIFE 所在的作用域，因此入口脚本里的
-        // require/module/exports 与文件模块一致；间接 eval 只能看到全局作用域，require 会变成
-        // "require is not defined"。这条在真机 Node 24 上验证过。
-        out.append("eval(s+'\\n//# sourceURL='+");
+        // 分号兼容未以分号结尾的指令。序言只供识别模式，不可据其创建全局变量。
+        out.append(";(function(){");
+        out.append("if(typeof Buffer==='undefined'){throw new Error('[aijs-node-payload] Buffer 不可用，无法还原入口脚本');}");
+        // 一次还原完整字节流，再解码 UTF-8。按固定字节分片分别解码会截断中文和 emoji。
+        out.append(PAYLOAD_PREFIX).append(base64).append("\",'base64').toString('utf8');");
+        // 与 Node 24 的 __ajsRunMain 一致，保留 CommonJS 的顶层 return、this、arguments 和相对导入。
+        out.append("var vm=require('node:vm');");
+        out.append("var run=vm.compileFunction(s+'\\n//# sourceURL='+");
         out.append(quote(safeName));
-        out.append(");");
+        out.append(",['module','exports','require','__filename','__dirname'],");
+        out.append("{filename:__filename,importModuleDynamically:vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER});");
+        out.append("run.call(module.exports,module,exports,require,__filename,__dirname);");
         out.append("})();\n");
         return out.toString();
     }
@@ -172,35 +148,6 @@ final class NodeScriptPayload {
         return lower.equals("// @engine node24") || lower.equals("// @engine node")
                 || lower.equals("// @engine nodejs") || lower.equals("// @engine quickjs")
                 || lower.equals("// @engine rhino");
-    }
-
-    /**
-     * {@code "nodejs";} 这类「首行字符串前置声明」只有作为整行时才是 Pro 风格指令；
-     * 原样保留会变成一条无副作用的字符串表达式语句——这里顺手把它改写成一个赋值绑定，
-     * 名字就叫 {@code nodejs}（或 {@code quickjs}），与 Pro 的「前置声明等价于全局标记」
-     * 语义一致，也避免被 linter 当成无意义语句。
-     *
-     * <p>包名不是简单标识符（含 {@code -}、空格）时不生成绑定，避免造出非法语法。
-     */
-    private static String bindingsFromPrologue(String prologue) {
-        StringBuilder bindings = new StringBuilder();
-        for (String raw : prologue.split("\n")) {
-            String line = raw.trim();
-            String content = stringStatementContent(line);
-            if (content == null) {
-                continue;
-            }
-            if (content.isEmpty() || "ui".equals(content) || "auto".equals(content)) {
-                continue;
-            }
-            if (!SIMPLE_PACKAGE_NAME.matcher(content).matches()) {
-                continue;
-            }
-            String literal = content.indexOf('\'') >= 0
-                    ? "\"" + content + "\"" : "'" + content + "'";
-            bindings.append(content).append('=').append(literal).append(';');
-        }
-        return bindings.length() == 0 ? "" : bindings.append('\n').toString();
     }
 
     /**
@@ -286,67 +233,26 @@ final class NodeScriptPayload {
         return out.append('\'').toString();
     }
 
-    /**
-     * 从加载器文本里取回 base64 数据段拼出的原码元（仅供测试/诊断核对可逆性）。
-     *
-     * <p>必须用 {@code s+=u("} 这个完整前缀定位：只找 {@code u("} 会先命中
-     * {@code function u(t){} 里的 {@code u(t}，或者更早的 {@code Buffer.from("")}。
-     */
+    /** 仅供测试和诊断回读，兼容旧版分片加载器。 */
     static String embeddedBase64(String wrapped) {
-        List<String> chunks = new ArrayList<>();
+        int start = wrapped.indexOf(PAYLOAD_PREFIX);
+        if (start >= 0) {
+            int position = start + PAYLOAD_PREFIX.length();
+            int end = wrapped.indexOf('"', position);
+            return end < 0 ? "" : wrapped.substring(position, end);
+        }
+        StringBuilder out = new StringBuilder();
         int from = 0;
-        int position = 0;
-        while (true) {
-            int start = wrapped.indexOf(PAYLOAD_CHUNK_PREFIX, from);
-            if (start < 0) {
-                break;
-            }
-            position = start + PAYLOAD_CHUNK_PREFIX.length();
-            int end = wrapped.indexOf("\"", position);
+        while ((start = wrapped.indexOf(LEGACY_CHUNK_PREFIX, from)) >= 0) {
+            int position = start + LEGACY_CHUNK_PREFIX.length();
+            int end = wrapped.indexOf('"', position);
             if (end < 0) {
                 break;
             }
-            chunks.add(wrapped.substring(position, end));
+            out.append(wrapped, position, end);
             from = end + 1;
         }
-        if (chunks.isEmpty()) {
-            return "";
-        }
-        int firstDataChunk = dataChunkStart(chunks);
-        StringBuilder out = new StringBuilder();
-        for (int i = firstDataChunk; i < chunks.size(); i++) {
-            out.append(chunks.get(i));
-        }
         return out.toString();
-    }
-
-    /**
-     * 找到「真正的 base64 数据」从第几个片段开始。
-     *
-     * <p>只有 {@code s+=u("} 这个前缀也会命中函数体里的 {@code .toString('utf8');}...}：
-     * 单分片时它是列表里唯一的一项（所以数据从 0 开始），多分片时它排在最前面（数据从 1 开始）。
-     * 判据是「这个片段是不是纯 base64 字符」——函数体里有括号、引号、分号，一定不是。
-     */
-    private static int dataChunkStart(List<String> chunks) {
-        if (chunks.size() == 1) {
-            return 0;
-        }
-        return isBase64(chunks.get(0)) ? 0 : 1;
-    }
-
-    private static boolean isBase64(String text) {
-        if (text.isEmpty()) {
-            return true;
-        }
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            boolean ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
-                    || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=';
-            if (!ok) {
-                return false;
-            }
-        }
-        return true;
     }
 
     /** 用于日志：源码里是否还有可读的原始行（诊断用，不做安全承诺）。 */

@@ -6,9 +6,9 @@ package com.stardust.autojs.project;
  * <p>等级语义对齐 AI.js Pro / AI.js Pro 的工程格式，并在高等级上扩展我们自己的实现：
  * <ul>
  *   <li>{@link #LEVEL_NONE}：不加密，脚本以原始文本写入 {@code assets/project/}；</li>
- *   <li>{@link #LEVEL_ENCRYPT}：AES/CBC + 8 字节文件头（默认值，等价于历史行为）；</li>
- *   <li>{@link #LEVEL_COMPILE}：先编译再加密（Rhino 编译为 {@code .class}、QuickJS 编译为字节码），
- *       产物里不含可读源码。</li>
+ *   <li>{@link #LEVEL_ENCRYPT}：加密入口及脚本模块（新包使用 AES-256-GCM）；</li>
+ *   <li>{@link #LEVEL_COMPILE}：加密前处理入口，Rhino 生成类，QuickJS 生成字节码，
+ *       Node.js 使用自解包加载器。其余脚本模块单独加密归档。</li>
  * </ul>
  *
  * <p>这个类没有任何 Android 依赖，打包端（应用内 {@code ApkBuilder}）与运行端（打包出的
@@ -18,7 +18,7 @@ public final class ScriptProtection {
 
     /** 不加密。 */
     public static final int LEVEL_NONE = 0;
-    /** 加密（AES/CBC）。 */
+    /** 加密（新包为 AES-256-GCM）。 */
     public static final int LEVEL_ENCRYPT = 1;
     /** 编译 + 加密。 */
     public static final int LEVEL_COMPILE = 2;

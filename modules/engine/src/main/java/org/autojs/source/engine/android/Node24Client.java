@@ -158,8 +158,12 @@ public final class Node24Client implements AutoCloseable, NodeHostedCommands.Cha
             JSONObject payload=request;
             if(request.getString("source").length()>96*1024 || request.toString().length()>196608) {
                 sourceFile=Node24SourceTransport.write(context.getCacheDir(),request.getString("source"));
-                payload=new JSONObject(request.toString());
-                payload.remove("source");
+                // Do not serialize and parse the full source again after staging a large file.
+                payload=new JSONObject();
+                for(java.util.Iterator<String> keys=request.keys();keys.hasNext();) {
+                    String key=keys.next();
+                    if(!"source".equals(key))payload.put(key,request.get(key));
+                }
                 payload.put("sourceFile",sourceFile.getAbsolutePath());
             }
             if(payload.toString().length()>196608)throw new IOException("Node request metadata exceeds Binder payload limit");

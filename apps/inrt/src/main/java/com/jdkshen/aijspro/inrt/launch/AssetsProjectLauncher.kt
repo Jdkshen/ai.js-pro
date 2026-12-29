@@ -271,12 +271,16 @@ open class AssetsProjectLauncher(private val mAssetsProjectDir: String, private 
      * <p>不能只看 executionMode：ImGui/浮窗项目同样写 {@code "ui";}（例如 AutoJS_ImGui 的
      * main.js），但它们必须留在 :script 脚本线程 headless 执行，否则 ImGui context 又跨线程。
      * 判据是主脚本正文里是否调用 ui.layout / ui.layoutFile / ui.inflate（模块里的调用不算）；
-     * 文本不可读（Rhino 编译类 / QuickJS 字节码）时退化为工程特征：带 ImGui 原生库的一律
+     * 新模板优先使用编译时记录的 Activity 路由。旧字节码没有该标记时退化为工程特征：带 ImGui 原生库的一律
      * headless，有 res/layout 资源的才当 ui.layout 项目。
      */
     private fun wantsScriptExecuteActivity(source: ScriptSource): Boolean {
         if (!isUiModeScript(source)) {
             return false
+        }
+        if (source is JavaScriptSource &&
+                source.executionMode and JavaScriptSource.EXECUTION_MODE_ACTIVITY_HOST != 0) {
+            return true
         }
         val text = readScriptText(source)
         if (text != null) {

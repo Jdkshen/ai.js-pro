@@ -13,6 +13,16 @@ import org.junit.Test;
  */
 public class XmlLiteralPreprocessorTest {
 
+    @Test public void manyUiLiteralsKeepOrderAndNestedText() {
+        StringBuilder input = new StringBuilder(), expected = new StringBuilder();
+        for (int i = 0; i < 7000; i++) {
+            String xml = "<text text=\"第" + i + "行 ui.inflate(<a/>)\"/>";
+            input.append("ui.inflate(").append(xml).append(");\n");
+            expected.append("ui.inflate(`").append(xml).append("`);\n");
+        }
+        assertEquals(expected.toString(), XmlLiteralPreprocessor.apply(input.toString()));
+    }
+
     @Test
     public void wrapsXmlLiteralIntoATemplateString() {
         String script = "ui.layout(\n    <vertical>\n    </vertical>\n);\n";

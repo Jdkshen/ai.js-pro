@@ -71,7 +71,12 @@ public class NodeScriptPayloadTest {
         assertFalse("产物里不该还有可读源码", NodeScriptPayload.containsReadableSource(wrapped, source));
     }
 
-    @Test public void chunkedEncodingHandlesPayloadsLargerThanOneChunk() {
+    @Test public void stillReadsLegacyChunkedPayloads() {
+        String legacy = "var s=\"\";for(var i=0;i<8;i+=4096){s+=u(\"Zm9v\");s+=u(\"YmFy\");}";
+        assertEquals("Zm9vYmFy", NodeScriptPayload.embeddedBase64(legacy));
+    }
+
+    @Test public void largePayloadStillRoundTrips() {
         StringBuilder builder = new StringBuilder();
         for (int i = 0; i < 4000; i++) {
             builder.append("const value").append(i).append(" = ").append(i).append(";\n");
@@ -86,7 +91,7 @@ public class NodeScriptPayloadTest {
 
     @Test public void emptySourceStillProducesLoadablePayload() {
         String wrapped = NodeScriptPayload.wrap("", "main.js");
-        assertTrue(wrapped.contains("eval(s+'\\n//# sourceURL='"));
+        assertTrue(wrapped.contains("vm.compileFunction(s+'\\n//# sourceURL='"));
         assertEquals("", new String(Base64.getDecoder().decode(
                 NodeScriptPayload.embeddedBase64(wrapped)), UTF8));
     }
@@ -108,9 +113,10 @@ public class NodeScriptPayloadTest {
                 wrapped.contains("sourceURL=it's"));
     }
 
-    @Test public void proDirectiveGetsARealBindingSoItIsNotADeadStatement() {
+    @Test public void proDirectiveStaysVisibleWithoutImplicitGlobalAssignment() {
         String wrapped = NodeScriptPayload.wrap("\"nodejs\";\nvar a=1;\n", "main.js");
-        assertTrue(wrapped.contains("nodejs='nodejs';"));
+        assertTrue(wrapped.startsWith("\"nodejs\";\n"));
+        assertFalse(wrapped.contains("nodejs="));
     }
 
     @Test public void weirdProDirectiveIsKeptButNotBoundAsIdentifier() {

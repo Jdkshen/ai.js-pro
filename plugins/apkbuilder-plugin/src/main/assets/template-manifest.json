@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "templateVersion": "1.0.2-265",
-  "templateBytes": 85997088,
+  "templateBytes": 85998730,
   "nodeRuntimeManifest": "assets/source-engine-upgrade/node24/arm64-v8a/runtime.json",
   "nodeRuntimeHashes": {
     "libajsnode24bridge.so": "8662f5dbcb09d2565b0788cd20113bf76afeef2c8518c235ec07b8ea7fc1062c",
